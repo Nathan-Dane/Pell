@@ -1,4 +1,5 @@
 use super::*;
+use styles::{GroupId, OptionId};
 mod layers;
 mod prompt;
 use crate::{ButtonKind as Kind, controls::panel as kit};
@@ -6,22 +7,46 @@ use gpui::{AnyElement, FontWeight, KeyDownEvent, Role as Native, Toggled, div, p
 use kit::art::{self, Symbol};
 use pell_views::{presentation::styles::Level, table_style::Toggle};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Command {
+    Retry,
+    Inherit,
+    Done,
+    Previous,
+    Next,
+    Save,
+    New,
+    Default,
+    Cancel,
+    Confirm,
+    Edit,
+    Rename,
+    Duplicate,
+    Delete,
+    Discard,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Key {
-    Button(&'static str),
+    Button(Command),
+    Menu(Command),
+    Title,
+    Discard,
+    Undo,
+    Preview,
     Tile(Option<Reference>, bool),
-    Choice(Part, Option<Role>, &'static str, usize),
+    Choice(Part, Option<Role>, GroupId, OptionId),
+    FontEntry(Option<Role>, Option<Font>),
+    Tab(Part),
     Family(Option<Role>),
-    Reset(Part, &'static str),
+    Reset(Part, GroupId),
     Field,
 }
 
 impl Key {
     fn radius(&self) -> f32 {
         match self {
-            Self::Choice(_, _, label, _) if *label != l::CUSTOM_FONT && *label != l::INK.0 => {
-                kit::INNER
-            }
+            Self::Choice(_, _, label, _) if *label != GroupId::Ink => kit::INNER,
             Self::Tile(_, true) => kit::CONTROL - kit::GROUP_PAD,
             _ => kit::CONTROL,
         }
@@ -36,7 +61,7 @@ impl Key {
 
     fn text_role(&self) -> Option<Role> {
         match self {
-            Self::Choice(_, role, _, _) | Self::Family(role) => *role,
+            Self::Choice(_, role, _, _) | Self::Family(role) | Self::FontEntry(role, _) => *role,
             _ => None,
         }
     }
@@ -71,6 +96,8 @@ fn style_error(error: &'static str) -> Stateful<Div> {
 }
 
 struct Builder<'a, 'b> {
+    now: std::time::Instant,
+    window: &'a Window,
     host: &'a Host,
     cx: &'a Context<'b, Host>,
     p: Palette,
@@ -91,6 +118,8 @@ impl Host {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut b = Builder {
+            now: std::time::Instant::now(),
+            window,
             host: self,
             cx,
             p,
@@ -114,7 +143,7 @@ impl Host {
                 .px(px(12.))
                 .child(style_error(error).text_color(rgb(p.danger)))
                 .when(l::reload_available(error, question.is_some()), |e| {
-                    e.child(b.button(l::RETRY, Kind::Quiet, Action::Reload))
+                    e.child(b.button(Command::Retry, l::RETRY, Kind::Quiet, Action::Reload))
                 })
         });
         b.passive = question.is_some();
@@ -204,7 +233,7 @@ impl Host {
                     return &stop.key == key;
                 }
                 if state.done_focus {
-                    return stop.key == Key::Button(l::DONE);
+                    return stop.key == Key::Button(Command::Done);
                 }
                 if let Some(role) = state.jump {
                     return stop.key.text_role() == Some(role);
@@ -225,7 +254,7 @@ impl Host {
                 }
                 Part::ALL
                     .iter()
-                    .any(|(part, label)| *part == state.part && stop.key == Key::Button(label))
+                    .any(|(part, _)| *part == state.part && stop.key == Key::Tab(*part))
             });
             if let Some(stop) = target {
                 window.focus(&stop.focus, cx);
@@ -264,7 +293,7 @@ impl Host {
                 && !state
                     .stops
                     .iter()
-                    .any(|old| old.key == Key::Button(l::RETRY));
+                    .any(|old| old.key == Key::Button(Command::Retry));
             if let Some(row) = reveal_row(
                 previous.and_then(|old| old.row),
                 stop.row,
@@ -330,8 +359,9 @@ impl Host {
         if !primary
             && !m.alt
             && !m.shift
-            && let Some(Key::Choice(_, Some(role), label, 1)) = active.map(|i| &s.stops[i].key)
-            && (*label == l::SIZE || *label == l::PLACES.0)
+            && let Some(Key::Choice(_, Some(role), label, OptionId::Value(1))) =
+                active.map(|i| &s.stops[i].key)
+            && (*label == GroupId::Size || *label == GroupId::Places)
             && let Some(panel) = &s.panel
         {
             let role = *role;
@@ -346,7 +376,7 @@ impl Host {
             if let Some(delta) = delta {
                 window.prevent_default();
                 cx.stop_propagation();
-                let (next, step) = if *label == l::SIZE {
+                let (next, step) = if *label == GroupId::Size {
                     (
                         styles::size_step(&panel.style, role, delta),
                         Step::Size(role),
@@ -435,12 +465,14 @@ impl Builder<'_, '_> {
     fn push(&mut self, element: impl IntoElement) {
         self.rows.push(element.into_any_element());
     }
-    fn button(&mut self, label: &'static str, kind: Kind, action: Action) -> Stateful<Div> {
-        let key = match &action {
-            Action::Ask(Question::Family(role), _) => Key::Family(*role),
-            _ => Key::Button(label),
-        };
-        self.keyed(key, label, kind, action)
+    fn button(
+        &mut self,
+        command: Command,
+        label: &'static str,
+        kind: Kind,
+        action: Action,
+    ) -> Stateful<Div> {
+        self.keyed(Key::Button(command), label, kind, action)
     }
     fn keyed(
         &mut self,
@@ -451,11 +483,15 @@ impl Builder<'_, '_> {
     ) -> Stateful<Div> {
         let state = &self.host.tabs.styles;
         let epoch = state.epoch;
+        let custom = !matches!(key, Key::Button(_));
         let old = state.stops.iter().find(|stop| stop.key == key);
         let focus = old
             .map(|stop| stop.focus.clone())
             .unwrap_or_else(|| self.cx.focus_handle().tab_stop(true));
-        let motion = old.map(|stop| stop.motion.clone()).unwrap_or_default();
+        let motion = old
+            .map(|stop| stop.motion.clone())
+            .unwrap_or_default()
+            .at(self.now);
         let tint = match &action {
             Action::Part(part) if *part == state.part => Some(kit::tab(self.p)),
             _ if kind == Kind::Selected => Some(kit::raised(self.p)),
@@ -488,23 +524,19 @@ impl Builder<'_, '_> {
             } else {
                 face
             };
-            return if label == l::CHOICE || label == l::OPTIONS {
-                face
-            } else {
-                face.child(label)
-            };
+            return if custom { face } else { face.child(label) };
         }
         if kind == Kind::Disabled {
-            return if label == l::CHOICE {
-                face
-            } else {
-                face.child(label)
-            };
+            return if custom { face } else { face.child(label) };
         }
         let previous = if let Key::Choice(part, role, group, _) = &key {
             state.stops.iter().find_map(|stop| match &stop.key {
                 Key::Choice(p, r, g, _) if (p, r, g) == (part, role, group) => {
-                    stop.motion.selected_bounds()
+                    stop.motion.selected_bounds().filter(|from| {
+                        motion
+                            .bounds()
+                            .is_none_or(|old| old.origin.y == from.origin.y)
+                    })
                 }
                 _ => None,
             })
@@ -553,47 +585,43 @@ impl Builder<'_, '_> {
             let face = face
                 .track_focus(&focus)
                 .a11y_synthetic_children(|builder| builder.parent_node().set_disabled());
-            return if label == l::CHOICE || label == l::OPTIONS {
-                face
-            } else {
-                face.child(label)
-            };
+            return if custom { face } else { face.child(label) };
         }
         // The two buttons occlude their parent independently. Route both
         // secondary presses through the ellipsis for placement and focus.
         let face = face.when_some(origin.options_key(), |e, options| {
-            e.on_mouse_down(
-                gpui::MouseButton::Right,
-                self.cx.listener(move |host, _, window, cx| {
-                    let state = &mut host.tabs.styles;
-                    if state.epoch != epoch || state.busy || state.question.is_some() {
-                        return;
-                    }
-                    let Some(stop) = state.stops.iter().find(|stop| stop.key == options) else {
-                        return;
-                    };
-                    let Some(index) = state.panel.as_ref().and_then(|panel| {
-                        panel
-                            .tiles
-                            .iter()
-                            .position(|tile| Key::Tile(tile.reference.clone(), true) == options)
-                    }) else {
-                        return;
-                    };
-                    state.opener = Some(options.clone());
-                    state.anchor = Some(stop.motion.clone());
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    host.style_action(
-                        Action::Ask(Question::Options(index), String::new()),
-                        window,
-                        cx,
-                    );
-                }),
-            )
+            e.on_any_mouse_down(self.cx.listener(move |host, event, window, cx| {
+                if !crate::content::table::secondary_press(event) {
+                    return;
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                let state = &mut host.tabs.styles;
+                if state.epoch != epoch || state.busy || state.question.is_some() {
+                    return;
+                }
+                let Some(stop) = state.stops.iter().find(|stop| stop.key == options) else {
+                    return;
+                };
+                let Some(index) = state.panel.as_ref().and_then(|panel| {
+                    panel
+                        .tiles
+                        .iter()
+                        .position(|tile| Key::Tile(tile.reference.clone(), true) == options)
+                }) else {
+                    return;
+                };
+                state.opener = Some(options.clone());
+                state.anchor = Some(stop.motion.clone());
+                host.style_action(
+                    Action::Ask(Question::Options(index), String::new()),
+                    window,
+                    cx,
+                );
+            }))
         });
         let hold = match origin {
-            Key::Choice(_, Some(role), l::SIZE, i @ (0 | 2)) => {
+            Key::Choice(_, Some(role), GroupId::Size, OptionId::Value(i @ (0 | 2))) => {
                 Some((role, if i == 0 { -1 } else { 1 }))
             }
             _ => None,
@@ -607,6 +635,12 @@ impl Builder<'_, '_> {
         });
         let face = face.track_focus(&focus).on_click(self.cx.listener(
             move |host, event: &gpui::ClickEvent, window, cx| {
+                if origin.options_key().is_some()
+                    && let gpui::ClickEvent::Mouse(click) = event
+                    && crate::content::table::secondary_press(&click.down)
+                {
+                    return;
+                }
                 if hold.is_some()
                     && matches!(event, gpui::ClickEvent::Mouse(_))
                     && std::mem::take(&mut host.tabs.styles.repeated)
@@ -628,11 +662,7 @@ impl Builder<'_, '_> {
                 }
             },
         ));
-        if label == l::CHOICE || label == l::OPTIONS {
-            face
-        } else {
-            face.child(label)
-        }
+        if custom { face } else { face.child(label) }
     }
     fn header(&mut self, panel: &Panel, facts: Facts) -> Div {
         let p = self.p;
@@ -643,7 +673,7 @@ impl Builder<'_, '_> {
             .child(panel.name.clone());
         let title_name = if let Some(label) = inheritance(panel.scope) {
             self.keyed(
-                Key::Button(l::TITLE),
+                Key::Title,
                 l::CHOICE,
                 Kind::Quiet,
                 Action::Ask(Question::Inheritance, String::new()),
@@ -669,7 +699,7 @@ impl Builder<'_, '_> {
                 .child(div().text_color(rgb(p.quiet)).child(l::EDIT_SUFFIX))
                 .child(
                     self.keyed(
-                        Key::Button(l::RESET),
+                        Key::Discard,
                         l::CHOICE,
                         Kind::Quiet,
                         Action::Apply(Intent::Reset),
@@ -682,7 +712,7 @@ impl Builder<'_, '_> {
         }
         title = title.child(div().flex_1()).child(
             self.keyed(
-                Key::Button(l::UNDO),
+                Key::Undo,
                 l::CHOICE,
                 if panel.can_undo {
                     Kind::Quiet
@@ -717,42 +747,37 @@ impl Builder<'_, '_> {
             };
             let ink = if active { p.accent } else { p.quiet };
             tabs = tabs.child(
-                self.keyed(
-                    Key::Button(label),
-                    l::CHOICE,
-                    Kind::Quiet,
-                    Action::Part(part),
-                )
-                .aria_label(label)
-                .role(Native::Tab)
-                .aria_selected(active)
-                .flex_1()
-                .min_w_0()
-                .h(px(52.))
-                .px_0()
-                .flex_col()
-                .gap(px(4.))
-                .text_size(px(12.))
-                .line_height(px(14.))
-                .text_color(rgb(ink))
-                .when(active, |e| e.bg(rgb(kit::tab(p))))
-                .when(missing && !active, |e| e.opacity(0.5))
-                .when(
-                    panel.edited && styles::changed(&panel.style, &panel.original, part),
-                    |e| {
-                        e.child(
-                            div()
-                                .absolute()
-                                .top(px(4.))
-                                .right(px(4.))
-                                .size(px(5.))
-                                .rounded(px(3.))
-                                .bg(rgb(p.accent)),
-                        )
-                    },
-                )
-                .child(art::map(part, ink, kit::contrast(p)))
-                .child(label),
+                self.keyed(Key::Tab(part), l::CHOICE, Kind::Quiet, Action::Part(part))
+                    .aria_label(label)
+                    .role(Native::Tab)
+                    .aria_selected(active)
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(52.))
+                    .px_0()
+                    .flex_col()
+                    .gap(px(4.))
+                    .text_size(px(12.))
+                    .line_height(px(14.))
+                    .text_color(rgb(ink))
+                    .when(active, |e| e.bg(rgb(kit::tab(p))))
+                    .when(missing && !active, |e| e.opacity(0.5))
+                    .when(
+                        panel.edited && styles::changed(&panel.style, &panel.original, part),
+                        |e| {
+                            e.child(
+                                div()
+                                    .absolute()
+                                    .top(px(4.))
+                                    .right(px(4.))
+                                    .size(px(5.))
+                                    .rounded(px(3.))
+                                    .bg(rgb(p.accent)),
+                            )
+                        },
+                    )
+                    .child(art::map(part, ink, kit::contrast(p)))
+                    .child(label),
             );
         }
         div()
@@ -769,10 +794,20 @@ impl Builder<'_, '_> {
         if page > 0 || panel.more {
             let mut row = kit::row();
             if page > 0 {
-                row = row.child(self.button(l::PREVIOUS, Kind::Quiet, Action::Page(page - 1)));
+                row = row.child(self.button(
+                    Command::Previous,
+                    l::PREVIOUS,
+                    Kind::Quiet,
+                    Action::Page(page - 1),
+                ));
             }
             if panel.more {
-                row = row.child(self.button(l::NEXT, Kind::Quiet, Action::Page(page + 1)));
+                row = row.child(self.button(
+                    Command::Next,
+                    l::NEXT,
+                    Kind::Quiet,
+                    Action::Page(page + 1),
+                ));
             }
             self.push(row);
         }
@@ -947,17 +982,24 @@ impl Builder<'_, '_> {
         };
         if own {
             row = row.child(
-                secondary(self.button(l::SAVE, Kind::Quiet, Action::Apply(Intent::Update)))
-                    .aria_label(l::UPDATE),
+                secondary(self.button(
+                    Command::Save,
+                    l::SAVE,
+                    Kind::Quiet,
+                    Action::Apply(Intent::Update),
+                ))
+                .aria_label(l::UPDATE),
             );
         }
         row = row
             .child(secondary(self.button(
+                Command::New,
                 if own || narrow { l::NEW_SHORT } else { l::NEW },
                 if edited { Kind::Quiet } else { Kind::Disabled },
                 Action::Ask(Question::Name, l::MY_STYLE.into()),
             )))
             .child(secondary(self.button(
+                Command::Default,
                 l::DEFAULT,
                 if can_default {
                     Kind::Quiet
@@ -967,7 +1009,7 @@ impl Builder<'_, '_> {
                 Action::Ask(Question::Default, String::new()),
             )));
         let done = self
-            .button(l::DONE, Kind::Affirmative, Action::Close)
+            .button(Command::Done, l::DONE, Kind::Affirmative, Action::Close)
             .h(px(32.))
             .font_weight(FontWeight::SEMIBOLD);
         let base = div()
@@ -1038,14 +1080,27 @@ mod tests {
     }
 
     #[test]
+    fn font_keys_survive_filtering_and_distinguish_installed_names() {
+        use super::{Font, Key, Role};
+        let key = |font| Key::FontEntry(Some(Role::Row), Some(font));
+        assert!(key(Font::Serif) != key(Font::Family("Serif".into())));
+        assert!(key(Font::Family("A".into())) != key(Font::Family("B".into())));
+    }
+
+    #[test]
     fn nested_faces_share_their_parent_corner_centers() {
-        use super::{Key, Part, kit, l};
+        use super::{GroupId, Key, OptionId, Part, kit};
         let tile = Key::Tile(None, false).radius();
         assert_eq!(kit::GROUP, kit::GROUP_PAD + tile);
         assert_eq!(tile, crate::controls::BUTTON_BORDER + kit::INNER);
         assert_eq!(tile, kit::GROUP_PAD + Key::Tile(None, true).radius());
-        for label in [l::DEFAULT_FOR, l::STYLE, l::SPACE, l::WEIGHT.0] {
-            let face = Key::Choice(Part::Table, None, label, 0).radius();
+        for label in [
+            GroupId::DefaultFor,
+            GroupId::Style,
+            GroupId::Space,
+            GroupId::Weight,
+        ] {
+            let face = Key::Choice(Part::Table, None, label, OptionId::Value(0)).radius();
             assert_eq!(kit::CONTROL, kit::INSET + face);
         }
     }

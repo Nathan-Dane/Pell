@@ -168,18 +168,24 @@ struct Frame {
     selected: Option<Rect>,
     slide: Option<(Instant, Rect)>,
     target: Option<(f32, u32)>,
+    presented: Option<(f32, u32)>,
+    roll_from: (f32, f32),
+    rolled: (f32, f32),
     transition: Option<(Instant, f32, u32)>,
 }
 
 /// Measured bounds follow the semantic control even when its row wraps.
 #[derive(Default, Clone)]
-pub(crate) struct Motion(Rc<Cell<Frame>>);
+pub(crate) struct Motion(Rc<Cell<Frame>>, Option<Instant>);
 
-fn progress(start: Instant, ms: f32) -> f32 {
-    ease(start.elapsed().as_secs_f32() * 1000. / ms)
+fn progress(start: Instant, now: Instant, ms: f32) -> f32 {
+    ease(now.saturating_duration_since(start).as_secs_f32() * 1000. / ms)
 }
 
 pub(crate) fn ease(t: f32) -> f32 {
+    if t <= 0. {
+        return 0.;
+    }
     if t >= 1. {
         return 1.;
     }
@@ -197,31 +203,97 @@ pub(crate) fn ease(t: f32) -> f32 {
     3. * u * (1. - u) * (0.9 + 0.1 * u) + u * u * u
 }
 
+impl Frame {
+    // The undilated painted face is the next origin. Hit bounds stay fixed.
+    fn face(
+        &mut self,
+        bounds: Rect,
+        previous: Option<Rect>,
+        selected: bool,
+        reduced: bool,
+        now: Instant,
+    ) -> Option<Rect> {
+        if !selected || reduced {
+            self.slide = None;
+        } else if self.selected.is_none() {
+            self.slide = previous
+                .filter(|r| r.size.height == bounds.size.height)
+                .map(|from| (now, from));
+        } else if self
+            .bounds
+            .is_some_and(|old| old.origin.x != bounds.origin.x || old.size != bounds.size)
+        {
+            self.slide = None;
+        }
+        self.bounds = Some(bounds);
+        let mut rect = bounds;
+        if let Some((start, from)) = self.slide {
+            let t = progress(start, now, 240.);
+            if t >= 1. {
+                self.slide = None;
+            } else {
+                rect.origin.x = from.origin.x + (bounds.origin.x - from.origin.x) * t;
+                rect.size.width = from.size.width + (bounds.size.width - from.size.width) * t;
+            }
+        }
+        self.selected = selected.then_some(rect);
+        self.selected
+    }
+}
 impl Motion {
+    pub(crate) fn at(mut self, now: Instant) -> Self {
+        self.1 = Some(now);
+        self
+    }
+
     fn transition(&self, value: f32, color: u32, reduced: bool, ms: f32) -> (f32, u32, f32) {
         let mut frame = self.0.get();
+        let now = self.1.unwrap_or_else(Instant::now);
         if let Some((old, ink)) = frame.target.replace((value, color))
             && (old, ink) != (value, color)
         {
-            frame.transition = Some((Instant::now(), old, ink));
+            let (origin, color) = frame.presented.unwrap_or((old, ink));
+            frame.transition = Some((now, origin, color));
         }
         let (old, ink, t) = frame
             .transition
             .map_or((value, color, 1.), |(start, old, ink)| {
-                (old, ink, progress(start, ms))
+                (old, ink, progress(start, now, ms))
             });
         if reduced || t >= 1. {
             frame.transition = None;
         }
+        let t = if reduced { 1. } else { t };
+        frame.presented = Some((
+            old + (value - old) * t,
+            u32::from(rgb(ink).blend(rgb(color).alpha(t))) >> 8,
+        ));
         self.0.set(frame);
-        (old, ink, if reduced { 1. } else { t })
+        (old, ink, t)
+    }
+    fn roll_at(&self, value: u8, reduced: bool) -> (f32, f32) {
+        let before = self.0.get();
+        let value = f32::from(value);
+        let (old, _, t) = self.transition(value, 0, reduced, 160.);
+        let mut frame = self.0.get();
+        if before.target != frame.target {
+            frame.roll_from = if before.transition.is_some() {
+                before.rolled
+            } else {
+                ((value - old).signum() * 9.9, 0.)
+            };
+        }
+        let (offset, opacity) = frame.roll_from;
+        frame.rolled = (offset * (1. - t), opacity + (1. - opacity) * t);
+        self.0.set(frame);
+        frame.rolled
     }
     pub(crate) fn roll(&self, label: String, value: u8, reduced: bool) -> Div {
-        let (old, _, t) = self.transition(value.into(), 0, reduced, 160.);
+        let (offset, opacity) = self.roll_at(value, reduced);
         div()
             .relative()
-            .top(px((f32::from(value) - old).signum() * 9.9 * (1. - t)))
-            .opacity(t)
+            .top(px(offset))
+            .opacity(opacity)
             .child(label)
     }
     pub(crate) fn sample(&self, face: Div, weight: f32, ink: u32, reduced: bool) -> Div {
@@ -262,6 +334,7 @@ impl Motion {
         reduced: bool,
     ) -> Stateful<Div> {
         let state = self.0.clone();
+        let now = self.1.unwrap_or_else(Instant::now);
         face.when(selected && !reduced, |el| el.bg(gpui::transparent_black()))
             .child(
                 canvas(
@@ -271,37 +344,11 @@ impl Motion {
                         if frame.transition.is_some() {
                             window.request_animation_frame();
                         }
-                        frame.bounds = Some(bounds);
-                        if selected && frame.selected.is_none() && !reduced {
-                            // Do not slide in from a different row after scrolling
-                            // or a layout change.
-                            frame.slide = previous
-                                .filter(|from| {
-                                    from.origin.y == bounds.origin.y
-                                        && from.size.height == bounds.size.height
-                                })
-                                .map(|from| (Instant::now(), from));
-                        }
-                        frame.selected = selected.then_some(bounds);
-                        if !selected || reduced {
-                            frame.slide = None;
-                        }
-                        if selected {
-                            // The absolute canvas fills the padding box. Include
-                            // the reserved two-point keyboard border in the face.
-                            let mut rect = bounds;
-                            if let Some((start, from)) = frame.slide {
-                                // Keep the face vertically aligned while the list scrolls.
-                                let t = progress(start, 240.);
-                                let mix = |a: Pixels, b: Pixels| a + (b - a) * t;
-                                // Interpolate the face, leaving hit targets and labels fixed.
-                                rect.origin.x = mix(from.origin.x, bounds.origin.x);
-                                rect.size.width = mix(from.size.width, bounds.size.width);
-                                if t < 1. {
-                                    window.request_animation_frame();
-                                } else {
-                                    frame.slide = None;
-                                }
+
+                        if let Some(mut rect) = frame.face(bounds, previous, selected, reduced, now)
+                        {
+                            if frame.slide.is_some() {
+                                window.request_animation_frame();
                             }
                             rect = rect.dilate(px(super::BUTTON_BORDER));
                             window.paint_drop_shadows(
@@ -330,4 +377,48 @@ impl Motion {
                 .inset_0(),
             )
     }
+}
+
+#[test]
+fn reversed_motion_starts_at_last_painted_face_and_weight() {
+    let now = Instant::now();
+    let next = now + std::time::Duration::from_millis(16);
+    let mut left = Frame::default();
+    let mut right = Frame::default();
+    let a = Rect::default();
+    let mut b = a;
+    b.origin.x = px(100.);
+    right.face(b, Some(a), true, false, now);
+    let shown = right
+        .face(b, None, true, false, next)
+        .expect("selected face");
+    assert!((shown.origin.x.as_f32() - 20.09).abs() < 0.01);
+    assert_eq!(left.face(a, right.selected, true, false, next), Some(shown));
+    assert_eq!(left.face(a, None, true, true, next), Some(a));
+    assert!(left.slide.is_none());
+    b.origin.y = px(16.);
+    let scrolled = right.face(b, None, true, false, next).expect("scrolled");
+    assert_eq!(scrolled.origin.x, shown.origin.x);
+    assert_eq!(scrolled.origin.y, b.origin.y);
+    let mut reversed = Frame::default();
+    let reversed = reversed
+        .face(a, Some(scrolled), true, false, next)
+        .expect("same set");
+    assert_eq!(reversed.origin.x, scrolled.origin.x);
+    assert_eq!(reversed.origin.y, a.origin.y);
+    let step = Motion::default().at(now);
+    step.roll_at(13, false);
+    step.roll_at(14, false);
+    let step = step.at(next);
+    let rolling = step.roll_at(14, false);
+    assert_eq!(step.roll_at(13, false), rolling);
+    assert_eq!(step.roll_at(13, true), (0., 1.));
+    let motion = Motion::default().at(now);
+    motion.transition(400., 0, false, 240.);
+    motion.transition(700., 0xffffff, false, 240.);
+    let motion = motion.at(next);
+    motion.transition(700., 0xffffff, false, 240.);
+    let (w, c) = motion.0.get().presented.expect("sample");
+    assert!(w > 400. && w < 700. && c > 0 && c < 0xffffff);
+    assert_eq!(motion.transition(400., 0, false, 240.), (w, c, 0.));
 }

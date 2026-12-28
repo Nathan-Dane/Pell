@@ -15,7 +15,9 @@ use crate::en;
 pub use index::TableIndex;
 pub use lifetime::{Accepted, TableReply, TableWork};
 pub(crate) use lifetime::{MoveInput, Table};
-pub use order::{Direction, Order, OrderReply, OrderRunner, OrderWork};
+pub use order::{
+    Direction, Order, OrderReply, OrderRunner, OrderWork, ProjectionKey, ReadProjection, ReadWindow,
+};
 use pell_actions::{OpenId, files::Unsafe};
 pub use pell_format_tabular::{Dialect, Limit};
 use pell_format_tabular::{Field, FieldError, Form, value};

@@ -3,7 +3,9 @@
 use super::{TablePane, order::Projection};
 use pell_actions::HistoryCommand;
 use pell_format_tabular::TableEdit;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
+mod packed;
+use packed::{Cache, Packed};
 
 type Cell = (usize, usize);
 
@@ -11,13 +13,14 @@ type Cell = (usize, usize);
 pub(super) struct Changes {
     depth: i64,
     last_step: i64,
+    cache: Cache,
     steps: BTreeMap<i64, Step>,
 }
 
 struct Step {
     selection: Option<Cell>,
     change: Change,
-    retired_projection: Option<Box<Projection>>,
+    retired_projection: Option<Packed>,
 }
 
 enum Change {
@@ -32,9 +35,9 @@ enum Change {
         insert: bool,
         width: Option<f32>,
         pinned: bool,
-        retired: Option<Projection>,
+        retired: Option<Packed>,
     },
-    Source(Option<Projection>),
+    Source(Option<Packed>),
 }
 
 impl Changes {
@@ -86,7 +89,7 @@ impl Changes {
             pane.follow_source = false;
             pane.set_selected(Some(cell));
         }
-        change.apply(pane, true);
+        change.apply(pane, true, &mut self.cache);
         self.last_step = self.depth;
         self.steps.insert(
             self.depth,
@@ -108,7 +111,7 @@ impl Changes {
         {
             let retired = pane.projection.take();
             if let Some(step) = self.steps.get_mut(&self.last_step) {
-                step.retired_projection = retired.map(Box::new);
+                step.retired_projection = retired.map(|p| self.cache.pack(p));
             }
         }
     }
@@ -120,10 +123,10 @@ impl Changes {
         self.last_step = self.depth;
         if let Some(step) = self.steps.get_mut(&self.depth) {
             if let Some(saved) = step.retired_projection.take() {
-                pane.projection = Some(*saved);
+                pane.projection = Some(saved.restore());
             }
             let previous = pane.cursor.selected;
-            step.change.apply(pane, false);
+            step.change.apply(pane, false, &mut self.cache);
             if !matches!(step.change, Change::Source(_)) {
                 pane.set_selected(step.selection);
                 step.selection = previous;
@@ -138,9 +141,13 @@ impl Changes {
 }
 
 impl Change {
-    fn apply(&mut self, pane: &mut TablePane, initial: bool) {
+    fn apply(&mut self, pane: &mut TablePane, initial: bool, cache: &mut Cache) {
         match self {
-            Self::Source(saved) => std::mem::swap(saved, &mut pane.projection),
+            Self::Source(saved) => {
+                let next = pane.projection.take().map(|p| cache.pack(p));
+                pane.projection = saved.take().map(Packed::restore);
+                *saved = next;
+            }
             Self::Cells => {}
             Self::Row {
                 record,
@@ -214,7 +221,7 @@ impl Change {
                     }
                 }
                 if let Some(saved) = retired.take() {
-                    pane.projection = Some(saved);
+                    pane.projection = Some(saved.restore());
                 } else if let Some(p) = &mut pane.projection {
                     // Ranks and membership were computed together. Losing
                     // either key invalidates the entire projected order.
@@ -222,9 +229,9 @@ impl Change {
                         && (p.order.sort.is_some_and(|(key, _)| key == c)
                             || p.order.filter.as_ref().is_some_and(|(key, _)| *key == c))
                     {
-                        *retired = pane.projection.take();
+                        *retired = pane.projection.take().map(|p| cache.pack(p));
                     } else {
-                        let order = std::sync::Arc::make_mut(&mut p.order);
+                        let order = Arc::make_mut(&mut p.order);
                         shift(&mut order.sort, c, *insert);
                         shift(&mut order.filter, c, *insert);
                     }

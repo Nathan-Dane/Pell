@@ -1025,3 +1025,17 @@ fn measurement_tracks_transformed_text_and_size_without_changing_source() {
     grid.set_style(Preset::Plain.style());
     assert!(measured(Some(widths), &grid, &frame, &font).1 > 0);
 }
+
+#[test]
+fn ink_and_underline_do_not_reshape_the_sample() {
+    let mut grid = synthetic(b"City,Name\nRibe,Ada\nYork,Lee", COMMA).expect("sample");
+    let frame = sizing_frame(3, 700., 500., false);
+    let font = gpui::font("system-ui");
+    let (widths, initial) = measured(None, &grid, &frame, &font);
+    assert!(initial > 0);
+    let mut style = grid.style().clone();
+    style.row.ink = pell_views::table_style::Ink::Green;
+    style.head.underline = true;
+    grid.set_style(style);
+    assert_eq!(measured(Some(widths), &grid, &frame, &font).1, 0);
+}

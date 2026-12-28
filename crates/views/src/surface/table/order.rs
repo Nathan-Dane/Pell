@@ -488,3 +488,173 @@ fn digits(bytes: &[u8]) -> (&[u8], &[u8]) {
     let zeros = run.iter().take_while(|&&b| b == b'0').count();
     (&run[zeros..], rest)
 }
+
+/// Distinct from a primary grid frame, even when both read the same bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProjectionKey(super::OpenId);
+
+pub struct ReadWindow {
+    pub key: ProjectionKey,
+    inner: super::Window,
+}
+impl ReadWindow {
+    pub fn file_record(&self, row: usize) -> Option<usize> {
+        self.inner.file_record(row)
+    }
+    pub fn cell(&self, row: usize, column: usize) -> Option<&Cell> {
+        self.inner.cell(row, column)
+    }
+    pub fn records(&self) -> std::ops::Range<usize> {
+        self.inner.records.clone()
+    }
+    pub fn columns(&self) -> std::ops::Range<usize> {
+        self.inner.columns.clone()
+    }
+}
+
+/// An independent display order. The pending token belongs to this reader
+/// alone. No document, selection or editing handle escapes to the consumer.
+#[derive(Default)]
+pub struct ReadProjection {
+    pane: TablePane,
+    accepted: Option<(SurfaceKey, IndexKey, ProjectionKey)>,
+}
+
+impl ReadProjection {
+    pub fn start<S: Deref<Target = TablePane>>(
+        &mut self,
+        source: &GridState<'_, S>,
+        order: Order,
+    ) -> Result<OrderWork, TableError> {
+        let work = source.reader(&mut self.pane).start_order(order)?;
+        self.accepted = None;
+        self.pane.header = source.header();
+        Ok(work)
+    }
+    pub fn accept<S: Deref<Target = TablePane>>(
+        &mut self,
+        source: &GridState<'_, S>,
+        reply: OrderReply,
+    ) -> Result<(), TableError> {
+        source.reader(&mut self.pane).accept_order(reply)?;
+        self.accepted = Some((
+            source.reader_surface(),
+            source.index.key,
+            ProjectionKey(super::OpenId::new()),
+        ));
+        Ok(())
+    }
+    pub fn visible<S: Deref<Target = TablePane>>(
+        &self,
+        source: &GridState<'_, S>,
+        rows: std::ops::Range<usize>,
+        columns: std::ops::Range<usize>,
+    ) -> Result<ReadWindow, TableError> {
+        let key = self.key(source).ok_or(TableError::Stale)?;
+        let inner = source
+            .reader(&self.pane)
+            .visible(source.reader_surface(), rows, columns)?;
+        Ok(ReadWindow { key, inner })
+    }
+    pub fn key<S: Deref<Target = TablePane>>(
+        &self,
+        source: &GridState<'_, S>,
+    ) -> Option<ProjectionKey> {
+        let (surface, index, key) = self.accepted?;
+        (surface == source.reader_surface() && index == source.index.key).then_some(key)
+    }
+}
+impl<S: Deref<Target = TablePane>> GridState<'_, S> {
+    fn reader_surface(&self) -> SurfaceKey {
+        // The reader snapshots its own header and order, independent of the
+        // primary pane. A revision or binding change still retires its work.
+        SurfaceKey {
+            settings: 0,
+            ..self.surface
+        }
+    }
+    fn reader<T>(&self, state: T) -> GridState<'_, T> {
+        GridState {
+            surface: self.reader_surface(),
+            state,
+            index: TableIndex {
+                key: self.index.key,
+                bytes: self.index.bytes,
+                offsets: self.index.offsets.clone(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    use crate::presentation::gallery_table::{COMMA, synthetic};
+    #[test]
+    fn independent_filter_has_no_primary_side_effects_and_rejects_stale_work() {
+        let mut grid = synthetic(
+            b"Item,Group,Note\nA10,keep,one\nA1,omit,hidden\nA2,keep\nA3,keep,",
+            COMMA,
+        )
+        .expect("sample");
+        grid.set_header(true);
+        grid.set_selected(Some((1, 2)));
+        let order = |text: &str| Order {
+            sort: Some((0, Direction::Ascending)),
+            filter: Some((1, text.into())),
+        };
+        let primary = grid
+            .start_order(order("keep"))
+            .expect("primary")
+            .run(|| false)
+            .expect("sorted");
+        grid.accept_order(primary).expect("primary reply");
+        let mut reader = ReadProjection::default();
+        let start = |r: &mut ReadProjection| {
+            r.start(&grid, order("omit"))
+                .expect("reader")
+                .run(|| false)
+                .expect("filtered")
+        };
+        let stale = start(&mut reader);
+        let reply = start(&mut reader);
+        assert_eq!(reader.accept(&grid, stale), Err(TableError::Stale));
+        reader.accept(&grid, reply).expect("fresh");
+        let w = reader
+            .visible(&grid, 0..usize::MAX, 0..usize::MAX)
+            .expect("window");
+        assert_eq!(
+            (w.file_record(0), w.file_record(1), w.file_record(2)),
+            (Some(0), Some(2), None)
+        );
+        assert_eq!(grid.selected, Some((1, 2)));
+        assert_eq!(
+            (0..4).map(|i| grid.file_record(i)).collect::<Vec<_>>(),
+            [Some(0), Some(3), Some(4), Some(1)]
+        );
+        let mut other = ReadProjection::default();
+        let late = start(&mut other);
+        let clear = grid
+            .start_order(Order::default())
+            .expect("clear")
+            .run(|| false)
+            .expect("primary");
+        grid.accept_order(clear).expect("accept");
+        assert_eq!(reader.key(&grid), Some(w.key));
+        other
+            .accept(&grid, late)
+            .expect("independent of primary sort");
+        assert_ne!(other.key(&grid), Some(w.key));
+        let late = other
+            .start(&grid, order("omit"))
+            .expect("pending")
+            .run(|| false)
+            .expect("work");
+        grid.surface.generation += 1;
+        assert_eq!(other.accept(&grid, late), Err(TableError::Stale));
+        assert!(matches!(
+            reader.visible(&grid, 0..1, 0..1),
+            Err(TableError::Stale)
+        ));
+    }
+}

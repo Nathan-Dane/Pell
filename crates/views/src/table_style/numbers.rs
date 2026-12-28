@@ -17,6 +17,9 @@ pub struct Scale {
     separator: char,
     most: u8,
     code: bool,
+    comparable: bool,
+    allow_grouping: bool,
+    ambiguous: bool,
 }
 
 #[derive(Default)]
@@ -30,6 +33,11 @@ pub struct ColumnScan {
     non_integer: bool,
     leading_zero: bool,
     non_year: bool,
+    decimal_comma: bool,
+    clear_grouping: bool,
+    grouped_comma: bool,
+    units: Option<(String, String)>,
+    mixed_units: bool,
 }
 
 struct Amount<'a> {
@@ -80,6 +88,12 @@ fn parse(value: &str) -> Option<Amount<'_>> {
     if !fraction.chars().all(digit) {
         return None;
     }
+    let mut separators = integer.chars().filter(|c| !c.is_ascii_digit());
+    if let Some(first) = separators.next()
+        && separators.any(|c| c != first)
+    {
+        return None;
+    }
     let mut groups = integer.split([',', ' ', '\'', '’']);
     let first = groups.next()?;
     if first.is_empty()
@@ -119,10 +133,26 @@ impl ColumnScan {
             self.low = n.value;
             self.high = n.value
         }
+        self.decimal_comma |= n.separator == Some(',');
+        self.grouped_comma |= n.integer.contains(',');
+        self.clear_grouping |= n.separator == Some('.') || n.integer.matches(',').count() > 1;
+        let prefix = n
+            .prefix
+            .trim_end()
+            .trim_end_matches(['+', '-', '−'])
+            .trim_end();
+        let suffix = n.suffix.trim_start();
+        let (currency, unit) = self
+            .units
+            .get_or_insert_with(|| (prefix.to_owned(), suffix.to_owned()));
+        self.mixed_units |= currency != prefix || unit != suffix;
         self.count += 1;
         self.low = self.low.min(n.value);
         self.high = self.high.max(n.value);
-        self.separator = self.separator.or(n.separator);
+        // Prefer a period for unmarked integers in a mixed column, regardless of row order.
+        if self.separator.is_none() || n.separator == Some('.') {
+            self.separator = n.separator;
+        }
         self.most = self.most.max(n.fraction.len().min(4) as u8);
         self.non_integer |= n.separator.is_some()
             || !n.prefix.is_empty()
@@ -143,6 +173,9 @@ impl ColumnScan {
             separator: self.separator.unwrap_or('.'),
             most: self.most,
             code,
+            ambiguous: self.grouped_comma && (self.decimal_comma || !self.clear_grouping),
+            comparable: !self.mixed_units,
+            allow_grouping: self.clear_grouping && !self.decimal_comma,
         })
     }
 }
@@ -154,6 +187,9 @@ impl Scale {
     }
 
     pub fn mark(self, value: &str) -> Option<Mark> {
+        if self.ambiguous || !self.comparable {
+            return None;
+        }
         let n = parse(value)?.value;
         let a = self.low.min(0.);
         let b = self.high.max(0.);
@@ -181,12 +217,20 @@ impl Scale {
 
     /// Display only. Editing, copying, ordering and marks use the raw cell.
     pub fn display(self, value: &str, places: Places) -> Cow<'_, str> {
-        if self.code || places == Places::Auto {
+        if self.ambiguous || self.code || places == Places::Auto {
             return Cow::Borrowed(value);
         }
         let Some(n) = parse(value) else {
             return Cow::Borrowed(value);
         };
+        // Totals are displayed with this scale but never vote in the scan.
+        if n.integer.contains(',')
+            && n.separator.is_none()
+            && (self.separator == ','
+                || (!self.allow_grouping && n.integer.matches(',').count() == 1))
+        {
+            return Cow::Borrowed(value);
+        }
         let d = places as usize - 1;
         let mut digits: Vec<_> = n.integer.bytes().filter(u8::is_ascii_digit).collect();
         let whole = digits.len();

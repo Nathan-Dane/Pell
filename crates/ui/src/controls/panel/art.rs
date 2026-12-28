@@ -210,7 +210,7 @@ pub(crate) fn map(part: Part, ink: u32, contrast: bool) -> impl IntoElement {
 }
 
 use gpui::{Pixels, Point, Window};
-use pell_views::presentation::styles::labels as l;
+use pell_views::presentation::styles::GroupId;
 struct Pen<'a> {
     window: &'a mut Window,
     origin: Point<Pixels>,
@@ -247,10 +247,10 @@ impl Pen<'_> {
             self.rect([x, y, w, 2.], 1., a);
         }
     }
-    fn picture(&mut self, label: &str, i: usize, face: u32) {
+    fn picture(&mut self, id: GroupId, i: usize, face: u32) {
         let origin = self.origin;
         let at = |x, y| origin + point(px(x), px(y));
-        if label == l::LINK {
+        if id == GroupId::Link {
             self.stroke(1.5, |p| {
                 p.move_to(at(11.7, 7.));
                 p.line_to(at(10., 7.));
@@ -263,20 +263,20 @@ impl Pen<'_> {
                 p.move_to(at(10.7, 10.));
                 p.line_to(at(15.3, 10.));
             });
-        } else if label == l::PREVIEW {
+        } else if id == GroupId::Preview {
             self.stroke(1.4, |p| {
                 p.move_to(at(6., 10.));
                 p.curve_to(at(20., 10.), at(13., 0.));
                 p.curve_to(at(6., 10.), at(13., 20.));
             });
             self.ring([11., 8., 4., 4.], 2., 1.3);
-        } else if label == l::FONT {
+        } else if id == GroupId::Font {
             self.stroke(1.4, |p| {
                 p.move_to(at(10., 8.5));
                 p.line_to(at(13., 11.5));
                 p.line_to(at(16., 8.5));
             });
-        } else if label == l::SPACE {
+        } else if id == GroupId::Space {
             let widths = [20., 14., 17., 11., 15.];
             for (j, w) in widths
                 .into_iter()
@@ -298,7 +298,7 @@ impl Pen<'_> {
                     0.7,
                 );
             }
-        } else if label == l::ALIGN.0 {
+        } else if id == GroupId::Align {
             if i == 3 {
                 self.rect([3., 2., 13., 3.6], 1., 1.);
                 self.lines(&[(3., 8.5, 18.), (3., 13., 10.), (3., 17.5, 15.)], 0.45);
@@ -313,7 +313,7 @@ impl Pen<'_> {
                     1.,
                 );
             }
-        } else if label == l::PIECES.0 {
+        } else if id == GroupId::Pieces {
             match i {
                 0 => self.rect([2., 2., 22., 16.], 3., 0.45),
                 1 => {
@@ -332,7 +332,7 @@ impl Pen<'_> {
                     }
                 }
             }
-        } else if label == l::CORNERS.0 {
+        } else if id == GroupId::Corners {
             let r = [0., 4., 8., 13.][i];
             let bounds = Bounds::new(at(4., 3.), size(px(19.), px(16.)));
             self.window
@@ -350,7 +350,7 @@ impl Pen<'_> {
                 }
                 p.line_to(at(23., 3.));
             });
-        } else if label == l::MARKS.0 {
+        } else if id == GroupId::Marks {
             if i == 1 {
                 for (y, w) in [(2., 21.), (8., 10.), (14., 16.)] {
                     self.rect([2., y, w, 4.], 1.5, 0.5);
@@ -369,7 +369,7 @@ impl Pen<'_> {
                     );
                 }
             }
-        } else if label == l::PATTERN.0 {
+        } else if id == GroupId::Pattern {
             match i {
                 0 => self.rect([2., 9.2, 22., 1.6], 0., 1.),
                 1 => {
@@ -383,12 +383,12 @@ impl Pen<'_> {
                     }
                 }
             }
-        } else if label == l::STROKE.0
-            || (i > 0 && (label == l::HEAD_LINE.0 || label == l::TOTAL_LINE.0))
+        } else if id == GroupId::Stroke
+            || (i > 0 && (id == GroupId::HeadLine || id == GroupId::TotalLine))
         {
-            let which = if label == l::STROKE.0 {
+            let which = if id == GroupId::Stroke {
                 i + 1
-            } else if label == l::TOTAL_LINE.0 && i == 2 {
+            } else if id == GroupId::TotalLine && i == 2 {
                 3
             } else {
                 i
@@ -413,14 +413,14 @@ impl Pen<'_> {
                 p.move_to(at(8.3, 14.7));
                 p.line_to(at(17.7, 5.3));
             });
-        } else if label == l::SURFACE.0 {
+        } else if id == GroupId::Surface {
             self.rect([1., 0., 24., 20.], 5., 0.26);
             if i == 2 {
                 self.rect([4., 4., 18., 13.], 3., 0.15);
             }
             self.ink = face;
             self.rect([5., 4., 16., 12.], 3., if i == 1 { 0.6 } else { 1. });
-        } else if label == l::FILL.0 {
+        } else if id == GroupId::Fill {
             match i {
                 1 => {
                     for y in [2., 8., 14.] {
@@ -434,7 +434,7 @@ impl Pen<'_> {
                     }
                 }
             }
-        } else if label == l::ROWS_LINE.0 {
+        } else if id == GroupId::RowsLine {
             if i == 1 {
                 for y in [2., 7., 12., 17.] {
                     self.rect([2., y, 22., 1.], 0., 1.);
@@ -451,7 +451,7 @@ impl Pen<'_> {
                 );
                 self.rect([2., 10., 22., 1.3], 0., 1.);
             }
-        } else if label == l::COLS_LINE.0 {
+        } else if id == GroupId::ColsLine {
             if i == 1 {
                 self.lines(
                     &[
@@ -470,7 +470,7 @@ impl Pen<'_> {
                     self.rect([x, 1., 1., 18.], 0., 1.);
                 }
             }
-        } else if label == l::EDGE.0 {
+        } else if id == GroupId::Edge {
             if i == 3 {
                 self.lines(&[(5.5, 5.5, 15.), (5.5, 9.2, 10.), (5.5, 12.8, 13.)], 0.28);
                 self.ring([2., 1.7, 22., 16.6], 3., 1.5);
@@ -486,7 +486,7 @@ impl Pen<'_> {
         }
     }
 }
-pub(crate) fn picture(label: &'static str, i: usize, ink: u32, face: u32) -> impl IntoElement {
+pub(crate) fn picture(id: GroupId, i: usize, ink: u32, face: u32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -495,7 +495,7 @@ pub(crate) fn picture(label: &'static str, i: usize, ink: u32, face: u32) -> imp
                 origin: bounds.center() - point(px(13.), px(10.)),
                 ink,
             }
-            .picture(label, i, face);
+            .picture(id, i, face);
         },
     )
     .w(px(26.))

@@ -24,6 +24,7 @@ pub(super) struct Stage {
     mouse: Option<Target>,
     touch: Option<Target>,
     touch_in_grid: Rc<Cell<bool>>,
+    sizes: Vec<f32>,
     widths: Option<Widths>,
     scroll: Scroll,
     painted: Option<Rc<Painted>>,
@@ -71,6 +72,7 @@ impl Stage {
             mouse: None,
             touch: None,
             touch_in_grid: Rc::default(),
+            sizes: Vec::new(),
             widths: None,
             scroll: current(live),
             painted: None,
@@ -123,13 +125,16 @@ impl Stage {
         self.widths = Widths::measure(self.widths.take(), live, &font, &frame, window);
         let widths = self.widths.as_ref()?;
         let manual = live.column_widths();
-        let sizes = widths
-            .previews
-            .natural
-            .iter()
-            .enumerate()
-            .map(|(i, &natural)| manual.get(i).copied().flatten().unwrap_or(natural.max(48.)))
-            .collect::<Vec<_>>();
+        self.sizes.clear();
+        self.sizes.extend(
+            widths
+                .previews
+                .natural
+                .iter()
+                .enumerate()
+                .map(|(i, &natural)| manual.get(i).copied().flatten().unwrap_or(natural.max(48.))),
+        );
+        let sizes = self.sizes.as_slice();
         let first = self.first.map(|y| y - bounds.origin.y.as_f32());
         // Retain the renderer's actual fitted edges, including pixel-snapped
         // row heights and stretched columns. Only translate the painted layer.
@@ -157,7 +162,7 @@ impl Stage {
                 );
                 let offset = translation(
                     &layout,
-                    &sizes,
+                    sizes,
                     width,
                     height,
                     header_position(first?, sheet),
@@ -181,7 +186,7 @@ impl Stage {
                 .and(self.opening.as_deref());
             let (columns, mut offset, vertical) = place(
                 &mut frame.view,
-                &sizes,
+                sizes,
                 self.zoom,
                 first,
                 manual,

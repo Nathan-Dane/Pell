@@ -203,6 +203,27 @@ fn pick(name: &str) -> Intent {
 }
 
 #[test]
+fn preview_precedes_publication_and_reverts_to_last_success_after_conflict() {
+    let dir = Scratch::new();
+    let target = dir.file("preview.csv", b',');
+    let mut book = dir.open();
+    let initial = show(&book, &target);
+    let mut preview = initial.clone();
+    preview.preview_change(&pick("grid"));
+    assert_eq!(preview.style, Preset::Grid.style());
+    assert_eq!(preview.tiles.iter().filter(|t| t.selected).count(), 1);
+    assert_eq!(show(&book, &target).style, initial.style);
+    preview.preview_change(&pick("card"));
+    assert_eq!(preview.style, Preset::Card.style());
+    book.apply(&initial, pick("grid")).expect("first save");
+    let committed = show(&book, &target);
+    apply(&mut dir.open(), &target, pick("striped"));
+    assert_eq!(book.apply(&committed, pick("card")), Err(Error::Stale));
+    assert_eq!(show(&book, &target).style, Preset::Grid.style());
+    assert_eq!(show(&dir.open(), &target).style, Preset::Striped.style());
+}
+
+#[test]
 fn file_type_all_and_restart() {
     let dir = Scratch::new();
     let a = dir.file("private name.csv", b',');

@@ -28,6 +28,8 @@ pub(super) struct State {
     panel: Option<Arc<Panel>>,
     owner: Option<(OpenId, Target)>,
     busy: bool,
+    picking: bool,
+    next_pick: Option<Reference>,
     error: Option<&'static str>,
     failures: styles::PendingFailures,
     open: bool,
@@ -305,12 +307,35 @@ impl Host {
 
     fn write_style(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
         let state = &mut self.tabs.styles;
-        if state.busy {
-            return;
-        }
         let Some(panel) = state.panel.clone() else {
             return;
         };
+        if state.busy && !(state.picking && matches!(intent, Intent::Pick(_))) {
+            return;
+        }
+        if let Intent::Pick(reference) = &intent
+            && (state.busy || panel.scope != styles::Level::File)
+            && !panel.edited
+            && panel.base.as_ref() == Some(reference)
+        {
+            return;
+        }
+        if matches!(intent, Intent::Pick(_) | Intent::Edit(..) | Intent::Reset) {
+            let mut preview = panel.clone();
+            Arc::make_mut(&mut preview).preview_change(&intent);
+            if let Some(mut grid) = self.sessions.active_table_mut() {
+                grid.set_style(preview.style.clone());
+            }
+            state.panel = Some(preview);
+        }
+        if state.busy {
+            // Keep only the latest choice while the previous write finishes.
+            if let Intent::Pick(reference) = intent {
+                state.next_pick = Some(reference);
+            }
+            return;
+        }
+        state.picking = matches!(intent, Intent::Pick(_));
         let Some(mut book) = state.book.take() else {
             return;
         };
@@ -329,6 +354,7 @@ impl Host {
         let session = state.session;
         let owner = state.owner.clone();
         let target = panel.target.clone();
+        let page = state.page;
         let setting_default = matches!(intent, Intent::Type | Intent::All);
         let saved = matches!(
             intent,
@@ -352,7 +378,23 @@ impl Host {
             (book, result, duplicate)
         });
         cx.spawn_in(window, async move |host, cx| {
-            let (mut book, result, duplicate) = task.await;
+            let (mut book, mut result, duplicate) = task.await;
+            while result.is_ok() {
+                let Ok(Some(reference)) =
+                    host.update(cx, |host, _| host.tabs.styles.next_pick.take())
+                else {
+                    break;
+                };
+                let file = target.clone();
+                (book, result) = cx
+                    .background_spawn(async move {
+                        let result = book
+                            .panel(file, page)
+                            .and_then(|panel| book.apply(&panel, Intent::Pick(reference)));
+                        (book, result)
+                    })
+                    .await;
+            }
             let _ = host.update_in(cx, |host, window, cx| {
                 let mounted = host.style_target() == owner;
                 let live = window.is_window_active() && !host.table_blocked();
@@ -365,9 +407,12 @@ impl Host {
                 }
                 state.book = Some(book);
                 state.busy = false;
+                state.picking = false;
+                state.next_pick = None;
+                // Reproject from the last successful revision even on failure.
+                state.panel = None;
                 match result {
                     Ok(()) => {
-                        state.panel = None;
                         if current
                             && saved
                             && let Some((_, target)) = &owner
@@ -634,7 +679,7 @@ impl Host {
             Action::Part(part) => {
                 state.scroll = ScrollHandle::default();
                 state.part = part;
-                if part == Part::Styles {
+                if part == Part::Styles && !state.busy {
                     state.panel = None;
                 }
                 if part != Part::Styles {

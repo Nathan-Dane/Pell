@@ -1,5 +1,5 @@
 //! Compact panel primitives share appearance, input and focus with the shell.
-use super::{ButtonKind, Host, Palette, button, surfaces};
+use super::{ButtonKind, Host, Palette, button_with_face, surfaces};
 use gpui::{
     Bounds, Context, Div, FocusHandle, Pixels, Stateful, canvas, div, fill, outline, prelude::*,
     px, rgb,
@@ -61,8 +61,14 @@ pub(crate) fn action(
     focus: &FocusHandle,
     label: &'static str,
     kind: ButtonKind,
+    tint: Option<u32>,
 ) -> Stateful<Div> {
-    button(host.tab_navigation, cx, p, focus, label, kind)
+    let mut recipe = p.theme.control(kind);
+    if let Some(rgb) = tint {
+        recipe.hover = pell_design::appearance::Color { rgb, alpha: 1. };
+        recipe.hover_foreground = None;
+    }
+    button_with_face(host.tab_navigation, cx, focus, label, kind, recipe, true)
         .rounded(px(8.))
         .min_h(px(32.))
         .min_w(px(32.))

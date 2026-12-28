@@ -425,9 +425,7 @@ pub fn reset_set(s: &Style, base: &Style, part: Part, label: &str) -> Option<Sty
     match part {
         Part::Styles => return None,
         Part::Table if label == l::FONT => {
-            if s.common_font().is_none() {
-                return None;
-            }
+            s.common_font()?;
             next.head.font = base.head.font.clone();
             next.row.font = base.row.font.clone();
             next.number.font = base.number.font.clone();

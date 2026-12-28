@@ -364,7 +364,12 @@ impl Builder<'_, '_> {
             .map(|stop| stop.focus.clone())
             .unwrap_or_else(|| self.cx.focus_handle().tab_stop(true));
         let motion = old.map(|stop| stop.motion.clone()).unwrap_or_default();
-        let face = kit::action(self.host, self.cx, self.p, &focus, label, kind);
+        let tint = match &action {
+            Action::Part(part) if *part == state.part => Some(self.p.hover),
+            _ if kind == Kind::Selected => Some(kit::raised(self.p)),
+            _ => None,
+        };
+        let face = kit::action(self.host, self.cx, self.p, &focus, label, kind, tint);
         let face = face.when(kind == Kind::Disabled, |e| {
             e.text_color(rgb(self.p.ink)).opacity(
                 if self.p.theme.borders == pell_design::appearance::BorderPolicy::HighContrast {
@@ -536,7 +541,7 @@ impl Builder<'_, '_> {
                 .text_size(px(12.))
                 .line_height(px(14.))
                 .text_color(rgb(ink))
-                .when(active, |e| e.bg(rgb(p.hover)).hover(|s| s.bg(rgb(p.hover))))
+                .when(active, |e| e.bg(rgb(p.hover)))
                 .when(missing && !active, |e| e.opacity(0.5))
                 .when(
                     panel.edited && styles::changed(&panel.style, &panel.original, part),
@@ -622,7 +627,6 @@ impl Builder<'_, '_> {
                         .when(tile.selected, |e| {
                             e.bg(rgb(kit::raised(self.p)))
                                 .text_color(rgb(self.p.accent))
-                                .hover(|s| s.bg(rgb(kit::raised(self.p))))
                         })
                         .w_full()
                         .min_w_0()
@@ -664,7 +668,7 @@ impl Builder<'_, '_> {
                         .when(!(self.touch&&tile.selected||matches!(self.host.tabs.styles.question,Some(Question::Options(n)) if n==index)), |e| {
                             e.opacity(0.)
                                 .group_hover("style-tile", |s| s.opacity(1.))
-                                .focus(|s| s.opacity(1.))
+
                         });
                     let epoch = self.host.tabs.styles.epoch;
                     let anchor = self.stops.last().map(|s| s.motion.clone());

@@ -60,11 +60,7 @@ fn linked(g: &Group) -> bool {
         .is_some_and(|o| o.label == l::LINK && o.selected)
 }
 fn faded(e: Stateful<Div>, yes: bool) -> Stateful<Div> {
-    e.when(yes, |e| {
-        e.opacity(0.42)
-            .hover(|s| s.opacity(1.))
-            .focus(|s| s.opacity(1.))
-    })
+    e.when(yes, |e| e.opacity(0.42))
 }
 fn group<'a>(groups: &'a [Group], role: Role, label: &str) -> &'a Group {
     groups

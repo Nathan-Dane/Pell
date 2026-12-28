@@ -599,7 +599,7 @@ impl Renderer {
             Some(focused),
             p,
             &drawing,
-            (&motion.glass.layer, widths),
+            (&motion.glass.layer, widths, &[]),
         )
         .ok()?;
         let rows = motion.glass.finish(rows);

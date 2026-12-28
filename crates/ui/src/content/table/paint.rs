@@ -1,6 +1,8 @@
 mod style;
+mod transition;
 use pell_views::table_style as ts;
 use style::{Art, Skin};
+pub(super) use transition::Transition;
 mod glass;
 mod range;
 mod sort;
@@ -104,12 +106,12 @@ pub(super) fn rows(
     focused: Option<bool>,
     p: Palette,
     drawing: &Drawing,
-    artwork: (&crate::surfaces::Layer, &super::Widths),
+    artwork: (&crate::surfaces::Layer, &super::Widths, &[(ts::Style, f32)]),
 ) -> Result<Div, TableError> {
-    let (layer, widths) = artwork;
+    let (layer, widths, layers) = artwork;
     let view = frame.view;
     let scale = frame.scale;
-    let skin = Skin::new(
+    let mut skin = Skin::new(
         grid,
         &widths.previews.metrics,
         &widths.fonts,
@@ -117,6 +119,7 @@ pub(super) fn rows(
         layout,
         frame,
     );
+    skin.transition(layers);
     let mut art = Art::default();
     // The style stage borrows the live records, never the active selection.
     let interactive = focused.is_some();

@@ -176,7 +176,10 @@ struct Frame {
 pub(crate) struct Motion(Rc<Cell<Frame>>);
 
 fn progress(start: Instant, ms: f32) -> f32 {
-    let t = (start.elapsed().as_secs_f32() * 1000. / ms).min(1.);
+    ease(start.elapsed().as_secs_f32() * 1000. / ms)
+}
+
+pub(crate) fn ease(t: f32) -> f32 {
     if t >= 1. {
         return 1.;
     }

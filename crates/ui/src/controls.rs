@@ -143,9 +143,8 @@ fn button_with_face(
         el.focus(|style| style.border_color(surfaces::color(focus.color)))
     })
     .hover(|style| {
-        let style = style
-            .bg(surfaces::color(face.hover))
-            .when(reveal, |s| s.opacity(1.));
+        let style = style.bg(surfaces::color(face.hover));
+        let style = if reveal { style.opacity(1.) } else { style };
         match face.hover_foreground {
             Some(foreground) => style.text_color(surfaces::color(foreground)),
             None => style,

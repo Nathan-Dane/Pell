@@ -1012,20 +1012,22 @@ to Plain. A refused save leaves the binding alone.
 
 Desktop supplies a separate per-user styles directory. Actions checks the
 library revision and uses Storage for checked creation or replacement.
-The library stores opaque file keys and versioned appearances. Views resolves
-file, type, all tables and Plain in that order. Panel Undo belongs to the
-current style session. UI previews picks and runs publication off the input
-thread. Views keeps only the latest queued pick and discards it on failure.
+The library stores opaque file keys and versioned appearances. Actions
+checks the file choice, type default, default for all tables and target fallback
+in order. Views supplies Plain as the fallback and projects the result
+into the panel and grid. Panel Undo belongs to the current style session.
+UI previews picks and runs publication off the input thread. Views keeps
+only the latest queued pick and discards it on failure.
 A deferred close resumes only if every queued write succeeds. Failure
 restores the last accepted appearance and routes recovery to the matching
 panel or, after Done, a named window notice for the blocked close.
 
-UI composes the panel and live grid in one stage. It clips the grid at the
-sheet edge and draws resolved artwork beneath selection and text. A new
-pick blends from the last presented artwork for 160 ms with at most eight
-prior layers.
-A change of pieces retires incompatible rules. Geometry, hit testing and
-values use the current target throughout. Reduced motion skips the blend.
+UI paints the grid beneath the floating panel or sheet to the window edges.
+Input and scrolling use the smaller viewport. Artwork sits beneath selection
+and text. A new pick blends from the last presented artwork for 160 ms with
+at most eight prior layers. Changing pieces retires incompatible rules.
+Geometry, hit testing and values use the current target throughout.
+Reduced motion skips the blend.
 
 ## Pull request gates
 

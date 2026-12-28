@@ -486,15 +486,18 @@ fn profile_palette(
 }
 
 impl Host {
-    fn apply_appearance(&mut self, window: &Window) -> Palette {
-        let settings = self.settings();
-        let palette = profile_palette(
-            settings,
+    fn desktop_palette(&self, window: &Window) -> Palette {
+        profile_palette(
+            self.settings(),
             window_scheme(window),
             pell_platform::increased_contrast(),
             window.scale_factor(),
-        );
-        self.editor.set_style(palette, settings.line_spacing);
+        )
+    }
+
+    fn apply_appearance(&mut self, window: &Window) -> Palette {
+        let palette = self.desktop_palette(window);
+        self.editor.set_style(palette, self.settings().line_spacing);
         palette
     }
 }
@@ -504,6 +507,25 @@ mod desktop_palette_tests {
     use super::*;
     use pell_design::appearance::BorderPolicy;
     use pell_views::preferences::ContrastChoice;
+
+    #[test]
+    fn desktop_hints_follow_changes_of_display_with_a_saved_theme() {
+        let settings = Settings {
+            theme: ThemeChoice::Light,
+            contrast: ContrastChoice::AlwaysOn,
+            ..Settings::default()
+        };
+        for (scheme, scale) in [(ColorScheme::Dark, 1.25), (ColorScheme::Light, 2.)] {
+            let palette = profile_palette(settings, scheme, false, scale);
+            assert_eq!(palette.theme.scheme, ColorScheme::Light);
+            assert_eq!(palette.theme.borders, BorderPolicy::HighContrast);
+            assert_eq!(palette.scale_factor, scale);
+
+            let automatic = profile_palette(Settings::default(), scheme, false, scale);
+            assert_eq!(automatic.theme.scheme, scheme);
+            assert_eq!(automatic.scale_factor, scale);
+        }
+    }
 
     #[test]
     fn overrides_follow_live_system_requests_without_changing_the_profile() {

@@ -316,11 +316,12 @@ pub(super) struct RowHint {
 
 impl Render for RowHint {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let text = self.host.upgrade().and_then(|host| {
-            let host = host.read(cx);
-            row_hint(&host.sessions, &host.tabs.recent, &self.choice)
-        });
-        pointer_hint(crate::window_palette(window), text, window, cx)
+        let Some(host) = self.host.upgrade() else {
+            return gpui::div();
+        };
+        let host = host.read(cx);
+        let text = row_hint(&host.sessions, &host.tabs.recent, &self.choice);
+        pointer_hint(host.desktop_palette(window), text, window, cx)
     }
 }
 

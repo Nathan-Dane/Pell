@@ -30,7 +30,7 @@ fn font_search_only_submits_listed_results_and_marks_current_choices() {
         ("Serif", Font::Serif),
     ] {
         let entries = list(&style, Role::Row, query);
-        style = submitted_font(&entries, query).unwrap();
+        style = submitted_font(&entries, query).expect("listed font for search query");
         assert_eq!(style.row.font, expected);
         let all = list(&style, Role::Row, "");
         let selected: Vec<_> = all.iter().filter(|e| e.selected).collect();
@@ -44,7 +44,7 @@ fn font_search_only_submits_listed_results_and_marks_current_choices() {
     let weight = rows
         .iter()
         .find(|g| g.role == Some(Role::Row) && g.label == labels::WEIGHT.0)
-        .unwrap();
+        .expect("row text weight control");
     assert_eq!(weight.options.iter().filter(|o| o.selected).count(), 1);
 }
 
@@ -131,7 +131,8 @@ fn installed_face_beyond_the_first_page_remains_selected_after_search() {
     let plain = Preset::Plain.style();
     for (part, role) in [(Part::Table, None), (Part::Rows, Some(Role::Number))] {
         let search = font_entries(&plain, part, role, &names, "Family 81");
-        let applied = submitted_font(&search, "Family 81").unwrap();
+        let applied = submitted_font(&search, "Family 81")
+            .expect("selected family beyond the initial font list");
         let reopened = font_entries(&applied, part, role, &names, "");
         assert_eq!(
             reopened
@@ -445,11 +446,11 @@ fn repeated_size_steps_use_current_values_and_stop_at_bounds() {
     ] {
         let mut current = plain.clone();
         for n in resolved(&plain, role).size + 1..=18 {
-            current = size_step(&current, role, 1).unwrap();
+            current = size_step(&current, role, 1).expect("size step below the maximum");
             assert_eq!(resolved(&current, role).size, n);
         }
         assert!(size_step(&current, role, 1).is_none());
-        let smallest = size_step(&current, role, i8::MIN).unwrap();
+        let smallest = size_step(&current, role, i8::MIN).expect("step to minimum size");
         assert_eq!(resolved(&smallest, role).size, 10);
         assert!(size_step(&smallest, role, -1).is_none());
         assert_eq!(size_step(&smallest, role, i8::MAX), Some(current));
@@ -458,11 +459,15 @@ fn repeated_size_steps_use_current_values_and_stop_at_bounds() {
         }
     }
     assert_eq!(
-        decimal_step(&plain, 2, i8::MIN).unwrap().places,
+        decimal_step(&plain, 2, i8::MIN)
+            .expect("step to minimum decimals")
+            .places,
         Places::Zero
     );
     assert_eq!(
-        decimal_step(&plain, 2, i8::MAX).unwrap().places,
+        decimal_step(&plain, 2, i8::MAX)
+            .expect("step to maximum decimals")
+            .places,
         Places::ALL[5]
     );
 }
@@ -729,15 +734,20 @@ fn numbered_duplicates_leave_the_file_and_advance_across_pages() {
         );
     }
     assert_eq!(show(&dir.open(), &target).style, grid.style);
-    let last = book.panel(target.clone(), 1).unwrap().tiles[0]
+    let last = book
+        .panel(target.clone(), 1)
+        .expect("second gallery page")
+        .tiles[0]
         .reference
         .clone()
-        .unwrap();
+        .expect("saved style on the second page");
     apply(&mut book, &target, Intent::Pick(last.clone()));
     let reopened = dir.open();
     let page = reopened.selected_page(&target);
     assert_eq!(page, 1);
-    let panel = reopened.panel(target, page).unwrap();
+    let panel = reopened
+        .panel(target, page)
+        .expect("selected page after reopening");
     assert!(
         panel
             .tiles

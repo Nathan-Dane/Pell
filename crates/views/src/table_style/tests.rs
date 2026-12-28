@@ -386,7 +386,9 @@ fn capitals_are_display_only_and_never_change_inherited_size() {
 fn pale_separate_rows_share_the_striped_band_only_in_light_windows() {
     let face = |preset: Preset, theme: Theme| {
         let style = preset.style().resolve(TABLE, theme);
-        let cell = style.cell(Row::Body(1), 0, false, None, 0xf8f8f9).unwrap();
+        let cell = style
+            .cell(Row::Body(1), 0, false, None, 0xf8f8f9)
+            .expect("second body row paint");
         (cell.face, cell.band)
     };
     let stripe = face(Preset::Striped, LIGHT).1;

@@ -21,6 +21,7 @@ use std::{cell::RefCell, rc::Rc, time::Instant};
 
 mod interaction;
 mod layout;
+mod motion;
 mod paint;
 use layout::Layout;
 
@@ -85,12 +86,13 @@ pub(crate) struct SettingsPanel {
     opened: Instant,
     closing: Option<Instant>,
     dismissed: bool,
-    page: Option<(Instant, f32, Destination)>,
+    page: Option<motion::Motion>,
     pointer: interaction::Pointer,
     watched: usize,
     retired_list: Option<paint::RetiredList>,
     rail_scroll: ScrollHandle,
     list: Option<Instant>,
+    list_frame: std::cell::Cell<Option<paint::ListFrame>>,
     previous: Option<(Instant, Settings)>,
     resetting: Option<(Instant, RowId)>,
 }
@@ -148,6 +150,7 @@ impl SettingsPanel {
             retired_list: None,
             rail_scroll: ScrollHandle::new(),
             list: None,
+            list_frame: Default::default(),
             previous: None,
             resetting: None,
         }
@@ -239,9 +242,8 @@ impl SettingsPanel {
             return;
         }
         let before = self.panel.present();
-        let old = before.selected;
         let popup = before.popup;
-        let leaving = popup.and_then(|owner| paint::RetiredList::capture(self, &before, owner));
+        let leaving = popup.and_then(|_| paint::RetiredList::capture(self, &before));
         let narrow = before.narrow;
         let empty = before.query.is_empty();
         let escape = matches!(input, Input::Escape);
@@ -283,20 +285,12 @@ impl SettingsPanel {
         let view = self.panel.present();
         if view.popup.is_some() && popup.is_none() {
             self.retired_list = None;
+            self.list_frame.set(None);
             self.list = Some(Instant::now());
         }
         if view.popup.is_none() {
             self.list = None;
             self.retired_list = leaving;
-        }
-        if old != view.selected {
-            let index = |dest| {
-                view.navigation
-                    .iter()
-                    .position(|n| n.destination == dest)
-                    .unwrap_or_default() as f32
-            };
-            self.page = Some((Instant::now(), index(view.selected) - index(old), old));
         }
         if search || !view.query.is_empty() {
             self.finder = true

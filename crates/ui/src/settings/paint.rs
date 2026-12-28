@@ -6,7 +6,22 @@ struct Frame<'a> {
     ui: &'a SettingsPanel,
     view: Presentation<'a>,
     fit: Layout,
+    visual: motion::Visual,
     p: Palette,
+}
+
+fn settings_scrim(p: Palette) -> gpui::Hsla {
+    let mut scrim = p.theme.decision_scrim();
+    // The decision tint is brighter than dark window paper in green and blue.
+    if p.theme.scheme == crate::ColorScheme::Dark {
+        scrim.rgb = 0;
+    }
+    scrim.alpha = 0.30;
+    surfaces::color(scrim)
+}
+
+fn rail_fill(p: Palette) -> gpui::Rgba {
+    rgb(p.card).blend(rgb(p.accent).opacity(0.14))
 }
 
 fn category_icon(dest: Destination, index: usize) -> Icon {
@@ -36,7 +51,7 @@ mod accessibility;
 mod menu;
 mod preview;
 mod rows;
-pub(super) use menu::{RetiredList, jump, trigger};
+pub(super) use menu::{ListFrame, RetiredList, jump, trigger};
 fn progress(start: Instant, ms: f32, w: &Window) -> f32 {
     let t = (start.elapsed().as_secs_f32() * 1000. / ms).min(1.);
     if t < 1. {
@@ -264,7 +279,7 @@ impl Frame<'_> {
         }
         bar.child(self.icon(Target::Close, Icon::Close, cx))
     }
-    fn rail(&self, w: &Window, cx: &Context<SettingsPanel>) -> Stateful<Div> {
+    fn rail(&self, cx: &Context<SettingsPanel>) -> Stateful<Div> {
         let rail = div()
             .id("settings-rail")
             .flex()
@@ -291,6 +306,41 @@ impl Frame<'_> {
             .flex()
             .flex_col()
             .gap(px(1.));
+        let row_height = if self.ui.style.touch { 44. } else { 32. };
+        let scroll = self.ui.rail_scroll.clone();
+        let visual = self.visual;
+        let selected = rail_fill(self.p);
+        let edge = self.high_contrast().then(|| rgb(self.p.ink));
+        // A single backdrop paints before every label and never enters the
+        // scroller's item list or the focus order.
+        let backdrop = gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let bottom = f32::from(bounds.size.height) - row_height;
+                let y = visual.top(row_height + 1., scroll.offset().y.into(), bottom);
+                if visual.visibility > 0. && y > -row_height && y <= bottom + 0.5 {
+                    let mut rect = bounds;
+                    rect.origin.y += px(y);
+                    rect.size.height = px(row_height);
+                    window.paint_quad(
+                        gpui::fill(rect, selected.opacity(visual.visibility)).corner_radii(px(7.)),
+                    );
+                    if let Some(edge) = edge {
+                        window.paint_quad(
+                            gpui::outline(
+                                rect,
+                                edge.opacity(visual.visibility),
+                                Default::default(),
+                            )
+                            .corner_radii(px(7.))
+                            .border_widths(px(1.)),
+                        );
+                    }
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
         let mut pinned = None;
         for (i, n) in self.view.navigation.iter().enumerate() {
             let changed = n.destination == Destination::Changed;
@@ -302,36 +352,12 @@ impl Frame<'_> {
                 .button(Target::Page(n.destination), cx)
                 .flex_none()
                 .px(px(7.))
-                .h(px(if self.ui.style.touch { 44. } else { 32. }))
+                .h(px(row_height))
                 .aria_selected(active)
-                .when(active, |b| {
-                    let shift = self
-                        .ui
-                        .page
-                        .filter(|(_, _, old)| {
-                            !self.ui.style.reduced_motion
-                                && !changed
-                                && *old != Destination::Changed
-                        })
-                        .map_or(0., |(start, d, _)| {
-                            -d * if self.ui.style.touch { 45. } else { 33. }
-                                * (1. - progress(start, 190., w))
-                        });
-                    b.relative()
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .top(px(shift))
-                                .bottom(px(-shift))
-                                .rounded(px(6.))
-                                .bg(rgb(self.p.selected))
-                                .shadow_sm(),
-                        )
-                        .text_color(rgb(self.p.accent))
+                .when(active, |b| b.text_color(rgb(self.p.accent)))
+                .when(!active, |b| {
+                    b.hover(|b| b.bg(rgb(self.p.hover).opacity(0.55)))
                 })
-                .when(!active, |b| b.hover(|b| b.bg(rgb(self.p.hover))))
                 .child(icon::lead(
                     category_icon(n.destination, i),
                     if active { self.p.accent } else { self.p.quiet },
@@ -350,7 +376,19 @@ impl Frame<'_> {
                 categories = categories.child(button);
             }
         }
-        rail.child(categories).children(pinned)
+        rail.child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .overflow_hidden()
+                .child(backdrop)
+                .child(categories)
+                .children(pinned),
+        )
     }
 }
 impl Frame<'_> {
@@ -366,13 +404,10 @@ impl Frame<'_> {
             .track_scroll(&self.ui.scroll)
             .px(px(self.fit.pad))
             .pb(px(14.));
-        if let Some((start, direction, _)) = self.ui.page {
-            let reduced = self.ui.style.reduced_motion;
-            let t = progress(start, if reduced { 80. } else { 170. }, w);
-            body = body.opacity(t).when(!reduced, |b| {
-                b.relative().top(px(6. * direction.signum() * (1. - t)))
-            });
-        }
+        body = body
+            .opacity(self.visual.opacity)
+            .relative()
+            .top(px(self.visual.lift));
         let mut index = 0;
         if let Some(height) = self.fit.preview_height(v) {
             body = body.child(self.preview(w, height));
@@ -478,7 +513,7 @@ impl Frame<'_> {
             .when(self.view.popup.is_some(), |card| {
                 card.a11y_synthetic_children(|b| b.parent_node().set_hidden())
             })
-            .when(!fit.narrow(), |d| d.child(self.rail(w, cx)))
+            .when(!fit.narrow(), |d| d.child(self.rail(cx)))
             .child(main)
     }
 }
@@ -539,7 +574,28 @@ impl Render for SettingsPanel {
         } else {
             progress(self.opened, if reduced { 80. } else { 220. }, w)
         };
+        let page = if !view.query.trim().is_empty() {
+            motion::Page::Search
+        } else if view.selected == Destination::Changed {
+            motion::Page::Changed
+        } else {
+            motion::Page::Category(
+                view.navigation
+                    .iter()
+                    .position(|n| n.destination == view.selected)
+                    .unwrap_or_default(),
+            )
+        };
+        let now = Instant::now();
+        let (visual, running) = self
+            .page
+            .get_or_insert_with(|| motion::Motion::new(page, now))
+            .frame(page, now, reduced);
+        if running {
+            w.request_animation_frame();
+        }
         let frame = Frame {
+            visual,
             ui: self,
             view,
             fit,
@@ -573,7 +629,7 @@ impl Render for SettingsPanel {
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(surfaces::color(p.theme.decision_scrim()))
+                    .bg(settings_scrim(p))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|ui, _, w, cx| {
@@ -590,10 +646,40 @@ impl Render for SettingsPanel {
                     .right_0()
                     .top(px(-44.))
                     .h(px(44.))
-                    .bg(surfaces::color(p.theme.decision_scrim())),
+                    .bg(settings_scrim(p)),
             )
             .child(card)
             .children(fading)
             .children(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rail_highlight_separates_from_both_card_colors() {
+        for scheme in [crate::ColorScheme::Light, crate::ColorScheme::Dark] {
+            let p = Palette::for_scheme(scheme);
+            let card = rgb(p.card);
+            let highlight = rail_fill(p);
+            let luma = |c: gpui::Rgba| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+            assert!((luma(card) - luma(highlight)).abs() > 0.075);
+        }
+    }
+    #[test]
+    fn settings_dim_more_than_a_standard_decision() {
+        for scheme in [crate::ColorScheme::Light, crate::ColorScheme::Dark] {
+            let p = Palette::for_scheme(scheme);
+            let window = rgb(p.theme.surface(SurfaceRole::Window).fill.rgb);
+            let decision = window.blend(surfaces::color(p.theme.decision_scrim()).to_rgb());
+            let settings = window.blend(settings_scrim(p).to_rgb());
+            for base in [window, decision] {
+                assert!(
+                    settings.r < base.r && settings.g < base.g && settings.b < base.b,
+                    "{scheme:?} Settings {settings:?} should darken every channel of {base:?}"
+                );
+            }
+        }
     }
 }

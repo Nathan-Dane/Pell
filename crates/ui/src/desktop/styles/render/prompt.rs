@@ -100,7 +100,7 @@ impl Builder<'_, '_> {
     }
 
     fn item(&mut self, label: &'static str, glyph: Icon, action: Action) -> Stateful<Div> {
-        let ink = if label == l::DELETE {
+        let ink = if label == l::DELETE || label == l::RESET {
             self.p.danger
         } else {
             self.p.ink
@@ -277,7 +277,7 @@ impl Builder<'_, '_> {
         for (i, (name, font, style)) in entries.into_iter().enumerate() {
             let sample = font
                 .as_ref()
-                .map(|font| layers::sample(font, None).into_any_element())
+                .map(|font| layers::sample(font, None, self.p).into_any_element())
                 .unwrap_or_else(|| {
                     art::picture(l::LINK, 0, self.p.quiet, self.p.card).into_any_element()
                 });
@@ -317,6 +317,18 @@ impl Builder<'_, '_> {
                 },
                 self.colors(panel, *role),
             ),
+            Question::Inheritance => {
+                let label = inheritance(panel.scope).unwrap_or(l::INHERIT);
+                (
+                    248.,
+                    40.,
+                    div().flex().flex_col().child(self.item(
+                        label,
+                        Icon::Undo,
+                        Action::Apply(Intent::Inherit),
+                    )),
+                )
+            }
             Question::Options(index) => (
                 172.,
                 if panel

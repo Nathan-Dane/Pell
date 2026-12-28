@@ -227,7 +227,14 @@ impl Book {
             }
         }
     }
-    pub fn duplicate_name(&self, target: &Target, source: &str) -> (String, usize) {
+    pub fn style_page(&self, target: &Target, name: &str) -> usize {
+        self.0
+            .styles(&target.0.family)
+            .position(|(_, n, _)| n == name)
+            .unwrap_or_default()
+            / PAGE
+    }
+    pub fn duplicate_name(&self, target: &Target, source: &str) -> String {
         let names: std::collections::HashSet<_> = self
             .0
             .styles(&target.0.family)
@@ -248,7 +255,7 @@ impl Book {
                 suffix
             );
             if !names.contains(&candidate.to_lowercase()) {
-                return (candidate, names.len() / PAGE);
+                return candidate;
             }
         }
         unreachable!()

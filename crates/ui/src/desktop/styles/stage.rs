@@ -147,6 +147,18 @@ impl Host {
                 .overflow_hidden()
                 .child(grid),
         );
+        if self.tabs.styles.question.is_some() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_any_mouse_down(cx.listener(|host, _, window, cx| {
+                        cx.stop_propagation();
+                        host.style_action(Action::Cancel, window, cx);
+                    })),
+            );
+        }
         let panel_width = if narrow {
             (viewport.width - px(16.)).max(px(1.))
         } else {

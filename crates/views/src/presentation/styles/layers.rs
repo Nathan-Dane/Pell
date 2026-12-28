@@ -70,6 +70,19 @@ pub struct Group {
     pub step: Option<Step>,
     pub role: Option<Role>,
 }
+impl Group {
+    pub fn follows_parent(&self) -> bool {
+        self.options
+            .last()
+            .is_some_and(|o| o.label == l::LINK && o.selected)
+    }
+
+    /// An empty set of formatting toggles is a valid independent choice.
+    /// Only picture sets can be inactive because another set hides them.
+    pub fn inactive(&self) -> bool {
+        self.role.is_none() && !self.options.iter().any(|o| o.selected)
+    }
+}
 type Labels = (&'static str, &'static [&'static str]);
 fn choices<T: Clone + PartialEq>(
     s: &Style,

@@ -6,8 +6,8 @@ use gpui::{AnyElement, FontWeight, KeyDownEvent, Role as Native, Toggled, div, p
 use kit::art::{self, Symbol};
 use pell_views::{presentation::styles::Level, table_style::Toggle};
 
-#[derive(PartialEq, Eq)]
-enum Key {
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Key {
     Button(&'static str),
     Tile(Option<Reference>, bool),
     Choice(Part, Option<Role>, &'static str, usize),
@@ -166,9 +166,16 @@ impl Host {
         let stops = b.stops;
         let ready = state.panel.is_some();
         if ready
-            && (state.initial || state.jump.is_some() || state.done_focus || state.copied.is_some())
+            && (state.restore.is_some()
+                || state.initial
+                || state.jump.is_some()
+                || state.done_focus
+                || state.copied.is_some())
         {
             let target = stops.iter().find(|stop| {
+                if let Some(key) = &state.restore {
+                    return &stop.key == key;
+                }
                 if state.done_focus {
                     return stop.key == Key::Button(l::DONE);
                 }
@@ -214,7 +221,9 @@ impl Host {
         let focused = stops.iter().find(|stop| stop.focus.is_focused(window));
         // A new alert shrinks the viewport. Inserting or removing a row
         // above a retained control moves it even when its handle survives.
-        if let Some(stop) = focused {
+        if let Some(stop) = focused
+            && state.question.is_none()
+        {
             let previous = state.stops.iter().find(|old| old.focus == stop.focus);
             let alert_added = state.error.is_some()
                 && !state
@@ -230,6 +239,7 @@ impl Host {
             .text
             .visit(focused.and_then(|stop| stop.key.text_role()));
         if ready {
+            self.tabs.styles.restore = None;
             self.tabs.styles.initial = false;
             self.tabs.styles.done_focus = false;
             self.tabs.styles.copied = None;
@@ -413,6 +423,7 @@ impl Builder<'_, '_> {
             self.reduced,
         );
         let anchor = motion.clone();
+        let origin = key.clone();
         self.stops.push(Stop {
             key,
             focus: focus.clone(),
@@ -429,6 +440,8 @@ impl Builder<'_, '_> {
                     | Action::Edit(_)
                     | Action::Ask(..)
                     | Action::Page(_)
+                    | Action::Scope(_)
+                    | Action::Duplicate(..)
             )
         {
             let face = face
@@ -444,7 +457,8 @@ impl Builder<'_, '_> {
         let face = face.track_focus(&focus).on_click(self.cx.listener(
             move |host, event: &gpui::ClickEvent, window, cx| {
                 if host.tabs.styles.epoch == epoch {
-                    if matches!(action, Action::Ask(..)) {
+                    if matches!(action, Action::Ask(..)) && host.tabs.styles.question.is_none() {
+                        host.tabs.styles.opener = Some(origin.clone());
                         host.tabs.styles.anchor = anchor.bounds();
                     }
                     if event.click_count() == 2
@@ -465,13 +479,34 @@ impl Builder<'_, '_> {
     }
     fn header(&mut self, panel: &Panel, facts: Facts) -> Div {
         let p = self.p;
-        let mut title = div().flex().items_center().h(px(44.)).pl(px(4.)).child(
-            div()
-                .truncate()
-                .min_w_0()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(panel.name.clone()),
-        );
+        let name = div()
+            .truncate()
+            .min_w_0()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(panel.name.clone());
+        let title_name = if let Some(label) = inheritance(panel.scope) {
+            self.keyed(
+                Key::Button(l::TITLE),
+                l::CHOICE,
+                Kind::Quiet,
+                Action::Ask(Question::Inheritance, String::new()),
+            )
+            .aria_label(l::options(&panel.name))
+            .aria_description(label)
+            .min_w_0()
+            .px_0()
+            .border_0()
+            .child(name)
+            .into_any_element()
+        } else {
+            name.into_any_element()
+        };
+        let mut title = div()
+            .flex()
+            .items_center()
+            .h(px(44.))
+            .pl(px(4.))
+            .child(title_name);
         if panel.edited {
             title = title.child(l::EDIT_SUFFIX).child(
                 self.keyed(
@@ -654,6 +689,8 @@ impl Builder<'_, '_> {
                                 .line_height(px(16.))
                                 .child(tile.name.clone()),
                         );
+                    let show_options = self.touch && tile.selected
+                        || matches!(self.host.tabs.styles.question,Some(Question::Options(n)) if n==index);
                     let menu = self
                         .keyed(
                             Key::Tile(tile.reference.clone(), true),
@@ -663,15 +700,19 @@ impl Builder<'_, '_> {
                         )
                         .aria_label(l::options(&tile.name))
                         .absolute()
-                        .right(px(4.)).top(px(4.)).size(px(24.)).min_h_0().min_w_0().px_0().bg(rgb(kit::ground(self.p)))
+                        .right(px(4.))
+                        .top(px(4.))
+                        .size(px(24.))
+                        .min_h_0()
+                        .min_w_0()
+                        .px_0()
+                        .bg(rgb(kit::ground(self.p)))
                         .child("…")
-                        .when(!(self.touch&&tile.selected||matches!(self.host.tabs.styles.question,Some(Question::Options(n)) if n==index)), |e| {
-                            e.opacity(0.)
-                                .group_hover("style-tile", |s| s.opacity(1.))
-
+                        .when(!show_options, |e| {
+                            e.opacity(0.).group_hover("style-tile", |s| s.opacity(1.))
                         });
                     let epoch = self.host.tabs.styles.epoch;
-                    let anchor = self.stops.last().map(|s| s.motion.clone());
+                    let anchor = self.stops.last().map(|s| (s.key.clone(), s.motion.clone()));
                     row = row.child(
                         div()
                             .when(!self.passive, |e| {
@@ -680,8 +721,10 @@ impl Builder<'_, '_> {
                                     self.cx.listener(move |host, _, window, cx| {
                                         if host.tabs.styles.epoch == epoch && !host.tabs.styles.busy
                                         {
-                                            host.tabs.styles.anchor =
-                                                anchor.as_ref().and_then(kit::Motion::bounds);
+                                            if let Some((key, motion)) = &anchor {
+                                                host.tabs.styles.opener = Some(key.clone());
+                                                host.tabs.styles.anchor = motion.bounds();
+                                            }
                                             host.style_action(
                                                 Action::Ask(
                                                     Question::Options(index),
@@ -753,7 +796,7 @@ impl Builder<'_, '_> {
             .child(secondary(self.button(
                 if self.host.tabs.styles.feedback == Some(l::SAVED) {
                     l::SAVED
-                } else if own {
+                } else if own || narrow {
                     l::NEW_SHORT
                 } else {
                     l::NEW
@@ -767,7 +810,7 @@ impl Builder<'_, '_> {
                 } else {
                     l::DEFAULT
                 },
-                if can_default {
+                if can_default && self.host.tabs.styles.feedback != Some(l::SET) {
                     Kind::Quiet
                 } else {
                     Kind::Disabled
@@ -794,6 +837,15 @@ impl Builder<'_, '_> {
         }
     }
 }
+fn inheritance(level: Level) -> Option<&'static str> {
+    match level {
+        Level::File => Some(l::INHERIT),
+        Level::Type => Some(l::CLEAR_TYPE),
+        Level::All => Some(l::CLEAR_ALL),
+        Level::Plain => None,
+    }
+}
+
 fn toggled(value: bool) -> Toggled {
     if value { Toggled::True } else { Toggled::False }
 }

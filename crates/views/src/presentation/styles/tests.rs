@@ -521,7 +521,7 @@ fn numbered_duplicates_leave_the_file_and_advance_across_pages() {
     let mut book = dir.open();
     let grid = apply(&mut book, &target, pick("grid"));
     for n in 2..=PAGE + 2 {
-        let (name, page) = book.duplicate_name(&target, if n == 2 { "Plain" } else { "Plain 2" });
+        let name = book.duplicate_name(&target, if n == 2 { "Plain" } else { "Plain 2" });
         assert_eq!(name, format!("Plain {n}"));
         let current = apply(
             &mut book,
@@ -529,6 +529,8 @@ fn numbered_duplicates_leave_the_file_and_advance_across_pages() {
             Intent::Duplicate(Reference::BuiltIn(key("plain")), name.clone()),
         );
         assert_eq!(current.style, grid.style);
+        let page = book.style_page(&target, &name);
+        assert_eq!(page, (n - 2) / PAGE);
         assert!(
             book.panel(target.clone(), page)
                 .expect("copy page")
@@ -566,4 +568,30 @@ fn automatic_places_step_from_detected_precision_and_return_to_auto() {
     assert_eq!(two.places, Places::Two);
     assert_eq!(decimal_step(&two, 4, -1).expect("one").places, Places::One);
     assert_eq!(decimal_step(&two, 4, 0).expect("auto"), s);
+}
+
+#[test]
+fn independent_regular_text_is_not_dimmed_with_linked_numbers() {
+    let mut style = Preset::Plain.style();
+    for role in [Role::Row, Role::Number] {
+        let groups = groups(&style, Part::Rows);
+        let switches = groups
+            .iter()
+            .find(|g| g.label == labels::STYLE && g.role == Some(role))
+            .expect("switches");
+        assert!(!switches.inactive());
+        assert_eq!(switches.follows_parent(), role == Role::Number);
+    }
+    style.number.italic = Some(false);
+    let groups = groups(&style, Part::Rows);
+    let switches = groups
+        .iter()
+        .find(|g| g.label == labels::STYLE && g.role == Some(Role::Number))
+        .expect("overridden");
+    assert!(!switches.inactive() && !switches.follows_parent());
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.label == labels::FILL_SHADE.0 && g.inactive())
+    );
 }

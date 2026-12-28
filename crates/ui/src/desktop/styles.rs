@@ -38,6 +38,8 @@ pub(super) struct State {
     jump: Option<Role>,
     initial: bool,
     done_focus: bool,
+    opener: Option<render::Key>,
+    restore: Option<render::Key>,
     copied: Option<String>,
     feedback: Option<&'static str>,
     all: bool,
@@ -62,6 +64,7 @@ pub(super) struct State {
 #[derive(Clone)]
 enum Question {
     Options(usize),
+    Inheritance,
     Name,
     Colours(Role),
     Rename(StyleId),
@@ -156,6 +159,8 @@ impl Host {
         state.feedback = None;
         state.copied = None;
         state.done_focus = false;
+        state.opener = None;
+        state.restore = None;
         state.open = false;
         state.error = None;
         state.preview = false;
@@ -307,18 +312,26 @@ impl Host {
             Intent::Save(_) | Intent::Update | Intent::Rename(..) => Some(l::SAVED),
             _ => None,
         };
-        let duplicate = if let Intent::Duplicate(_, name) = &intent {
-            Some((name.clone(), state.page))
-        } else {
-            None
-        };
         state.feedback = None;
         let task = cx.background_spawn(async move {
+            // Search the whole library on the publication worker, including
+            // names and the newly inserted tile beyond the visible page.
+            let mut intent = intent;
+            let duplicate = if let Intent::Duplicate(_, name) = &mut intent {
+                *name = book.duplicate_name(&panel.target, name);
+                Some(name.clone())
+            } else {
+                None
+            };
             let result = book.apply(&panel, intent);
-            (book, result)
+            let duplicate = duplicate.map(|name| {
+                let page = book.style_page(&panel.target, &name);
+                (name, page)
+            });
+            (book, result, duplicate)
         });
         cx.spawn_in(window, async move |host, cx| {
-            let (mut book, result) = task.await;
+            let (mut book, result, duplicate) = task.await;
             let _ = host.update_in(cx, |host, window, cx| {
                 let mounted = host.style_target() == owner;
                 let live = window.is_window_active() && !host.table_blocked();
@@ -340,6 +353,9 @@ impl Host {
                                     || state.focus.as_ref().is_some_and(|f| f.is_focused(window));
                             state.feedback = feedback;
                             if state.question.is_some() {
+                                if live && inside && feedback.is_none() && duplicate.is_none() {
+                                    state.restore = state.opener.take();
+                                }
                                 state.dismiss(window, cx);
                                 if live && inside {
                                     state.focus_panel(window, cx);
@@ -354,7 +370,7 @@ impl Host {
                             }
                         }
                     }
-                    Err(error) if current => {
+                    Err(error) if current && !state.closing => {
                         state.error = Some(l::error(&error));
                         state.run = None;
                     }
@@ -387,7 +403,7 @@ impl Host {
         }
         if matches!(
             ask,
-            Question::Default | Question::Options(_) | Question::Colours(_)
+            Question::Default | Question::Options(_) | Question::Colours(_) | Question::Inheritance
         ) {
             state.focus_panel(window, cx);
         } else {
@@ -411,7 +427,9 @@ impl Host {
                     Event::Change(_) => {
                         // A queued native edit may arrive between submission
                         // and the first paint of the read-only projection.
-                        if host.tabs.styles.busy {
+                        if host.tabs.styles.busy
+                            || matches!(host.tabs.styles.question, Some(Question::Family(_)))
+                        {
                             host.tabs.styles.epoch += 1;
                         }
                         cx.notify();
@@ -508,6 +526,7 @@ impl Host {
                 }
             }
             Action::Cancel => {
+                state.restore = state.opener.take();
                 state.dismiss(window, cx);
                 state.focus_panel(window, cx);
             }
@@ -542,15 +561,16 @@ impl Host {
                     grid.set_pinned_preview(state.preview);
                 }
             }
-            Action::Compact(on) => self.style_spacing(on, false, window, cx),
-            Action::Scope(all) => state.all = all,
+            Action::Compact(on) => {
+                state.feedback = None;
+                self.style_spacing(on, false, window, cx);
+            }
+            Action::Scope(all) => {
+                state.all = all;
+                state.epoch += 1;
+            }
             Action::Duplicate(reference, source) => {
-                let (Some(book), Some(panel)) = (&state.book, &state.panel) else {
-                    return;
-                };
-                let (name, page) = book.duplicate_name(&panel.target, &source);
-                state.page = page;
-                self.write_style(Intent::Duplicate(reference, name), window, cx);
+                self.write_style(Intent::Duplicate(reference, source), window, cx);
             }
             Action::Ask(ask, value) => self.ask_style(ask, &value, window, cx),
             Action::Submit => {
@@ -562,7 +582,6 @@ impl Host {
                 let intent = match state.question.clone() {
                     Some(Question::Name) => Intent::Save(value),
                     Some(Question::Rename(id)) => Intent::Rename(id, value),
-
                     Some(Question::Family(role)) => {
                         let Some(panel) = &state.panel else { return };
                         let mut style = panel.style.clone();
@@ -594,6 +613,7 @@ impl Host {
                 state.text.visit(role);
                 if *style == panel.style {
                     if state.question.is_some() {
+                        state.restore = state.opener.take();
                         state.dismiss(window, cx);
                         state.focus_panel(window, cx);
                         cx.notify();

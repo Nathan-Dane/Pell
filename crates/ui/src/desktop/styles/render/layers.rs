@@ -29,8 +29,13 @@ pub(super) fn font_name(font: &Font) -> String {
         Font::Rounded => l::FONTS.1[3].into(),
     }
 }
-pub(super) fn sample(font: &Font, text: Option<&Text>) -> Div {
+pub(super) fn sample(font: &Font, text: Option<&Text>, p: Palette) -> Div {
     let name = font_name(font);
+    let name = if let Some(t) = text {
+        t.case.display(&name).into_owned()
+    } else {
+        name
+    };
     let family = match font {
         Font::Sans => None,
         Font::Serif => Some("New York"),
@@ -44,7 +49,12 @@ pub(super) fn sample(font: &Font, text: Option<&Text>) -> Div {
         .truncate()
         .when_some(family, |e, f| e.font_family(f.to_owned()))
         .when_some(text, |e, t| {
-            e.font_weight(FontWeight(t.weight.value() as f32))
+            let theme = Theme {
+                dark: kit::dark(p),
+                contrast: p.theme.borders == BorderPolicy::HighContrast,
+            };
+            e.text_color(rgb(theme.ink(t.ink, Ground::Plain).rgb))
+                .font_weight(FontWeight(t.weight.value() as f32))
                 .text_size(px(t.size as f32))
                 .when(t.italic, |e| e.italic())
                 .when(t.underline, |e| e.underline())
@@ -53,11 +63,6 @@ pub(super) fn sample(font: &Font, text: Option<&Text>) -> Div {
 }
 fn chain(p: Palette) -> impl IntoElement {
     art::picture(l::LINK, 0, p.quiet, p.card)
-}
-fn linked(g: &Group) -> bool {
-    g.options
-        .last()
-        .is_some_and(|o| o.label == l::LINK && o.selected)
 }
 fn faded(e: Stateful<Div>, yes: bool) -> Stateful<Div> {
     e.when(yes, |e| e.opacity(0.42))
@@ -182,11 +187,11 @@ impl Builder<'_, '_> {
         let p = self.p;
         let part = self.host.tabs.styles.part;
         let label = g.label;
-        let quiet = !g.options.iter().any(|o| o.selected);
+        let quiet = g.inactive();
         let mut well = kit::choice(p)
             .h(px(if g.role.is_some() { 32. } else { 40. }))
             .flex_1();
-        let inherited = linked(g);
+        let inherited = g.follows_parent();
         for (i, opt) in g.options.iter().enumerate() {
             let link = opt.label == l::LINK;
             if label == l::ALIGN.0 && i == 3 && !link && g.role != Some(Role::Header) {
@@ -197,7 +202,7 @@ impl Builder<'_, '_> {
             }
             let step = g.step.filter(|_| i != 1);
             let selected = opt.selected && !inherited && label != l::SIZE;
-            let ink = if selected || label == l::SIZE {
+            let ink = if selected || (label == l::SIZE && i != 1) {
                 p.accent
             } else {
                 p.ink
@@ -295,7 +300,7 @@ impl Builder<'_, '_> {
                     .when(inherit, |e| {
                         e.opacity(0.45).group_hover("font", |s| s.opacity(1.))
                     })
-                    .when_some(font, |e, f| e.child(sample(f, text.as_ref())))
+                    .when_some(font, |e, f| e.child(sample(f, text.as_ref(), p)))
                     .when(font.is_none(), |e| e.child(l::MIXED)),
             )
             .child(art::picture(l::FONT, 0, p.quiet, p.card));
@@ -339,7 +344,10 @@ impl Builder<'_, '_> {
                 .min_h_0()
                 .px_0()
                 .h_full()
-                .when(d == 0, |e| e.flex_1().text_size(px(11.)))
+                .when(d == 0, |e| {
+                    e.flex_1()
+                        .text_size(px(if value.len() > 4 { 11. } else { 13. }))
+                })
                 .when(d != 0, |e| e.w(px(24.)).text_color(rgb(self.p.accent)))
                 .child(value),
             );
@@ -351,7 +359,7 @@ impl Builder<'_, '_> {
         let s = &panel.style;
         let text = styles::resolved(s, role);
         let g = |label| group(groups, role, label);
-        let font = self.family(s, Some(role), linked(g(l::FONT)));
+        let font = self.family(s, Some(role), g(l::FONT).follows_parent());
         let size = self.bar(g(l::SIZE));
         let colour = self
             .keyed(
@@ -364,8 +372,10 @@ impl Builder<'_, '_> {
             .size(px(32.))
             .px_0()
             .bg(rgb(kit::well(p)))
-            .when(linked(g(l::INK.0)), |e| e.child(chain(p)))
-            .when(!linked(g(l::INK.0)), |e| e.child(ink_dot(p, text.ink)));
+            .when(g(l::INK.0).follows_parent(), |e| e.child(chain(p)))
+            .when(!g(l::INK.0).follows_parent(), |e| {
+                e.child(ink_dot(p, text.ink))
+            });
         let row = || div().flex().gap(px(4.)).h(px(32.));
         let short = |control: Div| {
             div()
@@ -482,6 +492,15 @@ impl Builder<'_, '_> {
                             Action::Compact(i == 1),
                         )
                         .aria_label(label)
+                        .on_hover(self.cx.listener(move |host, on: &bool, _, cx| {
+                            let hover = &mut host.tabs.styles.hover;
+                            if *on {
+                                *hover = Some((l::SPACE, i));
+                            } else if *hover == Some((l::SPACE, i)) {
+                                *hover = None;
+                            }
+                            cx.notify();
+                        }))
                         .aria_toggled(toggled(selected))
                         .flex_1()
                         .min_w_0()
@@ -497,7 +516,13 @@ impl Builder<'_, '_> {
                 self.set(
                     panel,
                     l::SPACE,
-                    if facts.compact { l::COMPACT } else { l::NORMAL }.into(),
+                    match self.host.tabs.styles.hover {
+                        Some((l::SPACE, 0)) => l::NORMAL,
+                        Some((l::SPACE, 1)) => l::COMPACT,
+                        _ if facts.compact => l::COMPACT,
+                        _ => l::NORMAL,
+                    }
+                    .into(),
                     row,
                 );
             } else {

@@ -114,6 +114,53 @@ fn choices<T: Clone + PartialEq>(
 }
 const FONTS: [Font; 4] = [Font::Sans, Font::Serif, Font::Mono, Font::Rounded];
 
+/// Shade dots use the preview ground, independent of the selected button.
+/// The header swatches also supply the matching Pinned and Total fills.
+pub fn shade_sample(theme: Theme, header: Header, label: &str, index: usize) -> Option<u32> {
+    let over = |alpha| theme.slate(alpha).over(0x232a35);
+    let head = if !theme.dark {
+        [0xe6ebf3, 0xcbd4e4, 0x41536d]
+    } else if theme.contrast {
+        [over(0.22), over(0.34), 0x586889]
+    } else {
+        [0x343c48, 0x424b5a, 0x586889]
+    };
+    if label == l::HEAD_FILL.0 {
+        return head.get(index.checked_sub(1)?).copied();
+    }
+    if label == l::ACCENT.0 {
+        return match index {
+            1 => Some(if theme.dark {
+                over(if theme.contrast { 0.12 } else { 0.07 })
+            } else {
+                0xf1f3f8
+            }),
+            2 => Some(match header {
+                Header::Deep => head[1],
+                Header::Solid => head[2],
+                Header::None | Header::Tint => head[0],
+            }),
+            _ => None,
+        };
+    }
+    let shades = if label == l::LINE_SHADE.0 {
+        if theme.dark {
+            [over(0.26), over(0.58)]
+        } else {
+            [0xcbd4e4, 0x8da1bf]
+        }
+    } else if label == l::FILL_SHADE.0 {
+        if theme.dark {
+            [over(0.05), over(0.10)]
+        } else {
+            [0xf1f3f8, 0xe6ebf3]
+        }
+    } else {
+        return None;
+    };
+    shades.get(index).copied()
+}
+
 /// Hidden dependencies remain selectable. Style::apply restores their prerequisites.
 pub fn groups(s: &Style, part: Part) -> Vec<Group> {
     let v = s.visible();

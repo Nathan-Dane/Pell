@@ -2,7 +2,7 @@ use super::*;
 use pell_design::appearance::BorderPolicy;
 use pell_views::{
     presentation::styles::Group,
-    table_style::{Ground, Header, Ink, Places, Text, Theme},
+    table_style::{Ground, Ink, Places, Text, Theme},
 };
 
 fn dot(ink: u32, size: f32, p: Palette) -> Div {
@@ -99,37 +99,11 @@ fn group<'a>(groups: &'a [Group], role: Role, label: &str) -> &'a Group {
         .expect("text set")
 }
 fn picture(p: Palette, style: &Style, label: &'static str, i: usize, ink: u32) -> AnyElement {
-    let shade = if label == l::LINE_SHADE.0 {
-        Some([0xcbd4e4, 0x8da1bf][i])
-    } else if label == l::FILL_SHADE.0 {
-        Some([0xf1f3f8, 0xe6ebf3][i])
-    } else if i > 0 && label == l::HEAD_FILL.0 {
-        Some([0xe6ebf3, 0xcbd4e4, 0x41536d][i - 1])
-    } else if i > 0 && label == l::ACCENT.0 {
-        Some(if i == 1 {
-            0xf1f3f8
-        } else {
-            match style.header {
-                Header::Deep => 0xcbd4e4,
-                Header::Solid => 0x41536d,
-                _ => 0xe6ebf3,
-            }
-        })
-    } else {
-        None
+    let theme = Theme {
+        dark: kit::dark(p),
+        contrast: kit::contrast(p),
     };
-    if let Some(shade) = shade {
-        let color = if kit::dark(p) {
-            match shade {
-                0xcbd4e4 => 0x596a83,
-                0x8da1bf => 0x8197b9,
-                0x41536d => 0x243650,
-                0xf1f3f8 => 0x384355,
-                _ => 0x48576c,
-            }
-        } else {
-            shade
-        };
+    if let Some(color) = styles::shade_sample(theme, style.header, label, i) {
         return dot(color, 22., p).into_any_element();
     }
     if label == l::MARKS.0 && i == 0 {
@@ -546,7 +520,9 @@ impl Builder<'_, '_> {
                         .when(on, |e| e.justify_end())
                         .child(div().size(px(16.)).rounded(px(8.)).bg(rgb(0xffffff))),
                 );
-            self.push(switch.mt(px(7.)));
+            // Four points from the top of the scroll area and twelve
+            // before Fill, within the standard eight and sixteen insets.
+            self.push(switch.my(px(-4.)));
         }
         let groups = styles::groups(&panel.style, part);
         for g in &groups {

@@ -219,6 +219,23 @@ impl Motion {
     pub(crate) fn bounds(&self) -> Option<Rect> {
         self.0.get().bounds
     }
+    /// Keep a popup attached while its underlying button is passive.
+    pub(crate) fn track_anchor(&self) -> impl IntoElement + use<> {
+        let state = self.0.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let mut frame = state.get();
+                if frame.bounds != Some(bounds) {
+                    frame.bounds = Some(bounds);
+                    state.set(frame);
+                    window.request_animation_frame();
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
     pub(crate) fn selected_bounds(&self) -> Option<Rect> {
         self.0.get().selected
     }

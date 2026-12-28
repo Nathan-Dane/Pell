@@ -349,6 +349,7 @@ impl Builder<'_, '_> {
             list = list.child(item);
         }
         let scroll = state.popup_scroll.clone();
+        let previous_height = scroll.bounds().size.height;
         let focused = self
             .stops
             .iter()
@@ -360,6 +361,16 @@ impl Builder<'_, '_> {
                 |_, _, _| (),
                 move |_, _, window, _| {
                     let viewport = scroll.bounds();
+                    // A growing window can still shorten the list when
+                    // the opener moves or the available side changes.
+                    if let Some(row) = styles::font_reveal(
+                        previous_height.into(),
+                        viewport.size.height.into(),
+                        focused,
+                    ) {
+                        scroll.scroll_to_item(row);
+                        window.request_animation_frame();
+                    }
                     let offset = scroll.offset().y;
                     let focus = focused.and_then(|i| scroll.bounds_for_item(i));
                     let fade = px(22.).min(viewport.size.height / 2.);
@@ -405,9 +416,10 @@ impl Builder<'_, '_> {
             viewport.height - px(28.)
         };
         let panel_top = viewport.height - h - px(if narrow { 8. } else { 14. });
+        let anchor = state.anchor.as_ref().and_then(kit::Motion::bounds);
         let (width, height, content) = match q {
             Question::Family(role) => {
-                let (above, below) = state.anchor.map_or((0., f32::from(h) - 8.), |b| {
+                let (above, below) = anchor.map_or((0., f32::from(h) - 8.), |b| {
                     (
                         f32::from(b.top() - panel_top) - 8.,
                         f32::from(panel_top + h - b.bottom()) - 8.,
@@ -464,7 +476,7 @@ impl Builder<'_, '_> {
             viewport.width - w - px(if narrow { 8. } else { 14. }),
             panel_top,
         );
-        let (x, y) = state.anchor.map_or((px(8.), px(108.)), |bounds| {
+        let (x, y) = anchor.map_or((px(8.), px(108.)), |bounds| {
             let at = bounds.origin - origin;
             let x = if matches!(q, Question::Colours(_)) {
                 at.x + bounds.size.width - width

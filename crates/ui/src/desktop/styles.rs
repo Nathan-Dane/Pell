@@ -46,7 +46,7 @@ pub(super) struct State {
     all: bool,
     tile_hover: Option<(usize, bool)>,
     hover: Option<(&'static str, usize)>,
-    anchor: Option<gpui::Bounds<gpui::Pixels>>,
+    anchor: Option<crate::controls::panel::Motion>,
     fonts: Vec<String>,
     popup_scroll: ScrollHandle,
     last_edit: Option<Part>,
@@ -178,6 +178,7 @@ impl Host {
         state.copied = None;
         state.done_focus = false;
         state.opener = None;
+        state.anchor = None;
         state.restore = None;
         state.open = false;
         state.error = None;

@@ -17,6 +17,13 @@ pub(super) enum Key {
 }
 
 impl Key {
+    fn options_key(&self) -> Option<Self> {
+        match self {
+            Self::Tile(reference, _) => Some(Self::Tile(reference.clone(), true)),
+            _ => None,
+        }
+    }
+
     fn text_role(&self) -> Option<Role> {
         match self {
             Self::Choice(_, role, _, _) | Self::Family(role) => *role,
@@ -459,6 +466,14 @@ impl Builder<'_, '_> {
             });
         if self.passive {
             let face = super::super::passive_face(face);
+            let face = if state.opener.as_ref() == Some(&key)
+                && matches!(state.question, Some(Question::Family(_)))
+                && let Some(anchor) = &state.anchor
+            {
+                face.child(anchor.track_anchor())
+            } else {
+                face
+            };
             return if label == l::CHOICE || label == l::OPTIONS {
                 face
             } else {
@@ -529,6 +544,39 @@ impl Builder<'_, '_> {
                 face.child(label)
             };
         }
+        // The two buttons occlude their parent independently. Route both
+        // secondary presses through the ellipsis for placement and focus.
+        let face = face.when_some(origin.options_key(), |e, options| {
+            e.on_mouse_down(
+                gpui::MouseButton::Right,
+                self.cx.listener(move |host, _, window, cx| {
+                    let state = &mut host.tabs.styles;
+                    if state.epoch != epoch || state.busy || state.question.is_some() {
+                        return;
+                    }
+                    let Some(stop) = state.stops.iter().find(|stop| stop.key == options) else {
+                        return;
+                    };
+                    let Some(index) = state.panel.as_ref().and_then(|panel| {
+                        panel
+                            .tiles
+                            .iter()
+                            .position(|tile| Key::Tile(tile.reference.clone(), true) == options)
+                    }) else {
+                        return;
+                    };
+                    state.opener = Some(options.clone());
+                    state.anchor = Some(stop.motion.clone());
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    host.style_action(
+                        Action::Ask(Question::Options(index), String::new()),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+        });
         let hold = match origin {
             Key::Choice(_, Some(role), l::SIZE, i @ (0 | 2)) => {
                 Some((role, if i == 0 { -1 } else { 1 }))
@@ -553,7 +601,7 @@ impl Builder<'_, '_> {
                 if host.tabs.styles.epoch == epoch {
                     if matches!(action, Action::Ask(..)) && host.tabs.styles.question.is_none() {
                         host.tabs.styles.opener = Some(origin.clone());
-                        host.tabs.styles.anchor = anchor.bounds();
+                        host.tabs.styles.anchor = Some(anchor.clone());
                     }
                     if event.click_count() == 2
                         && let Action::Apply(Intent::Pick(r)) = &action
@@ -824,39 +872,7 @@ impl Builder<'_, '_> {
                         ))
                         .when(!self.passive, |e| e.on_hover(hover(true)))
                         .when(!show_options, |e| e.opacity(0.));
-                    let epoch = self.host.tabs.styles.epoch;
-                    let anchor = self.stops.last().map(|s| (s.key.clone(), s.motion.clone()));
-                    row = row.child(
-                        div()
-                            .when(!self.passive, |e| {
-                                e.on_mouse_down(
-                                    gpui::MouseButton::Right,
-                                    self.cx.listener(move |host, _, window, cx| {
-                                        if host.tabs.styles.epoch == epoch && !host.tabs.styles.busy
-                                        {
-                                            if let Some((key, motion)) = &anchor {
-                                                host.tabs.styles.opener = Some(key.clone());
-                                                host.tabs.styles.anchor = motion.bounds();
-                                            }
-                                            host.style_action(
-                                                Action::Ask(
-                                                    Question::Options(index),
-                                                    String::new(),
-                                                ),
-                                                window,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        }
-                                    }),
-                                )
-                            })
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .child(face)
-                            .child(menu),
-                    );
+                    row = row.child(div().relative().flex_1().min_w_0().child(face).child(menu));
                 }
                 for _ in tiles.len()..3 {
                     row = row.child(div().flex_1());
@@ -997,6 +1013,15 @@ fn reveal_row(previous: Option<usize>, current: Option<usize>, alert_added: bool
 mod tests {
     use super::{reveal_row, update_tile_hover, viewport_shrank};
     use gpui::{px, size};
+
+    #[test]
+    fn both_tile_buttons_target_the_same_options_anchor() {
+        use super::Key;
+        for menu in [false, true] {
+            assert!(Key::Tile(None, menu).options_key() == Some(Key::Tile(None, true)));
+        }
+        assert!(Key::Field.options_key().is_none());
+    }
 
     #[test]
     fn tile_hover_survives_crossing_onto_options() {

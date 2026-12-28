@@ -49,6 +49,55 @@ fn font_search_only_submits_listed_results_and_marks_current_choices() {
 }
 
 #[test]
+fn growing_sheet_can_shorten_the_font_list() {
+    let height = |window, button_y| {
+        let (sheet, _, _) = sheet_layout(window, 1.);
+        font_popup_height(button_y - 8., sheet - button_y - 40., true) - 80.
+    };
+    let old = height(800., 268.);
+    let short = height(900., 230.);
+    assert!(short < old);
+    assert_eq!(font_reveal(old, short, Some(12)), Some(12));
+    assert_eq!(font_reveal(short, short, Some(12)), None);
+    assert_eq!(font_reveal(short, old, Some(12)), None);
+    assert_eq!(font_reveal(old, short, None), None);
+}
+
+#[test]
+fn dark_shades_share_the_header_and_composite_over_the_preview() {
+    let theme = Theme {
+        dark: true,
+        contrast: false,
+    };
+    for (i, header, color) in [
+        (1, Header::Tint, 0x343c48),
+        (2, Header::Deep, 0x424b5a),
+        (3, Header::Solid, 0x586889),
+    ] {
+        assert_eq!(
+            shade_sample(theme, header, labels::HEAD_FILL.0, i),
+            Some(color)
+        );
+        assert_eq!(
+            shade_sample(theme, header, labels::ACCENT.0, 2),
+            Some(color)
+        );
+    }
+    for (label, index, alpha) in [
+        (labels::ACCENT.0, 1, 0.07),
+        (labels::LINE_SHADE.0, 0, 0.26),
+        (labels::LINE_SHADE.0, 1, 0.58),
+        (labels::FILL_SHADE.0, 0, 0.05),
+        (labels::FILL_SHADE.0, 1, 0.10),
+    ] {
+        assert_eq!(
+            shade_sample(theme, Header::Solid, label, index),
+            Some(theme.slate(alpha).over(0x232a35))
+        );
+    }
+}
+
+#[test]
 fn popup_leaves_a_partial_row_without_covering_the_trigger() {
     for (above, below, weights, expected) in [
         (100., 500., true, 360.),

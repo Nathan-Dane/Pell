@@ -39,6 +39,12 @@ pub fn font_popup_height(above: f32, below: f32, weights: bool) -> f32 {
     }
 }
 
+/// Use the measured list height, since the panel and window can grow
+/// while the list loses space on its chosen side of the button.
+pub fn font_reveal(previous: f32, current: f32, focused: Option<usize>) -> Option<usize> {
+    focused.filter(|_| current < previous)
+}
+
 fn key(name: &str) -> Key {
     Key::new(name).expect("static style identifier")
 }

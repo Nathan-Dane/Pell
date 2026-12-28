@@ -6,8 +6,7 @@ use std::time::Instant;
 pub(in crate::content::table) struct Transition {
     target: Option<Style>,
     start: Option<Instant>,
-    // Each fraction blends this style into the next. Keep one interrupted
-    // blend so rapid picks never build an unbounded chain of render passes.
+    // Each fraction blends this style into the next, in display order.
     layers: Vec<(Style, f32)>,
 }
 
@@ -25,14 +24,23 @@ impl Transition {
         if self.target.as_ref() != Some(style)
             && let Some(old) = self.target.replace(style.clone())
         {
-            if self.layers.len() == 2 {
-                // Keep the dominant contributor if picks outpace the display.
-                let discard = usize::from(self.layers[0].1 < 0.5);
-                let fraction = self.layers[1].1;
-                self.layers.remove(discard);
-                self.layers[0].1 = fraction;
+            // Preserve the last displayed composite. A replacement before
+            // the first frame contributes nothing and costs no extra layer.
+            if self.layers.last().is_none_or(|(_, t)| *t > 0.) {
+                self.layers.push((old, 0.));
+                let mut remaining = 1.;
+                for i in (0..self.layers.len()).rev() {
+                    remaining *= 1. - self.layers[i].1;
+                    if remaining < 1. / 255. {
+                        self.layers.drain(..=i);
+                        break;
+                    }
+                }
+                // Bound work even for sustained keyboard auto-repeat.
+                if self.layers.len() > 8 {
+                    self.layers.remove(0);
+                }
             }
-            self.layers.push((old, 0.));
             self.start = Some(now);
         }
         let Some(start) = self.start else {
@@ -45,7 +53,11 @@ impl Transition {
             return false;
         }
         if let Some((_, progress)) = self.layers.last_mut() {
-            *progress = crate::controls::panel::ease(t);
+            *progress = if t == 0. {
+                0.
+            } else {
+                crate::controls::panel::ease(t)
+            };
         }
         true
     }
@@ -159,13 +171,34 @@ mod tests {
         assert!(transition.sample(&plain, false, at(199)));
         assert!(!transition.sample(&plain, false, at(200)));
         assert!(transition.layers().is_empty());
-        for preset in Preset::ALL {
+        for preset in Preset::ALL.into_iter().skip(1) {
             transition.sample(&preset.style(), false, at(220));
-            assert!(transition.layers().len() <= 2);
+            assert_eq!(transition.layers().len(), 1);
         }
         assert!(!transition.sample(&bold, true, at(221)));
         assert!(transition.layers().is_empty());
         assert!(!transition.sample(&bold, false, at(222)));
+    }
+
+    #[test]
+    fn consecutive_retargets_keep_the_displayed_blend() {
+        let mut transition = Transition::default();
+        let start = Instant::now();
+        let mut show = |preset: Preset, ms| {
+            transition.sample(&preset.style(), false, start + Duration::from_millis(ms));
+            transition
+                .layers()
+                .iter()
+                .fold(0., |v, (_, t)| v * (1. - t) + t)
+        };
+        show(Preset::Plain, 0);
+        show(Preset::Bold, 0);
+        let before = show(Preset::Bold, 27);
+        assert!(before > 0.4 && before < 0.6);
+        assert_eq!(show(Preset::Bars, 28), before);
+        let visible = show(Preset::Bars, 44);
+        assert_eq!(show(Preset::Heat, 60), visible);
+        assert_eq!(transition.layers().len(), 3);
     }
 
     #[test]

@@ -98,13 +98,25 @@ impl<'a> Skin<'a> {
         self.outline = mix(
             &self.previous,
             &self.resolved,
-            ts::Resolved::outline,
+            |s| {
+                if s.pieces() == self.resolved.pieces() {
+                    s.outline()
+                } else {
+                    (Edge::None, None)
+                }
+            },
             |(old, a), (new, b), t| (if b.is_some() { new } else { old }, rule(a, b, t)),
         );
         self.total_rule = mix(
             &self.previous,
             &self.resolved,
-            ts::Resolved::total_rule,
+            |s| {
+                if s.pieces() == self.resolved.pieces() {
+                    s.total_rule()
+                } else {
+                    None
+                }
+            },
             |a, b, t| Some((b.or(a)?.0, rule(a.map(|r| r.1), b.map(|r| r.1), t)?)),
         );
         let radius = |s: &ts::Resolved| s.corners().radius(self.view.compact) * self.unit;
@@ -153,8 +165,15 @@ impl<'a> Skin<'a> {
             &self.previous,
             &self.resolved,
             |s| {
-                s.cell(self.row(index), col, scale.is_some(), mark, p.paper)
-                    .expect("visible cell")
+                let mut cell = s
+                    .cell(self.row(index), col, scale.is_some(), mark, p.paper)
+                    .expect("visible cell");
+                // Never restroke an old grid on newly separated pieces.
+                if s.pieces() != self.resolved.pieces() {
+                    cell.below = None;
+                    cell.right = None;
+                }
+                cell
             },
             super::transition::blend,
         );
@@ -704,7 +723,7 @@ mod tests {
             for preset in Preset::ALL {
                 grid.set_style(preset.style());
                 let metrics = Metrics::new(&grid);
-                let skin = Skin::new(
+                let mut skin = Skin::new(
                     &grid,
                     &metrics,
                     &metrics
@@ -785,6 +804,12 @@ mod tests {
                         .flatten()
                         .all(|q| q.bounds.size.width > px(0.) && q.bounds.size.height > px(0.))
                 );
+                if preset == Preset::Heat {
+                    skin.transition(&[(Preset::Grid.style(), 0.25)]);
+                    assert!(skin.outline.1.is_none());
+                    let cell = skin.cell(Some(1), 0, "x", selection);
+                    assert!(cell.below.is_none() && cell.right.is_none());
+                }
             }
         }
 

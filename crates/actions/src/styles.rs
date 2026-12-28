@@ -132,6 +132,7 @@ pub enum DefaultScope {
 pub enum Change {
     Pick(Reference),
     /// Full file appearance. Supply the family-resolved base for built-ins.
+    /// For a detached edit, supply the resolved fallback to recognize reversion.
     /// Reuse the initial revision of one continuous gesture to group successive steps.
     Edit {
         value: Value,
@@ -296,13 +297,14 @@ impl Family {
                     Choice::Use(r) => Some(r),
                     Choice::Edited { base, .. } => base,
                 };
-                if let Some(r) = &base
-                    && self.resolve(r.clone(), builtin)? == value
-                {
-                    self.set_file(target, Choice::Use(r.clone()))?;
-                } else {
-                    self.set_file(target, Choice::Edited { base, value })?;
-                }
+                let choice = match &base {
+                    None if builtin.as_ref() == Some(&value) => {
+                        Choice::Use(Reference::BuiltIn(target.fallback.clone()))
+                    }
+                    Some(r) if self.resolve(r.clone(), builtin)? == value => Choice::Use(r.clone()),
+                    _ => Choice::Edited { base, value },
+                };
+                self.set_file(target, choice)?;
             }
             Change::SetDefault(level) => {
                 let choice = self.effective(target).choice;

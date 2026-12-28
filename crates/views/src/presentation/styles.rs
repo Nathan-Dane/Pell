@@ -331,7 +331,10 @@ impl Book {
             Intent::Edit(style, _) if *style == panel.style => return Ok(()),
             Intent::Edit(style, run) => Change::Edit {
                 value: encode(&style)?,
-                builtin: panel.base.as_ref().map(builtin).transpose()?.flatten(),
+                builtin: match &panel.base {
+                    Some(reference) => builtin(reference)?,
+                    None => Some(encode(&preset(&t.fallback)?.style())?),
+                },
                 run,
             },
             // Deleting a saved style can leave an entire default detached.

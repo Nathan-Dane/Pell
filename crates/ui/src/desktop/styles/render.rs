@@ -154,16 +154,18 @@ impl Host {
             window.focus(&focus, cx);
         }
         let focused = stops.iter().find(|stop| stop.focus.is_focused(window));
-        // The fixed alert reduces the viewport. Keep the current control
-        // visible on arrival without overriding subsequent manual scrolling.
-        if state.error.is_some()
-            && !state
-                .stops
-                .iter()
-                .any(|stop| stop.key == Key::Button(l::RETRY))
-            && let Some(row) = focused.and_then(|stop| stop.row)
-        {
-            state.scroll.scroll_to_item(row);
+        // A new alert shrinks the viewport. Inserting or removing a row
+        // above a retained control moves it even when its handle survives.
+        if let Some(stop) = focused {
+            let previous = state.stops.iter().find(|old| old.focus == stop.focus);
+            let alert_added = state.error.is_some()
+                && !state
+                    .stops
+                    .iter()
+                    .any(|old| old.key == Key::Button(l::RETRY));
+            if let Some(row) = reveal_row(previous.and_then(|old| old.row), stop.row, alert_added) {
+                state.scroll.scroll_to_item(row);
+            }
         }
         self.tabs
             .styles
@@ -745,4 +747,22 @@ impl Builder<'_, '_> {
 }
 fn toggled(value: bool) -> Toggled {
     if value { Toggled::True } else { Toggled::False }
+}
+
+fn reveal_row(previous: Option<usize>, current: Option<usize>, alert_added: bool) -> Option<usize> {
+    current.filter(|row| alert_added || previous.is_some_and(|old| old != *row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reveal_row;
+
+    #[test]
+    fn retained_focus_reveals_once_on_insert_removal_or_alert() {
+        assert_eq!(reveal_row(Some(8), Some(9), false), Some(9));
+        assert_eq!(reveal_row(Some(9), Some(9), false), None);
+        assert_eq!(reveal_row(Some(9), Some(8), false), Some(8));
+        assert_eq!(reveal_row(Some(8), Some(8), true), Some(8));
+        assert_eq!(reveal_row(None, None, true), None);
+    }
 }

@@ -458,3 +458,58 @@ fn detached_discard_is_local_until_explicit_inheritance() {
         assert_eq!(show(&book, &b).style, other);
     }
 }
+
+#[test]
+fn detached_steps_to_plain_group_and_resume_inheritance() {
+    for level in [Level::File, Level::Type, Level::All] {
+        let dir = Scratch::new();
+        let a = dir.file("a.csv", b',');
+        let b = dir.file("b.csv", if level == Level::All { b'\t' } else { b',' });
+        let mut book = dir.open();
+        let plain = Preset::Plain.style();
+        let mut saved = plain.clone();
+        saved.row.size = 14;
+        apply(&mut book, &a, Intent::Edit(Box::new(saved.clone()), None));
+        let Some(Reference::Custom(id)) = apply(&mut book, &a, Intent::Save("Mine".into())).base
+        else {
+            panic!("custom")
+        };
+        match level {
+            Level::Type => {
+                apply(&mut book, &a, Intent::Type);
+            }
+            Level::All => {
+                apply(&mut book, &a, Intent::All);
+            }
+            _ => {}
+        }
+        apply(&mut book, &a, Intent::Delete(id));
+        let mut book = dir.open();
+        let run = Some(show(&book, &a).revision);
+        let mut smaller = plain.clone();
+        smaller.row.size = 12;
+        let edited = apply(&mut book, &a, Intent::Edit(Box::new(smaller), run));
+        assert!(edited.edited && edited.base.is_none());
+        let reverted = apply(&mut book, &a, Intent::Edit(Box::new(plain.clone()), run));
+        assert!(!reverted.edited);
+        let restored = apply(&mut book, &a, Intent::Undo);
+        assert!(restored.edited && restored.base.is_none() && !restored.can_undo);
+        assert_eq!(restored.style, saved);
+        apply(&mut book, &a, Intent::Edit(Box::new(plain.clone()), None));
+        let mut book = dir.open();
+        let current = show(&book, &a);
+        assert!(!current.edited);
+        assert_eq!(current.style, plain);
+        if level == Level::File {
+            assert!(current.scope == Level::Plain);
+            apply(&mut book, &b, pick("grid"));
+            apply(&mut book, &b, Intent::Type);
+            assert_eq!(show(&dir.open(), &a).style, Preset::Grid.style());
+        } else {
+            assert!(current.scope == Level::File);
+            let other = show(&book, &b);
+            assert!(other.scope == level && other.edited && other.base.is_none());
+            assert_eq!(other.style, saved);
+        }
+    }
+}

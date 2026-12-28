@@ -79,6 +79,17 @@ pub(super) fn rows(
     };
     let heading = request(0..usize::from(view.header))?;
     plane = plane.child(row(layout, view, &heading, None, selection, p));
+    if view.header {
+        let h = layout.heading();
+        plane = plane.child(
+            rect(layout.gutter().start..edge - 12. * zoom, h.clone())
+                .text_right()
+                .line_height(px(h.end - h.start - 1.))
+                .text_size(px(11. * zoom))
+                .text_color(rgb(p.quiet))
+                .child("0"),
+        );
+    }
     let right = moving
         .clone()
         .last()
@@ -119,6 +130,7 @@ pub(super) fn rows(
             body = body.child(gutter(
                 layout,
                 index,
+                grid.file_record(index).ok_or(TableError::Stale)?,
                 state,
                 selected && !selection.parting,
                 p,
@@ -154,6 +166,7 @@ pub(super) fn rows(
             top: 0.,
             ..selection
         };
+        let record = grid.file_record(place).ok_or(TableError::Stale)?;
         let mut slab = rect(left..end, top..top + height - 1.)
             .rounded(px(10. * zoom))
             .overflow_hidden()
@@ -169,7 +182,7 @@ pub(super) fn rows(
                             .text_size(px(11. * zoom))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(p.accent))
-                            .child((place + 1).to_string()),
+                            .child(record.to_string()),
                     ),
             );
         if !pinned.is_empty() {
@@ -181,7 +194,14 @@ pub(super) fn rows(
     Ok(plane)
 }
 
-fn gutter(layout: &Layout<'_>, index: usize, state: &Row, selected: bool, p: Palette) -> Div {
+fn gutter(
+    layout: &Layout<'_>,
+    index: usize,
+    record: usize,
+    state: &Row,
+    selected: bool,
+    p: Palette,
+) -> Div {
     let zoom = layout.zoom();
     let height = layout.row_height();
     let y = layout.row(index).expect("visible row").start - layout.body_top();
@@ -203,7 +223,7 @@ fn gutter(layout: &Layout<'_>, index: usize, state: &Row, selected: bool, p: Pal
                 } else {
                     FontWeight::MEDIUM
                 })
-                .child((index + 1).to_string()),
+                .child(record.to_string()),
         );
     if state.opacity.grip > 0. {
         for dot in 0..6 {

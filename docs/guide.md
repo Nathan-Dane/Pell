@@ -424,7 +424,8 @@ formatting. The table scrolls while you style it. Choose **Done** to return
 to your selection. Changes to case and decimal places affect only the
 display. Editing, copying and sorting use the original values.
 
-Use **Total row** in the table tools to mark the last row as a total.
+Use **Total row** in the table tools to mark the last row in the file
+as a total. Sorting or filtering temporarily hides its special formatting.
 With no columns pinned, **Preview on the first column** lets you see
 pinned formatting without pinning a column.
 

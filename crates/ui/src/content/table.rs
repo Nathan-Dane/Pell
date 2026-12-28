@@ -2,7 +2,7 @@
 mod controls;
 pub(crate) use controls::{Rebuild, Scene, grid};
 mod typography;
-use typography::{Metrics, display, native_font};
+use typography::{Metrics, display};
 mod motion;
 mod paint;
 pub(crate) use motion::Motion;
@@ -133,6 +133,8 @@ struct Measured {
 // Keep only runs used by the bounded source sample.
 #[derive(Default)]
 struct Previews {
+    natural: Vec<f32>,
+    fonts: Option<[Font; 5]>,
     metrics: Metrics,
     runs: [HashMap<String, Measured>; 5],
 }
@@ -142,7 +144,7 @@ impl Previews {
         &mut self,
         sample: &Cells,
         refined: bool,
-        shape: &mut impl FnMut(&str, &pell_views::table_style::Text, f32) -> f32,
+        shape: &mut impl FnMut(usize, &str, &pell_views::table_style::Text, f32) -> f32,
     ) -> Vec<f32> {
         let mut widths = vec![0_f32; sample.columns.len()];
         for (row, cells) in sample.cells.chunks(widths.len().max(1)).enumerate() {
@@ -170,7 +172,12 @@ impl Previews {
                             };
                             run.used = true;
                             let raw = run.raw[i].get_or_insert_with(|| {
-                                shape(text, text_style, size * f32::from(text_style.size) / 13.)
+                                shape(
+                                    role as usize,
+                                    text,
+                                    text_style,
+                                    size * f32::from(text_style.size) / 13.,
+                                )
                             });
                             *raw * 13. / size
                         });
@@ -209,14 +216,26 @@ impl Widths {
         frame: &Frame,
         window: &Window,
     ) -> Option<Self> {
-        Self::prepare(previous, grid, font, frame, |text, style, size| {
+        let styles = Metrics::new(grid).text;
+        let fonts = previous
+            .as_ref()
+            .filter(|old| &old.font == font && old.previews.metrics.text == styles)
+            .and_then(|old| old.previews.fonts.clone())
+            .unwrap_or_else(|| {
+                styles
+                    .each_ref()
+                    .map(|style| typography::resolved_font(font, style, window))
+            });
+        let mut measured = Self::prepare(previous, grid, font, frame, |role, text, style, size| {
             let mut run = window.text_style().to_run(text.len());
-            run.font = native_font(font, style);
+            run.font = fonts[role].clone();
             typography::shape(text, px(size), run, style.tracking_em(), window)
                 .width
                 .as_f32()
         })
-        .ok()
+        .ok()?;
+        measured.previews.fonts = Some(fonts);
+        Some(measured)
     }
 
     fn matches(&self, grid: &GridState<'_, impl Deref<Target = TablePane>>, font: &Font) -> bool {
@@ -228,7 +247,7 @@ impl Widths {
         grid: &GridState<'_, impl Deref<Target = TablePane>>,
         font: &Font,
         frame: &Frame,
-        mut shape: impl FnMut(&str, &pell_views::table_style::Text, f32) -> f32,
+        mut shape: impl FnMut(usize, &str, &pell_views::table_style::Text, f32) -> f32,
     ) -> Result<Self, TableError> {
         let key = grid.index_key();
         let metrics = Metrics::new(grid);
@@ -251,6 +270,7 @@ impl Widths {
                 let records = complete_records(grid, &cells);
                 let regular = previews.maxima(&cells, false, &mut shape);
                 let columns = Automatic::new(&regular, records).ok_or(TableError::Incomplete)?;
+                previews.natural = regular;
                 sample = Some(cells);
                 Self {
                     key,
@@ -276,6 +296,7 @@ impl Widths {
                 .columns
                 .refine_fit(&full)
                 .ok_or(TableError::Incomplete)?;
+            widths.previews.natural = full;
             widths.refined = true;
         }
         widths.columns.settle(

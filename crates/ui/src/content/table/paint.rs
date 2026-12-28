@@ -112,7 +112,7 @@ pub(super) fn rows(
     let skin = Skin::new(
         grid,
         &widths.previews.metrics,
-        &widths.font,
+        widths.previews.fonts.as_ref().expect("measured grid fonts"),
         p,
         layout,
         frame,

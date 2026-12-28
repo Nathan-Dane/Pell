@@ -13,12 +13,13 @@ pub(super) fn native_font(base: &Font, text: &Text) -> Font {
         Family::Serif => {
             font.features = LINING.clone();
             if cfg!(target_os = "macos") {
-                ".New York".into()
+                ".AppleSystemUIFontSerif".into()
             } else {
                 "Georgia".into()
             }
         }
         Family::Mono => crate::content::line::TextRole::Mono.run(0, 0).font.family,
+        Family::Rounded if cfg!(target_os = "macos") => ".AppleSystemUIFontRounded".into(),
         Family::Rounded => "Arial Rounded MT Bold".into(),
         Family::Family(name) => name.clone().into(),
     };
@@ -28,6 +29,23 @@ pub(super) fn native_font(base: &Font, text: &Text) -> Font {
     } else {
         gpui::FontStyle::Normal
     };
+    font
+}
+
+// GPUI returns its default sans face for an unknown family. Use the
+// direct mapping to distinguish that from an installed system serif.
+pub(super) fn resolved_font(base: &Font, text: &Text, window: &Window) -> Font {
+    let mut font = native_font(base, text);
+    if text.font == Family::Serif {
+        let system = window.text_system();
+        let id = system.resolve_font(&font);
+        if system
+            .get_font_for_id(id)
+            .is_none_or(|direct| direct.family != font.family)
+        {
+            font.family = "Times New Roman".into();
+        }
+    }
     font
 }
 
@@ -279,5 +297,30 @@ fn serif_requests_lining_tabular_figures() {
         );
     }
     #[cfg(target_os = "macos")]
-    assert_eq!(font.family.as_str(), ".New York");
+    assert_eq!(font.family.as_str(), ".AppleSystemUIFontSerif");
+}
+
+#[test]
+fn system_faces_keep_grid_weights_and_number_features() {
+    use pell_views::table_style::Preset;
+    let mut base = gpui::font(".SystemUIFont");
+    base.features = super::TABULAR.clone();
+    let mut editorial = Preset::Editorial.style();
+    for family in [Family::Serif, Family::Rounded] {
+        editorial.apply(pell_views::table_style::Change::Font(family.clone()));
+        let metrics = Metrics::from_style(&editorial);
+        for (role, weight) in [(Role::Header, 600.), (Role::Row, 400.), (Role::Total, 600.)] {
+            let font = native_font(&base, &metrics.text[role as usize]);
+            assert_eq!(font.weight, FontWeight(weight));
+            if family == Family::Rounded {
+                assert_eq!(font.features.0, base.features.0);
+                #[cfg(target_os = "macos")]
+                assert_eq!(font.family.as_str(), ".AppleSystemUIFontRounded");
+            } else {
+                assert_eq!(font.features.0, LINING.0);
+                #[cfg(target_os = "macos")]
+                assert_eq!(font.family.as_str(), ".AppleSystemUIFontSerif");
+            }
+        }
+    }
 }

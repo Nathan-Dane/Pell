@@ -19,6 +19,7 @@ pub(super) struct Stage {
     // Capture once, so stepping through styles never compounds a previous fit.
     zoom: f32,
     first: Option<f32>,
+    opening: Option<Vec<f32>>,
     drag: Option<f32>,
     widths: Option<Widths>,
     scroll: Scroll,
@@ -49,8 +50,18 @@ impl Stage {
         let first = normal
             .as_ref()
             .map(|layout| top.as_f32() + layout.heading().start);
+        let opening = normal
+            .as_ref()
+            .filter(|layout| !layout.is_fitted())
+            .and_then(|layout| {
+                let columns = &renderer.widths.as_ref()?.columns;
+                (0..live.index().columns())
+                    .map(|i| columns.column_size(layout, i).map(|size| size.0))
+                    .collect()
+            });
         Self {
             zoom,
+            opening,
             first,
             drag: None,
             widths: None,
@@ -102,19 +113,14 @@ impl Stage {
         font.features = TABULAR.clone();
         self.widths = Widths::measure(self.widths.take(), live, &font, &frame, window);
         let widths = self.widths.as_ref()?;
-        let measured = frame.layout(&widths.columns, Scroll::default());
-        let sizes = (0..live.index().columns())
-            .map(|i| {
-                let (_, natural, _) = widths.columns.column_size(&measured, i)?;
-                Some(
-                    live.column_widths()
-                        .get(i)
-                        .copied()
-                        .flatten()
-                        .unwrap_or(natural.clamp(48., 248.)),
-                )
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let manual = live.column_widths();
+        let sizes = widths
+            .previews
+            .natural
+            .iter()
+            .enumerate()
+            .map(|(i, &natural)| manual.get(i).copied().flatten().unwrap_or(natural.max(48.)))
+            .collect::<Vec<_>>();
         let first = self.first.map(|y| y - bounds.origin.y.as_f32());
         // Retain the renderer's actual fitted edges, including pixel-snapped
         // row heights and stretched columns. Only translate the painted layer.
@@ -147,7 +153,18 @@ impl Stage {
             frame.view = view;
             (None, offset, false)
         } else {
-            let (columns, offset, vertical) = place(&mut frame.view, &sizes, self.zoom, first)?;
+            // Overflow uses the document's regular widths. Measuring every
+            // zoom for a possible fit can widen those by a point or two.
+            let original = renderer
+                .widths
+                .as_ref()
+                .filter(|w| {
+                    w.key == live.index_key()
+                        && w.previews.metrics.matches(&widths.previews.metrics)
+                })
+                .and(self.opening.as_deref());
+            let (columns, offset, vertical) =
+                place(&mut frame.view, &sizes, self.zoom, first, manual, original)?;
             (Some(columns), offset, vertical)
         };
         if !vertical {
@@ -249,34 +266,56 @@ fn place(
     sizes: &[f32],
     zoom: f32,
     first: Option<f32>,
+    manual: &[Option<f32>],
+    original: Option<&[f32]>,
 ) -> Option<(Columns, Point<Pixels>, bool)> {
     let natural = sizes.iter().sum::<f32>();
     let probe = Columns::new(&[], 1.)?;
     let normal = probe.layout(*view, Scroll::default());
     let gutter = normal.gutter().end;
-    let baseline = normal.row_height();
-    let strip = if view.header { 0. } else { normal.body_top() };
-    let across = (view.width - gutter - 20.) / natural.max(1.);
-    let down = (view.height - strip - 48.) / (baseline * view.records.max(1) as f32);
+    // The gutter includes a 20pt insertion strip outside the visible table.
+    // The style stage reserves 18pt on either side and 20pt above and below.
+    let lead = gutter - 20.;
+    let least = lead + natural;
+    let across = ((view.width - 36.) / least).min((view.width - 18.) / (least + 20.));
+    let down = (view.height - 40.) / (normal.row_height() * view.records.max(1) as f32);
     let fit = zoom.min(across).min(down);
-    let scale = if fit >= 0.9 { fit } else { 1. };
-    let columns = Columns::new(sizes, scale)?;
+    let (columns, x) = if fit >= 0.9 {
+        let left = ((view.width - least * fit) / 2.).min(view.width - (least + 20.) * fit);
+        // Columns uses an unscaled gutter and trailing clearance. Translate
+        // both hit testing and paint, leaving clearance beyond the clip.
+        let x = left + lead * fit - gutter;
+        view.width = (view.width - x).max(gutter + natural * fit + 20.);
+        (Columns::new(sizes, fit)?, x)
+    } else {
+        let regular = original
+            .unwrap_or(sizes)
+            .iter()
+            .enumerate()
+            .map(|(i, width)| {
+                manual
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(width.clamp(48., 248.))
+            })
+            .collect::<Vec<_>>();
+        if regular.iter().sum::<f32>() + gutter + 20. > view.width {
+            view.height = (view.height - 16.).max(0.);
+        }
+        (Columns::new(&regular, 1.)?, 0.)
+    };
     let layout = columns.layout(*view, Scroll::default());
     let top = layout.body_top();
     let tall =
         top + layout.row_height() * view.records.saturating_sub(usize::from(view.header)) as f32;
-    if natural * scale + gutter + 20. > view.width {
-        view.height = (view.height - 16.).max(0.);
-    }
     let vertical = tall > view.height;
-    let x = ((view.width - gutter - natural * scale - 20.) / 2.).max(0.);
     let y = first
         .map_or(
             (view.height - tall - layout.heading().start) / 2.,
             |first| first - layout.heading().start,
         )
         .clamp(0., (view.height - tall).max(0.));
-    view.width -= x;
     view.height -= y;
     Some((columns, point(px(x), px(y)), vertical))
 }
@@ -582,10 +621,16 @@ mod tests {
 
     #[test]
     fn keeps_opening_size_then_shrinks_before_scrolling() {
-        for (width, expected) in [(866., 1.25), (680., 1.), (620., 0.9), (400., 1.)] {
+        for (width, expected) in [
+            (866., 1.25),
+            (678., 1.),
+            (616., 598. / 660.),
+            (612., 0.9),
+            (400., 1.),
+        ] {
             let mut view = viewport(width);
             let (columns, offset, vertical) =
-                place(&mut view, &[120.; 5], 1.25, None).expect("placement");
+                place(&mut view, &[120.; 5], 1.25, None, &[], None).expect("placement");
             let layout = columns.layout(
                 view,
                 Scroll {
@@ -594,19 +639,52 @@ mod tests {
                 },
             );
             assert_eq!(layout.zoom(), expected);
+            if width == 616. {
+                assert!(Scrollbar::new(&columns, view, &layout).is_none());
+            }
             assert_eq!(layout.scroll().x > 0., width == 400.);
             assert!(!vertical);
             if width == 866. {
-                let left = offset.x.as_f32() + 20.;
+                let left = offset.x.as_f32() + layout.grip_start();
                 let right = offset.x.as_f32() + layout.column(4).expect("visible").end;
                 assert_eq!((left + right) / 2., width / 2.);
             }
         }
         let mut tall = viewport(866.);
         tall.records = 10000;
-        let (columns, _, vertical) = place(&mut tall, &[120.; 5], 1.25, None).expect("placement");
+        let (columns, _, vertical) =
+            place(&mut tall, &[120.; 5], 1.25, None, &[], None).expect("placement");
         assert!(vertical);
         assert!(columns.layout(tall, Scroll::default()).rows().len() < 32);
+    }
+
+    #[test]
+    fn wide_cells_fit_before_capping_and_keep_opening_widths_when_scrolled() {
+        let mut wide = viewport(850.);
+        let (columns, _, _) = place(&mut wide, &[450., 120.], 1., None, &[], None).unwrap();
+        let layout = columns.layout(wide, Scroll::default());
+        let first = layout.column(0).unwrap();
+        assert_eq!(first.end - first.start, 450.);
+        let mut narrow = viewport(366.);
+        let (columns, _, _) = place(
+            &mut narrow,
+            &[450., 120., 151.],
+            1.,
+            None,
+            &[Some(450.)],
+            Some(&[450., 118., 150.]),
+        )
+        .unwrap();
+        let layout = columns.layout(
+            narrow,
+            Scroll {
+                x: 10000.,
+                ..Scroll::default()
+            },
+        );
+        let last = layout.column(2).unwrap();
+        assert_eq!(last.end - last.start, 150.);
+        assert_eq!(layout.scroll().x, 60. + 450. + 118. + 150. + 20. - 366.);
     }
 
     #[test]
@@ -630,7 +708,7 @@ mod tests {
         view.width = 366.;
         view.height = 511.;
         let (columns, _, _) =
-            place(&mut view, &sizes, layout.zoom(), Some(first)).expect("scrolls");
+            place(&mut view, &sizes, layout.zoom(), Some(first), &[], None).expect("scrolls");
         let start = columns.layout(view, Scroll::default());
         assert_eq!(start.row_height(), 32.);
         let bar = Scrollbar::new(&columns, view, &start).expect("thumb");

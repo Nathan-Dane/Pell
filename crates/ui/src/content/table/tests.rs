@@ -659,7 +659,7 @@ fn measured(
     font: &Font,
 ) -> (Widths, usize) {
     let mut calls = 0;
-    let widths = Widths::prepare(old, grid, font, frame, |text, style, size| {
+    let widths = Widths::prepare(old, grid, font, frame, |_, text, style, size| {
         calls += 1;
         let advance = if style.weight.value() >= 600 { 12. } else { 8. };
         (text.len() as f32 * advance + if size == 16. { 3. } else { 0. }) * size / 13.
@@ -737,7 +737,7 @@ fn sample_boundary_evicts_departed_previews_and_reuses_multiline_marker() {
         let cells = grid.width_sample(grid.surface_key()).expect("width sample");
         assert_eq!(cells.records, 0..128);
         let mut calls = Vec::new();
-        let widths = previews.maxima(&cells, false, &mut |text, _, _| {
+        let widths = previews.maxima(&cells, false, &mut |_, text, _, _| {
             calls.push(text.to_owned());
             text.len() as f32 * 8.
         });
@@ -986,7 +986,7 @@ fn measurement_tracks_transformed_text_and_size_without_changing_source() {
     let frame = sizing_frame(2, 180., 150., false);
     let font = gpui::font("system-ui");
     let mut found = false;
-    let widths = Widths::prepare(None, &grid, &font, &frame, |text, style, size| {
+    let widths = Widths::prepare(None, &grid, &font, &frame, |_, text, style, size| {
         if text == "STRASSE" {
             assert_eq!(style.weight, Weight::Heavy);
             assert_eq!(size, 18.);

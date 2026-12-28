@@ -381,3 +381,23 @@ fn capitals_are_display_only_and_never_change_inherited_size() {
     assert_eq!(pin.case.display(value), "Straße");
     assert_eq!((s.head.size, pin.size), (11, 13));
 }
+
+#[test]
+fn pale_separate_rows_share_the_striped_band_only_in_light_windows() {
+    let face = |preset: Preset, theme: Theme| {
+        let style = preset.style().resolve(TABLE, theme);
+        let cell = style.cell(Row::Body(1), 0, false, None, 0xf8f8f9).unwrap();
+        (cell.face, cell.band)
+    };
+    let stripe = face(Preset::Striped, LIGHT).1;
+    assert!(stripe.is_some());
+    assert_eq!(face(Preset::Strips, LIGHT), (stripe, None));
+    for preset in [Preset::Grid, Preset::Bold] {
+        assert_eq!(face(preset, LIGHT).0, LIGHT.face(Surface::Pale));
+    }
+    let dark = Theme {
+        dark: true,
+        ..LIGHT
+    };
+    assert_eq!(face(Preset::Strips, dark).0, dark.face(Surface::Pale));
+}

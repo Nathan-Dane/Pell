@@ -357,6 +357,8 @@ impl Resolved {
         };
         let face = if header && self.bare_header() {
             None
+        } else if !self.theme.dark && s.pieces == Pieces::Rows && s.surface == Surface::Pale {
+            Some(self.theme.stripe(Shade::Quiet))
         } else {
             self.theme.face(s.surface)
         };

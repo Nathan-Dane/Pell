@@ -1,5 +1,5 @@
 //! Collect visible grid artwork below the existing selection contours and ink.
-use super::super::{Metrics, native_font};
+use super::super::Metrics;
 use super::{Layout, Palette, Selection, clips, contrast, range};
 use gpui::{
     BorderStyle, Bounds, BoxShadow, ContentMask, Corners, Edges, Font, PaintQuad, Pixels, Rgba,
@@ -33,7 +33,7 @@ impl<'a> Skin<'a> {
     pub fn new(
         grid: &super::GridState<'_, impl std::ops::Deref<Target = super::super::TablePane>>,
         metrics: &'a Metrics,
-        font: &Font,
+        fonts: &[Font; 5],
         p: Palette,
         layout: &Layout<'_>,
         frame: &super::super::Frame,
@@ -53,7 +53,7 @@ impl<'a> Skin<'a> {
             palette: p,
             resolved,
             metrics,
-            fonts: metrics.text.each_ref().map(|t| native_font(font, t)),
+            fonts: fonts.clone(),
             theme,
             unit,
             scale: frame.scale,
@@ -409,12 +409,31 @@ impl Art {
         }
         if let Some(rule) = cell.below {
             let split = rule.kind == HeaderLine::Split;
-            let x = l + if split && col > 0 { 3. * unit } else { 0. };
-            let end = r - if split && col + 1 < grid.columns {
+            let mut x = l + if split && col > 0 { 3. * unit } else { 0. };
+            let mut end = r - if split && col + 1 < grid.columns {
                 3. * unit
             } else {
                 0.
             };
+            if rule.pattern == ts::Pattern::Dotted && !split && !cells {
+                // Both clips use the same dot lattice. Draw once per visible
+                // band so column boundaries can neither trim nor restart dots.
+                let visible = &layout.columns()[band];
+                if col == visible.start {
+                    let origin = layout.gutter().end;
+                    let step = 4. * unit;
+                    let clip = &clips(layout, skin.view.width)[band];
+                    x = origin + ((clip.start - origin) / step).floor() * step;
+                    end = layout
+                        .column(visible.end - 1)
+                        .map_or(clip.end, |c| c.end.min(clip.end));
+                    if band == 0 {
+                        end += step;
+                    }
+                } else {
+                    end = x;
+                }
+            }
             line(
                 quads,
                 rule,
@@ -558,7 +577,7 @@ mod tests {
         grid.set_selected(Some((2, 1)));
         let font = gpui::font("system-ui");
         let ranges = grid.selection();
-        let columns = Columns::new(&[100., 100.], 1.).expect("columns");
+        let columns = Columns::new(&[101., 100.], 1.).expect("columns");
         let frame = Frame {
             view: Viewport {
                 width: 380.,
@@ -597,7 +616,17 @@ mod tests {
             for preset in Preset::ALL {
                 grid.set_style(preset.style());
                 let metrics = Metrics::new(&grid);
-                let skin = Skin::new(&grid, &metrics, &font, p, &layout, &frame);
+                let skin = Skin::new(
+                    &grid,
+                    &metrics,
+                    &metrics
+                        .text
+                        .each_ref()
+                        .map(|t| crate::content::table::typography::native_font(&font, t)),
+                    p,
+                    &layout,
+                    &frame,
+                );
                 if preset == Preset::Bold {
                     let joins = skin.joins(&layout);
                     assert_eq!(joins.len(), 1);
@@ -605,6 +634,28 @@ mod tests {
                         assert_eq!(Some(ink), skin.cell(None, 0, "h", selection).accent);
                         path.build().expect("inner header turn");
                     }
+                }
+                if preset == Preset::Index {
+                    let mut dots = Art::default();
+                    for col in 0..2 {
+                        let span = layout.column(col).unwrap();
+                        let cell = skin.cell(Some(1), col, "1", selection);
+                        dots.add(
+                            &skin,
+                            Row::Body(0),
+                            col,
+                            bounds(span.start, 0., span.end, 32.),
+                            &cell,
+                            &layout,
+                        );
+                    }
+                    let right = &dots.bands[1];
+                    assert!(!right.is_empty());
+                    assert!(
+                        right
+                            .iter()
+                            .all(|q| (q.bounds.left().as_f32() - layout.gutter().end) % 4. == 0.)
+                    );
                 }
                 if preset == Preset::Strips {
                     assert!(skin.joins(&layout).is_empty());
@@ -672,7 +723,17 @@ mod tests {
                 grid.set_style(preset.style());
                 let metrics = Metrics::new(&grid);
                 let p = Palette::for_scheme(ColorScheme::Light);
-                let skin = Skin::new(&grid, &metrics, &font, p, &layout, &frame);
+                let skin = Skin::new(
+                    &grid,
+                    &metrics,
+                    &metrics
+                        .text
+                        .each_ref()
+                        .map(|t| crate::content::table::typography::native_font(&font, t)),
+                    p,
+                    &layout,
+                    &frame,
+                );
                 let cell = skin.cell(Some(1), 1, "999", selection);
                 assert_eq!(cell.role, Role::Number);
                 assert!(cell.decoration.is_none());

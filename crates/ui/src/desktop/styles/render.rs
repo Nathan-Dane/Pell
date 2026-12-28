@@ -12,6 +12,15 @@ enum Key {
     Field,
 }
 
+impl Key {
+    fn text_role(&self) -> Option<Role> {
+        match self {
+            Self::Choice(_, role, _, _) | Self::Family(role) => *role,
+            _ => None,
+        }
+    }
+}
+
 pub(super) struct Stop {
     key: Key,
     pub(super) focus: FocusHandle,
@@ -131,12 +140,23 @@ impl Host {
         {
             window.focus(&focus, cx);
         }
+        let focused = stops.iter().find(|stop| stop.focus.is_focused(window));
+        self.tabs
+            .styles
+            .text
+            .visit(focused.and_then(|stop| stop.key.text_role()));
         self.tabs.styles.stops = stops;
         body.into_any_element()
     }
 
     fn style_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let s = &self.tabs.styles;
+        let s = &mut self.tabs.styles;
+        let active = s
+            .stops
+            .iter()
+            .position(|stop| stop.focus.is_focused(window));
+        s.text
+            .visit(active.and_then(|i| s.stops[i].key.text_role()));
         let key = &event.keystroke;
         let m = key.modifiers;
         let field = s
@@ -176,21 +196,8 @@ impl Host {
                 }
             }
             "b" | "i" | "u" if primary && s.question.is_none() => {
-                let role = match s.part {
-                    Part::Rows => s
-                        .stops
-                        .iter()
-                        .find(|stop| stop.focus.is_focused(window))
-                        .and_then(|stop| match &stop.key {
-                            Key::Choice(_, role, _, _) | Key::Family(role) => *role,
-                            _ => None,
-                        })
-                        .or(s.text)
-                        .unwrap_or(Role::Row),
-                    Part::Pinned => Role::Pinned,
-                    Part::Total => Role::Total,
-                    Part::Header => Role::Header,
-                    _ => return,
+                let Some(role) = s.text.target(s.part) else {
+                    return;
                 };
                 let Some(panel) = s.panel.as_ref() else {
                     return;
@@ -212,10 +219,6 @@ impl Host {
             {
                 let back = m.shift || matches!(key.key.as_str(), "up" | "left");
                 let n = s.stops.len();
-                let active = s
-                    .stops
-                    .iter()
-                    .position(|stop| stop.focus.is_focused(window));
                 let at = match (active, back) {
                     (Some(i), true) => (i + n - 1) % n,
                     (Some(i), false) => (i + 1) % n,
@@ -225,6 +228,7 @@ impl Host {
                 let stop = &s.stops[at];
                 self.tab_navigation = true;
                 window.focus(&stop.focus, cx);
+                s.text.visit(stop.key.text_role());
                 s.scroll.scroll_to_item(stop.row);
                 window.prevent_default();
                 cx.stop_propagation();
@@ -574,7 +578,10 @@ impl Builder<'_, '_> {
                 if group.step.is_some() && text == l::MORE {
                     text = "+".into();
                 }
-                let action = Action::Adjust(Box::new(option.style), group.step, group.role);
+                let step = group
+                    .step
+                    .filter(|step| !matches!(step, Step::Size(_)) || matches!(index, 0 | 2));
+                let action = Action::Adjust(Box::new(option.style), step, group.role);
                 let face = self
                     .keyed(
                         Key::Choice(part, group.role, label, index),

@@ -28,6 +28,7 @@ pub(super) struct State {
     owner: Option<(OpenId, Target)>,
     busy: bool,
     error: Option<&'static str>,
+    failures: styles::PendingFailures,
     open: bool,
     part: Part,
     page: usize,
@@ -40,7 +41,7 @@ pub(super) struct State {
     session: usize,
     epoch: usize,
     run: Option<(Step, Instant, Revision)>,
-    text: Option<Role>,
+    text: styles::TextFocus,
 }
 #[derive(Clone)]
 enum Question {
@@ -139,7 +140,7 @@ impl Host {
         state.panel = None;
         state.page = 0;
         state.part = Part::Styles;
-        state.text = None;
+        state.text = Default::default();
     }
 
     // Only this boundary writes grid presentation. Neither document history
@@ -198,6 +199,13 @@ impl Host {
         }
         if !live || self.table_blocked() {
             return root;
+        }
+        let state = &mut self.tabs.styles;
+        if state.open
+            && state.error.is_none()
+            && let Some((_, file)) = &state.owner
+        {
+            state.error = state.failures.take(file);
         }
         root.child(self.render_styles(p, facts, window, cx))
     }
@@ -258,6 +266,7 @@ impl Host {
         let epoch = state.epoch;
         let session = state.session;
         let owner = state.owner.clone();
+        let target = panel.target.clone();
         let task = cx.background_spawn(async move {
             let result = book.apply(&panel, intent);
             (book, result)
@@ -292,7 +301,7 @@ impl Host {
                         state.error = Some(l::error(&error));
                         state.run = None;
                     }
-                    Err(_) => {}
+                    Err(error) => state.failures.record(target, &error),
                 }
                 // Retire controls painted against the previous definition,
                 // including a press begun while its write was pending.
@@ -441,7 +450,6 @@ impl Host {
             }
             Action::Part(part) => {
                 state.part = part;
-                state.text = None;
                 state.preview = false;
                 state.dismiss(window, cx);
                 state.focus_panel(window, cx);
@@ -498,8 +506,9 @@ impl Host {
             }
             Action::Adjust(style, step, role) => {
                 let Some(panel) = &state.panel else { return };
-                if role.is_some() {
-                    state.text = role;
+                state.text.visit(role);
+                if *style == panel.style {
+                    return;
                 }
                 let run = step.map(|step| {
                     let token = state

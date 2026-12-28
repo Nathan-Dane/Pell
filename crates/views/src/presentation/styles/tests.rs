@@ -324,3 +324,81 @@ fn inheritance_and_reset_can_be_undone_after_their_controls_disappear() {
     assert!(!apply(&mut book, &target, Intent::Reset).edited);
     assert_eq!(apply(&mut book, &target, Intent::Undo).style, edit);
 }
+
+#[test]
+fn displayed_size_relinks_only_size_even_at_the_limits() {
+    for (part, role) in [
+        (Part::Rows, Role::Number),
+        (Part::Pinned, Role::Pinned),
+        (Part::Total, Role::Total),
+    ] {
+        let center = |style: &Style| {
+            groups(style, part)
+                .into_iter()
+                .find(|group| group.step == Some(Step::Size(role)))
+                .expect("size stepper")
+                .options[1]
+                .style
+                .clone()
+        };
+        for size in [10, 14, 18] {
+            let mut linked = Preset::Plain.style();
+            linked.head.size = size;
+            linked.row.size = size;
+            toggle(&mut linked, role, Toggle::Italic);
+            assert_eq!(center(&linked), linked);
+            for local in [10, 14, 18] {
+                let mut overridden = linked.clone();
+                let text = match role {
+                    Role::Number => &mut overridden.number,
+                    Role::Pinned => &mut overridden.pinned,
+                    Role::Total => &mut overridden.total,
+                    _ => unreachable!(),
+                };
+                text.size = Some(local);
+                assert_eq!(center(&overridden), linked);
+            }
+        }
+    }
+}
+
+#[test]
+fn late_failure_follows_only_its_file_and_is_consumed_once() {
+    let dir = Scratch::new();
+    let mut failures = PendingFailures::default();
+    let a = dir.file("a.csv", b',');
+    failures.record(a.clone(), &Error::NameTaken);
+    failures.record(a.clone(), &Error::Stale);
+    assert_eq!(failures.take(&dir.file("b.csv", b',')), None);
+    assert_eq!(failures.take(&dir.file("a.csv", b'\t')), None);
+    assert_eq!(failures.take(&dir.file("a.csv", b',')), Some(labels::STALE));
+    assert_eq!(failures.take(&a), None);
+    failures.record(a.clone(), &Error::Busy);
+    for i in 0..PendingFailures::LIMIT {
+        failures.record(dir.file(&format!("{i}.csv"), b','), &Error::Busy);
+    }
+    assert_eq!(failures.take(&a), None);
+    assert_eq!(failures.take(&dir.file("0.csv", b',')), Some(labels::FAIL));
+}
+
+#[test]
+fn formatting_from_footer_remembers_the_last_focused_text_editor() {
+    let mut focus = TextFocus::default();
+    let mut style = Preset::Plain.style();
+    let row = style.row.clone();
+    assert_eq!(focus.target(Part::Rows), Some(Role::Row));
+    focus.visit(Some(Role::Number));
+    focus.visit(None);
+    toggle(
+        &mut style,
+        focus.target(Part::Rows).expect("editor"),
+        Toggle::Bold,
+    );
+    assert_eq!(style.row, row);
+    assert_eq!(style.number.weight, Some(Weight::Bold));
+    focus.visit(Some(Role::Row));
+    focus.visit(None);
+    assert_eq!(focus.target(Part::Rows), Some(Role::Row));
+    assert_eq!(focus.target(Part::Header), Some(Role::Header));
+    assert_eq!(focus.target(Part::Styles), None);
+}

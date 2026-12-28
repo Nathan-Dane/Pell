@@ -17,6 +17,29 @@ fn key(name: &str) -> Key {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Target(pell_actions::styles::Target);
+
+/// Publication may outlive the panel. Keep only the latest message per
+/// opaque file target, without retaining paths, names or submitted values.
+#[derive(Default)]
+pub struct PendingFailures(std::collections::VecDeque<(Target, &'static str)>);
+
+impl PendingFailures {
+    const LIMIT: usize = 16;
+
+    pub fn record(&mut self, target: Target, error: &Error) {
+        self.0.retain(|(file, _)| file != &target);
+        if self.0.len() == Self::LIMIT {
+            self.0.pop_front();
+        }
+        self.0.push_back((target, labels::error(error)));
+    }
+
+    pub fn take(&mut self, target: &Target) -> Option<&'static str> {
+        let index = self.0.iter().position(|(file, _)| file == target)?;
+        self.0.remove(index).map(|(_, message)| message)
+    }
+}
+
 impl Target {
     pub fn file(path: &Path, delimiter: u8) -> Option<Self> {
         if !path.is_absolute() {

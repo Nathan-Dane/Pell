@@ -30,6 +30,34 @@ pub enum Step {
     Places,
 }
 
+/// Rows has two text editors. Moving to shared controls keeps the most
+/// recently focused editor as the target of formatting shortcuts.
+#[derive(Default)]
+pub struct TextFocus {
+    numbers: bool,
+}
+
+impl TextFocus {
+    pub fn visit(&mut self, role: Option<Role>) {
+        match role {
+            Some(Role::Number) => self.numbers = true,
+            Some(Role::Row) => self.numbers = false,
+            _ => {}
+        }
+    }
+
+    pub fn target(&self, part: Part) -> Option<Role> {
+        match part {
+            Part::Rows if self.numbers => Some(Role::Number),
+            Part::Rows => Some(Role::Row),
+            Part::Pinned => Some(Role::Pinned),
+            Part::Total => Some(Role::Total),
+            Part::Header => Some(Role::Header),
+            _ => None,
+        }
+    }
+}
+
 pub struct OptionView {
     pub enabled: bool,
     pub label: String,
@@ -359,7 +387,13 @@ fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
             option.style = s.clone();
         }
     }
-    size.options[1].label = t.size.to_string();
+    // The displayed value restores the parent size. Writing the displayed
+    // number back as an override would silently break an existing link.
+    let center = &mut size.options[1];
+    center.label = t.size.to_string();
+    if let Some(overrides) = linked(&mut center.style, role) {
+        overrides.size = None;
+    }
     size.step = Some(Step::Size(role));
     field!(case, l::CASE, Case::ALL);
     field!(ink, l::INK, Ink::ALL);

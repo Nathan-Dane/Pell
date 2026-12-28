@@ -9,7 +9,7 @@ use gpui::{
     ClickEvent, Context, Div, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
     ScrollEvent, Window, div, point, prelude::*, px,
 };
-use pell_design::table::{Columns, Viewport};
+use pell_design::table::{Columns, PREVIEW_CLEARANCE, Viewport};
 use pell_views::table_style::{Role, Style};
 use std::rc::Rc;
 
@@ -192,7 +192,7 @@ impl Stage {
             self.scroll.offset = 0.;
         }
         let layout = match &columns {
-            Some(columns) => columns.layout(frame.view, self.scroll),
+            Some(columns) => columns.preview_layout(frame.view, self.scroll),
             None => {
                 self.scroll.x = 0.;
                 frame.usable = renderer.frame.as_ref()?.geometry.usable;
@@ -301,7 +301,7 @@ fn place(
     let across = ((view.width - 36.) / least).min((view.width - 18.) / (least + 20.));
     let down = (view.height - 40.) / (normal.row_height() * view.records.max(1) as f32);
     let fit = zoom.min(across).min(down);
-    let mut floating = false;
+
     let (columns, x) = if fit >= 0.9 {
         let left = ((view.width - least * fit) / 2.).min(view.width - (least + 20.) * fit);
         // Columns uses an unscaled gutter and trailing clearance. Translate
@@ -322,16 +322,12 @@ fn place(
                     .unwrap_or(width.clamp(48., 248.))
             })
             .collect::<Vec<_>>();
-        if regular.iter().sum::<f32>() + gutter + 20. > view.width {
-            if sheet.is_some() {
-                floating = true;
-            } else {
-                view.height = (view.height - BAR_LANE).max(0.);
-            }
+        if sheet.is_none() && regular.iter().sum::<f32>() + gutter + 20. > view.width {
+            view.height = (view.height - BAR_LANE).max(0.);
         }
         (Columns::new(&regular, 1.)?, 0.)
     };
-    let layout = columns.layout(*view, Scroll::default());
+    let layout = columns.preview_layout(*view, Scroll::default());
     let top = layout.body_top();
     let tall =
         top + layout.row_height() * view.records.saturating_sub(usize::from(view.header)) as f32;
@@ -350,8 +346,7 @@ fn place(
             .clamp(0., (view.height - tall).max(0.))
     };
     view.height -= y;
-    let clearance = if floating { BAR_LANE } else { 0. };
-    let vertical = tall + clearance > view.height;
+    let vertical = tall + PREVIEW_CLEARANCE > view.height;
     Some((columns, point(px(x), px(y)), vertical))
 }
 
@@ -384,7 +379,10 @@ fn clear_window_buttons(
     if bounds.left() >= lights.right() || bounds.right() <= lights.left() {
         return;
     }
-    let heading = columns.layout(*view, Scroll::default()).heading().start;
+    let heading = columns
+        .preview_layout(*view, Scroll::default())
+        .heading()
+        .start;
     let top = bounds.top() + offset.y + px(heading);
     let header = px(HEADER_TOP);
     let shift = (header - top).clamp(px(0.), px(view.height));
@@ -488,7 +486,7 @@ impl Painted {
     ) -> Option<Role> {
         let local = at - self.origin;
         let layout = match &self.columns {
-            Some(columns) => columns.layout(self.frame.view, self.scroll),
+            Some(columns) => columns.preview_layout(self.frame.view, self.scroll),
             None => self
                 .frame
                 .layout(&renderer.widths.as_ref()?.columns, self.scroll),
@@ -660,7 +658,7 @@ impl Host {
                     let Some(columns) = &wheel.columns else {
                         return;
                     };
-                    let height = columns.layout(view, stage.scroll).row_height();
+                    let height = columns.preview_layout(view, stage.scroll).row_height();
                     let delta = event.delta.pixel_delta(px(height));
                     let (x, y) = if (event.modifiers.shift
                         || (!wheel.vertical && wheel.bar.is_some()))
@@ -677,7 +675,7 @@ impl Host {
                         x,
                         if wheel.vertical { y } else { 0. },
                     );
-                    stage.scroll = columns.layout(view, next).scroll();
+                    stage.scroll = columns.preview_layout(view, next).scroll();
                     cx.notify();
                 }))
                 .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
@@ -775,7 +773,7 @@ mod tests {
         let client = px(430.);
         assert_eq!(sheet_progress(client, 0.2, true), Some(1.));
         assert_eq!(sheet_progress(px(740.), 1., false), None);
-        for (records, height, sheet_top) in [(12, 660., 296.), (8, 666., 298.)] {
+        for (records, height, sheet_top) in [(12, 661., 296.), (8, 666., 298.)] {
             for progress in [0., 0.25, 0.5, 0.75, 1., 0.75, 0.5, 0.25, 0.] {
                 let mut view = viewport(430.);
                 view.pins = 0;
@@ -792,7 +790,7 @@ mod tests {
                     sheet_progress(client, progress, false),
                 )
                 .unwrap();
-                let layout = columns.layout(view, Scroll::default());
+                let layout = columns.preview_layout(view, Scroll::default());
                 let y = offset.y.as_f32();
                 assert_eq!(layout.heading().start + y, 105. - 38. * progress);
                 assert_eq!(view.height + y, edge);
@@ -811,16 +809,35 @@ mod tests {
                     layout.hit(80., 275. - y),
                     Some(Hit::Cell { row: 6, column: 0 })
                 );
-                let end = columns.layout(
+                let end = columns.preview_layout(
                     view,
                     Scroll {
                         record: usize::MAX,
                         ..Scroll::default()
                     },
                 );
-                assert!(end.row(records - 1).unwrap().end + BAR_LANE <= view.height);
+                assert_eq!(end.row(records - 1).unwrap().end + y, edge - 20.);
             }
         }
+    }
+
+    #[test]
+    fn preview_scroll_limit_is_local_and_short_tables_stay_put() {
+        let columns = Columns::new(&[120.; 5], 1.).unwrap();
+        let mut view = viewport(430.);
+        view.height = 246.;
+        let end = Scroll {
+            record: usize::MAX,
+            ..Scroll::default()
+        };
+        assert_eq!(columns.preview_layout(view, end).scroll().record, 1);
+        assert_eq!(columns.preview_layout(view, end).scroll().offset, 0.);
+        view.records = 12;
+        let normal = columns.layout(view, end);
+        let preview = columns.preview_layout(view, end);
+        assert_eq!(normal.row(11).unwrap().end, 146.);
+        assert_eq!(preview.row(11).unwrap().end, 226.);
+        assert_eq!(columns.layout(view, end).scroll(), normal.scroll());
     }
 
     #[test]

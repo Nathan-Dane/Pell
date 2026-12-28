@@ -7,6 +7,7 @@ use gpui::{
 use pell_design::appearance::SurfaceRole;
 use std::{cell::Cell, rc::Rc, time::Instant};
 
+pub(crate) mod art;
 pub(crate) mod preview;
 
 pub(crate) fn surface(p: Palette) -> Div {

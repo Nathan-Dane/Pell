@@ -129,3 +129,5 @@ pub fn error(error: &pell_actions::styles::Error) -> &'static str {
         _ => FAIL,
     }
 }
+pub const EDIT_SUFFIX: &str = ", edited";
+pub const NEW_SHORT: &str = "Save as new";

@@ -1,6 +1,7 @@
 use super::*;
 use crate::{ButtonKind as Kind, controls::panel as kit};
 use gpui::{AnyElement, FontWeight, KeyDownEvent, Role as Native, Toggled, div, px, rgb};
+use kit::art::{self, Symbol};
 use pell_views::{presentation::styles::Level, table_style::Toggle};
 
 #[derive(PartialEq, Eq)]
@@ -34,6 +35,7 @@ struct Builder<'a, 'b> {
     p: Palette,
     rows: Vec<AnyElement>,
     stops: Vec<Stop>,
+    fixed: bool,
     reduced: bool,
 }
 
@@ -51,28 +53,11 @@ impl Host {
             p,
             rows: Vec::new(),
             stops: Vec::new(),
+            fixed: true,
             reduced: cx.reduce_motion() || pell_platform::reduced_motion(),
         };
         let state = &self.tabs.styles;
-        let width = (window.viewport_size().width - px(16.))
-            .min(px(332.))
-            .max(px(1.));
-        if !state.open {
-            let entry = b.button(l::STYLES, Kind::Normal, Action::Open);
-            let entry = kit::surface(p)
-                .absolute()
-                .top(px(56.))
-                .right(px(8.))
-                .max_w(width)
-                .p(px(4.))
-                .child(entry)
-                .when_some(state.error, |e, error| {
-                    e.child(div().text_size(px(12.)).child(error))
-                })
-                .into_any_element();
-            self.tabs.styles.stops = b.stops;
-            return entry;
-        }
+        let narrow = window.viewport_size().width <= px(630.);
         let focus = state.focus.clone().expect("panel focus");
         let failure = state.error.map(|error| {
             kit::row()
@@ -90,34 +75,40 @@ impl Host {
                 )
                 .child(b.button(l::RETRY, Kind::Quiet, Action::Reload))
         });
+        let mut top = None;
+        let mut footer = None;
         if let Some(panel) = state.panel.as_deref() {
             if let Some(ask) = &state.question {
+                b.fixed = false;
                 b.question(panel, ask);
             } else {
-                b.header(panel);
+                top = Some(b.header(panel, facts));
+                b.fixed = false;
                 match state.part {
                     Part::Styles => b.tiles(panel),
                     part => b.layers(panel, part, facts),
                 }
-                b.footer(panel);
             }
         } else if state.busy {
             b.push(div().child(l::LOADING));
         }
         if state.question.is_none() {
-            b.command(l::DONE, Action::Close);
+            b.fixed = true;
+            footer = Some(b.footer(state.panel.as_deref(), narrow));
         }
         let body = kit::surface(p)
-            .absolute()
-            .right(px(8.))
-            .top(px(56.))
-            .bottom(px(8.))
-            .w(width)
+            .size_full()
+            .rounded(px(16.))
+            .overflow_hidden()
+            .p_0()
+            .gap_0()
+            .bg(rgb(p.card))
             .id("style-panel")
             .occlude()
             .track_focus(&focus)
             .role(Native::Group)
             .aria_label(l::TITLE)
+            .children(top)
             .children(failure)
             .when(state.busy && state.panel.is_some(), |e| {
                 e.child(
@@ -138,11 +129,30 @@ impl Host {
                     .flex_1()
                     .min_h_0()
                     .gap(px(8.))
+                    .p(px(8.))
                     .overflow_y_scroll()
                     .track_scroll(&state.scroll)
                     .children(b.rows),
-            );
+            )
+            .children(footer);
         let stops = b.stops;
+        let ready = state.panel.is_some();
+        if ready && (state.initial || state.jump.is_some()) {
+            let target=stops.iter().find(|stop| {
+                if let Some(role)=state.jump{return stop.key.text_role()==Some(role);}
+                if state.part==Part::Styles {
+                    return matches!(&stop.key,Key::Tile(reference,false) if state.panel.as_ref().is_some_and(|panel|panel.tiles.iter().any(|tile|tile.selected && &tile.reference==reference)));
+                }
+                Part::ALL.iter().any(|(part,label)|*part==state.part && stop.key==Key::Button(label))
+            });
+            if let Some(stop) = target {
+                window.focus(&stop.focus, cx);
+                if let Some(row) = stop.row {
+                    state.scroll.scroll_to_item(row);
+                }
+            }
+        }
+
         // Transfer focus before GPUI retires a removed or disabled control.
         // Leave focus outside the panel alone, including during delayed writes.
         if let Some(old) = state
@@ -171,6 +181,10 @@ impl Host {
             .styles
             .text
             .visit(focused.and_then(|stop| stop.key.text_role()));
+        if ready {
+            self.tabs.styles.initial = false;
+            self.tabs.styles.jump = None;
+        }
         self.tabs.styles.stops = stops;
         body.into_any_element()
     }
@@ -325,7 +339,7 @@ impl Builder<'_, '_> {
         self.stops.push(Stop {
             key,
             focus: focus.clone(),
-            row: (!matches!(action, Action::Reload)).then_some(self.rows.len()),
+            row: (!self.fixed).then_some(self.rows.len()),
             motion,
         });
         if state.busy
@@ -387,66 +401,98 @@ impl Builder<'_, '_> {
                 .child(name),
         );
     }
-    fn header(&mut self, panel: &Panel) {
-        let title = if panel.edited {
-            l::edited(&panel.name)
-        } else {
-            panel.name.clone()
-        };
-        let undo = self.button(
-            l::UNDO,
-            if panel.can_undo {
-                Kind::Quiet
-            } else {
-                Kind::Disabled
-            },
-            Action::Apply(Intent::Undo),
-        );
-        self.push(
-            kit::row()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .child(undo),
-        );
-        let scope = match panel.scope {
-            Level::File => l::FILE,
-            Level::Type => panel.target.kind(),
-            Level::All => l::ALL,
-            Level::Plain => l::INHERITED,
-        };
-        self.push(
+    fn header(&mut self, panel: &Panel, facts: Facts) -> Div {
+        let p = self.p;
+        let mut title = div().flex().items_center().h(px(44.)).px(px(4.)).child(
             div()
-                .text_size(px(12.))
-                .line_height(px(16.))
-                .text_color(rgb(self.p.quiet))
-                .child(scope),
+                .truncate()
+                .min_w_0()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(panel.name.clone()),
         );
         if panel.edited {
-            self.command(l::RESET, Action::Apply(Intent::Reset));
-        }
-        let mut tabs = kit::row()
-            .id("style-parts")
-            .role(Native::TabList)
-            .aria_label(l::PARTS);
-        for (part, label) in Part::ALL {
-            let active = self.host.tabs.styles.part == part;
-            tabs = tabs.child(
-                self.button(label, Kind::Quiet, Action::Part(part))
-                    .role(Native::Tab)
-                    .aria_selected(active)
-                    .when(active, |e| {
-                        e.font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(self.p.accent))
-                            .underline()
-                    }),
+            title = title.child(l::EDIT_SUFFIX).child(
+                self.keyed(
+                    Key::Button(l::RESET),
+                    l::CHOICE,
+                    Kind::Quiet,
+                    Action::Apply(Intent::Reset),
+                )
+                .aria_label(l::RESET)
+                .size(px(32.))
+                .px_0()
+                .child(art::symbol(Symbol::Reset, p.quiet, 17.)),
             );
         }
-        self.push(tabs);
+        title = title.child(div().flex_1()).child(
+            self.keyed(
+                Key::Button(l::UNDO),
+                l::CHOICE,
+                if panel.can_undo {
+                    Kind::Quiet
+                } else {
+                    Kind::Disabled
+                },
+                Action::Apply(Intent::Undo),
+            )
+            .aria_label(l::UNDO)
+            .size(px(32.))
+            .px_0()
+            .child(art::symbol(
+                Symbol::Undo,
+                if panel.can_undo { p.ink } else { p.disabled },
+                16.,
+            )),
+        );
+        let mut tabs = div()
+            .id("style-parts")
+            .role(Native::TabList)
+            .aria_label(l::PARTS)
+            .flex()
+            .gap(px(1.))
+            .h(px(52.));
+        for (part, label) in Part::ALL {
+            let active = self.host.tabs.styles.part == part;
+            let missing = match part {
+                Part::Header => !facts.header,
+                Part::Pinned => facts.pins == 0,
+                Part::Total => !facts.total,
+                _ => false,
+            };
+            let ink = if active { p.accent } else { p.quiet };
+            tabs = tabs.child(
+                self.keyed(
+                    Key::Button(label),
+                    l::CHOICE,
+                    Kind::Quiet,
+                    Action::Part(part),
+                )
+                .aria_label(label)
+                .role(Native::Tab)
+                .aria_selected(active)
+                .flex_1()
+                .min_w_0()
+                .h(px(52.))
+                .px_0()
+                .flex_col()
+                .gap(px(4.))
+                .text_size(px(12.))
+                .line_height(px(14.))
+                .text_color(rgb(ink))
+                .when(active, |e| e.bg(rgb(p.hover)))
+                .when(missing && !active, |e| e.opacity(0.5))
+                .child(art::map(part, ink))
+                .child(label),
+            );
+        }
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .pt(px(8.))
+            .px(px(8.))
+            .child(title)
+            .child(tabs)
     }
     fn tiles(&mut self, panel: &Panel) {
         let page = self.host.tabs.styles.page;
@@ -546,11 +592,6 @@ impl Builder<'_, '_> {
         self.push(face.flex_none());
     }
     fn layers(&mut self, panel: &Panel, part: Part, facts: Facts) {
-        self.push(
-            div()
-                .flex_none()
-                .child(kit::preview::table(&panel.style, self.p)),
-        );
         match part {
             Part::Table => {
                 let mut row = kit::choice(self.p).child(l::SPACE);
@@ -641,37 +682,58 @@ impl Builder<'_, '_> {
             self.push(block);
         }
     }
-    fn footer(&mut self, panel: &Panel) {
-        let mut row = kit::row();
-        if panel.edited && matches!(panel.base, Some(Reference::Custom(_))) {
+    fn footer(&mut self, panel: Option<&Panel>, narrow: bool) -> Div {
+        let p = self.p;
+        let edited = panel.is_some_and(|p| p.edited);
+        let own = edited && panel.is_some_and(|p| matches!(p.base, Some(Reference::Custom(_))));
+        let can_default = panel.is_some_and(|p| !matches!(p.scope, Level::All | Level::Plain));
+        let mut row = div().flex().gap(px(8.)).h(px(32.));
+        let secondary = |button: Stateful<Div>| {
+            button
+                .flex_1()
+                .min_w_0()
+                .px_0()
+                .h(px(32.))
+                .bg(rgb(p.hover))
+                .font_weight(FontWeight::SEMIBOLD)
+        };
+        if own {
             row = row.child(
-                self.button(l::SAVE, Kind::Quiet, Action::Apply(Intent::Update))
+                secondary(self.button(l::SAVE, Kind::Quiet, Action::Apply(Intent::Update)))
                     .aria_label(l::UPDATE),
             );
         }
         row = row
-            .child(self.button(
-                l::NEW,
-                if panel.edited {
+            .child(secondary(self.button(
+                if own { l::NEW_SHORT } else { l::NEW },
+                if edited { Kind::Quiet } else { Kind::Disabled },
+                Action::Ask(Question::Name, l::MY_STYLE.into()),
+            )))
+            .child(secondary(self.button(
+                l::DEFAULT,
+                if can_default {
                     Kind::Quiet
                 } else {
                     Kind::Disabled
                 },
-                Action::Ask(Question::Name, l::MY_STYLE.into()),
-            ))
-            .child(self.button(
-                l::DEFAULT,
-                Kind::Quiet,
                 Action::Ask(Question::Default, String::new()),
-            ));
-        self.push(row);
-        let reset = match panel.scope {
-            Level::File => l::INHERIT,
-            Level::Type => l::CLEAR_TYPE,
-            Level::All => l::CLEAR_ALL,
-            Level::Plain => return,
-        };
-        self.command(reset, Action::Apply(Intent::Inherit));
+            )));
+        let done = self
+            .button(l::DONE, Kind::Affirmative, Action::Close)
+            .h(px(32.))
+            .font_weight(FontWeight::SEMIBOLD);
+        let base = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .p(px(8.))
+            .gap(px(8.))
+            .bg(rgb(p.paper));
+        if narrow {
+            base.child(row.child(done.flex_1().min_w_0().px_0()))
+        } else {
+            base.child(row).child(done.w_full())
+        }
     }
     fn question(&mut self, panel: &Panel, q: &Question) {
         match q {
@@ -708,7 +770,9 @@ impl Builder<'_, '_> {
                 } else {
                     self.command(l::EDIT, Action::Part(Part::Table));
                     self.command(l::RESET, Action::Apply(Intent::Reset));
-                    self.footer(panel);
+                    if panel.scope != Level::Plain {
+                        self.command(l::INHERIT, Action::Apply(Intent::Inherit));
+                    }
                 }
             }
             _ => {

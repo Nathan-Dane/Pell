@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod render;
+mod stage;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -30,6 +31,13 @@ pub(super) struct State {
     error: Option<&'static str>,
     failures: styles::PendingFailures,
     open: bool,
+    closing: bool,
+    started: Option<Instant>,
+    progress: f32,
+    entry: Option<FocusHandle>,
+    jump: Option<Role>,
+    initial: bool,
+    last_edit: Option<Part>,
     part: Part,
     page: usize,
     preview: bool,
@@ -139,7 +147,10 @@ impl Host {
         state.owner = None;
         state.panel = None;
         state.page = 0;
-        state.part = Part::Styles;
+        state.closing = false;
+        state.started = None;
+        state.progress = 0.;
+        state.jump = None;
         state.text = Default::default();
     }
 
@@ -206,6 +217,9 @@ impl Host {
             && let Some((_, file)) = &state.owner
         {
             state.error = state.failures.take(file);
+        }
+        if !state.open {
+            return root;
         }
         root.child(self.render_styles(p, facts, window, cx))
     }
@@ -426,12 +440,18 @@ impl Host {
             Action::Open => {
                 state.epoch += 1;
                 state.open = true;
+                state.initial = true;
+                state.started = Some(Instant::now());
                 state.preview = false;
                 state.focus_panel(window, cx);
             }
             Action::Close => {
-                self.retire_styles(window, cx);
-                self.focus_screen(window, cx);
+                state.closing = true;
+                state.started = Some(Instant::now());
+                state.preview = false;
+                if let Some(mut grid) = self.sessions.active_table_mut() {
+                    grid.set_pinned_preview(false);
+                }
             }
             Action::Cancel => {
                 state.dismiss(window, cx);
@@ -450,6 +470,10 @@ impl Host {
             }
             Action::Part(part) => {
                 state.part = part;
+                if part != Part::Styles {
+                    state.last_edit = Some(part);
+                }
+                state.initial = true;
                 state.preview = false;
                 state.dismiss(window, cx);
                 state.focus_panel(window, cx);
@@ -499,7 +523,7 @@ impl Host {
             }
             Action::Apply(intent) => self.write_style(intent, window, cx),
             Action::Edit(r) => {
-                state.part = Part::Table;
+                state.part = state.last_edit.unwrap_or(Part::Table);
                 state.dismiss(window, cx);
                 state.focus_panel(window, cx);
                 self.write_style(Intent::Pick(r), window, cx);

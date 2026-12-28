@@ -163,8 +163,18 @@ impl Stage {
                         && w.previews.metrics.matches(&widths.previews.metrics)
                 })
                 .and(self.opening.as_deref());
-            let (columns, offset, vertical) =
+            let (columns, mut offset, vertical) =
                 place(&mut frame.view, &sizes, self.zoom, first, manual, original)?;
+            if vertical {
+                clear_window_buttons(
+                    &mut frame.view,
+                    &columns,
+                    &mut offset,
+                    bounds,
+                    pell_platform::caption(window),
+                    window.viewport_size().width,
+                );
+            }
             (Some(columns), offset, vertical)
         };
         if !vertical {
@@ -318,6 +328,31 @@ fn place(
         .clamp(0., (view.height - tall).max(0.));
     view.height -= y;
     Some((columns, point(px(x), px(y)), vertical))
+}
+
+// Overflow can push the fixed header up into the traffic lights. Shorten
+// the scrolling viewport by exactly the translation so its bottom stays put.
+fn clear_window_buttons(
+    view: &mut Viewport,
+    columns: &Columns,
+    offset: &mut Point<Pixels>,
+    bounds: gpui::Bounds<Pixels>,
+    caption: pell_platform::Caption,
+    client: Pixels,
+) {
+    use crate::chrome::Chrome;
+    let Some(lights) = Chrome::lights(caption, client) else {
+        return;
+    };
+    if bounds.left() >= lights.right() || bounds.right() <= lights.left() {
+        return;
+    }
+    let heading = columns.layout(*view, Scroll::default()).heading().start;
+    let top = bounds.top() + offset.y + px(heading);
+    let header = px(crate::frame::TOP + crate::frame::GROUP + crate::frame::CLEAR);
+    let shift = (header - top).clamp(px(0.), px(view.height));
+    offset.y += shift;
+    view.height -= shift.as_f32();
 }
 
 /// The thumb tracks only the scrolling columns. Query the layout for its
@@ -656,6 +691,43 @@ mod tests {
             place(&mut tall, &[120.; 5], 1.25, None, &[], None).expect("placement");
         assert!(vertical);
         assert!(columns.layout(tall, Scroll::default()).rows().len() < 32);
+    }
+
+    #[test]
+    fn narrow_overflow_clears_window_buttons_and_keeps_scrollbar_and_hits_aligned() {
+        let client = px(430.);
+        let height = 660. * 0.46;
+        let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(client, px(height)));
+        let mut view = viewport(430.);
+        view.records = 12;
+        view.height = height;
+        let (columns, mut offset, vertical) =
+            place(&mut view, &[120.; 5], 1., None, &[], None).unwrap();
+        assert!(vertical);
+        let before = columns.layout(view, Scroll::default());
+        let bar = Scrollbar::new(&columns, view, &before).unwrap();
+        let bottom = offset.y.as_f32() + view.height;
+        clear_window_buttons(
+            &mut view,
+            &columns,
+            &mut offset,
+            bounds,
+            pell_platform::Caption::TrafficLights,
+            client,
+        );
+        let layout = columns.layout(view, Scroll::default());
+        let top = offset.y.as_f32() + layout.heading().start;
+        assert_eq!(top + layout.row_height() / 2., 83.);
+        assert_eq!(top + layout.row_height(), 99.);
+        assert_eq!(offset.y.as_f32() + view.height, bottom);
+        assert_eq!(
+            Scrollbar::new(&columns, view, &layout).unwrap().thumb,
+            bar.thumb
+        );
+        let hit = |y: f32| layout.hit(80., y - offset.y.as_f32());
+        assert_eq!(hit(31.), None);
+        assert_eq!(hit(top + 16.), Some(Hit::Cell { row: 0, column: 0 }));
+        assert_eq!(hit(top + 48.), Some(Hit::Cell { row: 1, column: 0 }));
     }
 
     #[test]

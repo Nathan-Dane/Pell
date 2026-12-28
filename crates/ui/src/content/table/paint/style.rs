@@ -2,8 +2,8 @@
 use super::super::Metrics;
 use super::{Layout, Palette, Selection, clips, contrast, range};
 use gpui::{
-    BorderStyle, Bounds, BoxShadow, ContentMask, Corners, Edges, Font, PaintQuad, Pixels, Rgba,
-    canvas, point, prelude::*, px, quad, rgb, transparent_black,
+    BorderStyle, Bounds, BoxShadow, ContentMask, Corners, Edges, Font, PaintQuad, Pixels, Point,
+    Rgba, canvas, point, prelude::*, px, quad, rgb, transparent_black,
 };
 use pell_views::table_style::{
     self as ts, CellPaint, Decoration, Edge, HeaderLine, Paint, Pieces, Row, Rule, Surface,
@@ -171,10 +171,13 @@ fn solid(b: Bounds<Pixels>, r: Corners<Pixels>, p: Paint) -> PaintQuad {
 
 // The inside of a turn is the area between the two straight edges and
 // a quarter circle. Paint only that area, leaving the underlying surface intact.
-fn turn(x: f32, y: f32, radius: f32, below: bool) -> gpui::PathBuilder {
+fn turn(x: f32, y: f32, radius: f32, below: bool, scale: f32) -> gpui::PathBuilder {
     let mut path = gpui::PathBuilder::fill();
     let r = px(radius);
-    path.move_to(point(px(x), px(y)));
+    // Extend the straight edge one device pixel behind the clip. This keeps
+    // path antialiasing off the shared edge, even for translucent accents.
+    let left = px(x - 1. / scale);
+    path.move_to(point(left, px(y)));
     path.line_to(point(px(x) + r, px(y)));
     path.arc_to(
         point(r, r),
@@ -183,6 +186,7 @@ fn turn(x: f32, y: f32, radius: f32, below: bool) -> gpui::PathBuilder {
         !below,
         point(px(x), px(y) + if below { r } else { -r }),
     );
+    path.line_to(point(left, px(y) + if below { r } else { -r }));
     path.close();
     path
 }
@@ -219,14 +223,21 @@ impl Skin<'_> {
         let mut paths = Vec::new();
         if radius > 0. {
             if head {
-                paths.push((turn(x, 0., radius, true), pin));
+                paths.push((turn(x, 0., radius, true, self.scale), pin));
             }
             if total && let Some(y) = end {
-                paths.push((turn(x, y, radius, false), pin));
+                paths.push((turn(x, y, radius, false, self.scale), pin));
             }
         }
         paths
     }
+}
+
+fn align_join(mask: &mut Bounds<Pixels>, origin: &mut Point<Pixels>, edge: Pixels) {
+    let shift = edge - mask.left();
+    mask.origin.x += shift;
+    mask.size.width -= shift;
+    origin.x += shift;
 }
 
 impl Art {
@@ -262,13 +273,20 @@ impl Art {
                     let mut mask = area;
                     mask.origin.x += px(clip.start);
                     mask.size.width = px(clip.end - clip.start);
+                    // GPUI snaps quads to device pixels but leaves paths and
+                    // their masks fractional. Share the pinned quad's edge.
+                    let mut path_origin = area.origin;
+                    if !joins.is_empty() {
+                        let edge = window.pixel_snap(mask.left());
+                        align_join(&mut mask, &mut path_origin, edge);
+                    }
                     window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
                         for mut q in base {
                             q.bounds.origin += area.origin;
                             window.paint_quad(q);
                         }
                         for (mut path, paint) in joins {
-                            path.translate(area.origin);
+                            path.translate(path_origin);
                             window.paint_path(
                                 path.build().expect("rounded accent join"),
                                 color(paint),
@@ -565,6 +583,18 @@ mod tests {
     };
 
     #[test]
+    fn inner_join_and_clip_follow_the_snapped_pin_edge() {
+        for edge in [335., 335.5] {
+            let mut mask = bounds(335.25, 216., 800., 500.);
+            let mut origin = point(px(0.25), px(216.));
+            align_join(&mut mask, &mut origin, px(edge));
+            assert_eq!(mask.left(), px(edge));
+            assert_eq!(origin.x + px(335.), mask.left());
+            assert_eq!(mask.right(), px(800.));
+        }
+    }
+
+    #[test]
     fn effective_pins_and_total_control_artwork_and_selection_keeps_metrics() {
         let mut grid = synthetic(b"h,value\nx,0\ny,12\nz,999", COMMA).expect("sample");
         grid.set_header(true);
@@ -627,7 +657,7 @@ mod tests {
                     &layout,
                     &frame,
                 );
-                if preset == Preset::Bold {
+                if matches!(preset, Preset::Bold | Preset::Grid) {
                     let joins = skin.joins(&layout);
                     assert_eq!(joins.len(), 1);
                     for (path, ink) in joins {

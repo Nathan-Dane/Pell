@@ -49,6 +49,7 @@ struct PaintedFrame {
 struct Widths {
     key: IndexKey,
     font: Font,
+    fonts: [Font; 5],
     columns: Automatic,
     previews: Previews,
     refined: bool,
@@ -134,7 +135,6 @@ struct Measured {
 #[derive(Default)]
 struct Previews {
     natural: Vec<f32>,
-    fonts: Option<[Font; 5]>,
     metrics: Metrics,
     runs: [HashMap<String, Measured>; 5],
 }
@@ -144,7 +144,8 @@ impl Previews {
         &mut self,
         sample: &Cells,
         refined: bool,
-        shape: &mut impl FnMut(usize, &str, &pell_views::table_style::Text, f32) -> f32,
+        fonts: &[Font; 5],
+        shape: &mut impl FnMut(&Font, &str, &pell_views::table_style::Text, f32) -> f32,
     ) -> Vec<f32> {
         let mut widths = vec![0_f32; sample.columns.len()];
         for (row, cells) in sample.cells.chunks(widths.len().max(1)).enumerate() {
@@ -173,7 +174,7 @@ impl Previews {
                             run.used = true;
                             let raw = run.raw[i].get_or_insert_with(|| {
                                 shape(
-                                    role as usize,
+                                    &fonts[role as usize],
                                     text,
                                     text_style,
                                     size * f32::from(text_style.size) / 13.,
@@ -216,26 +217,21 @@ impl Widths {
         frame: &Frame,
         window: &Window,
     ) -> Option<Self> {
-        let styles = Metrics::new(grid).text;
-        let fonts = previous
-            .as_ref()
-            .filter(|old| &old.font == font && old.previews.metrics.text == styles)
-            .and_then(|old| old.previews.fonts.clone())
-            .unwrap_or_else(|| {
-                styles
-                    .each_ref()
-                    .map(|style| typography::resolved_font(font, style, window))
-            });
-        let mut measured = Self::prepare(previous, grid, font, frame, |role, text, style, size| {
-            let mut run = window.text_style().to_run(text.len());
-            run.font = fonts[role].clone();
-            typography::shape(text, px(size), run, style.tracking_em(), window)
-                .width
-                .as_f32()
-        })
-        .ok()?;
-        measured.previews.fonts = Some(fonts);
-        Some(measured)
+        Self::prepare(
+            previous,
+            grid,
+            font,
+            frame,
+            |base, style| typography::resolved_font(base, style, window),
+            |face, text, style, size| {
+                let mut run = window.text_style().to_run(text.len());
+                run.font = face.clone();
+                typography::shape(text, px(size), run, style.tracking_em(), window)
+                    .width
+                    .as_f32()
+            },
+        )
+        .ok()
     }
 
     fn matches(&self, grid: &GridState<'_, impl Deref<Target = TablePane>>, font: &Font) -> bool {
@@ -247,7 +243,8 @@ impl Widths {
         grid: &GridState<'_, impl Deref<Target = TablePane>>,
         font: &Font,
         frame: &Frame,
-        mut shape: impl FnMut(usize, &str, &pell_views::table_style::Text, f32) -> f32,
+        resolve: impl Fn(&Font, &pell_views::table_style::Text) -> Font,
+        mut shape: impl FnMut(&Font, &str, &pell_views::table_style::Text, f32) -> f32,
     ) -> Result<Self, TableError> {
         let key = grid.index_key();
         let metrics = Metrics::new(grid);
@@ -257,24 +254,29 @@ impl Widths {
             Some(w) if w.matches(grid, font) && w.previews.metrics.matches(&metrics) => w,
             old => {
                 let mut previews = Previews::default();
+                let mut cached_fonts = None;
                 if let Some(old) = old.filter(|w| &w.font == font) {
                     if same_pane(old.key, key) {
                         prior = Some(old.columns);
                     }
                     if old.previews.metrics.text == metrics.text {
+                        cached_fonts = Some(old.fonts);
                         previews = old.previews;
                     }
                 }
+                let fonts = cached_fonts
+                    .unwrap_or_else(|| metrics.text.each_ref().map(|style| resolve(font, style)));
                 previews.metrics = metrics;
                 let cells = grid.width_sample(grid.surface_key())?;
                 let records = complete_records(grid, &cells);
-                let regular = previews.maxima(&cells, false, &mut shape);
+                let regular = previews.maxima(&cells, false, &fonts, &mut shape);
                 let columns = Automatic::new(&regular, records).ok_or(TableError::Incomplete)?;
                 previews.natural = regular;
                 sample = Some(cells);
                 Self {
                     key,
                     font: font.clone(),
+                    fonts,
                     columns,
                     previews,
                     refined: false,
@@ -291,7 +293,9 @@ impl Widths {
                 Some(cells) => cells,
                 None => grid.width_sample(grid.surface_key())?,
             };
-            let full = widths.previews.maxima(&cells, true, &mut shape);
+            let full = widths
+                .previews
+                .maxima(&cells, true, &widths.fonts, &mut shape);
             widths
                 .columns
                 .refine_fit(&full)

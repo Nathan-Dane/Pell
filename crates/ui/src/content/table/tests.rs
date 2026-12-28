@@ -146,6 +146,28 @@ fn moving_cells_clip_at_the_pin_and_body_edges() {
     );
 }
 
+fn fixed_widths(grid: &GridState<'_, impl Deref<Target = TablePane>>) -> Widths {
+    let font = gpui::font("system-ui");
+    let metrics = Metrics::new(grid);
+    let natural = vec![100.; grid.index().columns()];
+    Widths {
+        key: grid.index_key(),
+        fonts: metrics
+            .text
+            .each_ref()
+            .map(|text| typography::native_font(&font, text)),
+        font,
+        columns: Automatic::new(&natural, None).expect("positive widths"),
+        previews: Previews {
+            metrics,
+            natural,
+            ..Previews::default()
+        },
+        refined: false,
+        dragging: false,
+    }
+}
+
 pub(crate) fn scrolling_renderer(grid: &GridState<'_, impl Deref<Target = TablePane>>) -> Renderer {
     let frame = Frame {
         view: Viewport {
@@ -165,18 +187,12 @@ pub(crate) fn scrolling_renderer(grid: &GridState<'_, impl Deref<Target = TableP
             bottom: 280.,
         },
     };
-    let columns =
-        Automatic::new(&vec![100.; grid.index().columns()], None).expect("positive widths");
-    let row_height = frame.layout(&columns, Scroll::default()).row_height();
+    let widths = fixed_widths(grid);
+    let row_height = frame
+        .layout(&widths.columns, Scroll::default())
+        .row_height();
     Renderer {
-        widths: Some(Widths {
-            key: grid.index_key(),
-            font: gpui::font("system-ui"),
-            previews: Previews::default(),
-            refined: false,
-            dragging: false,
-            columns,
-        }),
+        widths: Some(widths),
         frame: Some(PaintedFrame {
             displaced: false,
             key: grid.surface_key(),
@@ -350,14 +366,7 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
         synthetic(b"h,a,b,c,d,e\nz1,1\nhidden,2\nz3,3\nz2,4", COMMA).expect("valid table");
     grid.set_header(true);
     grid.set_requested_pins(1);
-    let widths = Widths {
-        key: grid.index_key(),
-        font: gpui::font("system-ui"),
-        previews: Previews::default(),
-        refined: false,
-        dragging: false,
-        columns: Automatic::new(&[100.; 6], None).expect("valid columns"),
-    };
+    let widths = fixed_widths(&grid);
     let reply = grid
         .start_order(Order {
             filter: Some((0, "z".into())),
@@ -659,11 +668,18 @@ fn measured(
     font: &Font,
 ) -> (Widths, usize) {
     let mut calls = 0;
-    let widths = Widths::prepare(old, grid, font, frame, |_, text, style, size| {
-        calls += 1;
-        let advance = if style.weight.value() >= 600 { 12. } else { 8. };
-        (text.len() as f32 * advance + if size == 16. { 3. } else { 0. }) * size / 13.
-    })
+    let widths = Widths::prepare(
+        old,
+        grid,
+        font,
+        frame,
+        typography::native_font,
+        |_, text, style, size| {
+            calls += 1;
+            let advance = if style.weight.value() >= 600 { 12. } else { 8. };
+            (text.len() as f32 * advance + if size == 16. { 3. } else { 0. }) * size / 13.
+        },
+    )
     .expect("measure");
     (widths, calls)
 }
@@ -731,13 +747,14 @@ fn filtered_resize_and_compact_refine_once_and_keep_scrolling_widths() {
 #[test]
 fn sample_boundary_evicts_departed_previews_and_reuses_multiline_marker() {
     let mut previews = Previews::default();
+    let fonts = std::array::from_fn(|_| gpui::font("system-ui"));
     let mut read = |last: &str, outside: &str| {
         let source = format!("head\n{}{}\n{}", "\"a\nb\"\n".repeat(126), last, outside);
         let grid = synthetic(source.as_bytes(), COMMA).expect("sample");
         let cells = grid.width_sample(grid.surface_key()).expect("width sample");
         assert_eq!(cells.records, 0..128);
         let mut calls = Vec::new();
-        let widths = previews.maxima(&cells, false, &mut |_, text, _, _| {
+        let widths = previews.maxima(&cells, false, &fonts, &mut |_, text, _, _| {
             calls.push(text.to_owned());
             text.len() as f32 * 8.
         });
@@ -986,14 +1003,22 @@ fn measurement_tracks_transformed_text_and_size_without_changing_source() {
     let frame = sizing_frame(2, 180., 150., false);
     let font = gpui::font("system-ui");
     let mut found = false;
-    let widths = Widths::prepare(None, &grid, &font, &frame, |_, text, style, size| {
-        if text == "STRASSE" {
-            assert_eq!(style.weight, Weight::Heavy);
-            assert_eq!(size, 18.);
-            found = true;
-        }
-        50.
-    })
+    let widths = Widths::prepare(
+        None,
+        &grid,
+        &font,
+        &frame,
+        typography::native_font,
+        |face, text, style, size| {
+            if text == "STRASSE" {
+                assert_eq!(style.weight, Weight::Heavy);
+                assert_eq!(face.weight, FontWeight(800.));
+                assert_eq!(size, 18.);
+                found = true;
+            }
+            50.
+        },
+    )
     .expect("widths");
     assert!(found);
     assert_eq!(grid.cell_text(1, 0).as_deref(), Some("straße"));

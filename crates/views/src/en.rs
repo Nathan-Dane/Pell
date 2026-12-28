@@ -1,3 +1,5 @@
+pub mod preferences;
+
 pub const TABLE: &str = "Table";
 pub const VIEW_TABLE: &str = "View Table";
 pub const ORDER_CLEARED: &str = "Sort and filter cleared to reveal the selected record";

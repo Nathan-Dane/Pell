@@ -19,6 +19,7 @@ pub struct Layout {
     /// left edge below the header. Keep the full Viewport unchanged.
     pub usable: Bounds,
     width: f32,
+    overlay_anchor: f32,
 }
 
 pub struct Status {
@@ -102,6 +103,7 @@ pub fn layout(width: f32, height: f32, sidebar: f32, gap: f32, labels: [f32; 2])
         bottom: bar.top,
     };
     Some(Layout {
+        overlay_anchor: bar.top,
         bar,
         targets,
         divider,
@@ -112,6 +114,28 @@ pub fn layout(width: f32, height: f32, sidebar: f32, gap: f32, labels: [f32; 2])
 }
 
 impl Layout {
+    /// Use the frame's measured status and toolbar slot. A stacked status
+    /// occupies the space immediately above the bar, including wrapped rows.
+    pub fn place_in_frame(&mut self, lower: placement::LowerLayout, height: f32) {
+        self.status = None;
+        self.usable.bottom = (height - lower.clearance).max(0.);
+        self.overlay_anchor = match lower.status {
+            Some(status) if status.stacked => height - status.shell.bottom - status.shell.height,
+            _ => self.bar.top,
+        };
+        if let Some(slot) = lower.tools {
+            let dx = slot.left - self.bar.left;
+            for b in self
+                .targets
+                .iter_mut()
+                .chain([&mut self.bar, &mut self.divider])
+            {
+                b.left += dx;
+                b.right += dx;
+            }
+        }
+    }
+
     pub fn popover(&self, index: usize, height: f32) -> Option<Bounds> {
         self.tip(index, 268., height)
     }
@@ -120,7 +144,7 @@ impl Layout {
     /// bounds and omit it when there is no space above the toolbar.
     pub fn tip(&self, index: usize, width: f32, height: f32) -> Option<Bounds> {
         let target = self.targets.get(index)?;
-        let bottom = self.bar.top - INSET;
+        let bottom = self.overlay_anchor - INSET;
         if !(width > 0. && height > 0. && bottom > INSET) {
             return None;
         }

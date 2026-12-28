@@ -106,7 +106,8 @@ fn raw_field_selection_and_scroll_survive_a_round_trip() {
     assert_eq!(&old.text[range], raw);
     assert_eq!(old.viewport.reading.byte, 7);
     let table = switch(&mut p);
-    let grid = p.table(id).expect("table");
+    let mut grid = p.table_mut(id).expect("table");
+    assert!(!grid.take_reveal());
     assert_eq!(grid.selected, Some((1, 0)));
     assert_eq!(grid.position, position);
     assert_eq!(grid.surface_key().content, key.content);
@@ -159,6 +160,9 @@ fn caret_boundaries_empty_and_absent_cells_keep_distinct_meanings() {
     ] {
         caret(&mut p, offset);
         switch(&mut p);
+        let mut grid = p.table_mut(id).expect("mapped");
+        assert!(grid.take_reveal());
+        assert!(!grid.take_reveal());
         assert_eq!(
             p.table(id).expect("table").selected,
             Some(cell),
@@ -177,6 +181,8 @@ fn caret_boundaries_empty_and_absent_cells_keep_distinct_meanings() {
     }
     switch(&mut p);
     let mut grid = p.table_mut(id).expect("table");
+    assert!(grid.take_reveal());
+    assert!(!grid.take_reveal());
     grid.set_selected(Some((2, 2)));
     assert_eq!(grid.decoded_offset, None);
     assert_eq!(grid.index().field_range(2, 2), Ok(None));

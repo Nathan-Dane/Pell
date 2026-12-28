@@ -2565,7 +2565,8 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
                 start: 0.,
                 end: width,
             };
-            let header = frame.document_header(client.width, pane, true, &[120.], 0, 0.);
+            let input = frame.header_input(client.width, pane, true, &[120.], 0, 0.);
+            let header = pell_design::placement::shell::document_header(input);
             let plus = menu_trigger(header.menu_face(false));
             let identity = menu_trigger(header.menu_face(true));
             let caption = caption_bounds(native, frame, client.width);
@@ -2596,7 +2597,8 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
             assert!(plus.right() < identity.left());
 
             // Folded controls open their menus from More, clear of the caption.
-            let crowded = frame.document_header(client.width, pane, false, &[212.; 120], 0, 43.);
+            let input = frame.header_input(client.width, pane, false, &[212.; 120], 0, 43.);
+            let crowded = pell_design::placement::shell::document_header(input);
             let more = menu_trigger(crowded.menu_face(true));
             let fit = placement::Fit::new(client, more, true, caption);
             assert_eq!(more, menu_trigger(crowded.more));

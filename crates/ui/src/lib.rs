@@ -185,7 +185,7 @@ fn guard_close(scene: Option<GalleryScene>, desktop: bool, sessions: &WindowSess
 
 fn build_host(
     title: &'static str,
-    mut sessions: WindowSessions,
+    sessions: WindowSessions,
     desktop: Option<(Files, Option<launch::Pending>)>,
     scene: Option<GalleryScene>,
 ) -> impl FnOnce(&mut Window, &mut Context<Host>) -> Host {
@@ -195,19 +195,29 @@ fn build_host(
             pell_platform::guard_close(window, cx, Host::request_close);
         }
         let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        let grid_focus = cx.focus_handle().tab_stop(true);
+        window.focus(
+            if scene == Some(GalleryScene::Table) {
+                &grid_focus
+            } else {
+                &focus
+            },
+            cx,
+        );
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
         cx.on_focus_lost(window, Host::restore_focus).detach();
-        if scene == Some(GalleryScene::Table) {
-            cx.on_blur(&focus, window, |host, _, cx| host.cancel_table_move(cx))
-                .detach();
+        if scene == Some(GalleryScene::Table) || files.is_some() {
+            cx.on_blur(&grid_focus, window, |host, _, cx| {
+                host.cancel_table_move(cx)
+            })
+            .detach();
             cx.observe_window_bounds(window, |host, _, cx| host.cancel_table_move(cx))
                 .detach();
         }
         cx.observe_window_activation(window, |host, window, cx| {
             host.restore_focus(window, cx);
-            if window.is_window_active() && host.table.is_none() {
+            if window.is_window_active() && !host.table_gallery {
                 if host.opening.as_ref().is_some_and(empty::Opening::ready) {
                     window.focus(&host.focus, cx);
                 }
@@ -255,22 +265,15 @@ fn build_host(
             patterns: None,
             workspace: workspace.then(|| Box::new(gallery::workspace::Workspace::new(cx))),
             workspace_visible: workspace,
-            table: (scene == Some(GalleryScene::Table)).then(|| {
-                Box::new(
-                    content::table::Scene::new(
-                        &mut sessions,
-                        gallery::table::SAMPLE_FILES,
-                        window,
-                        cx,
-                    )
-                    .expect("complete gallery table"),
-                )
-            }),
+            table_gallery: scene == Some(GalleryScene::Table),
+            rebuild: Default::default(),
+            table: None,
             review: (scene == Some(GalleryScene::Review))
                 .then(|| Box::new(gallery::review::Scene::new())),
             note_focus: None,
             note_scroll: gpui::ScrollHandle::new(),
             focus,
+            grid_focus,
             sessions,
             opening: None,
             native_events: None,
@@ -281,7 +284,7 @@ fn build_host(
         };
         // The gallery owns an editable sample solely for table history. Skip
         // document decisions, source focus, tab bookkeeping and file startup.
-        if host.table.is_some() {
+        if host.table_gallery {
             return host;
         }
         if let Some(Screen::Example(presenter)) = host.sessions.active_mut()
@@ -349,6 +352,9 @@ struct Host {
     patterns: Option<Box<gallery::patterns::Gallery>>,
     workspace: Option<Box<gallery::workspace::Workspace>>,
     workspace_visible: bool,
+    grid_focus: FocusHandle,
+    table_gallery: bool,
+    rebuild: content::table::Rebuild,
     table: Option<Box<content::table::Scene>>,
     review: Option<Box<gallery::review::Scene>>,
     note_focus: Option<frame::NoteFocus>,
@@ -388,8 +394,8 @@ impl Host {
             .focused(cx)
             .is_none_or(|handle| !handle.is_rendered(window))
         {
-            if self.table.is_some() {
-                window.focus(&self.focus, cx);
+            if self.table_gallery {
+                window.focus(&self.grid_focus, cx);
             } else if self.window_empty() {
                 self.focus_screen(window, cx);
             } else if self.showing_workspace()
@@ -425,6 +431,8 @@ impl Host {
                 .and_then(|focused| self.header_fallback(&focused, window))
             {
                 window.focus(&focus, cx);
+            } else if self.table_surface().is_some() {
+                self.focus_screen(window, cx);
             } else if let Some(Screen::Example(presenter)) = self.sessions.active()
                 && presenter.is_editable()
             {
@@ -644,7 +652,7 @@ impl Render for Host {
                 }
                 if host.workspace.is_none()
                     && host.review.is_none()
-                    && host.table.is_none()
+                    && !host.table_gallery
                     && host.patterns.is_none()
                     && host.new_shortcut(event, window, cx)
                 {
@@ -718,7 +726,8 @@ impl Render for Host {
 impl Host {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Stateful<Div>, Palette) {
         let p = window_palette(window);
-        if self.table.is_some() {
+        self.prepare_table(window, cx);
+        if self.table_gallery {
             return (self.gallery_table(p, window, cx), p);
         }
         if self.review.is_some() {
@@ -798,8 +807,42 @@ impl Host {
                         .or_insert_with(|| cx.focus_handle().tab_stop(true));
                 }
                 let page = session.page_id();
-                let root = self.inspection(p, view, session, window, cx);
                 let new = session.new_note();
+                let root = if let Some(grid) =
+                    self.table_surface().and_then(|key| session.table(key.open))
+                {
+                    let status = pell_views::presentation::table_tools::status(&grid);
+                    let pane = self.document_pane(window);
+                    let heading = view.reason.map_or_else(
+                        || view.title.to_owned(),
+                        |reason| format!("{} · {reason}", view.title),
+                    );
+                    let (lower, notice) = frame::status::inspection_status(
+                        window,
+                        p,
+                        pane.width(),
+                        heading,
+                        (view.status, Some(status)),
+                        view.failed,
+                        content::table::tools::bar_width(pane.width()),
+                    );
+                    let mut top = frame::notices_top(chrome.depth);
+                    let notices = self.file_notices(
+                        p,
+                        pane.width(),
+                        chrome.depth,
+                        self.background_file_feedback(),
+                        window,
+                        |bottom| top = bottom + px(frame::CLEAR),
+                    );
+                    let root = application("inspection-window", p).aria_label(view.title);
+                    let body = self.desktop_grid(p, top, lower, window, cx);
+                    let controls = (!self.sheet_open())
+                        .then(|| viewport::in_pane(pane).child(notice).children(notices));
+                    content::mount(root, pane, body, controls)
+                } else {
+                    self.inspection(p, view, session, window, cx)
+                };
                 let generation = self.file_lifecycle.generation();
                 let menu = new.activation.filter(|_| {
                     self.files.is_some() && !self.menu_open() && !self.file_in_flight()
@@ -892,6 +935,9 @@ impl Host {
             let after = presenter.source_capture();
             if let (Some(before), Some(after)) = (&before, &after) {
                 self.editor.reveal_change(before, after);
+            }
+            if before.is_none() && after.is_some() {
+                self.editor.reveal();
             }
             let view = presenter.present();
             self.focus_document(&view, Some(id), window, cx);

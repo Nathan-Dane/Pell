@@ -252,8 +252,8 @@ impl Inspection {
         use en::facts as labels;
         let format = match (self.extension_hint(), self.shown()) {
             (Some(id), _) => labels::extension_only(id),
-            (_, Some(shown)) if shown.display == Display::Text => {
-                file_facts::format(shown.recognized)
+            (_, Some(shown)) if shown.display != Display::Bytes => {
+                file_facts::format(shown.recognized, Some(shown))
             }
             _ => labels::UNKNOWN.into(),
         };

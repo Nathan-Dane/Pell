@@ -24,6 +24,8 @@ pub struct HeaderInput<'a> {
     pub trailing: f32,
     /// Whether File may have its own control beside More.
     pub file: bool,
+    /// Reserve a button beside More for an offered view destination.
+    pub view: bool,
     /// Full measured widths in tab order. The active one includes its close control.
     pub tabs: &'a [f32],
     pub active: usize,
@@ -48,10 +50,12 @@ pub struct DocumentHeader {
     pub overflow: Option<Overflow>,
     /// The plus button inside the strip, unless it folded into More.
     pub plus: Option<Bounds>,
-    /// The island holding File and More.
+    /// The island holding File, the optional view destination and More.
     pub trailing: Bounds,
     /// The File button inside the trailing island, unless it folded into More.
     pub file: Option<Bounds>,
+    /// The view destination immediately before More, when offered.
+    pub view: Option<Bounds>,
     /// The More button, which is always present.
     pub more: Bounds,
 }
@@ -78,6 +82,7 @@ impl DocumentHeader {
 /// count goes only when both are folded and the title still has no room.
 pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
     let button = header(input.client).button;
+    let extra = if input.view { button + GAP } else { 0. };
     let files = Bounds {
         start: input.leading,
         end: input.leading + button + 2. * ISLAND_INSET,
@@ -87,7 +92,7 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
         let end = input.client - input.trailing;
         let buttons = if file { 2. * button + GAP } else { button };
         Bounds {
-            start: end - buttons - 2. * ISLAND_INSET,
+            start: end - buttons - extra - 2. * ISLAND_INSET,
             end,
         }
     };
@@ -181,6 +186,10 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
         }),
         trailing,
         file,
+        view: input.view.then_some(Bounds {
+            start: more.start - GAP - button,
+            end: more.start - GAP,
+        }),
         more,
     }
 }
@@ -218,6 +227,7 @@ mod tests {
             leading,
             trailing,
             file: true,
+            view: false,
             tabs,
             active: 0,
             overflow,
@@ -369,6 +379,7 @@ mod tests {
                     leading: 100.,
                     trailing: header(client).edge,
                     file: true,
+                    view: false,
                     tabs: &[title],
                     active: 0,
                     overflow: 0.,
@@ -385,6 +396,51 @@ mod tests {
     }
 
     #[test]
+    fn view_destination_shares_folding_drag_space_and_menu_anchors() {
+        for client in [430., 630.25, 735., 1080., 5120.] {
+            for start in [0., 252.] {
+                if start > 0. && client < 735. {
+                    continue;
+                }
+                let input = |view| HeaderInput {
+                    client,
+                    pane: Bounds { start, end: client },
+                    leading: 4.,
+                    trailing: 141.25,
+                    file: true,
+                    view,
+                    tabs: &[180.; 12],
+                    active: 1,
+                    overflow: 43.,
+                };
+                let original = document_header(input(false));
+                assert!(original.view.is_none());
+                let layout = document_header(input(true));
+                assert_eq!(layout.more, original.more);
+                let view = layout.view.expect("destination");
+                assert_eq!(view.width(), layout.more.width());
+                assert_eq!(view.end + GAP, layout.more.start);
+                assert!(layout.strip.end + DRAG_GAP <= layout.trailing.start);
+                assert!(layout.files.end + DRAG_GAP <= layout.strip.start);
+                if let Some(file) = layout.file {
+                    assert_eq!(file.end + GAP, view.start);
+                    assert_eq!(layout.menu_face(true), file);
+                } else {
+                    assert_eq!(layout.menu_face(true), layout.more);
+                    assert_eq!(layout.trailing.start + ISLAND_INSET, view.start);
+                }
+                if client == 430. {
+                    assert!(layout.file.is_none() && layout.plus.is_none());
+                    assert!(layout.overflow.is_some());
+                }
+                if client >= 735. {
+                    assert!(layout.file.is_some() && layout.plus.is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn switching_tabs_keeps_every_control_in_place() {
         // The active tab's close control adds 27 px wherever it is.
         let faces = |active: usize| {
@@ -396,6 +452,7 @@ mod tests {
                 leading: 4.,
                 trailing: 141.25,
                 file: true,
+                view: false,
                 tabs: &tabs,
                 active,
                 overflow: 26.,

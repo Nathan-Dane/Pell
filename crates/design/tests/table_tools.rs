@@ -112,6 +112,49 @@ fn overlays_center_on_the_target_and_stay_inside_the_client() {
 }
 
 #[test]
+fn desktop_panels_and_hints_clear_stacked_status_without_moving_targets() {
+    for width in [430., 478., 1080.] {
+        let mut layout = place(width, 0.);
+        let targets = layout.targets;
+        let mut lower = placement::lower(LowerInput {
+            client_width: width,
+            left_inset: 0.,
+            right_inset: 0.,
+            tools_width: 325.,
+            tools_height: GROUP,
+            status: Some(placement::StatusInput {
+                side: placement::StatusSide::Right,
+                document_width: 146.,
+                selection_width: None,
+                selection_kind: Some(placement::SelectionKind::Text),
+            }),
+            sheet_open: false,
+        });
+        let status = lower.status.as_mut().expect("status");
+        assert_eq!(status.stacked, width < 1080.);
+        if width == 478. {
+            // A wrapped status grows above its original shell.
+            status.shell.height += 24.;
+            lower.clearance += 24.;
+        }
+        let anchor = if status.stacked {
+            420. - status.shell.bottom - status.shell.height
+        } else {
+            layout.bar.top
+        };
+        layout.place_in_frame(lower, 420.);
+        assert_eq!(layout.targets, targets);
+        for index in [3, 4] {
+            let panel = layout.popover(index, 210.).expect("sort or filter");
+            let hint = layout.tip(index, 120., 30.).expect("hint");
+            assert_eq!(panel.bottom, anchor - 8.);
+            assert_eq!(hint.bottom, panel.bottom);
+            assert_eq!(panel.bottom - panel.top, 210.);
+        }
+    }
+}
+
+#[test]
 fn only_automatic_fit_reserves_the_toolbar_height() {
     let layout = place(430., 0.);
     let view = Viewport {

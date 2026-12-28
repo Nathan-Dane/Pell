@@ -1,8 +1,14 @@
+mod support;
+
 use pell_actions::{EDITABLE_LIMIT, OpenId, files::Fixture};
 use pell_format_core::Format;
 use pell_format_tabular::{Delimited, Weakness};
 use pell_views::{
-    presentation::files::{CheckedFiles, Files, Opened, ReadOnlyReason},
+    operations::FileSource,
+    presentation::{
+        Presenter,
+        files::{CheckedFiles, Files, Opened, ReadOnlyReason},
+    },
     surface::{
         Builtin, ContentKey, ContentReasons, Display, DisplayReason, PLAIN_TEXT, table::TableState,
     },
@@ -61,6 +67,60 @@ impl Folder {
 impl Drop for Folder {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn check_format(p: &Presenter, expected: &str) {
+    assert_eq!(p.file_facts().expect("file details")[0].value, expected);
+    let format = p
+        .document_facts()
+        .expect("document details")
+        .into_iter()
+        .flat_map(|group| group.facts)
+        .find(|fact| fact.id == "file-format")
+        .expect("format");
+    assert_eq!(format.value, expected);
+}
+
+#[test]
+fn confirmed_format_follows_the_file_across_views_and_access_modes() {
+    let dir = Folder::new("facts");
+    for (name, text, expected) in [
+        ("rows.csv", "a,b\n1,2", "CSV table"),
+        ("rows.tsv", "a\tb\n1\t2", "TSV table"),
+    ] {
+        let Opened::ReadOnly(i) = dir.open(name, text.as_bytes(), false) else {
+            panic!("inspection")
+        };
+        assert_eq!(i.file_facts()[0].value, expected);
+        let Opened::Editable(mut p) = dir.open(name, text.as_bytes(), true) else {
+            panic!("editor")
+        };
+        check_format(&p, expected);
+        let source = p.present().view_destination().expect("Source");
+        p.activate(source.activation.expect("enabled"));
+        assert!(p.source_input().is_some());
+        check_format(&p, expected);
+    }
+}
+
+#[test]
+fn save_as_keeps_confirmation_only_for_the_matching_descriptor() {
+    let dir = Folder::new("save-facts");
+    let Opened::Editable(mut p) = dir.open("rows.csv", b"a,b\n1,2", true) else {
+        panic!("editor")
+    };
+    for (name, expected) in [
+        ("copy.csv", "CSV table"),
+        ("copy.tsv", "Plain text · TSV by extension only"),
+        ("copy.txt", "Plain text"),
+    ] {
+        let target = dir.0.join(name);
+        let path = target.to_str().expect("fixture path");
+        let job = support::job(1, FileSource::Document(&p), true, path);
+        let saved = support::receipt(job.execute(Files::native(FORMATS)), 1, path, &p);
+        assert!(saved.record(&mut p));
+        check_format(&p, expected);
     }
 }
 
@@ -181,14 +241,21 @@ fn weak_evidence_keeps_its_reason_through_both_probe_results() {
     ] {
         for writable in [false, true] {
             let opened = dir.open(name, text.as_bytes(), writable);
+            let hint = if name.ends_with(".csv") {
+                "CSV by extension only"
+            } else {
+                "TSV by extension only"
+            };
             let shown = match &opened {
                 Opened::Editable(p) => {
                     assert!(writable);
+                    check_format(p, &format!("Plain text · {hint}"));
                     assert_eq!(p.source_input().expect("source").text, text);
                     p.shown()
                 }
                 Opened::ReadOnly(i) => {
                     assert!(!writable);
+                    assert_eq!(i.file_facts()[0].value, hint);
                     assert_eq!(i.access_reason(), Some(ReadOnlyReason::NotWritable));
                     assert_eq!(i.content_reasons(), ContentReasons::default());
                     i.shown()
@@ -232,6 +299,7 @@ fn only_safe_complete_delimited_openings_are_candidates() {
         assert_eq!(i.access_reason(), None);
         assert!(i.table(OpenId::new()).is_none());
         let shown = i.shown().expect("display");
+        assert_eq!(i.file_facts()[0].value, "CSV by extension only");
         if bytes.len() > EDITABLE_LIMIT {
             assert!(i.content_reasons().oversized);
             assert_eq!(shown.offered, &[Display::Text]);

@@ -28,7 +28,10 @@ impl MoveGuard {
         x: f32,
         y: f32,
     ) -> Option<usize> {
-        if self.pending || self.held.is_some() {
+        if self.pending
+            || self.held.is_some()
+            || !matches!(sessions.active(), Some(Screen::Example(_)))
+        {
             return None;
         }
         let mut live = grid(sessions)?;
@@ -164,7 +167,7 @@ impl Scene {
     }
 }
 
-pub(super) fn listen(top: Pixels, cx: &Context<Host>) -> gpui::Canvas<()> {
+pub(super) fn listen(top: Pixels, left: Pixels, cx: &Context<Host>) -> gpui::Canvas<()> {
     let host = cx.weak_entity();
     canvas(
         |_, _, _| (),
@@ -192,7 +195,7 @@ pub(super) fn listen(top: Pixels, cx: &Context<Host>) -> gpui::Canvas<()> {
                     held.y = (event.position.y - top).as_f32();
                     if !event.dragging()
                         || !window.is_window_active()
-                        || !host.focus.is_focused(window)
+                        || !host.grid_focus.is_focused(window)
                         || held
                             .update(
                                 &scene.renderer,
@@ -221,10 +224,10 @@ pub(super) fn listen(top: Pixels, cx: &Context<Host>) -> gpui::Canvas<()> {
                     let size = window.viewport_size();
                     let inside = event.button == MouseButton::Left
                         && window.is_window_active()
-                        && host.focus.is_focused(window)
+                        && host.grid_focus.is_focused(window)
                         && !scene.input.read(cx).composing()
-                        && (px(0.)..size.width).contains(&event.position.x)
-                        && (px(0.)..size.height).contains(&event.position.y);
+                        && (left..size.width).contains(&event.position.x)
+                        && (top..size.height).contains(&event.position.y);
                     let y = (event.position.y - top).as_f32();
                     if let Some(work) = scene.moves.release(
                         &mut host.sessions,

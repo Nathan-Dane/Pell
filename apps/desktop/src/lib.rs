@@ -1,1 +1,5 @@
-//! Desktop composition for the sample and read-only source inspection.
+//! Desktop file composition.
+
+mod source;
+
+pub use source::files;

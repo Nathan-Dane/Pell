@@ -172,6 +172,7 @@ impl<F: Dispatch> Toolbar<'_, F> {
         let dispatch = self.dispatch;
         let target = layout.targets[i];
         let top = self.top;
+        let left = self.left;
         let face = surfaces::paint(div(), surfaces::recipe(self.p, SurfaceRole::Popup));
         let base = shield(place(face.id("table-popup"), bounds))
             .role(Role::Dialog)
@@ -181,7 +182,7 @@ impl<F: Dispatch> Toolbar<'_, F> {
             .line_height(px(16.))
             .on_mouse_down_out(cx.listener(
                 move |host, event: &gpui::MouseDownEvent, window, cx| {
-                    let x = event.position.x.as_f32();
+                    let x = event.position.x.as_f32() - left;
                     let y = event.position.y.as_f32() - top;
                     if !(target.left..target.right).contains(&x)
                         || !(target.top..target.bottom).contains(&y)

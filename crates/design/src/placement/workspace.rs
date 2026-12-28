@@ -83,6 +83,7 @@ fn the_header_keeps_its_ends_and_meets_the_docked_sidebar() {
             leading,
             trailing: 10.,
             file: true,
+            view: false,
             tabs,
             active: 0,
             overflow: 40.,

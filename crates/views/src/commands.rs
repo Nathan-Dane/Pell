@@ -1,10 +1,19 @@
 //! Commands offered by the current document in More and All actions.
 use crate::{
-    operations::FileCommand,
-    presentation::{Content, Intent},
+    operations::{FileCommand, OpenId},
+    presentation::{
+        Content, Intent,
+        table_tools::{self, TableTool},
+    },
+    surface::{
+        SurfaceKey,
+        table::{GridState, TablePane},
+    },
     tool::Tool,
     window::Screen,
 };
+
+pub use crate::en::{LOADING, UNAVAILABLE};
 
 /// Where a command normally appears before the header folds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +38,7 @@ pub enum Pending {
 pub enum Command {
     File(FileCommand),
     Control((&'static str, usize), Intent),
+    Table(SurfaceKey, TableTool),
     FileDetails,
     Close,
     Recent,
@@ -51,9 +61,18 @@ impl Pending {
     }
 }
 
+impl Screen {
+    pub fn table(&self, open: OpenId) -> Option<GridState<'_, &TablePane>> {
+        match self {
+            Self::Example(p) => p.table(open),
+            Self::Inspection(i) => i.table(open),
+        }
+    }
+}
+
 /// The one list behind More and All actions. It holds only what the document
 /// supports now, so neither menu offers a command that cannot run.
-pub fn offers(screen: &Screen, pending: Pending) -> Vec<(Home, Tool, Command)> {
+pub fn offers(screen: &Screen, pending: Pending, open: OpenId) -> Vec<(Home, Tool, Command)> {
     let command = |home, command: FileCommand| (home, command.tool(), Command::File(command));
     let mut list = vec![
         command(Home::Plus, FileCommand::New),
@@ -91,10 +110,28 @@ pub fn offers(screen: &Screen, pending: Pending) -> Vec<(Home, Tool, Command)> {
         let tool = item.tool.expect("a document control is a tool");
         Some((home, tool, Command::Control(item.id, intent)))
     }));
+    if let Some(grid) = screen.table(open)
+        && let Ok(buttons) = table_tools::read_only(&grid, 0)
+    {
+        list.extend(
+            buttons
+                .into_iter()
+                .filter(|button| button.enabled)
+                .map(|button| {
+                    (
+                        Home::Window,
+                        button.tool.tool(),
+                        Command::Table(grid.surface_key(), button.tool),
+                    )
+                }),
+        );
+    }
     list.push((Home::Window, Tool::OpenTabs, Command::OpenTabs));
     list.push((Home::Window, Tool::UnsavedTabs, Command::UnsavedTabs));
-    if matches!(screen, Screen::Example(_)) {
-        list.push((Home::More, Tool::Outline, Command::Overview));
+    if let Screen::Example(p) = screen {
+        if p.source_capture().is_some() {
+            list.push((Home::More, Tool::Outline, Command::Overview));
+        }
         list.push((
             Home::Window,
             Tool::DocumentDetails,
@@ -132,7 +169,7 @@ mod tests {
                 ][..],
             ),
         ] {
-            let actual: Vec<_> = offers(screen, pending)
+            let actual: Vec<_> = offers(screen, pending, OpenId::new())
                 .into_iter()
                 .map(|(home, tool, _)| (home, tool))
                 .collect();
@@ -178,7 +215,7 @@ mod tests {
     fn history_commands_appear_only_when_enabled() {
         let mut screen = Screen::Example(Presenter::untitled());
         let all = |screen: &Screen| {
-            offers(screen, Pending::Nothing)
+            offers(screen, Pending::Nothing, OpenId::new())
                 .into_iter()
                 .map(|(_, tool, _)| tool)
                 .collect::<Vec<_>>()
@@ -222,6 +259,67 @@ mod tests {
         );
         assert_eq!(Tool::ViewTable.label(), "View Table");
         assert_eq!(Tool::ViewTable.icon(), Icon::Table);
+    }
+
+    #[test]
+    fn read_only_table_offers_projection_without_writes_or_history() {
+        use crate::{operations::FileScope, surface::Builtin, window::WindowSessions};
+        use pell_format_core::Format;
+        use pell_format_tabular::Delimited;
+        const TYPES: &[Builtin] = &[Builtin::Delimited(&Delimited {
+            format: Format {
+                id: "csv",
+                extensions: &["csv"],
+            },
+            delimiter: b',',
+            quote: Some(b'"'),
+            alternates: b";",
+        })];
+        const TEXT: &str = "Plant,Pot\nMint,Clay\nThyme,Steel\n";
+        let script = pell_actions::files::Script::new(TEXT.len() as u64, |_, _| {
+            Ok(TEXT.as_bytes().to_vec())
+        });
+        let mut reader = Inspection::scripted(script)
+            .with_path("plants.csv".into())
+            .with_formats(TYPES);
+        let reply = reader.take_read().expect("page").execute();
+        assert!(reader.deliver(reply));
+        let mut sessions = WindowSessions::new(Screen::Inspection(reader));
+        let open = sessions.active_id().expect("open");
+        let screen = sessions.active().expect("inspection");
+        let grid = screen.table(open).expect("table");
+        let key = grid.surface_key();
+        let list = offers(screen, Pending::Nothing, open);
+        let tools: Vec<_> = list
+            .iter()
+            .filter_map(|(home, tool, command)| {
+                if let Command::Table(surface, action) = command {
+                    assert_eq!((*home, *surface, *tool), (Window, key, action.tool()));
+                    Some(*tool)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                Tool::HeaderRow,
+                Tool::PinColumns,
+                Tool::CompactSpacing,
+                Tool::SortRows,
+                Tool::FilterRows
+            ]
+        );
+        assert!(!list.iter().any(|(_, t, _)| matches!(
+            t,
+            Tool::Save | Tool::SaveAs | Tool::Undo | Tool::Redo | Tool::ViewSource
+        )));
+        for command in [FileCommand::Save, FileCommand::SaveAs] {
+            let origin = sessions.file_source().target(FileScope::Background);
+            assert!(!origin.allows(command, sessions.file_source(), FileScope::Background));
+        }
+        assert!(sessions.capture_table_move(key).is_err());
     }
 
     #[test]

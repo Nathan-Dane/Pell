@@ -29,6 +29,18 @@ struct Selection {
     parting: bool,
 }
 
+// Only record-backed cells can be selected. A generated heading has no row.
+pub(super) fn cell_state(
+    cell: Option<super::DisplayCell>,
+    row: Option<usize>,
+    column: usize,
+    focused: bool,
+    parting: bool,
+) -> (bool, bool) {
+    let selected = cell.is_some_and(|cell| Some(cell.row) == row && cell.column == column);
+    (selected, selected && focused && !parting)
+}
+
 pub(super) fn rows(
     grid: &GridState<'_, impl super::Deref<Target = super::TablePane>>,
     layout: &Layout<'_>,
@@ -231,7 +243,6 @@ fn row(
         .and_then(|col| layout.column(col))
         .map_or(gutter.end, |span| span.end);
     let record_row = index.or(view.header.then_some(0));
-    let active = selection.cell.filter(|cell| Some(cell.row) == record_row);
     let mut line = rect(0.0..view.width, y)
         .id(("row", number))
         .role(Role::Row)
@@ -246,12 +257,18 @@ fn row(
         for col in data.columns.clone() {
             let x = layout.column(col).expect("visible column");
             let span = x.start - clip.start..x.end - clip.start;
-            let selected = active.is_some_and(|cell| cell.column == col);
+            let (selected, active) = cell_state(
+                selection.cell,
+                record_row,
+                col,
+                selection.focused,
+                selection.parting,
+            );
             let cell = rect(span, 0.0..height)
                 .id(("column", col))
                 .aria_column_index(col)
                 .role(if index.is_some() {
-                    Role::Cell
+                    Role::GridCell
                 } else {
                     Role::ColumnHeader
                 });
@@ -275,6 +292,7 @@ fn row(
                     .text_size(px(13. * zoom))
                     .when(index.is_none(), |el| el.font_weight(FontWeight::SEMIBOLD))
                     .aria_selected(selected)
+                    .when(active, |el| el.aria_active_descendant())
                     .aria_label(name.to_string())
                     .aria_value(value.value.clone());
                 (cell, Some(value))

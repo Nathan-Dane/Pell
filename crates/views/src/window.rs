@@ -1,6 +1,6 @@
 //! Portable window sessions. The native host mounts views and schedules work.
 //! Only this owner may route a completion to an open item.
-use crate::surface::table::{Accepted, TableReply, TableWork};
+use crate::surface::table::{Accepted, GridState, OrderReply, TablePane, TableReply, TableWork};
 use crate::{
     CloseStep, Workspace,
     operations::{
@@ -40,6 +40,13 @@ impl From<Opened> for Screen {
 }
 
 impl Screen {
+    fn table_mut(&mut self, open: OpenId) -> Option<GridState<'_, &mut TablePane>> {
+        match self {
+            Screen::Example(p) => p.table_mut(open),
+            Screen::Inspection(i) => i.table_mut(open),
+        }
+    }
+
     pub fn details(&self) -> Option<FileDetails<'_>> {
         match self {
             Self::Example(p) => p.file_details(),
@@ -203,6 +210,34 @@ impl WindowSessions {
     pub fn cancel_table(&mut self) {
         if let Some(Screen::Example(p)) = self.active_mut() {
             p.cancel_table();
+        }
+    }
+
+    pub fn active_table_mut(&mut self) -> Option<GridState<'_, &mut TablePane>> {
+        let open = self.active_id()?;
+        self.active_mut()?.table_mut(open)
+    }
+
+    /// Apply to the originating pane without activating it. Only a visible
+    /// acceptance requires the host to reveal the selection and repaint.
+    pub fn deliver_order(&mut self, reply: OrderReply) -> Accepted {
+        let open = reply.surface.open;
+        let visible = self.active_id() == Some(open);
+        let Some(mut grid) = self
+            .workspace
+            .iter_mut()
+            .find(|(id, _)| *id == open)
+            .and_then(|(_, screen)| screen.table_mut(open))
+        else {
+            return Accepted::Dropped;
+        };
+        if grid.accept_order(reply).is_err() {
+            return Accepted::Dropped;
+        }
+        if visible {
+            Accepted::Visible
+        } else {
+            Accepted::Hidden
         }
     }
 

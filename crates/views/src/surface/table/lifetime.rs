@@ -137,6 +137,9 @@ impl Table {
             return Ok(());
         };
         if self.state.source == Some(endpoints) {
+            // Generated field endpoints preserve scroll. A mapped Source
+            // caret still needs to be visible when returning to the grid.
+            self.state.reveal |= self.state.cursor.decoded_offset.is_some();
             return Ok(());
         }
         let Some(caret) = ready
@@ -170,6 +173,7 @@ impl Table {
         }
         self.state.follow_source = true;
         self.state.cursor.decoded_offset = Some(caret.decoded_offset);
+        self.state.reveal = true;
         self.state.source = Some(endpoints);
         Ok(())
     }
@@ -210,6 +214,7 @@ impl Table {
             self.cancel_order();
             self.cancel_move();
             self.state.projection = None;
+            self.state.reveal = false;
             self.state.empty_column = None;
             self.state.order_cleared = false;
             if self.dialect != dialect {
@@ -228,6 +233,7 @@ impl Table {
     }
 
     pub(crate) fn cancel(&mut self) {
+        self.state.reveal = false;
         self.cancel_order();
         self.cancel_move();
         self.current = None;
@@ -288,6 +294,7 @@ impl Table {
         match reply.result {
             Ok(ready) => {
                 ready.offsets.clamp_cursor(&mut self.state.cursor);
+                self.state.reveal = true;
                 self.ready = Some(ready);
             }
             Err(error) => return Accepted::Failed(error),

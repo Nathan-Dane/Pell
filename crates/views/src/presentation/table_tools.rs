@@ -165,8 +165,9 @@ pub struct Choices {
 
 impl Choices {
     pub fn new<S: Deref<Target = TablePane>>(grid: &GridState<'_, S>) -> Self {
-        let sort = grid.order().and_then(|order| order.sort);
-        let filter = grid.order().and_then(|order| order.filter.as_ref());
+        let order = grid.pending_order().or_else(|| grid.order());
+        let sort = order.and_then(|order| order.sort);
+        let filter = order.and_then(|order| order.filter.as_ref());
         let selected = selected_column(grid);
         Self {
             key: grid.index_key(),

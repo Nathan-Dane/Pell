@@ -49,6 +49,7 @@ pub(super) mod tab_list;
 #[derive(Default)]
 struct NativeState {
     viewport: editor::SavedViewport,
+    rebuild: crate::content::table::Rebuild,
     scroll: ScrollHandle,
     byte_metrics: crate::content::ByteMetrics,
     failure: Option<&'static str>,
@@ -244,6 +245,8 @@ impl Host {
 
     /// Mount a tab's native state and return the state it displaced.
     fn exchange(&mut self, mut native: NativeState) -> NativeState {
+        self.rebuild.unmount(self.table.take());
+        std::mem::swap(&mut self.rebuild, &mut native.rebuild);
         native.exchange(
             &mut self.scroll,
             &mut self.tabs.byte_metrics,
@@ -402,6 +405,10 @@ impl Host {
             window.focus(&focus, cx);
             return;
         };
+        if self.table_surface().is_some() {
+            self.focus_editor(window, cx);
+            return;
+        }
         match reading_focus(screen) {
             Some(_) if self.sheet_open() => self.focus_editor(window, cx),
             Some(listing) => window.focus(self.button_focus(listing, cx), cx),
@@ -515,16 +522,22 @@ impl Trigger {
 }
 
 /// Map portable offers to the desktop routes shared by both menus.
-fn actions(screen: &Screen, pending: Pending) -> Vec<(Home, Tool, Action)> {
-    offers(screen, pending)
+fn actions(screen: &Screen, pending: Pending, open: OpenId) -> Vec<(Home, Tool, Action)> {
+    offers(screen, pending, open)
         .into_iter()
         .map(|(home, tool, command)| (home, tool, Action::from(command)))
         .collect()
 }
 
 /// Actions whose control folded away, then those that live in More.
-fn more_actions(screen: &Screen, pending: Pending, plus: bool, file: bool) -> Vec<(Tool, Action)> {
-    let mut list: Vec<_> = actions(screen, pending)
+fn more_actions(
+    screen: &Screen,
+    pending: Pending,
+    plus: bool,
+    file: bool,
+    open: OpenId,
+) -> Vec<(Tool, Action)> {
+    let mut list: Vec<_> = actions(screen, pending, open)
         .into_iter()
         .filter(|(home, ..)| match home {
             Home::Plus => !plus,
@@ -593,10 +606,13 @@ struct MenuRow<F = FocusHandle> {
 /// Whether a menu's rows still match the commands it should offer.
 fn same_commands<F>(rows: &[MenuRow<F>], next: &[(Tool, Action)]) -> bool {
     rows.len() == next.len()
-        && rows
-            .iter()
-            .zip(next)
-            .all(|(row, (tool, _))| row.entry == Entry::Tool(*tool))
+        && rows.iter().zip(next).all(|(row, (tool, action))| {
+            row.entry == Entry::Tool(*tool)
+                && match (&row.action, action) {
+                    (Action::Table(old, _), Action::Table(new, _)) => old == new,
+                    _ => true,
+                }
+        })
 }
 
 /// Replace a menu's commands. A command that stays keeps its focus target.
@@ -623,6 +639,10 @@ fn carry_rows<F>(
 enum Action {
     /// A control projected by the document, bound to the state it was shown for.
     Control(ControlId, Intent),
+    Table(
+        pell_views::surface::SurfaceKey,
+        pell_views::presentation::table_tools::TableTool,
+    ),
     Page(Page),
     Command(FileCommand),
     Switch(OpenId),
@@ -636,6 +656,7 @@ enum Action {
 impl From<Command> for Action {
     fn from(command: Command) -> Self {
         match command {
+            Command::Table(key, tool) => Self::Table(key, tool),
             Command::File(file) => Self::Command(file),
             Command::Control(id, intent) => Self::Control(id, intent),
             Command::FileDetails => Self::Details,
@@ -652,7 +673,7 @@ impl From<Command> for Action {
 impl Action {
     /// Whether the note must show afterwards, even if Files covers it now.
     fn shows_text(&self) -> bool {
-        matches!(self, Self::Control(..) | Self::Heading(_))
+        matches!(self, Self::Control(..) | Self::Table(..) | Self::Heading(_))
     }
 }
 
@@ -773,6 +794,7 @@ impl Host {
             self.sidebar.dismiss_sheet();
         }
         match action {
+            Action::Table(key, tool) => self.activate_table_tool(key, tool, window, cx),
             Action::Switch(id) => self.switch_tab(id, window, cx),
             Action::Control(id, intent) => {
                 self.activate(id, intent, window, cx);
@@ -809,10 +831,16 @@ impl Host {
                 let header = self.tabs.header.as_ref();
                 let plus = header.is_some_and(|header| header.plus.is_some());
                 let file = header.is_some_and(|header| header.file.is_some());
-                Some(more_actions(screen, pending, plus, file))
+                Some(more_actions(
+                    screen,
+                    pending,
+                    plus,
+                    file,
+                    self.sessions.active_id()?,
+                ))
             }
             Page::Actions => Some(
-                actions(screen, pending)
+                actions(screen, pending, self.sessions.active_id()?)
                     .into_iter()
                     .map(|(_, tool, action)| (tool, action))
                     .collect(),
@@ -1346,7 +1374,8 @@ impl Host {
                 tab_width(title, icons, face.tab.active)
             })
             .collect();
-        let header = chrome.document_header(
+        let destination = self.sessions.active().and_then(header_destination);
+        let mut input = chrome.header_input(
             client,
             self.document_pane(window),
             self.islands.identity,
@@ -1354,6 +1383,8 @@ impl Host {
             self.sessions.active_index(),
             overflow_width(window, tabs.len()),
         );
+        input.view = destination.is_some();
+        let header = header_layout::document_header(input);
         self.islands.workspace = Some(super::chrome::WorkspaceIslands::document(
             &header,
             self.caption,
@@ -1437,6 +1468,20 @@ impl Host {
                 move |h, w, cx| h.activate_desktop(action.clone(), w, cx),
             )
         };
+        let destination = destination.and_then(|item| {
+            let tool = item.tool?;
+            Some(
+                control(
+                    VIEW,
+                    item.label.into(),
+                    Action::Control(item.id, item.activation?),
+                )
+                .min_w(chrome.button)
+                .w(chrome.button)
+                .px_0()
+                .child(icon(tool.icon(), IconSize::Medium, p.ink)),
+            )
+        });
         let more = control(MORE, Tool::More.label().into(), Action::Page(Page::More))
             .min_w(chrome.button)
             .w(chrome.button)
@@ -1584,8 +1629,12 @@ impl Host {
             .top(px(frame::TOP))
             .left(px(header.trailing.start))
             .w(px(header.trailing.width()))
-            .children(file.filter(|_| header.file.is_some()))
-            .child(more);
+            .children(trailing_controls(
+                &header,
+                file,
+                destination.map(IntoElement::into_any_element),
+                more.into_any_element(),
+            ));
         let strip = strip
             .when(covered, |el| el.occlude())
             .children(plus.filter(|_| header.plus.is_some()));
@@ -1608,6 +1657,39 @@ impl Host {
         .child(trailing)
         .when(!passive, |root| root.child(self.move_status()))
     }
+}
+
+/// The desktop header only switches between Table and Source. The sample
+/// note also offers a destination, but uses its own controls.
+fn header_destination(screen: &Screen) -> Option<pell_views::presentation::Control> {
+    let Screen::Example(presenter) = screen else {
+        return None;
+    };
+    if !presenter
+        .shown()?
+        .offered
+        .contains(&pell_views::surface::Display::Table)
+    {
+        return None;
+    }
+    presenter.present().view_destination()
+}
+
+/// GPUI traverses the mounted faces in child order. Omit folded faces
+/// from the focus chain as well as the visible group.
+fn trailing_controls<T>(
+    header: &header_layout::DocumentHeader,
+    file: Option<T>,
+    view: Option<T>,
+    more: T,
+) -> impl Iterator<Item = T> + use<T> {
+    [
+        file.filter(|_| header.file.is_some()),
+        view.filter(|_| header.view.is_some()),
+        Some(more),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// A header control that can leave while it has focus.
@@ -1674,7 +1756,8 @@ const RECENT_ROWS: usize = 3;
 /// Header controls after Files and Close tab. Tabs follow them.
 const OVERFLOW: usize = 2;
 const MORE: usize = 3;
-const FIRST_TAB: usize = 4;
+const VIEW: usize = 4;
+const FIRST_TAB: usize = 5;
 /// The IDs plus has in an editable note and in a read-only file.
 const PLUS_BUTTONS: [ControlId; 2] = [("new-note", 0), ("new-inspection", 0)];
 const TAB_PADDING: f32 = 4.;
@@ -1937,8 +2020,117 @@ fn tab_hint(details: &FileDetails<'_>) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn actions(screen: &Screen, pending: Pending) -> Vec<(Home, Tool, Action)> {
+        super::actions(screen, pending, OpenId::new())
+    }
+    fn more_actions(
+        screen: &Screen,
+        pending: Pending,
+        plus: bool,
+        file: bool,
+    ) -> Vec<(Tool, Action)> {
+        super::more_actions(screen, pending, plus, file, OpenId::new())
+    }
     use super::*;
     use crate::sidebar::takes_lost_focus;
+    use header_layout::document_header;
+
+    #[test]
+    fn desktop_header_only_offers_the_table_source_switch() {
+        use pell_views::presentation::{
+            Gallery, Inspection, Presenter, SourcePage, SourceSpan, gallery_table,
+        };
+
+        assert!(header_destination(&untitled()).is_none());
+        let mut reader = Inspection::new(|_| {
+            Ok(SourcePage {
+                offset: 0,
+                spans: vec![SourceSpan::Text("plain".into())],
+                editable: Some((b"", "plain".into())),
+                more: false,
+            })
+        });
+        let page = reader.take_read().expect("plain text").execute();
+        assert!(reader.deliver(page));
+        let (copy, _) = reader.present().edit_copy.expect("editable copy");
+        let plain = reader
+            .promote(copy.activation.expect("edit"))
+            .expect("plain text");
+        assert!(header_destination(&Screen::Example(plain)).is_none());
+        let reader = Inspection::new(|_| unreachable!("header reads nothing"));
+        assert!(header_destination(&Screen::Inspection(reader)).is_none());
+        let gallery = Presenter::gallery(Gallery::default());
+        assert!(header_destination(&Screen::Example(gallery)).is_none());
+
+        let mut sample = Screen::Example(Presenter::source_fixture());
+        for expected in [Tool::ViewNote, Tool::ViewSource] {
+            assert!(header_destination(&sample).is_none());
+            let Screen::Example(p) = &mut sample else {
+                unreachable!()
+            };
+            let other = p.present().view_destination().expect("sample switch");
+            assert_eq!(other.tool, Some(expected));
+            p.activate(other.activation.expect("switch sample"));
+        }
+
+        let mut sessions = gallery_table::small_session();
+        for expected in [Tool::ViewSource, Tool::ViewTable] {
+            let screen = sessions.active_mut().expect("document");
+            let other = header_destination(screen).expect("desktop switch");
+            assert_eq!(other.tool, Some(expected));
+            let Screen::Example(p) = screen else {
+                unreachable!()
+            };
+            p.activate(other.activation.expect("switch document"));
+        }
+    }
+
+    #[test]
+    fn desktop_table_dispatch_has_one_action_per_tool_and_a_shared_destination() {
+        let sessions = pell_views::presentation::gallery_table::small_session();
+        let screen = sessions.active().expect("document");
+        let open = sessions.active_id().expect("open");
+        let commands = super::actions(screen, Pending::Nothing, open);
+        for (i, (_, tool, _)) in commands.iter().enumerate() {
+            assert!(!commands[..i].iter().any(|(_, other, _)| other == tool));
+        }
+        assert!(commands.iter().any(|(home, tool, action)| matches!(
+            (home, tool, action),
+            (Home::More, Tool::ViewSource, Action::Control(..))
+        )));
+        assert!(commands.iter().any(|(_, tool, action)| {
+            matches!((tool, action), (Tool::FilterRows, Action::Table(key, _)) if key.open == open)
+        }));
+        assert!(
+            commands
+                .iter()
+                .any(|(_, _, action)| matches!(action, Action::Command(FileCommand::SaveAs)))
+        );
+        assert!(!super::actions(screen, Pending::Opens, open).iter().any(
+            |(_, _, action)| matches!(
+                action,
+                Action::Command(FileCommand::SaveAs | FileCommand::Save)
+            )
+        ));
+    }
+
+    #[test]
+    fn desktop_table_menu_refreshes_after_a_projection_changes_the_frame() {
+        let mut sessions = pell_views::presentation::gallery_table::small_session();
+        let open = sessions.active_id().expect("table");
+        let list = |sessions: &WindowSessions| {
+            super::actions(sessions.active().expect("active"), Pending::Nothing, open)
+                .into_iter()
+                .map(|(_, tool, action)| (tool, action))
+                .collect::<Vec<_>>()
+        };
+        let rows = carry_rows(Vec::new(), list(&sessions), || ());
+        assert!(same_commands(&rows, &list(&sessions)));
+        crate::content::table::grid(&mut sessions)
+            .expect("grid")
+            .set_compact(true);
+        assert!(!same_commands(&rows, &list(&sessions)));
+    }
 
     #[test]
     fn tabs_reserve_the_modified_mark_and_an_active_close_control() {
@@ -2111,20 +2303,52 @@ mod tests {
         takes_lost_focus(true, false, stand_in(header, held).is_some(), true)
     }
 
-    fn header_at(client: f32, active: usize, overflow: f32) -> header_layout::DocumentHeader {
-        header_layout::document_header(header_layout::HeaderInput {
-            client,
-            pane: Bounds {
-                start: 0.,
-                end: client,
-            },
-            leading: 4.,
-            trailing: 141.25,
-            file: true,
-            tabs: &[180.; 12],
+    fn header_input(
+        client: f32,
+        active: usize,
+        overflow: f32,
+    ) -> header_layout::HeaderInput<'static> {
+        let caption = pell_platform::Caption::Overlay {
+            right: px(138.25),
+            height: px(32.),
+        };
+        let pane = Bounds {
+            start: 0.,
+            end: client,
+        };
+        crate::chrome::Chrome::layout(caption, px(client)).header_input(
+            px(client),
+            pane,
+            true,
+            &[180.; 12],
             active,
             overflow,
-        })
+        )
+    }
+
+    #[test]
+    fn desktop_table_focus_order_skips_folded_controls() {
+        for client in [430., 1080.] {
+            for view in [true, false] {
+                let header = document_header(header_layout::HeaderInput {
+                    view,
+                    ..header_input(client, 0, 43.)
+                });
+                let order = trailing_controls(&header, Some("file"), Some("view"), "more")
+                    .collect::<Vec<_>>();
+                let expected = match (client > 430., view) {
+                    (true, true) => vec!["file", "view", "more"],
+                    (false, true) => vec!["view", "more"],
+                    (true, false) => vec!["file", "more"],
+                    (false, false) => vec!["more"],
+                };
+                assert_eq!(order, expected);
+                assert_eq!(
+                    stand_in(&header, Held::File),
+                    (client == 430.).then_some(MORE)
+                );
+            }
+        }
     }
 
     #[test]
@@ -2133,7 +2357,9 @@ mod tests {
         for _ in 1..12 {
             sessions.add_background(untitled());
         }
-        let header = |sessions: &WindowSessions| header_at(1080., sessions.active_index(), 43.);
+        let header = |sessions: &WindowSessions| {
+            document_header(header_input(1080., sessions.active_index(), 43.))
+        };
         let before = header(&sessions);
         let Fit::Visible { tabs, .. } = &before.tabs else {
             panic!("visible tabs");
@@ -2153,16 +2379,16 @@ mod tests {
 
     #[test]
     fn a_focused_file_or_plus_folded_over_files_continues_on_more() {
-        let wide = header_at(1080., 0, 43.);
+        let wide = document_header(header_input(1080., 0, 43.));
         for held in [Held::File, Held::Plus] {
             assert_eq!(stand_in(&wide, held), None);
         }
         // File folds first, and plus only when there is less room still.
-        let narrow = header_at(430., 0, 42.);
+        let narrow = document_header(header_input(430., 0, 42.));
         assert_eq!(stand_in(&narrow, Held::File), Some(MORE));
         assert!(!search_takes(&narrow, Held::File));
         assert_eq!(stand_in(&narrow, Held::Plus), None);
-        let narrowest = header_at(430., 0, 43.);
+        let narrowest = document_header(header_input(430., 0, 43.));
         for held in [Held::File, Held::Plus] {
             assert_eq!(stand_in(&narrowest, held), Some(MORE));
             assert!(!search_takes(&narrowest, held));

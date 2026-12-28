@@ -4,8 +4,8 @@ mod notice;
 pub(super) mod status;
 
 pub(super) use super::viewport::{CLEAR, Insets};
-use super::viewport::{beneath_dock, in_pane, mount, pane_bounds};
-use super::{Host, Palette, Screen, application, content_layer, island};
+use super::viewport::{in_pane, pane_bounds};
+use super::{Host, Palette, Screen, application, content, content_layer, island};
 use super::{controls::Face, icon::Icon};
 use gpui::{
     AnyElement, Bounds, Context, Div, Pixels, Stateful, Window, point, prelude::*, px, size,
@@ -170,7 +170,7 @@ impl Host {
         &mut self,
         p: Palette,
         view: Presentation,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Stateful<Div>, Option<Control>, Option<AnyElement>) {
         // The desktop offers this view in More.
@@ -192,14 +192,26 @@ impl Host {
             Content::Source { redo, status, .. } => (None, redo, status),
             Content::Gallery { .. } => unreachable!("catalog has its own surface"),
         };
+        let table = self.table_surface();
         let history = [view.undo, redo];
         let details = self.status_button(p, cx);
         let Some(Screen::Example(presenter)) = self.sessions.active() else {
             unreachable!("inspection has its own surface");
         };
-        let metrics = presenter
-            .status_metrics()
-            .expect("editable document metrics");
+        let metrics = match table {
+            Some(key) => status::Metrics::Table(presenter.table(key.open).map_or_else(
+                || pell_views::presentation::table_tools::Status {
+                    location: None,
+                    size: self.rebuild.label().into(),
+                },
+                |grid| pell_views::presentation::table_tools::status(&grid),
+            )),
+            None => status::Metrics::Text(
+                presenter
+                    .status_metrics()
+                    .expect("editable document metrics"),
+            ),
+        };
         let pane = self.document_pane(window);
         let client = window.viewport_size();
         let viewport = pane_bounds(pane, client.height);
@@ -220,7 +232,8 @@ impl Host {
             !file_notices.is_empty(),
             self.menu_open() || self.tabs.menu.is_some(),
         );
-        if lines.is_none()
+        if table.is_none()
+            && lines.is_none()
             && above.keeps_ink()
             && p.theme.local_surface(SurfaceRole::Island).is_some()
             && let Some(materials) = &self.materials
@@ -241,7 +254,7 @@ impl Host {
             status::StatusPane {
                 layer: layer.clone(),
                 width: pane.width(),
-                source: lines.is_none(),
+                source: lines.is_none() && table.is_none(),
                 // Document details leaves the row it explains in place.
                 sheet_open: self.panel.is_some() && !self.showing_document_details(),
             },
@@ -255,6 +268,14 @@ impl Host {
         );
         insets.leading = px(pane.start);
         insets.clear_top(obstruction);
+        if table.is_some() && (self.dialog.is_some() || self.file_lifecycle.review().is_some()) {
+            let body = self.desktop_grid(p, insets.start, lower, window, cx);
+            return (
+                content::mount(content_layer("document-backdrop", p), pane, body, None),
+                None,
+                None,
+            );
+        }
         if let Some(dialog) = &self.dialog {
             // The mask stays in window coordinates, like the pane it is compared with.
             let caption = caption_mask(self.caption, client.width);
@@ -280,12 +301,16 @@ impl Host {
             // Share the live frame's placement and clipping without mounting
             // focus handles, status nodes or commands beneath the decision.
             let root = content_layer("document-backdrop", p);
-            return (mount(root, beneath_dock(pane, body)), None, None);
+            return (content::mount(root, pane, body, None), None, None);
         }
         // A sheet shows the file messages itself and covers the rest, which
         // screen readers must not reach either.
         let sheet = self.sheet_open();
-        let body = if let Some(lines) = lines {
+        let body = if table.is_some() {
+            self.note_focus = None;
+            self.desktop_grid(p, insets.start, lower, window, cx)
+                .id("table-body")
+        } else if let Some(lines) = lines {
             if sheet {
                 self.note_focus = None;
                 self.note_paint_only(p, lines, insets, None, viewport, Default::default())
@@ -343,25 +368,31 @@ impl Host {
                         ),
                 )
             })
-            .when_some(lower.tools.filter(|_| !sheet), |controls, bounds| {
-                controls.child(
-                    layer
-                        .island(p)
-                        .absolute()
-                        .left(px(bounds.left))
-                        .bottom(px(bounds.bottom))
-                        .flex_nowrap()
-                        .children(
-                            history
-                                .into_iter()
-                                .map(|item| self.tracked_button(p, item, Face::Icon, cx)),
-                        ),
-                )
-            })
+            .when_some(
+                lower.tools.filter(|_| !sheet && table.is_none()),
+                |controls, bounds| {
+                    controls.child(
+                        layer
+                            .island(p)
+                            .absolute()
+                            .left(px(bounds.left))
+                            .bottom(px(bounds.bottom))
+                            .flex_nowrap()
+                            .children(
+                                history
+                                    .into_iter()
+                                    .map(|item| self.tracked_button(p, item, Face::Icon, cx)),
+                            ),
+                    )
+                },
+            )
             .children(status_island.filter(|_| !sheet))
             .children(file_notices);
-        let surface = beneath_dock(pane, body).child(controls);
-        (mount(root, surface), view.new_note, file)
+        (
+            content::mount(root, pane, body, controls),
+            view.new_note,
+            file,
+        )
     }
 }
 
@@ -468,7 +499,8 @@ mod tests {
         for (leading, axis, prose) in [(None, 540., 242.), (Some(252.), 666., 368.)] {
             let pane = panels::fit(client.into(), 0., leading, None, panels::Side::Leading).editor;
             let viewport = pane_bounds(pane, px(720.));
-            let header = chrome.document_header(client, pane, true, &[120.], 0, 0.);
+            let input = chrome.header_input(client, pane, true, &[120.], 0, 0.);
+            let header = placement::shell::document_header(input);
             assert_eq!(0.5 * (header.strip.start + header.strip.end), axis);
 
             // Everything below is local to the pane until its parent adds the offset.

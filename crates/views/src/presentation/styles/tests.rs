@@ -3,19 +3,22 @@ use crate::table_style::*;
 use std::{
     fs,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
-        let n = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("pell-styles-{}-{n}", std::process::id()));
-        fs::create_dir(&dir).expect("new disposable root");
-        Self(dir.canonicalize().expect("absolute path"))
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("pell-styles-{}-{n}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                result => result.expect("new disposable root"),
+            }
+            return Self(dir.canonicalize().expect("absolute path"));
+        }
     }
     fn root(&self) -> PathBuf {
         self.0.join("private")

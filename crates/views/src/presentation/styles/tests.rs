@@ -347,24 +347,44 @@ fn pick(name: &str) -> Intent {
 
 #[test]
 fn latest_pick_survives_panel_close_while_initial_write_is_pending() {
-    let dir = Scratch::new();
-    let target = dir.file("rapid.csv", CSV);
-    let mut book = dir.open();
-    let panel = show(&book, &target);
-    let task = PendingPicks::default();
-    let window = task.clone();
-    window.replace(Reference::BuiltIn(key("card")));
-    window.replace(Reference::BuiltIn(key("bold")));
-    drop(window);
-    book.apply(&panel, pick("grid")).expect("initial write");
-    let last = task.take().expect("pending choice");
-    apply(&mut book, &target, Intent::Pick(last));
-    assert!(task.take().is_none());
-    assert_eq!(show(&dir.open(), &target).style, Preset::Bold.style());
-    assert_eq!(
-        apply(&mut book, &target, Intent::Undo).style,
-        Preset::Grid.style()
-    );
+    for replaced in [false, true] {
+        let dir = Scratch::new();
+        let target = dir.file("rapid.csv", CSV);
+        let owner = (OpenId::new(), target.clone());
+        let mut book = dir.open();
+        let panel = show(&book, &target);
+        let Offer::Start(Some(task)) = panel.offer(&pick("grid"), false, None) else {
+            panic!("first pick")
+        };
+        let mut write = Publication::start(owner.clone(), 1);
+        let window = task.clone();
+        for next in ["card", "bold"] {
+            assert!(matches!(
+                panel.offer(&pick(next), true, Some(&window)),
+                Offer::Queued
+            ));
+        }
+        drop(window);
+        write.defer_close();
+        let first = book.apply(&panel, pick("grid"));
+        let last = task.next_after(&first).expect("pending choice");
+        assert_eq!(show(&dir.open(), &target).style, Preset::Grid.style());
+        let result = book.apply(&show(&book, &target), Intent::Pick(last));
+        assert!(task.next_after(&result).is_none());
+        let session = if replaced { 2 } else { 1 };
+        assert_eq!(
+            write.finish(&mut book, Some(&owner), session, false, result.is_ok()),
+            (!replaced, Outcome::Close)
+        );
+        assert_eq!(show(&dir.open(), &target).style, Preset::Bold.style());
+        assert_eq!(show(&book, &target).can_undo, !replaced);
+        if !replaced {
+            assert_eq!(
+                apply(&mut book, &target, Intent::Undo).style,
+                Preset::Grid.style()
+            );
+        }
+    }
 }
 
 #[test]

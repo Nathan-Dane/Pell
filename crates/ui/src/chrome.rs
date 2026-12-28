@@ -689,8 +689,16 @@ fn settings_reserves_a_button_on_empty_and_document_captions_and_releases_it_for
             // native Windows controls, keep the active tab and its close face.
             let mut input = chrome.header_input(client, pane, true, &[180.; 10], 1, 43.);
             input.view = true;
-            let header = shell::document_header(input);
-            assert!(header.view.is_some());
+            let header = shell::document_header_with_styles(input, true);
+            let brush = header.brush.expect("Styles");
+            assert_eq!(brush.end + shell::GAP, header.more.start);
+            assert_eq!(header.view.is_none(), width == 430. && right > px(0.));
+            if let Some(view) = header.view {
+                assert_eq!(view.end + shell::GAP, brush.start);
+            } else {
+                assert_eq!(header.menu_face(true), header.more);
+                assert_eq!(header.menu_face(false), header.more);
+            }
             assert!(
                 matches!(&header.tabs, placement::tabs::Fit::Visible {tabs, active_width, ..}
                 if tabs.contains(&1) && *active_width >= shell::MIN_ACTIVE_TAB)
@@ -710,17 +718,27 @@ fn settings_reserves_a_button_on_empty_and_document_captions_and_releases_it_for
                 assert!(start + chrome.settings_width() <= client - right);
                 assert!(header.strip.end <= header.trailing.start);
                 let center = start + chrome.settings_width() * 0.5;
-                let draggable = |c: Chrome, i, y| {
+                let draggable = |c: Chrome, i, center, y| {
                     c.regions(client, right, i)
                         .any(|(l, t, r, b)| l <= center && center < r && t <= px(y) && px(y) < b)
                 };
-                assert!(!draggable(chrome, islands, 30.));
+                assert!(!draggable(chrome, islands, center, 30.));
+                if workspace.is_some() {
+                    assert!(!draggable(chrome, islands, px(brush.start + 1.), 30.));
+                    assert!(!draggable(chrome, islands, px(header.more.start + 1.), 30.));
+                    for (left, right) in [
+                        (header.files.end, header.strip.start),
+                        (header.strip.end, header.trailing.start),
+                    ] {
+                        assert!(draggable(chrome, islands, px((left + right) / 2.), 30.));
+                    }
+                }
                 let modal = Chrome {
                     settings_open: true,
                     ..chrome
                 };
-                assert!(draggable(modal, Islands::default(), 43.));
-                assert!(!draggable(modal, Islands::default(), 44.));
+                assert!(draggable(modal, Islands::default(), center, 43.));
+                assert!(!draggable(modal, Islands::default(), center, 44.));
             }
         }
     }

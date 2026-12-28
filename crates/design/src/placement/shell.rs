@@ -25,7 +25,7 @@ pub struct HeaderInput<'a> {
     pub trailing: f32,
     /// Whether File may have its own control beside More.
     pub file: bool,
-    /// Reserve a button beside More for an offered view destination.
+    /// Offer a view destination in the trailing island.
     pub view: bool,
     /// Full measured widths in tab order. The active one includes its close control.
     pub tabs: &'a [f32],
@@ -51,12 +51,14 @@ pub struct DocumentHeader {
     pub overflow: Option<Overflow>,
     /// The plus button inside the strip, unless it folded into More.
     pub plus: Option<Bounds>,
-    /// The island holding File, the optional view destination and More.
+    /// The island holding File, the view destination, Styles and More.
     pub trailing: Bounds,
     /// The File button inside the trailing island, unless it folded into More.
     pub file: Option<Bounds>,
-    /// The view destination immediately before More, when offered.
+    /// The view destination, unless it folded into More.
     pub view: Option<Bounds>,
+    /// Table styles stays beside More even when View folds.
+    pub brush: Option<Bounds>,
     /// The More button, which is always present.
     pub more: Bounds,
 }
@@ -82,25 +84,32 @@ impl DocumentHeader {
 /// the active one. File folds into More next, followed by plus. The overflow
 /// count goes only when both are folded and the title still has no room.
 pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
+    document_header_with_styles(input, false)
+}
+
+/// Reserve the Styles brush in both table and source views. Only fold the
+/// view switch when even the narrowest drag gaps cannot keep the active tab.
+pub fn document_header_with_styles(input: HeaderInput<'_>, brush: bool) -> DocumentHeader {
     let button = header(input.client).button;
-    let extra = if input.view { button + GAP } else { 0. };
+    let step = button + GAP;
+    let styles = if brush { step } else { 0. };
     let files = Bounds {
         start: input.leading,
         end: input.leading + button + 2. * ISLAND_INSET,
     };
     let left = files.end + DRAG_GAP;
-    let trailing = |file: bool| {
+    let trailing = |file: bool, view: bool| {
         let end = input.client - input.trailing;
-        let buttons = if file { 2. * button + GAP } else { button };
+        let buttons = button + styles + if file { step } else { 0. } + if view { step } else { 0. };
         Bounds {
-            start: end - buttons - extra - 2. * ISLAND_INSET,
+            start: end - buttons - 2. * ISLAND_INSET,
             end,
         }
     };
     // Room inside the strip for the tabs and any overflow control.
-    let room = |file: bool, plus: bool| {
+    let room = |file: bool, plus: bool, view: bool| {
         let plus = if plus { GAP + button } else { 0. };
-        trailing(file).start - DRAG_GAP - left - 2. * ISLAND_INSET - plus
+        trailing(file, view).start - DRAG_GAP - left - 2. * ISLAND_INSET - plus
     };
     let counted_width = input.overflow.max(button);
     let several = input.tabs.len() > 1;
@@ -111,21 +120,23 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
     let (file, plus) = [(input.file, true), (false, true)]
         .into_iter()
         .find(|&(file, plus)| {
-            let room = room(file, plus);
+            let room = room(file, plus, input.view);
             total <= room || room - reserve >= MIN_ACTIVE_TAB
         })
         .unwrap_or((false, false));
     // After folding both buttons and dropping the count, a wide native
     // caption can still crowd out the active tab. Borrow equally from the
     // two drag gaps, keeping a draggable strip on each side.
-    let room = room(file, plus);
-    let needed = total.min(MIN_ACTIVE_TAB + if several { button + GAP } else { 0. });
+    let needed = total.min(MIN_ACTIVE_TAB + if several { step } else { 0. });
+    let view =
+        input.view && (!brush || room(file, plus, true) + 2. * (DRAG_GAP - MIN_DRAG_GAP) >= needed);
+    let room = room(file, plus, view);
     let reclaim = ((needed - room) / 2.)
         .ceil()
         .clamp(0., DRAG_GAP - MIN_DRAG_GAP);
     let left = left - reclaim;
     let room = room + 2. * reclaim;
-    let trailing = trailing(file);
+    let trailing = trailing(file, view);
     let more = Bounds {
         start: trailing.end - ISLAND_INSET - button,
         end: trailing.end - ISLAND_INSET,
@@ -196,8 +207,12 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
         }),
         trailing,
         file,
-        view: input.view.then_some(Bounds {
-            start: more.start - GAP - button,
+        view: view.then_some(Bounds {
+            start: more.start - styles - step,
+            end: more.start - styles - GAP,
+        }),
+        brush: brush.then_some(Bounds {
+            start: more.start - step,
             end: more.start - GAP,
         }),
         more,
@@ -474,6 +489,54 @@ mod tests {
             assert!(layout.strip.start - layout.files.end >= MIN_DRAG_GAP);
             assert!(layout.trailing.start - layout.strip.end >= MIN_DRAG_GAP);
         }
+    }
+
+    #[test]
+    fn styles_folds_view_only_after_exhausting_the_drag_gaps() {
+        let fit = |client, tabs: &[f32], view| {
+            document_header_with_styles(
+                HeaderInput {
+                    client,
+                    pane: whole(client),
+                    leading: 4.,
+                    trailing: 178.,
+                    file: true,
+                    view,
+                    tabs,
+                    active: 0,
+                    overflow: 43.,
+                },
+                true,
+            )
+        };
+        let tabs = [212.; 12];
+        for (client, visible) in [(430., false), (453.75, false), (454., true), (1080., true)] {
+            let layout = fit(client, &tabs, true);
+            let brush = layout.brush.expect("Styles stays beside More");
+            assert_eq!(brush.end + GAP, layout.more.start);
+            assert_eq!(layout.view.is_some(), visible);
+            assert!(
+                matches!(layout.tabs, Fit::Visible { active_width, .. } if active_width >= MIN_ACTIVE_TAB)
+            );
+            assert!(layout.strip.start - layout.files.end >= MIN_DRAG_GAP);
+            assert!(layout.trailing.start - layout.strip.end >= MIN_DRAG_GAP);
+            if !visible {
+                assert_eq!(layout, fit(client, &tabs, false));
+                assert_eq!(
+                    layout.overflow_start().expect("overflow")
+                        + layout.overflow.expect("tabs").width,
+                    layout.strip.end - ISLAND_INSET
+                );
+            }
+        }
+        // One tab needs no overflow button, so View still fits.
+        assert!(fit(430., &tabs[..1], true).view.is_some());
+        let wide = fit(1080., &tabs, true);
+        assert!(wide.plus.is_some());
+        assert_eq!(
+            wide.file.expect("File").end + GAP,
+            wide.view.expect("View").start
+        );
     }
 
     #[test]

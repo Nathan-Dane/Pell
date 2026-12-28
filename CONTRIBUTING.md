@@ -443,6 +443,13 @@ the window until each folds away. Focus should move to **More**. Open **+**, **F
 and **More**, then press Escape. The menu should open over Files and return to its
 button. Choose Undo from **More**. The note should show.
 
+On Windows with a 138 px caption overlay, open several tabs and edit a CSV
+with a long name. Focus **View Source** and narrow the window to 430 logical
+pixels. Check that focus moves to **More**, the active tab keeps its title,
+unsaved mark and close button, and the paintbrush and Settings cog remain
+visible. Drag on each side of the tab strip. Use **More** to switch to Source
+and back. Widen the window and check that the view button returns.
+
 Edit a note that has a file, cover it and press Ctrl+S or ⌘S. The file should be
 saved with Files still open, and focus should not move. Repeat with **Save** in the
 **File** menu, where focus should go to the search. Let a slow save fail. The message

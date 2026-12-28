@@ -1340,6 +1340,8 @@ impl Host {
         let is = |id: ControlId| self.buttons.get(&id) == Some(focus);
         let held = if is(super::files::FILE_BUTTON) {
             Held::File
+        } else if is(("desktop", VIEW)) {
+            Held::View
         } else if PLUS_BUTTONS.into_iter().any(is) {
             Held::Plus
         } else {
@@ -1400,16 +1402,7 @@ impl Host {
         input.view = destination.is_some();
         let table_live = self.table_surface().is_some();
         let brush = table_live || destination.is_some();
-        let extra = if brush {
-            f32::from(chrome.button) + header_layout::GAP
-        } else {
-            0.
-        };
-        input.trailing += extra;
-        let mut header = header_layout::document_header(input);
-        header.trailing.end += extra;
-        header.more.start += extra;
-        header.more.end += extra;
+        let header = header_layout::document_header_with_styles(input, brush);
         self.islands.workspace = Some(super::chrome::WorkspaceIslands::document(
             &header,
             self.caption,
@@ -1663,7 +1656,7 @@ impl Host {
                 &header,
                 file,
                 destination.map(IntoElement::into_any_element),
-                brush.then(|| {
+                header.brush.map(|_| {
                     self.style_entry(
                         p,
                         chrome.button,
@@ -1744,6 +1737,7 @@ enum Held {
     Tab(usize),
     File,
     Plus,
+    View,
 }
 
 /// The control that still offers what this one did, once the header has no room
@@ -1755,6 +1749,7 @@ fn stand_in(header: &header_layout::DocumentHeader, held: Held) -> Option<usize>
             (!shown && header.overflow.is_some(), OVERFLOW)
         }
         Held::File => (header.file.is_none(), MORE),
+        Held::View => (header.view.is_none(), MORE),
         Held::Plus => (header.plus.is_none(), MORE),
     };
     gone.then_some(slot)
@@ -2124,6 +2119,13 @@ mod tests {
             let screen = sessions.active_mut().expect("document");
             let other = header_destination(screen).expect("desktop switch");
             assert_eq!(other.tool, Some(expected));
+            assert!(
+                more_actions(screen, Pending::Nothing, false, false)
+                    .iter()
+                    .any(
+                        |(tool, action)| *tool == expected && matches!(action, Action::Control(..))
+                    )
+            );
             let Screen::Example(p) = screen else {
                 unreachable!()
             };
@@ -2376,21 +2378,34 @@ mod tests {
     fn desktop_table_focus_order_skips_folded_controls() {
         for client in [430., 1080.] {
             for view in [true, false] {
-                let header = document_header(header_layout::HeaderInput {
-                    view,
-                    ..header_input(client, 0, 43.)
-                });
+                let mut input = header_input(client, 0, 43.);
+                input.view = view;
+                if client == 430. {
+                    // Compact Settings island and its gap beside native controls.
+                    input.trailing += 37.;
+                }
+                let header = header_layout::document_header_with_styles(input, view);
+                assert!(matches!(header.tabs, Fit::Visible { .. }));
+                if view {
+                    assert_eq!(
+                        stand_in(&header, Held::View),
+                        (client == 430.).then_some(MORE)
+                    );
+                    if client == 430. {
+                        assert!(!search_takes(&header, Held::View));
+                    }
+                }
                 let order = trailing_controls(
                     &header,
                     Some("file"),
                     Some("view"),
-                    view.then_some("brush"),
+                    header.brush.map(|_| "brush"),
                     "more",
                 )
                 .collect::<Vec<_>>();
                 let expected = match (client > 430., view) {
                     (true, true) => vec!["file", "view", "brush", "more"],
-                    (false, true) => vec!["view", "brush", "more"],
+                    (false, true) => vec!["brush", "more"],
                     (true, false) => vec!["file", "more"],
                     (false, false) => vec!["more"],
                 };

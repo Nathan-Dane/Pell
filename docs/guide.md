@@ -365,7 +365,9 @@ but has no Source switch, row moves or Save.
 
 In an editable table, choose **View Source** in the header or **More** to
 edit the text. A selected field includes its surrounding quotes in Source.
-Choose **View Table** to return to the grid. Switching views leaves the
+Choose **View Table** to return to the grid. In a narrow window the view
+button may move into **More** to keep the active tab visible. If the button
+had keyboard focus, focus moves to **More**. Switching views leaves the
 document unchanged.
 
 Click a cell once and type to replace its contents. Double-click to place

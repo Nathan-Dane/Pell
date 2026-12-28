@@ -519,8 +519,11 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sessions.browser_mut().set_folders_first(enabled);
+        let browser = self.sessions.browser_mut();
+        let row = browser.focused_row();
+        browser.set_folders_first(enabled);
         self.browsed(window, cx);
+        self.hold_row(row, window);
     }
 
     /// Show Files. The search, its text and the scroll position survive from the

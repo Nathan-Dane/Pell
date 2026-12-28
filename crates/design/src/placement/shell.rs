@@ -12,6 +12,7 @@ pub const GAP: f32 = 2.;
 /// The active tab stops shrinking here, including its mark and close control.
 pub const MIN_ACTIVE_TAB: f32 = 104.;
 const DRAG_GAP: f32 = 16.;
+const MIN_DRAG_GAP: f32 = 4.;
 const MENU_MARGIN: f32 = 10.;
 
 pub struct HeaderInput<'a> {
@@ -114,7 +115,16 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
             total <= room || room - reserve >= MIN_ACTIVE_TAB
         })
         .unwrap_or((false, false));
+    // After folding both buttons and dropping the count, a wide native
+    // caption can still crowd out the active tab. Borrow equally from the
+    // two drag gaps, keeping a draggable strip on each side.
     let room = room(file, plus);
+    let needed = total.min(MIN_ACTIVE_TAB + if several { button + GAP } else { 0. });
+    let reclaim = ((needed - room) / 2.)
+        .ceil()
+        .clamp(0., DRAG_GAP - MIN_DRAG_GAP);
+    let left = left - reclaim;
+    let room = room + 2. * reclaim;
     let trailing = trailing(file);
     let more = Bounds {
         start: trailing.end - ISLAND_INSET - button,
@@ -124,7 +134,7 @@ pub fn document_header(input: HeaderInput<'_>) -> DocumentHeader {
         start: trailing.start + ISLAND_INSET,
         end: trailing.start + ISLAND_INSET + button,
     });
-    let right = trailing.start - DRAG_GAP;
+    let right = trailing.start - DRAG_GAP + reclaim;
     let minimum = input
         .tabs
         .get(input.active)
@@ -437,6 +447,32 @@ mod tests {
                     assert!(layout.file.is_some() && layout.plus.is_some());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn narrow_caption_keeps_the_active_tab_and_two_drag_gaps_after_folding() {
+        for trailing in [178., 178.25, 181.] {
+            let layout = document_header(HeaderInput {
+                client: 430.,
+                pane: whole(430.),
+                leading: 4.,
+                trailing,
+                file: true,
+                view: true,
+                tabs: &[180.; 12],
+                active: 5,
+                overflow: 43.,
+            });
+            assert!(layout.file.is_none() && layout.plus.is_none());
+            assert!(layout.view.is_some());
+            assert!(!layout.overflow.expect("open tabs").counted);
+            assert!(
+                matches!(layout.tabs, Fit::Visible {tabs, active_width, overflow:true}
+                if tabs == (5..6) && active_width >= MIN_ACTIVE_TAB)
+            );
+            assert!(layout.strip.start - layout.files.end >= MIN_DRAG_GAP);
+            assert!(layout.trailing.start - layout.strip.end >= MIN_DRAG_GAP);
         }
     }
 

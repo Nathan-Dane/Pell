@@ -685,14 +685,18 @@ fn settings_reserves_a_button_on_empty_and_document_captions_and_releases_it_for
                 start: 0.,
                 end: width,
             };
-            let header = shell::document_header(chrome.header_input(
-                client,
-                pane,
-                true,
-                &[180.; 10],
-                0,
-                43.,
-            ));
+            // A long editable CSV also offers a view destination. Even with
+            // native Windows controls, keep the active tab and its close face.
+            let mut input = chrome.header_input(client, pane, true, &[180.; 10], 1, 43.);
+            input.view = true;
+            let header = shell::document_header(input);
+            assert!(header.view.is_some());
+            assert!(
+                matches!(&header.tabs, placement::tabs::Fit::Visible {tabs, active_width, ..}
+                if tabs.contains(&1) && *active_width >= shell::MIN_ACTIVE_TAB)
+            );
+            assert!(header.files.end < header.strip.start);
+            assert!(header.strip.end < header.trailing.start);
             for workspace in [
                 None,
                 Some(WorkspaceIslands::document(&header, caption, client)),

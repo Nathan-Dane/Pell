@@ -18,7 +18,7 @@ pub struct Scale {
     most: u8,
     code: bool,
     comparable: bool,
-    decimal_comma: bool,
+    allow_grouping: bool,
     ambiguous: bool,
 }
 
@@ -143,7 +143,10 @@ impl ColumnScan {
         self.count += 1;
         self.low = self.low.min(n.value);
         self.high = self.high.max(n.value);
-        self.separator = self.separator.or(n.separator);
+        // Prefer a period for unmarked integers in a mixed column, regardless of row order.
+        if self.separator.is_none() || n.separator == Some('.') {
+            self.separator = n.separator;
+        }
         self.most = self.most.max(n.fraction.len().min(4) as u8);
         self.non_integer |= n.separator.is_some()
             || !n.prefix.is_empty()
@@ -166,7 +169,7 @@ impl ColumnScan {
             code,
             ambiguous: self.grouped_comma && (self.decimal_comma || !self.clear_grouping),
             comparable: !self.mixed_units,
-            decimal_comma: self.decimal_comma,
+            allow_grouping: self.clear_grouping && !self.decimal_comma,
         })
     }
 }
@@ -215,7 +218,7 @@ impl Scale {
             return Cow::Borrowed(value);
         };
         // Totals are displayed with this scale but never vote in the scan.
-        if n.integer.contains(',') && n.separator.is_none() && self.decimal_comma {
+        if n.integer.contains(',') && n.separator.is_none() && !self.allow_grouping {
             return Cow::Borrowed(value);
         }
         let d = places as usize - 1;

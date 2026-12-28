@@ -573,6 +573,8 @@ impl Builder<'_, '_> {
                 if !crate::content::table::secondary_press(event) {
                     return;
                 }
+                window.prevent_default();
+                cx.stop_propagation();
                 let state = &mut host.tabs.styles;
                 if state.epoch != epoch || state.busy || state.question.is_some() {
                     return;
@@ -590,8 +592,6 @@ impl Builder<'_, '_> {
                 };
                 state.opener = Some(options.clone());
                 state.anchor = Some(stop.motion.clone());
-                window.prevent_default();
-                cx.stop_propagation();
                 host.style_action(
                     Action::Ask(Question::Options(index), String::new()),
                     window,
@@ -614,6 +614,12 @@ impl Builder<'_, '_> {
         });
         let face = face.track_focus(&focus).on_click(self.cx.listener(
             move |host, event: &gpui::ClickEvent, window, cx| {
+                if origin.options_key().is_some()
+                    && let gpui::ClickEvent::Mouse(click) = event
+                    && crate::content::table::secondary_press(&click.down)
+                {
+                    return;
+                }
                 if hold.is_some()
                     && matches!(event, gpui::ClickEvent::Mouse(_))
                     && std::mem::take(&mut host.tabs.styles.repeated)

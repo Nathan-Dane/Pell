@@ -169,6 +169,8 @@ struct Frame {
     slide: Option<(Instant, Rect)>,
     target: Option<(f32, u32)>,
     presented: Option<(f32, u32)>,
+    roll_from: (f32, f32),
+    rolled: (f32, f32),
     transition: Option<(Instant, f32, u32)>,
 }
 
@@ -217,7 +219,10 @@ impl Frame {
             self.slide = previous
                 .filter(|r| r.origin.y == bounds.origin.y && r.size.height == bounds.size.height)
                 .map(|from| (now, from));
-        } else if self.bounds != Some(bounds) {
+        } else if self
+            .bounds
+            .is_some_and(|old| old.origin.x != bounds.origin.x || old.size != bounds.size)
+        {
             self.slide = None;
         }
         self.bounds = Some(bounds);
@@ -266,12 +271,29 @@ impl Motion {
         self.0.set(frame);
         (old, ink, t)
     }
+    fn roll_at(&self, value: u8, reduced: bool) -> (f32, f32) {
+        let before = self.0.get();
+        let value = f32::from(value);
+        let (old, _, t) = self.transition(value, 0, reduced, 160.);
+        let mut frame = self.0.get();
+        if before.target != frame.target {
+            frame.roll_from = if before.transition.is_some() {
+                before.rolled
+            } else {
+                ((value - old).signum() * 9.9, 0.)
+            };
+        }
+        let (offset, opacity) = frame.roll_from;
+        frame.rolled = (offset * (1. - t), opacity + (1. - opacity) * t);
+        self.0.set(frame);
+        frame.rolled
+    }
     pub(crate) fn roll(&self, label: String, value: u8, reduced: bool) -> Div {
-        let (old, _, t) = self.transition(value.into(), 0, reduced, 160.);
+        let (offset, opacity) = self.roll_at(value, reduced);
         div()
             .relative()
-            .top(px((f32::from(value) - old).signum() * 9.9 * (1. - t)))
-            .opacity(t)
+            .top(px(offset))
+            .opacity(opacity)
             .child(label)
     }
     pub(crate) fn sample(&self, face: Div, weight: f32, ink: u32, reduced: bool) -> Div {
@@ -374,6 +396,17 @@ fn reversed_motion_starts_at_last_painted_face_and_weight() {
     assert_eq!(left.face(a, right.selected, true, false, next), Some(shown));
     assert_eq!(left.face(a, None, true, true, next), Some(a));
     assert!(left.slide.is_none());
+    b.origin.y = px(16.);
+    let scrolled = right.face(b, None, true, false, next).expect("scrolled");
+    assert_eq!(scrolled.origin.x, shown.origin.x);
+    assert_eq!(scrolled.origin.y, b.origin.y);
+    let step = Motion::default().at(now);
+    step.roll_at(13, false);
+    step.roll_at(14, false);
+    let step = step.at(next);
+    let rolling = step.roll_at(14, false);
+    assert_eq!(step.roll_at(13, false), rolling);
+    assert_eq!(step.roll_at(13, true), (0., 1.));
     let motion = Motion::default().at(now);
     motion.transition(400., 0, false, 240.);
     motion.transition(700., 0xffffff, false, 240.);

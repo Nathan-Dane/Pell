@@ -196,16 +196,22 @@ mod tests {
         let replay = |step: u64| {
             let mut transition = Transition::default();
             let mut frames = Vec::new();
-            for ms in (0..=240).step_by(step as usize) {
+            for ms in (0..=288).step_by(step as usize) {
                 let style = match ms {
-                    0..=15 => Preset::Grid,
-                    16..=31 => Preset::Heat,
+                    0..=31 => Preset::Grid,
+                    32..=95 => Preset::Heat,
                     _ => Preset::Plain,
                 }
                 .style();
                 let running = transition.sample(&style, false, start + Duration::from_millis(ms));
                 frames.push((running, transition.layers().to_vec()));
             }
+            let at = |ms: u64| &frames[(ms / step) as usize];
+            assert_eq!(at(64).1[0].1, crate::controls::panel::ease(32. / 160.));
+            assert_eq!(at(96).1[0].1, at(96 - step).1[0].1);
+            assert_eq!(at(96).1[1].1, 0.);
+            assert!(at(224).0);
+            assert_eq!(at(256), &(false, vec![]));
             assert_eq!(frames.last(), Some(&(false, vec![])));
             frames
         };

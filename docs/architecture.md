@@ -10,7 +10,7 @@ See [why GPUI](decisions/0001-desktop.md),
 
 Follow an edit from UI through Views and Actions into Document. Follow a
 save from Views through Actions into Storage.
-Only the second path can change a file on disk.
+Actions also runs opt-in draft capture and restores known drafts through Storage.
 
 [Edits](#changes-have-one-owner) · [Input](#input-and-composition) ·
 [History](#document-history-and-lifetime) · [Files](#file-operations) ·
@@ -22,11 +22,12 @@ Only the second path can change a file on disk.
 | Package group | Responsibility |
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
-| actions, mcp | Session-bound edits, file jobs, folder reads and admission in Actions, an in-process edit grant in MCP |
-| storage | Bounded inspection, folder listing, reads of listed files, disk versions and checked file publication |
+| actions, mcp | Session-bound edits, opt-in draft capture and restore, file jobs, folder reads, checked settings changes and admission in Actions, an in-process edit grant in MCP |
+| storage | Bounded inspection, folder listing, reads of listed files, disk versions, checked file publication and draft journals |
 | file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
-| navigation | Source anchors and grapheme movement |
-| settings, layout | Reserved boundaries for preferences and configurable island layout |
+| navigation | Source anchors, grapheme movement and literal search with exact or case-insensitive matching |
+| settings | Parse and rewrite versioned, sparse TOML preferences and combine contrast choices with system requests |
+| layout | Reserved for configurable island layout |
 | views | Portable pane state, presentation, intent routing, file lifecycle, the folder each window browses and what tools, file types and icons mean |
 | design, ui | Portable tokens and placement rules in design, GPUI composition, controls and icon shapes in the kit |
 | platform | Activation, window geometry and native capabilities |
@@ -148,6 +149,39 @@ Reservations bound enrolled owners. History size remains uncapped.
 The application has 256 slots. New sessions leave eight available for
 captures and discarded branches. A fresh untitled session can retry
 enrollment before its first edit.
+
+A host can protect a bounded session with a draft. `Session::protect` returns
+the draft worker, and `Session::apply` hands each effective edit to the capture
+after it succeeds, so typing, Undo, Redo and the MCP grant share one route.
+The host opens the Actions `DraftStore` off the input path and supplies it to
+the worker. The store and journal stay private. The worker reports a stable
+draft identity once a checkpoint exists.
+The first effective edit starts the draft. The input path only sends one
+bounded change, offset by the editor's BOM, into a queue of one, and never
+waits or touches the disk. After a missed, refused or failed change it sends a
+checkpoint before any other edit. A failed checkpoint makes the worker refuse
+queued edits until a checkpoint succeeds, even when the journal still holds
+the same text. A checkpoint reservation leaves seven of the eight transient
+slots, so saves and discarded branches keep priority. Queue or reservation
+pressure makes protection lag. Replies are bound to one capture. The session
+reports the durable sequence, lag and the last failure as separate facts.
+On disconnect it drains pending replies, reports a broken pipe alongside the
+last durable sequence and stops reserving checkpoints. Editing continues.
+Dropping either side keeps the draft.
+
+Off the input thread, Actions can restore a known draft identity. Storage
+leases the original and verifies its journal. Actions admits a new bounded
+session with fresh history and checkpoints its bytes under a new draft
+identity before releasing the original lease. The original stays intact even
+when admission or quota prevents the copy. The handoff includes the capture
+worker and the original's verified sequence and replay diagnostics.
+
+Views adopts the session as an untitled Source document with the recovered
+BOM and first logical newline policy. It starts without a saved baseline,
+file binding or edit grant. Even an empty recovery counts as modified and
+requires checked Save As. The receipt establishes a baseline for the exact
+bytes written, so edits made while saving stay modified. No desktop host
+enables draft capture or restore yet.
 
 ## File operations
 
@@ -873,8 +907,9 @@ the complete opening through the edit limit or the first window above it.
 A display fallback, unsafe bytes, excess size and a refused write probe are
 separate facts. Only a complete safe copy reaches the probe.
 
-Desktop registers CSV as delimited and TSV as a plain filename hint.
-Both names retain the table icon independently of recognition. For a
+Desktop registers CSV and TSV through the same delimited path. Their
+adapters supply only defaults. Both names retain the table icon
+independently of recognition. For a
 delimited descriptor, Views uses the tabular family's evidence and scanner
 inside the open job. Recognition grants no write access.
 Complete safe input with confident evidence gets a table index before the

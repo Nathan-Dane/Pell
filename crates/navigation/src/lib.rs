@@ -1,4 +1,5 @@
 //! Source positions in UTF-8 bytes.
+pub mod find;
 pub mod grapheme;
 pub mod lines;
 pub mod utf16;

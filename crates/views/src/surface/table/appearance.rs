@@ -41,7 +41,13 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
     }
     pub fn layout_pins(&self) -> usize {
         self.requested_pins().max(usize::from(
-            self.state.pinned_preview && self.index.columns() > 1,
+            self.state.pinned_preview
+                && self.index.columns() > 1
+                && self
+                    .state
+                    .preview_mount
+                    .as_ref()
+                    .is_none_or(|mount| mount.strong_count() > 0),
         ))
     }
 
@@ -70,6 +76,15 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
     }
     pub fn set_total(&mut self, enabled: bool) {
         self.state.set_total(enabled);
+    }
+
+    /// Keep this token on the mounted grid. Dropping the scene immediately
+    /// retires any preview, even when the pane is already in a background tab.
+    pub fn mount_preview(&mut self) -> Arc<()> {
+        let mount = Arc::new(());
+        self.state.preview_mount = Some(Arc::downgrade(&mount));
+        self.state.pinned_preview = false;
+        mount
     }
 
     pub fn set_pinned_preview(&mut self, enabled: bool) {

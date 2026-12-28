@@ -951,6 +951,7 @@ fn temporary_pin_changes_geometry_only_until_real_pins_take_over() {
         passive: false,
         movable: true,
     };
+    let mount = grid.mount_preview();
     grid.set_pinned_preview(true);
     let frame = Frame::new(&grid, &area, 1.);
     let columns = Automatic::new(&[100.; 3], None).expect("columns");
@@ -962,6 +963,10 @@ fn temporary_pin_changes_geometry_only_until_real_pins_take_over() {
     grid.set_pinned_preview(false);
     assert_eq!(grid.surface_key(), key);
     assert_eq!(grid.layout_pins(), 0);
+    grid.set_pinned_preview(true);
+    drop(mount);
+    assert_eq!(grid.layout_pins(), 0);
+    let _remounted = grid.mount_preview();
     grid.set_pinned_preview(true);
     grid.set_requested_pins(2);
     assert_eq!(grid.layout_pins(), 2);

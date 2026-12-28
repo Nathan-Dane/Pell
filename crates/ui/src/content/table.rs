@@ -515,9 +515,7 @@ impl Renderer {
             |text, style, size| {
                 let mut run = window.text_style().to_run(text.len());
                 run.font = native_font(&font, style);
-                window
-                    .text_system()
-                    .shape_line(text.to_owned().into(), px(size), &[run], None)
+                typography::shape(text, px(size), run, style.tracking_em(), window)
                     .width
                     .as_f32()
             },
@@ -572,8 +570,7 @@ impl Renderer {
             focused,
             p,
             &drawing,
-            &motion.glass.layer,
-            widths,
+            (&motion.glass.layer, widths),
         )
         .ok()?;
         let rows = motion.glass.finish(rows);

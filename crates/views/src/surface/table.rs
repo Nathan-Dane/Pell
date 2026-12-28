@@ -224,6 +224,7 @@ pub struct TablePane {
     hide_numbers: bool,
     requested_pins: usize,
     pinned_preview: bool,
+    preview_mount: Option<std::sync::Weak<()>>,
     column_widths: Vec<Option<f32>>,
     cursor: GridCursor,
     selection_generation: u64,

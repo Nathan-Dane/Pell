@@ -1,4 +1,5 @@
 use super::{Cell, CellKind, Deref, Font, FontWeight, GridState, TablePane};
+use gpui::{LineLayout, Pixels, ShapedLine, TextRun, Window, prelude::*, px};
 use pell_views::table_style::{Font as Family, Places, Role, Scale, Style, Text};
 use std::sync::Arc;
 
@@ -7,7 +8,7 @@ pub(super) fn native_font(base: &Font, text: &Text) -> Font {
     font.family = match &text.font {
         Family::Sans => base.family.clone(),
         Family::Serif => "Georgia".into(),
-        Family::Mono => "monospace".into(),
+        Family::Mono => crate::content::line::TextRole::Mono.run(0, 0).font.family,
         Family::Rounded => "Arial Rounded MT Bold".into(),
         Family::Family(name) => name.clone().into(),
     };
@@ -18,6 +19,73 @@ pub(super) fn native_font(base: &Font, text: &Text) -> Font {
         gpui::FontStyle::Normal
     };
     font
+}
+
+// GPUI has no tracking property. Move shaped clusters as units, leaving
+// the shared font cache, ligatures and combining marks intact.
+pub(super) fn shape(
+    text: &str,
+    size: Pixels,
+    run: TextRun,
+    tracking: f32,
+    window: &Window,
+) -> ShapedLine {
+    let mut line = window
+        .text_system()
+        .shape_line(text.to_owned().into(), size, &[run], None);
+    if tracking > 0. {
+        let mut runs = line.runs.clone();
+        let mut previous = None;
+        let mut shift = px(0.);
+        for run in &mut runs {
+            let mut glyphs = std::mem::take(&mut run.glyphs).into_vec();
+            for glyph in &mut glyphs {
+                if previous
+                    .replace(glyph.index)
+                    .is_some_and(|last| last != glyph.index)
+                {
+                    shift += size * tracking;
+                }
+                glyph.position.x += shift;
+            }
+            run.glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
+        }
+        *line = Arc::new(LineLayout {
+            runs,
+            width: line.width + shift,
+            font_size: size,
+            ascent: line.ascent,
+            descent: line.descent,
+            len: line.len(),
+        });
+    }
+    line
+}
+
+pub(super) fn tracked(text: String, tracking: f32) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |area, (), window, cx| {
+            let style = window.text_style();
+            let size = style.font_size.to_pixels(window.rem_size());
+            let make = |s: &str| shape(s, size, style.to_run(s.len()), tracking, window);
+            let mut line = make(&text);
+            if line.width > area.size.width {
+                let available = area.size.width - make("…").width - size * tracking;
+                let end = line.index_for_x(available).unwrap_or(0);
+                line = make(&format!("{}…", &text[..end]));
+            }
+            let _ = line.paint(
+                area.origin,
+                style.line_height_in_pixels(window.rem_size()),
+                style.text_align,
+                Some(area.size.width),
+                window,
+                cx,
+            );
+        },
+    )
+    .size_full()
 }
 
 pub(super) fn display(cell: &Cell, text: &Text, scale: Option<Scale>, places: Places) -> String {

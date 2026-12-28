@@ -50,6 +50,7 @@ pub(crate) struct Scene {
     motion: Motion,
     index: pell_views::surface::table::IndexKey,
     renderer: Renderer,
+    _preview_mount: std::sync::Arc<()>,
     choices: Choices,
     open: Option<TableTool>,
     choosing: bool,
@@ -135,8 +136,6 @@ impl Scene {
     ) -> Option<Self> {
         let history = history(sessions)?;
         let mut grid = grid(sessions)?;
-        // A retired scene cannot lend its open panel to a later mount.
-        grid.set_pinned_preview(false);
         let choices = Choices::new(&grid);
         let input = Self::filter(&choices.contains, window, cx);
         let mut focus = Vec::new();
@@ -169,6 +168,7 @@ impl Scene {
             motion: Motion::default(),
             index: grid.index_key(),
             renderer: Renderer::default(),
+            _preview_mount: grid.mount_preview(),
         })
     }
 }

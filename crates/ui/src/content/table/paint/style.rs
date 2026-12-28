@@ -20,9 +20,10 @@ pub(super) struct Skin<'a> {
     pub view: super::Viewport,
     pub palette: Palette,
     theme: ts::Theme,
-    unit: f32,
+    pub unit: f32,
     scale: f32,
     radius: f32,
+    plain: bool,
 }
 
 impl<'a> Skin<'a> {
@@ -52,6 +53,7 @@ impl<'a> Skin<'a> {
             unit,
             scale: frame.scale,
             radius,
+            plain: *style == ts::Style::default(),
         }
     }
 
@@ -66,15 +68,20 @@ impl<'a> Skin<'a> {
         index: Option<usize>,
         col: usize,
         value: &str,
-        p: Palette,
         selection: Selection<'_>,
     ) -> CellPaint<'_> {
+        let p = self.palette;
         let scale = self.metrics.scale(col);
         let mark = scale.and_then(|s| s.mark(value));
         let mut cell = self
             .resolved
             .cell(self.row(index), col, scale.is_some(), mark, p.paper)
             .expect("visible cell");
+        if self.plain
+            && index.is_some_and(|i| selection.highlighted(i) || selection.highlighted(i + 1))
+        {
+            cell.below = None;
+        }
         let (washes, count) = range::overlays(selection, p, index.unwrap_or(0), col);
         if count > 0 {
             let layers = &washes[..count];
@@ -222,15 +229,24 @@ impl Art {
                     .map_or(skin.view.width + skin.radius, |s| s.end);
                 bounds(x, t, end, b)
             };
-            self.shadows.push((
-                span,
-                Corners {
-                    top_left: corner(top),
-                    top_right: corner(top),
-                    bottom_left: corner(bottom),
-                    bottom_right: corner(bottom),
-                },
-            ));
+            if !rows
+                && !top
+                && let Some((previous, radii)) = self.shadows.last_mut()
+            {
+                previous.size.height = span.bottom() - previous.top();
+                radii.bottom_left = corner(bottom);
+                radii.bottom_right = corner(bottom);
+            } else {
+                self.shadows.push((
+                    span,
+                    Corners {
+                        top_left: corner(top),
+                        top_right: corner(top),
+                        bottom_left: corner(bottom),
+                        bottom_right: corner(bottom),
+                    },
+                ));
+            }
         }
         let quads = &mut self.bands[usize::from(col >= grid.pins)];
         for fill in [cell.face, cell.band, cell.accent].into_iter().flatten() {
@@ -292,7 +308,7 @@ impl Art {
             return;
         };
         let thickness = rule.thickness(unit, skin.scale);
-        if edge == Edge::Frame && !bare {
+        if edge == Edge::Frame && !bare && (left || right || top || bottom) {
             let double = rule.kind == HeaderLine::Double;
             let hair = (unit * skin.scale).round().max(1.) / skin.scale;
             let weight = if double { hair } else { thickness };
@@ -374,5 +390,127 @@ fn line(
         segment(0., len, w - hair, hair, false);
     } else {
         segment(0., len, 0., w, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::table::Frame;
+    use pell_design::{
+        appearance::ColorScheme,
+        table::{Bounds as Pane, Columns, Scroll, Viewport},
+    };
+    use pell_views::{
+        presentation::gallery_table::{COMMA, synthetic},
+        table_style::{Preset, Role},
+    };
+
+    #[test]
+    fn effective_pins_and_total_control_artwork_and_selection_keeps_metrics() {
+        let mut grid = synthetic(b"h,value\nx,0\ny,12\nz,12", COMMA).expect("sample");
+        grid.set_header(true);
+        grid.set_total(true);
+        grid.set_requested_pins(1);
+        grid.start_numeric_scan()
+            .expect("scan")
+            .run()
+            .expect("numbers");
+        grid.set_selected(Some((2, 1)));
+        let metrics = Metrics::new(&grid);
+        let font = gpui::font("system-ui");
+        let ranges = grid.selection();
+        let columns = Columns::new(&[100., 100.], 1.).expect("columns");
+        let frame = Frame {
+            view: Viewport {
+                width: 380.,
+                height: 240.,
+                row_numbers: true,
+                compact: false,
+                header: true,
+                pins: 1,
+                records: 4,
+            },
+            scale: 2.,
+            usable: Pane {
+                left: 0.,
+                top: 0.,
+                right: 380.,
+                bottom: 240.,
+            },
+        };
+        let layout = columns.layout(frame.view, Scroll::default());
+        let selection = Selection {
+            ranges: &ranges,
+            hover: Some(super::super::Hit::Cell { row: 2, column: 1 }),
+            snug: false,
+            header: true,
+            sort_stale: false,
+            cell: crate::content::table::selected(&grid),
+            focused: true,
+            top: 0.,
+            scale: 2.,
+            parting: false,
+            sortable: true,
+            sort: None,
+        };
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let p = Palette::for_scheme(scheme);
+            for preset in Preset::ALL {
+                let style = preset.style();
+                let skin = Skin::new(
+                    &style,
+                    ts::Layout {
+                        columns: 2,
+                        rows: 3,
+                        header: true,
+                        pins: layout.columns()[0].end,
+                        total: true,
+                    },
+                    &metrics,
+                    &font,
+                    p,
+                    &layout,
+                    &frame,
+                );
+                let mut art = Art::default();
+                for (index, col, raw, role) in [
+                    (None, 1, "value", Role::Header),
+                    (Some(1), 0, "x", Role::Pinned),
+                    (Some(2), 1, "12", Role::Number),
+                    (Some(3), 1, "12", Role::Total),
+                ] {
+                    let cell = skin.cell(index, col, raw, selection);
+                    assert_eq!(cell.role, role);
+                    assert_eq!(cell.text, skin.resolved.text(role));
+                    if role == Role::Total {
+                        assert!(cell.decoration.is_none());
+                    }
+                    if role == Role::Number && preset == Preset::Bars {
+                        assert!(matches!(cell.decoration, Some(Decoration::Bar { .. })));
+                        assert!(skin.cell(Some(1), col, "0", selection).decoration.is_none());
+                    }
+                    if role == Role::Number && preset == Preset::Heat {
+                        assert!(matches!(cell.decoration, Some(Decoration::Heat(_))));
+                    }
+                    let span = layout.column(col).expect("visible");
+                    let y = layout.row(index.unwrap_or(0)).expect("visible");
+                    art.add(
+                        &skin,
+                        skin.row(index),
+                        col,
+                        bounds(span.start, y.start, span.end, y.end),
+                        &cell,
+                        &layout,
+                    );
+                }
+                assert!(
+                    art.bands
+                        .iter()
+                        .flatten()
+                        .all(|q| q.bounds.size.width > px(0.) && q.bounds.size.height > px(0.))
+                );
+            }
+        }
     }
 }

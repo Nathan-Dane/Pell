@@ -92,9 +92,9 @@ pub(super) fn rows(
     focused: bool,
     p: Palette,
     drawing: &Drawing,
-    layer: &crate::surfaces::Layer,
-    widths: &super::Widths,
+    artwork: (&crate::surfaces::Layer, &super::Widths),
 ) -> Result<Div, TableError> {
+    let (layer, widths) = artwork;
     let view = frame.view;
     let scale = frame.scale;
     let skin = Skin::new(
@@ -511,7 +511,7 @@ fn row(
                 let i = index.unwrap_or(0);
                 let value = data.cell(i, col).expect("complete window");
                 let name = data.accessible_name(i, col).expect("visible cell");
-                let paint = skin.cell(index, col, &value.value, p, selection);
+                let mut paint = skin.cell(index, col, &value.value, selection);
                 if let Some(art) = art.as_mut() {
                     let top = selection.top;
                     art.add(
@@ -522,6 +522,9 @@ fn row(
                         &paint,
                         layout,
                     );
+                } else {
+                    // A lifted row sits on the floating material, without its fills.
+                    paint.ink = paint.ink.readable(p.card);
                 }
                 align = paint.align;
                 ink_color = paint.ink.rgb;
@@ -536,7 +539,7 @@ fn row(
                     .when(active, |el| el.aria_active_descendant())
                     .aria_label(name.to_string())
                     .aria_value(value.value.clone());
-                (cell, Some((value, shown)))
+                (cell, Some((value, shown, paint.text.tracking_em())))
             };
             let width = x.end - x.start;
             let heading = index.is_none();
@@ -583,8 +586,8 @@ fn row(
                 if arrow.is_some_and(|a| a.replaces_label(width, zoom)) {
                     return ink;
                 }
-                if let Some((value, shown)) = &value {
-                    face(ink, value, shown, ink_color, zoom, height, side)
+                if let Some((value, shown, tracking)) = &value {
+                    face(ink, value, shown, ink_color, skin, height, *tracking)
                 } else {
                     ink.child(data.labels[col - data.columns.start].preview().to_owned())
                 }
@@ -722,7 +725,17 @@ impl Row {
     }
 }
 
-fn face(cell: Div, value: &Cell, shown: &str, ink: u32, zoom: f32, height: f32, side: f32) -> Div {
+fn face(
+    cell: Div,
+    value: &Cell,
+    shown: &str,
+    ink: u32,
+    skin: &Skin<'_>,
+    height: f32,
+    tracking: f32,
+) -> Div {
+    let zoom = skin.unit;
+    let side = if skin.view.compact { 7. } else { 10. };
     if value.kind == CellKind::Missing {
         return cell.children((0..3).map(|i| {
             let x = (side + i as f32 * 3.5) * zoom;
@@ -731,18 +744,31 @@ fn face(cell: Div, value: &Cell, shown: &str, ink: u32, zoom: f32, height: f32, 
                 .bg(rgb(ink).opacity(0.7))
         }));
     }
+    let text = |cell: Div, shown: String| {
+        if tracking > 0. {
+            cell.child(super::typography::tracked(shown, tracking))
+        } else {
+            cell.child(shown)
+        }
+    };
     if value.kind == CellKind::Multiline {
         return cell
             .flex()
             .items_center()
             .gap(px(super::TURN_GAP * zoom))
-            .child(div().min_w_0().truncate().child(shown.to_owned()))
+            .child(text(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .when(tracking > 0., |d| d.flex_1().h_full()),
+                shown.to_owned(),
+            ))
             .child(div().flex_none().text_color(rgb(ink)).child(super::TURN));
     }
     if value.clipped() {
-        cell.child(format!("{}…", shown))
+        text(cell, format!("{shown}…"))
     } else {
-        cell.child(shown.to_owned())
+        text(cell, shown.to_owned())
     }
 }
 

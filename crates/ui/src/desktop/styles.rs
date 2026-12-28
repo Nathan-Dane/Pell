@@ -200,7 +200,13 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let target = self.style_target();
+        let target = self.table_surface().and_then(|surface| {
+            let (target, changed) = Target::reconcile(&mut self.sessions);
+            if changed {
+                cx.notify();
+            }
+            target.map(|file| (surface.open, file))
+        });
         if self.tabs.styles.owner != target {
             self.retire_styles(window, cx);
             self.tabs.styles.owner = target.clone();

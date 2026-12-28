@@ -2,7 +2,11 @@
 //! binds both the opaque file identity and the revision it was offered for.
 pub use crate::en::styles as labels;
 use crate::table_style::{Preset, Style};
-use crate::{operations::OpenId, surface::Builtin, window::Screen};
+use crate::{
+    operations::OpenId,
+    surface::Builtin,
+    window::{Screen, WindowSessions},
+};
 use pell_actions::styles::{Change, Choice, DefaultScope, Key, Library, Scope, Value};
 pub use pell_actions::styles::{Error, Reference, Revision, StyleId};
 use sha2::{Digest, Sha256};
@@ -102,6 +106,23 @@ impl Target {
             Screen::Inspection(reader) => reader.shown(),
         }?;
         Self::file(screen.details()?.path()?, shown.recognized?)
+    }
+
+    /// Save As can change the registered format without replacing the pane.
+    /// Check each mount, even when returning to a tab with no previous owner.
+    /// The flag requests one repaint only if an old appearance was removed.
+    pub fn reconcile(sessions: &mut WindowSessions) -> (Option<Self>, bool) {
+        let target = sessions.active().and_then(Self::mounted);
+        if target.is_none()
+            && let Some(mut grid) = sessions.active_table_mut()
+        {
+            let plain = Preset::Plain.style();
+            if grid.style() != &plain {
+                grid.set_style(plain);
+                return (None, true);
+            }
+        }
+        (target, false)
     }
 
     fn file(path: &Path, registered: Builtin) -> Option<Self> {

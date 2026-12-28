@@ -1539,7 +1539,12 @@ impl Host {
         );
         input.view = destination.is_some();
         let table_live = self.table_surface().is_some();
-        let brush = table_live || destination.is_some();
+        let brush = (table_live || destination.is_some())
+            && self
+                .sessions
+                .active()
+                .and_then(pell_views::presentation::styles::Target::mounted)
+                .is_some();
         let header = header_layout::document_header_with_styles(input, brush);
         self.islands.workspace = Some(super::chrome::WorkspaceIslands::document(
             &header,

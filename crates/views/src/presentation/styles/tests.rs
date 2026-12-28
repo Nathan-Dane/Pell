@@ -22,6 +22,103 @@ const SEMICOLON_CSV: Builtin = Builtin::Delimited(&descriptor("csv", b';'));
 const RECORDS: Builtin = Builtin::Delimited(&descriptor("records", b','));
 const TSV: Builtin = Builtin::Delimited(&descriptor("tsv", b'\t'));
 
+fn record_as(window: &mut WindowSessions, path: PathBuf, verified: bool) -> bool {
+    use crate::presentation::files::DiskVersion;
+    const FORMATS: &[Builtin] = &[
+        Builtin::Delimited(&pell_format_tabular::Delimited {
+            format: pell_format_core::Format {
+                id: "csv",
+                extensions: &["csv"],
+            },
+            ..descriptor("csv", b',')
+        }),
+        Builtin::Delimited(&pell_format_tabular::Delimited {
+            format: pell_format_core::Format {
+                id: "tsv",
+                extensions: &["tsv"],
+            },
+            ..descriptor("tsv", b'\t')
+        }),
+        Builtin::Plain(&crate::surface::PLAIN_TEXT),
+    ];
+    let Some(Screen::Example(editor)) = window.active_mut() else {
+        panic!("editor")
+    };
+    let mut draft = editor.draft().expect("table draft");
+    let version = DiskVersion::fixture(draft.text(), 1);
+    assert!(draft.verify_write(&version));
+    // Identical bytes from a different capture must be refused.
+    let delivered = if verified {
+        version
+    } else {
+        DiskVersion::fixture(draft.text(), 1)
+    };
+    editor.record_save(draft, path, Some(delivered), FORMATS, false)
+}
+
+#[test]
+fn save_as_reconciles_retained_table_appearance_on_mount_and_return() {
+    use crate::presentation::{Presenter, gallery_table};
+    let dir = Scratch::new();
+    for (name, background) in [("plain.txt", false), ("unknown.xyz", true)] {
+        let mut window = gallery_table::small_session();
+        let id = window.active_id().expect("tab");
+        assert!(record_as(&mut window, dir.0.join("original.csv"), true));
+        let original = Target::mounted(window.active().expect("table")).expect("CSV");
+        assert_eq!(original.kind(), labels::CSV);
+        let mut grid = window.active_table_mut().expect("retained grid");
+        let index = grid.index_key();
+        grid.set_style(Preset::Grid.style());
+
+        assert!(!record_as(&mut window, dir.0.join(name), false));
+        let (target, changed) = Target::reconcile(&mut window);
+        assert!(target == Some(original) && !changed);
+        assert_eq!(
+            window.active_table_mut().expect("table").style(),
+            &Preset::Grid.style()
+        );
+
+        assert!(record_as(&mut window, dir.0.join(name), true));
+        if background {
+            window.add(Screen::Example(Presenter::untitled()));
+            assert!(window.activate(id));
+        }
+        assert!(Target::mounted(window.active().expect("table")).is_none());
+        let (target, changed) = Target::reconcile(&mut window);
+        assert!(target.is_none() && changed);
+        assert!(!Target::reconcile(&mut window).1);
+        let grid = window.active_table_mut().expect("same grid");
+        assert_eq!(grid.index_key(), index);
+        assert_eq!(grid.style(), &Preset::Plain.style());
+        assert!(!window.active().expect("saved").dirty());
+    }
+}
+
+#[test]
+fn save_as_to_supported_type_selects_its_library_despite_retained_dialect() {
+    let dir = Scratch::new();
+    let mut window = crate::presentation::gallery_table::small_session();
+    assert!(record_as(&mut window, dir.0.join("original.csv"), true));
+    let path = dir.0.join("other.tsv");
+    let mut book = dir.open();
+    apply(&mut book, &dir.file("other.tsv", TSV), pick("grid"));
+    assert!(record_as(&mut window, path, true));
+    let (target, changed) = Target::reconcile(&mut window);
+    let target = target.expect("TSV");
+    assert!(!changed);
+    assert_eq!(target.kind(), labels::TSV);
+    assert_eq!(
+        window
+            .active_table_mut()
+            .expect("table")
+            .index_key()
+            .dialect
+            .delimiter,
+        b','
+    );
+    assert_eq!(show(&book, &target).style, Preset::Grid.style());
+}
+
 #[test]
 fn registered_table_styles_preserve_legacy_overrides_and_separate_matching_dialects() {
     let dir = Scratch::new();

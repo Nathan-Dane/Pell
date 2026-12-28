@@ -1,6 +1,17 @@
 use super::*;
 use gpui::{Bounds, Pixels, div, point, px, size};
 
+// A Windows overlay also reserves the area below its caption buttons for
+// dragging. Keep the panel below both, without changing the table viewport.
+pub(super) fn panel_top(caption: pell_platform::Caption) -> Pixels {
+    match caption {
+        pell_platform::Caption::Overlay { height, .. } => {
+            height.max(px(crate::frame::TOP + crate::frame::GROUP))
+        }
+        _ => px(14.),
+    }
+}
+
 fn ease(x: f32) -> f32 {
     let curve = |a: f32, b: f32, t: f32| 3. * (1. - t) * t * ((1. - t) * a + t * b) + t * t * t;
     let (mut lo, mut hi) = (0., 1.);
@@ -180,7 +191,7 @@ impl Host {
         let panel_height = if narrow {
             px(sheet)
         } else {
-            viewport.height - px(28.)
+            viewport.height - px(14.) - panel_top(self.caption)
         };
         let right = if narrow {
             px(8.)
@@ -189,7 +200,7 @@ impl Host {
         };
         // The native drag mask is painted last. Reserve the entire panel
         // header, including the style name, reset and undo targets.
-        if !narrow {
+        if !narrow && self.caption == pell_platform::Caption::TrafficLights {
             let end = viewport.width - right;
             self.islands.workspace = Some(crate::chrome::WorkspaceIslands {
                 files: (end - panel_width, end),
@@ -248,5 +259,20 @@ impl Host {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[test]
+fn panel_clears_the_native_overlay_and_drag_band() {
+    use pell_platform::Caption;
+    assert_eq!(panel_top(Caption::TrafficLights), px(14.));
+    assert_eq!(panel_top(Caption::System), px(14.));
+    for height in [px(32.), px(64.)] {
+        let top = panel_top(Caption::Overlay {
+            right: px(138.),
+            height,
+        });
+        assert!(top >= height);
+        assert!(top >= px(crate::frame::TOP + crate::frame::GROUP));
     }
 }

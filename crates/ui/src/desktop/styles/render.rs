@@ -440,14 +440,10 @@ impl Builder<'_, '_> {
                 .iter()
                 .take_while(|t| t.group == group)
                 .count();
-            for chunk in (start..start + count).step_by(3) {
+            for (row_index, tiles) in panel.tiles[start..start + count].chunks(3).enumerate() {
                 let mut row = div().flex().gap(px(4.)).flex_none();
-                for index in chunk..chunk + 3 {
-                    if index >= start + count {
-                        row = row.child(div().flex_1());
-                        continue;
-                    }
-                    let tile = &panel.tiles[index];
+                for (column, tile) in tiles.iter().enumerate() {
+                    let index = start + row_index * 3 + column;
                     let pick = tile
                         .reference
                         .clone()
@@ -506,6 +502,9 @@ impl Builder<'_, '_> {
                             .child(face)
                             .child(menu),
                     );
+                }
+                for _ in tiles.len()..3 {
+                    row = row.child(div().flex_1());
                 }
                 self.push(row);
             }

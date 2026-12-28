@@ -534,19 +534,44 @@ impl Trigger {
 
 /// Map portable offers to the desktop routes shared by both menus.
 fn actions(screen: &Screen, pending: Pending, open: OpenId) -> Vec<(Home, Tool, Action)> {
-    let mut list: Vec<_> = offers(screen, pending, open)
+    offers(screen, pending, open)
         .into_iter()
         .map(|(home, tool, command)| (home, tool, Action::from(command)))
-        .collect();
-    if pending == Pending::Nothing {
-        list.push((Home::More, Tool::Settings, Action::Settings));
-    }
-    list
+        .collect()
 }
 
-/// The empty window has no document to supply commands or destinations.
-fn empty_commands(page: Page) -> Option<Vec<(Tool, Action)>> {
-    (page == Page::More).then(|| vec![(Tool::Settings, Action::Settings)])
+/// Keep native restrictions out of the portable order. An empty command
+/// page still participates in refresh so its last row can be withdrawn.
+fn command_page(
+    page: Page,
+    active: Option<(&Screen, OpenId)>,
+    pending: Pending,
+    header: Option<&header_layout::DocumentHeader>,
+    settings_available: bool,
+) -> Option<Vec<(Tool, Action)>> {
+    let mut rows = match (page, active) {
+        (Page::More, Some((screen, open))) => more_actions(
+            screen,
+            pending,
+            header.is_some_and(|header| header.plus.is_some()),
+            header.is_some_and(|header| header.file.is_some()),
+            open,
+        ),
+        (Page::Actions, Some((screen, open))) => actions(screen, pending, open)
+            .into_iter()
+            .map(|(_, tool, action)| (tool, action))
+            .collect(),
+        (Page::More, None) => pending
+            .settings()
+            .into_iter()
+            .map(|(_, tool, command)| (tool, Action::from(command)))
+            .collect(),
+        _ => return None,
+    };
+    if !settings_available {
+        rows.retain(|(_, action)| !matches!(action, Action::Settings));
+    }
+    Some(rows)
 }
 
 /// Actions whose control folded away, then those that live in More.
@@ -687,6 +712,7 @@ impl From<Command> for Action {
             Command::UnsavedTabs => Self::Page(Page::List(Section::Unsaved)),
             Command::Overview => Self::Page(Page::Overview),
             Command::DocumentDetails => Self::Page(Page::Document),
+            Command::Settings => Self::Settings,
         }
     }
 }
@@ -875,6 +901,7 @@ impl Host {
                 .child(face),
         );
         if self.tabs.menu.is_some() {
+            self.follow_commands(window, cx);
             self.desktop_menu(root, p, window, cx)
         } else {
             root
@@ -946,39 +973,24 @@ impl Host {
 }
 
 impl Host {
-    /// The commands More or All actions should offer now.
-    fn command_rows(&self, page: Page) -> Option<Vec<(Tool, Action)>> {
-        let Some(screen) = self.sessions.active() else {
-            return empty_commands(page);
-        };
-        let pending = if self.file_in_flight() {
+    pub(super) fn pending_commands(&self) -> Pending {
+        if self.file_in_flight() {
             Pending::Save
         } else if self.sessions.opening() {
             Pending::Opens
         } else {
             Pending::Nothing
-        };
-        match page {
-            Page::More => {
-                let header = self.tabs.header.as_ref();
-                let plus = header.is_some_and(|header| header.plus.is_some());
-                let file = header.is_some_and(|header| header.file.is_some());
-                Some(more_actions(
-                    screen,
-                    pending,
-                    plus,
-                    file,
-                    self.sessions.active_id()?,
-                ))
-            }
-            Page::Actions => Some(
-                actions(screen, pending, self.sessions.active_id()?)
-                    .into_iter()
-                    .map(|(_, tool, action)| (tool, action))
-                    .collect(),
-            ),
-            _ => None,
         }
+    }
+
+    fn command_rows(&self, page: Page) -> Option<Vec<(Tool, Action)>> {
+        command_page(
+            page,
+            self.sessions.active().zip(self.sessions.active_id()),
+            self.pending_commands(),
+            self.tabs.header.as_ref(),
+            self.settings_available(),
+        )
     }
 
     /// Resizing and finished file work change what an open menu may offer.
@@ -1003,6 +1015,10 @@ impl Host {
         let Some(next) = self.command_rows(page) else {
             return;
         };
+        if next.is_empty() {
+            self.cancel_panel(window, cx);
+            return;
+        }
         let Some(menu) = self
             .tabs
             .menu
@@ -1134,8 +1150,11 @@ impl Host {
             self.mount_tab_list(section, window, cx)
         } else if let Some(overview) = &overview {
             overview.status().clone()
+        } else if let Some(first) = rows.first() {
+            first.focus.clone()
         } else {
-            rows[0].focus.clone()
+            self.cancel_panel(window, cx);
+            return;
         };
         window.focus(&focus, cx);
         self.tabs.menu = Some(Menu {
@@ -1243,6 +1262,7 @@ impl Host {
                 }
                 None
             }
+            _ if n == 0 => return,
             "home" => Some(0),
             "end" => Some(n - 1),
             "up" => Some((current + n - 1) % n),
@@ -2569,8 +2589,47 @@ mod tests {
     }
 
     #[test]
+    fn native_settings_blockers_withdraw_the_row_and_restore_it_on_refresh() {
+        let screen = untitled();
+        let active = Some((&screen, OpenId::new()));
+        for (page, document) in [
+            (Page::More, None),
+            (Page::More, active),
+            (Page::Actions, active),
+        ] {
+            let compose = |pending, available| {
+                command_page(page, document, pending, None, available).expect("commands")
+            };
+            let initial = compose(Pending::Nothing, true);
+            assert!(
+                initial
+                    .iter()
+                    .any(|(_, action)| matches!(action, Action::Settings))
+            );
+            let mounted = carry_rows(Vec::new(), initial, || ());
+            for blocked in [
+                compose(Pending::Nothing, false),
+                compose(Pending::Opens, true),
+                compose(Pending::Save, true),
+            ] {
+                assert!(!same_commands(&mounted, &blocked));
+                assert!(
+                    blocked
+                        .iter()
+                        .all(|(_, action)| !matches!(action, Action::Settings))
+                );
+                assert_eq!(blocked.is_empty(), document.is_none());
+                let withdrawn = carry_rows(Vec::new(), blocked, || ());
+                assert!(!same_commands(&withdrawn, &compose(Pending::Nothing, true)));
+            }
+            assert!(same_commands(&mounted, &compose(Pending::Nothing, true)));
+        }
+    }
+
+    #[test]
     fn settings_is_a_single_named_command_in_more_even_without_a_document() {
         let screen = untitled();
+        let empty_commands = |page| command_page(page, None, Pending::Nothing, None, true);
         let empty = empty_commands(Page::More).expect("empty menu");
         assert_eq!(empty.len(), 1);
         assert!(empty_commands(Page::Actions).is_none());

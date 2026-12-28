@@ -46,16 +46,23 @@ pub enum Command {
     UnsavedTabs,
     Overview,
     DocumentDetails,
+    Settings,
 }
 
 impl Pending {
+    /// Settings also belongs to the empty window, which has no screen to query.
+    pub fn settings(self) -> Option<(Home, Tool, Command)> {
+        self.allows(&Command::Settings)
+            .then_some((Home::More, Tool::Settings, Command::Settings))
+    }
+
     /// Whether an action could run now. Running it checks again.
     fn allows(self, action: &Command) -> bool {
         match action {
             Command::File(FileCommand::New | FileCommand::Open) => self != Self::Save,
-            Command::File(FileCommand::Save | FileCommand::SaveAs) | Command::Close => {
-                self == Self::Nothing
-            }
+            Command::File(FileCommand::Save | FileCommand::SaveAs)
+            | Command::Close
+            | Command::Settings => self == Self::Nothing,
             _ => true,
         }
     }
@@ -139,6 +146,7 @@ pub fn offers(screen: &Screen, pending: Pending, open: OpenId) -> Vec<(Home, Too
         ));
     }
     list.retain(|(.., action)| pending.allows(action));
+    list.extend(pending.settings());
     list
 }
 
@@ -156,7 +164,7 @@ mod tests {
             (Pending::Nothing, &[][..]),
             (
                 Pending::Opens,
-                &[Tool::Save, Tool::SaveAs, Tool::CloseTab][..],
+                &[Tool::Save, Tool::SaveAs, Tool::CloseTab, Tool::Settings][..],
             ),
             (
                 Pending::Save,
@@ -166,6 +174,7 @@ mod tests {
                     Tool::Save,
                     Tool::SaveAs,
                     Tool::CloseTab,
+                    Tool::Settings,
                 ][..],
             ),
         ] {
@@ -197,6 +206,7 @@ mod tests {
             (Window, Tool::UnsavedTabs),
             (More, Tool::Outline),
             (Window, Tool::DocumentDetails),
+            (More, Tool::Settings),
         ];
         let mut screen = Screen::Example(Presenter::untitled());
         check(&screen, &expected);
@@ -255,6 +265,7 @@ mod tests {
                 (Window, Tool::UnsavedTabs),
                 (More, Tool::Outline),
                 (Window, Tool::DocumentDetails),
+                (More, Tool::Settings),
             ],
         );
         assert_eq!(Tool::ViewTable.label(), "View Table");
@@ -348,6 +359,7 @@ mod tests {
                 (Window, Tool::NextPage),
                 (Window, Tool::OpenTabs),
                 (Window, Tool::UnsavedTabs),
+                (More, Tool::Settings),
             ],
         );
     }

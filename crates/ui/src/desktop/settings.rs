@@ -187,21 +187,26 @@ impl Host {
         self.profile.dialog.is_some()
     }
 
-    pub(super) fn settings_allowed(&self) -> bool {
+    // Menu composition runs after mounting the panel but before assigning
+    // its rows. Only activation needs to check which menu owns focus.
+    pub(super) fn settings_available(&self) -> bool {
         self.files.is_some()
             && !self.style_open()
             && !self.settings_open()
             && !self.sidebar_menu_open()
-            && ((self.panel.is_none() && self.tabs.menu.is_none())
-                || self.command_focus().is_some())
             && self.dialog.is_none()
-            && !self.file_in_flight()
             && self.file_lifecycle.decision().is_none()
             && self.file_lifecycle.review().is_none()
             && self.opening.is_none()
-            && !self.sessions.opening()
             && !self.table_holds_focus()
             && !self.sidebar_picking()
+    }
+
+    pub(super) fn settings_allowed(&self) -> bool {
+        self.settings_available()
+            && self.pending_commands().settings().is_some()
+            && ((self.panel.is_none() && self.tabs.menu.is_none())
+                || self.command_focus().is_some())
     }
 
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {

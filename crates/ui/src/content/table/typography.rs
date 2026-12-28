@@ -1,5 +1,5 @@
 use super::{Cell, CellKind, Deref, Font, FontWeight, GridState, TablePane};
-use gpui::{LineLayout, Pixels, ShapedLine, TextRun, Window, prelude::*, px};
+use gpui::{ContentMask, LineLayout, Pixels, ShapedLine, TextRun, Window, prelude::*, px};
 use pell_views::table_style::{Font as Family, Places, Role, Scale, Style, Text};
 use std::sync::Arc;
 
@@ -62,13 +62,24 @@ pub(super) fn shape(
     line
 }
 
-fn group_start(align: gpui::TextAlign, room: Pixels, text: Pixels, marker: Pixels) -> Pixels {
-    let extra = (room - text - marker).max(px(0.));
-    match align {
+// Recheck the shaped result, since even an ellipsis can exceed the remaining
+// space. The gap belongs to the text and disappears with it.
+fn group_positions(
+    align: gpui::TextAlign,
+    room: Pixels,
+    text: Pixels,
+    marker: Option<(Pixels, Pixels)>,
+) -> (Option<Pixels>, Pixels) {
+    let (gap, turn) = marker.unwrap_or_default();
+    let show_text = marker.is_none() || (text > px(0.) && text + gap + turn <= room);
+    let advance = if show_text { text + gap } else { px(0.) };
+    let extra = (room - advance - turn).max(px(0.));
+    let start = match align {
         gpui::TextAlign::Left => px(0.),
         gpui::TextAlign::Center => extra / 2.,
         gpui::TextAlign::Right => extra,
-    }
+    };
+    (show_text.then_some(start), start + advance)
 }
 
 pub(super) fn preview(text: String, tracking: f32, turn_gap: Option<f32>) -> impl IntoElement {
@@ -79,24 +90,31 @@ pub(super) fn preview(text: String, tracking: f32, turn_gap: Option<f32>) -> imp
             let size = style.font_size.to_pixels(window.rem_size());
             let make = |s: &str| shape(s, size, style.to_run(s.len()), tracking, window);
             let marker = turn_gap.map(|gap| (px(gap), make(super::TURN)));
-            let reserved = marker
-                .as_ref()
-                .map_or(px(0.), |(gap, turn)| *gap + turn.width);
-            let room = area.size.width - reserved;
+            let metrics = marker.as_ref().map(|(gap, turn)| (*gap, turn.width));
+            let room = area.size.width - metrics.map_or(px(0.), |(gap, width)| gap + width);
             let mut line = make(&text);
-            if line.width > room {
+            if line.width > room && room > px(0.) {
                 let available = room - make("…").width - size * tracking;
                 let end = line.index_for_x(available).unwrap_or(0);
                 line = make(&format!("{}…", &text[..end]));
             }
-            let mut origin = area.origin;
-            origin.x += group_start(style.text_align, area.size.width, line.width, reserved);
+            let (start, turn_at) =
+                group_positions(style.text_align, area.size.width, line.width, metrics);
             let height = style.line_height_in_pixels(window.rem_size());
-            let _ = line.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
-            if let Some((gap, turn)) = marker {
-                origin.x += line.width + gap;
-                let _ = turn.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
-            }
+            // The canvas excludes cell padding and the sort target. Intersect
+            // it with the moving band and fade masks even for a lone marker.
+            window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
+                let mut paint = |line: &ShapedLine, x| {
+                    let origin = area.origin + gpui::point(x, px(0.));
+                    let _ = line.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
+                };
+                if let Some(x) = start {
+                    paint(&line, x);
+                }
+                if let Some((_, turn)) = marker {
+                    paint(&turn, turn_at);
+                }
+            });
         },
     )
     .size_full()
@@ -208,9 +226,31 @@ impl Metrics {
 fn short_multiline_preview_aligns_text_and_turn_as_one_run() {
     use gpui::TextAlign::*;
     for width in [20., 22.] {
-        let start = |align| group_start(align, px(100.), px(width), px(16.)).as_f32();
+        let start = |align| {
+            let (text, turn) = group_positions(align, px(100.), px(width), Some((px(7.), px(9.))));
+            let x = text.expect("short text fits");
+            assert_eq!(turn, x + px(width + 7.));
+            x.as_f32()
+        };
         assert_eq!(start(Left), 0.);
         assert_eq!(start(Center) + (width + 16.) / 2., 50.);
         assert_eq!(start(Right) + width + 16., 100.);
+    }
+}
+
+#[test]
+fn narrow_multiline_cells_prioritize_the_turn_inside_the_content_box() {
+    use gpui::TextAlign::*;
+    let gap = px(super::TURN_GAP);
+    let body = px(40. - 2. * 10.);
+    let heading = px(56. - 10. - super::paint::SORT_SPACE);
+    for room in [body, heading] {
+        for (align, fraction) in [(Left, 0.), (Center, 0.5), (Right, 1.)] {
+            for turn in [px(10.), px(16.), room, px(24.)] {
+                let (text, x) = group_positions(align, room, px(18.), Some((gap, turn)));
+                assert_eq!(text, None);
+                assert_eq!(x, (room - turn).max(px(0.)) * fraction);
+            }
+        }
     }
 }

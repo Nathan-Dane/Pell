@@ -21,6 +21,7 @@ pub use en::{
 pub enum TableTool {
     Header,
     Pins,
+    Total,
     Compact,
     Sort,
     Filter,
@@ -31,6 +32,7 @@ impl TableTool {
         match self {
             Self::Header => Tool::HeaderRow,
             Self::Pins => Tool::PinColumns,
+            Self::Total => Tool::TotalRow,
             Self::Compact => Tool::CompactSpacing,
             Self::Sort => Tool::SortRows,
             Self::Filter => Tool::FilterRows,
@@ -63,7 +65,7 @@ impl Button {
 pub fn read_only<S: Deref<Target = TablePane>>(
     grid: &GridState<'_, S>,
     effective_pins: usize,
-) -> Result<[Button; 5], TableError> {
+) -> Result<[Button; 6], TableError> {
     use TableTool::*;
     let sort = grid.order().and_then(|order| order.sort);
     let filter = grid.order().and_then(|order| order.filter.as_ref());
@@ -87,6 +89,13 @@ pub fn read_only<S: Deref<Target = TablePane>>(
     Ok([
         Button::new(Header, grid.header(), grid.index().records() > 0),
         pins,
+        Button::new(
+            Total,
+            grid.total(),
+            grid.total()
+                || (grid.index().state() == TableState::Complete
+                    && grid.index().records() > usize::from(grid.header())),
+        ),
         Button::new(Compact, grid.compact(), true),
         sorting,
         filtering,
@@ -148,6 +157,7 @@ fn pin<S: DerefMut<Target = TablePane>>(grid: &mut GridState<'_, S>, count: usiz
 
 pub enum Change {
     ToggleHeader,
+    ToggleTotal,
     ToggleCompact,
     ToggleRowNumbers,
     Pin(usize),
@@ -234,6 +244,7 @@ impl Choices {
         }
         let pending = grid.order_pending();
         match change {
+            Change::ToggleTotal => grid.set_total(!grid.total()),
             Change::ToggleHeader => grid.set_header(!grid.header()),
             Change::ToggleCompact => grid.set_compact(!grid.compact()),
             Change::ToggleRowNumbers => grid.toggle_row_numbers(),
@@ -305,6 +316,30 @@ mod tests {
     }
 
     #[test]
+    fn total_is_a_pane_toggle_and_leaves_pending_order_and_cursor_intact() -> Result<(), TableError>
+    {
+        let mut grid = small();
+        let mut choices = Choices::new(&grid);
+        choices.direction = Some(Direction::Descending);
+        let reply = choices.submit(&mut grid)?.run(|| false)?;
+        let before = (grid.surface_key(), grid.position, grid.selected);
+        assert!(choices.apply(&mut grid, Change::ToggleTotal)?.is_none());
+        assert_eq!((grid.surface_key(), grid.position, grid.selected), before);
+        assert!(grid.visible_total());
+        grid.accept_order(reply)?;
+        assert!(!grid.visible_total());
+        let total = &read_only(&grid, 0)?[2];
+        assert_eq!(total.name, "Total row");
+        assert!(total.active && total.enabled);
+        assert!(choices.apply(&mut grid, Change::ToggleTotal)?.is_none());
+        assert!(!grid.total());
+        let mut only = synthetic(b"heading", COMMA)?;
+        only.set_header(true);
+        assert!(!read_only(&only, 0)?[2].enabled);
+        Ok(())
+    }
+
+    #[test]
     fn one_column_still_offers_the_row_number_switch() -> Result<(), TableError> {
         let mut grid = synthetic(b"one\ntwo", COMMA)?;
         assert_eq!(grid.index().columns(), 1);
@@ -333,6 +368,7 @@ mod tests {
         for (button, tool) in buttons.iter().zip([
             Tool::HeaderRow,
             Tool::PinColumns,
+            Tool::TotalRow,
             Tool::CompactSpacing,
             Tool::SortRows,
             Tool::FilterRows,
@@ -342,6 +378,7 @@ mod tests {
             assert_eq!(button.icon, tool.icon());
         }
         grid.set_compact(true);
+        grid.set_total(true);
         grid.set_header(true);
         grid.set_position(Position {
             record: 3,
@@ -360,12 +397,12 @@ mod tests {
         let tools = read_only(&grid, 1)?;
         assert_eq!(
             tools.each_ref().map(|b| b.tool),
-            [Header, Pins, Compact, Sort, Filter]
+            [Header, Pins, Total, Compact, Sort, Filter]
         );
         assert!(tools.iter().all(|b| !b.name.is_empty()));
         assert!(tools.iter().all(|b| b.enabled));
-        assert!(tools[..3].iter().all(|b| b.active));
-        assert!(tools[3..].iter().all(|b| !b.active));
+        assert!(tools[..4].iter().all(|b| b.active));
+        assert!(tools[4..].iter().all(|b| !b.active));
         assert_eq!(tools[1].name, "Pinned first column");
         assert!(!read_only(&grid, 0)?[1].active);
         assert_eq!(grid.requested_pins(), 2);
@@ -394,9 +431,9 @@ mod tests {
         assert_eq!(grid.accept_order(combined), Err(TableError::Stale));
         grid.accept_order(reply)?;
         let tools = read_only(&grid, 0)?;
-        assert_eq!(tools[3].icon, Icon::SortAscending);
-        assert_eq!(tools[3].name, "Sorted by Count, ascending");
-        assert_eq!(tools[4].name, "Filtered by Pot");
+        assert_eq!(tools[4].icon, Icon::SortAscending);
+        assert_eq!(tools[4].name, "Sorted by Count, ascending");
+        assert_eq!(tools[5].name, "Filtered by Pot");
         assert_eq!(status(&grid).location.as_deref(), Some("Row 1 · Col 2"));
         assert_eq!(status(&grid).size, "5 × 3");
         let mut choices = Choices::new(&grid);
@@ -431,7 +468,7 @@ mod tests {
         assert_eq!(grid.selected, None);
         assert_eq!(status(&grid).location.as_deref(), Some("No rows"));
         assert_eq!(status(&grid).size, "0 × 3");
-        let filter = &read_only(&grid, 0)?[4];
+        let filter = &read_only(&grid, 0)?[5];
         assert!(filter.enabled && filter.active);
         assert_eq!(filter.name, "Filtered by Column 2");
         choices.contains.clear();
@@ -442,7 +479,13 @@ mod tests {
 
         let empty = synthetic(b"", COMMA)?;
         let tools = read_only(&empty, 0)?;
-        assert!(!tools[0].enabled && !tools[1].enabled && !tools[3].enabled && !tools[4].enabled);
+        assert!(
+            !tools[0].enabled
+                && !tools[1].enabled
+                && !tools[2].enabled
+                && !tools[4].enabled
+                && !tools[5].enabled
+        );
         assert_eq!(status(&empty).size, "0 × 0");
         Ok(())
     }

@@ -93,8 +93,11 @@ impl Placement {
         height: f32,
         lower: pell_design::placement::LowerLayout,
     ) -> Option<Self> {
-        let mut layout = tools::layout(width, height, 0., crate::BUTTON_GAP, [0.; 2])?;
+        // A non-stacked file notice can leave less than the usual bar width.
+        let reserved = (width - lower.tools?.width - 2. * pell_design::placement::EDGE).max(0.);
+        let mut layout = tools::layout(width, height, reserved, crate::BUTTON_GAP, [0.; 2])?;
         layout.place_in_frame(lower, height);
+        layout.usable.right = width;
         Some(Self {
             layout,
             labels: Default::default(),
@@ -284,9 +287,10 @@ impl<F: Dispatch> Toolbar<'_, F> {
         let expanded = !self.passive && self.open.is_some_and(|tool| target == Target::Tool(tool));
         item.face(self.p, i, self.passive, expanded, |kind| {
             self.control(target, item.name.clone(), kind, cx)
-                .when(matches!(target, Target::Tool(Header | Compact)), |el| {
-                    el.aria_toggled(toggled(item.active))
-                })
+                .when(
+                    matches!(target, Target::Tool(Header | Total | Compact)),
+                    |el| el.aria_toggled(toggled(item.active)),
+                )
                 .when(matches!(target, Target::Tool(Pins | Filter)), |el| {
                     el.aria_expanded(expanded)
                 })
@@ -436,6 +440,7 @@ mod tests {
             assert_eq!(status.stacked, !sheet_open);
             let placement = Placement::in_frame(width, 390., lower).expect("toolbar");
             assert!(placement.layout.status.is_none());
+            assert_eq!(placement.layout.usable.right, width);
             assert_eq!(placement.layout.usable.bottom, 390. - lower.clearance);
             if sheet_open {
                 assert!(placement.layout.bar.right <= status.shell.left);
@@ -455,14 +460,14 @@ mod tests {
         assert!(place(&grid, 1080.).layout.status.is_none());
         grid.set_selected(Some((0, 0)));
         assert!(place(&grid, 430.).layout.status.is_none());
-        for width in [630., 631., 728., 729., 760., 1080.] {
+        for width in [630., 631., 760., 762., 763., 1080.] {
             let placement = place(&grid, width);
             let status = placement.layout.status.expect("visible position");
             assert_eq!(
                 placement.labels,
                 [("Row 0 · Col 1".into(), 72.), ("11 × 3".into(), 72.)]
             );
-            assert_eq!(status.show_details, width >= 729.);
+            assert_eq!(status.show_details, width >= 763.);
             let count = if status.show_details { 2. } else { 1. };
             assert_eq!(
                 status.bounds.right - status.bounds.left,

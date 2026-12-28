@@ -83,6 +83,7 @@ tools! {
     // The table.
     HeaderRow => en::table_tools::HEADER, HeaderRow;
     PinColumns => en::table_tools::PIN, PinColumns;
+    TotalRow => en::table_tools::structure::TOTAL_ROW, TotalRow;
     CompactSpacing => en::table_tools::COMPACT, CompactSpacing;
     SortRows => en::table_tools::SORT, SortRows;
     FilterRows => en::table_tools::FILTER, Filter;

@@ -22,7 +22,7 @@ fn tools_follow_shared_placement_across_pane_widths() {
             let width = pane + sidebar;
             let layout = place(width, sidebar);
             let bar = layout.bar;
-            assert_eq!(layout.targets.len(), 9);
+            assert_eq!(layout.targets.len(), 10);
             let shared = placement::lower(LowerInput {
                 client_width: width,
                 left_inset: sidebar,
@@ -41,7 +41,7 @@ fn tools_follow_shared_placement_across_pane_widths() {
             assert_eq!(layout.usable, rect(0., 0., pane, bar.top));
             let mut x = bar.left + ISLAND_INSET;
             for (i, target) in layout.targets.iter().enumerate() {
-                if i == 5 {
+                if i == 6 {
                     assert!(layout.divider.left >= x);
                     x = layout.divider.right + (layout.divider.left - x) + 2.;
                 }
@@ -62,15 +62,30 @@ fn tools_follow_shared_placement_across_pane_widths() {
 }
 
 #[test]
+fn save_as_remains_reachable_at_every_spacing_step() {
+    for width in 353..=430 {
+        let layout = place(width as f32, 0.);
+        for pair in layout.targets.windows(2) {
+            assert!(pair[0].right <= pair[1].left);
+        }
+        let save_as = layout.targets[9];
+        assert!(save_as.right - save_as.left >= 31.);
+        assert_eq!(save_as.right + ISLAND_INSET, layout.bar.right);
+        assert!(layout.bar.right <= width as f32 - EDGE);
+        assert!(layout.tip(9, 72., 30.).is_some());
+    }
+}
+
+#[test]
 fn status_drops_details_then_position_before_displacing_tools() {
     for (width, expected) in [
         (430., None),
-        (552.75, None),
-        (553., Some((90., false))),
+        (586.75, None),
+        (587., Some((90., false))),
         (630., Some((90., false))),
         (631., Some((90., false))),
-        (664.75, Some((90., false))),
-        (665., Some((146., true))),
+        (698.75, Some((90., false))),
+        (699., Some((146., true))),
         (759., Some((146., true))),
         (760., Some((146., true))),
     ] {
@@ -96,13 +111,13 @@ fn status_drops_details_then_position_before_displacing_tools() {
 fn overlays_center_on_the_target_and_stay_inside_the_client() {
     let layout = place(396., 0.);
     assert_eq!(layout.popover(0, 100.), Some(rect(8., 258., 276., 358.)));
-    assert_eq!(layout.popover(8, 100.), Some(rect(120., 258., 388., 358.)));
+    assert_eq!(layout.popover(9, 100.), Some(rect(120., 258., 388., 358.)));
     assert_eq!(
         layout.tip(1, 71.5, 24.5),
-        Some(rect(53.75, 333.5, 125.25, 358.))
+        Some(rect(36.75, 333.5, 108.25, 358.))
     );
-    assert_eq!(layout.tip(8, 800., 500.), Some(rect(8., 8., 388., 358.)));
-    assert!(layout.popover(9, 20.).is_none());
+    assert_eq!(layout.tip(9, 800., 500.), Some(rect(8., 8., 388., 358.)));
+    assert!(layout.popover(10, 20.).is_none());
     let short = tools::layout(353., 80.5, 0., 2., [0.; 2]).expect("bar");
     assert_eq!(short.popover(0, 100.), Some(rect(8., 8., 276., 18.5)));
     let minimum = tools::layout(353., 40., 0., 2., [0.; 2]).expect("bar");
@@ -145,7 +160,7 @@ fn desktop_panels_and_hints_clear_stacked_status_without_moving_targets() {
         };
         layout.place_in_frame(lower, 420.);
         assert_eq!(layout.targets, targets);
-        for index in [1, 3] {
+        for index in [1, 4] {
             let panel = layout.popover(index, 210.).expect("pins or filter");
             let hint = layout.tip(index, 120., 30.).expect("hint");
             assert_eq!(panel.bottom, anchor - 8.);

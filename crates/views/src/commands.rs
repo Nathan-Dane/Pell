@@ -306,6 +306,7 @@ mod tests {
             [
                 Tool::HeaderRow,
                 Tool::PinColumns,
+                Tool::TotalRow,
                 Tool::CompactSpacing,
                 Tool::SortRows,
                 Tool::FilterRows

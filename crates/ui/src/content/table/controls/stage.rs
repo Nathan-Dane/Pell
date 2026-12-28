@@ -6,7 +6,8 @@ use super::super::{
 };
 use super::{Host, Palette, grid, scan_numbers};
 use gpui::{
-    ClickEvent, Context, Div, Pixels, Point, ScrollEvent, Window, div, point, prelude::*, px,
+    ClickEvent, Context, Div, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    ScrollEvent, Window, div, point, prelude::*, px,
 };
 use pell_design::table::{Columns, Viewport};
 use pell_views::table_style::{Role, Style};
@@ -17,7 +18,8 @@ type Live<'a, 'b> = GridState<'a, &'b mut TablePane>;
 pub(super) struct Stage {
     // Capture once, so stepping through styles never compounds a previous fit.
     zoom: f32,
-    original: Vec<f32>,
+    first: Option<f32>,
+    drag: Option<f32>,
     widths: Option<Widths>,
     scroll: Scroll,
     painted: Option<Rc<Painted>>,
@@ -29,13 +31,14 @@ struct Painted {
     manual: Vec<Option<f32>>,
     origin: Point<Pixels>,
     frame: Frame,
-    columns: Columns,
+    columns: Option<Columns>,
     scroll: Scroll,
     vertical: bool,
+    bar: Option<Scrollbar>,
 }
 
 impl Stage {
-    fn new(renderer: &Renderer, live: &Live<'_, '_>) -> Self {
+    fn new(renderer: &Renderer, live: &Live<'_, '_>, top: Pixels) -> Self {
         let normal = renderer
             .frame
             .as_ref()
@@ -43,24 +46,13 @@ impl Stage {
             .filter(|(_, widths)| widths.key == live.index_key())
             .map(|(frame, widths)| frame.geometry.layout(&widths.columns, current(live)));
         let zoom = normal.as_ref().map_or(1., Layout::zoom);
-        let original = normal
+        let first = normal
             .as_ref()
-            .map(|layout| {
-                let widths = renderer.widths.as_ref().expect("painted widths");
-                (0..live.index().columns())
-                    .map(|i| {
-                        widths
-                            .columns
-                            .column_size(layout, i)
-                            .expect("indexed column")
-                            .0
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+            .map(|layout| top.as_f32() + layout.heading().start);
         Self {
             zoom,
-            original,
+            first,
+            drag: None,
             widths: None,
             scroll: current(live),
             painted: None,
@@ -80,6 +72,7 @@ impl Stage {
     fn draw(
         &mut self,
         live: &Live<'_, '_>,
+        renderer: &Renderer,
         p: Palette,
         bounds: gpui::Bounds<Pixels>,
         window: &Window,
@@ -112,25 +105,70 @@ impl Stage {
         let measured = frame.layout(&widths.columns, Scroll::default());
         let sizes = (0..live.index().columns())
             .map(|i| {
-                let (current, natural, _) = widths.columns.column_size(&measured, i)?;
+                let (_, natural, _) = widths.columns.column_size(&measured, i)?;
                 Some(
-                    if let Some(manual) = live.column_widths().get(i).copied().flatten() {
-                        manual
-                    } else if let Some(&original) = self.original.get(i) {
-                        original.max(natural.min(248.))
-                    } else {
-                        current
-                    },
+                    live.column_widths()
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(natural.clamp(48., 248.)),
                 )
             })
             .collect::<Option<Vec<_>>>()?;
-        let (columns, offset, vertical) = place(&mut frame.view, &sizes, self.zoom)?;
+        let first = self.first.map(|y| y - bounds.origin.y.as_f32());
+        // Retain the renderer's actual fitted edges, including pixel-snapped
+        // row heights and stretched columns. Only translate the painted layer.
+        let retained = renderer
+            .frame
+            .as_ref()
+            .zip(renderer.widths.as_ref())
+            .filter(|(old, w)| {
+                old.key == live.surface_key()
+                    && w.key == live.index_key()
+                    && old.geometry.scale == frame.scale
+                    && old.geometry.view.row_numbers == frame.view.row_numbers
+                    && old.geometry.view.compact == frame.view.compact
+                    && old.geometry.view.header == frame.view.header
+                    && old.geometry.view.records == frame.view.records
+            })
+            .and_then(|(old, w)| {
+                let mut view = old.geometry.view;
+                view.pins = frame.view.pins;
+                let layout = w.columns.layout(
+                    view,
+                    Scroll::default(),
+                    old.geometry.usable,
+                    old.geometry.scale,
+                );
+                let offset = translation(&layout, &sizes, width, height, first?, frame.scale)?;
+                Some((view, offset))
+            });
+        let (columns, offset, vertical) = if let Some((view, offset)) = retained {
+            frame.view = view;
+            (None, offset, false)
+        } else {
+            let (columns, offset, vertical) = place(&mut frame.view, &sizes, self.zoom, first)?;
+            (Some(columns), offset, vertical)
+        };
         if !vertical {
             self.scroll.record = 0;
             self.scroll.offset = 0.;
         }
-        let layout = columns.layout(frame.view, self.scroll);
+        let layout = match &columns {
+            Some(columns) => columns.layout(frame.view, self.scroll),
+            None => {
+                self.scroll.x = 0.;
+                frame.usable = renderer.frame.as_ref()?.geometry.usable;
+                frame.layout(&renderer.widths.as_ref()?.columns, self.scroll)
+            }
+        };
         self.scroll = layout.scroll();
+        let bar = columns
+            .as_ref()
+            .and_then(|columns| Scrollbar::new(columns, frame.view, &layout));
+        if bar.is_none() {
+            self.drag = None;
+        }
         let drawing = motion.sample(&layout, frame.view, true);
         let rows = paint::rows(
             live,
@@ -150,6 +188,11 @@ impl Stage {
             .h(px(frame.view.height))
             .font(font)
             .child(rows);
+        let content = div()
+            .absolute()
+            .inset_0()
+            .child(content)
+            .children(bar.map(|b| b.paint(p)));
         let painted = Rc::new(Painted {
             key: live.surface_key(),
             style: live.style().clone(),
@@ -159,15 +202,54 @@ impl Stage {
             columns,
             scroll: self.scroll,
             vertical,
+            bar,
         });
         self.painted = Some(painted.clone());
         Some((content, painted))
     }
 }
 
+fn translation(
+    layout: &Layout<'_>,
+    sizes: &[f32],
+    width: f32,
+    height: f32,
+    first: f32,
+    scale: f32,
+) -> Option<Point<Pixels>> {
+    if !layout.is_fitted() {
+        return None;
+    }
+    let left = layout.grip_start();
+    let right = layout.column(sizes.len().checked_sub(1)?)?.end;
+    let room = width - (right - left);
+    let bottom = layout.body_top() + layout.rows().len() as f32 * layout.row_height();
+    let y = first - layout.heading().start;
+    if room < 40. * layout.zoom()
+        || first < 0.
+        || bottom + y > height
+        || sizes.iter().enumerate().any(|(i, size)| {
+            layout
+                .column(i)
+                .is_none_or(|c| c.end - c.start + 1. < *size * layout.zoom())
+        })
+    {
+        return None;
+    }
+    Some(point(
+        px(((room / 2. - left) * scale).round() / scale),
+        px(y),
+    ))
+}
+
 // Use the normal grid's scrolling layout for pin limits, row windows and hit
-// testing. Centre each axis independently when the whole table fits there.
-fn place(view: &mut Viewport, sizes: &[f32], zoom: f32) -> Option<(Columns, Point<Pixels>, bool)> {
+// testing. Keep the opening baseline as close as the new bounds allow.
+fn place(
+    view: &mut Viewport,
+    sizes: &[f32],
+    zoom: f32,
+    first: Option<f32>,
+) -> Option<(Columns, Point<Pixels>, bool)> {
     let natural = sizes.iter().sum::<f32>();
     let probe = Columns::new(&[], 1.)?;
     let normal = probe.layout(*view, Scroll::default());
@@ -176,18 +258,83 @@ fn place(view: &mut Viewport, sizes: &[f32], zoom: f32) -> Option<(Columns, Poin
     let strip = if view.header { 0. } else { normal.body_top() };
     let across = (view.width - gutter - 20.) / natural.max(1.);
     let down = (view.height - strip - 48.) / (baseline * view.records.max(1) as f32);
-    let scale = zoom.min(across).min(down).max(0.9);
+    let fit = zoom.min(across).min(down);
+    let scale = if fit >= 0.9 { fit } else { 1. };
     let columns = Columns::new(sizes, scale)?;
     let layout = columns.layout(*view, Scroll::default());
     let top = layout.body_top();
     let tall =
         top + layout.row_height() * view.records.saturating_sub(usize::from(view.header)) as f32;
+    if natural * scale + gutter + 20. > view.width {
+        view.height = (view.height - 16.).max(0.);
+    }
     let vertical = tall > view.height;
     let x = ((view.width - gutter - natural * scale - 20.) / 2.).max(0.);
-    let y = ((view.height - tall - layout.heading().start) / 2.).max(0.);
+    let y = first
+        .map_or(
+            (view.height - tall - layout.heading().start) / 2.,
+            |first| first - layout.heading().start,
+        )
+        .clamp(0., (view.height - tall).max(0.));
     view.width -= x;
     view.height -= y;
     Some((columns, point(px(x), px(y)), vertical))
+}
+
+/// The thumb tracks only the scrolling columns. Query the layout for its
+/// limit so both dragging and the wheel include the final column clearance.
+#[derive(Clone, Copy)]
+struct Scrollbar {
+    start: f32,
+    travel: f32,
+    thumb: f32,
+    left: f32,
+    limit: f32,
+}
+
+impl Scrollbar {
+    fn new(columns: &Columns, view: Viewport, layout: &Layout<'_>) -> Option<Self> {
+        let limit = columns
+            .layout(
+                view,
+                Scroll {
+                    x: f32::MAX,
+                    ..layout.scroll()
+                },
+            )
+            .scroll()
+            .x;
+        let start = layout.boundary();
+        let width = view.width - start - 8.;
+        if limit < 0.01 || width <= 24. {
+            return None;
+        }
+        let thumb = (width * width / (width + limit)).max(24.);
+        let travel = width - thumb;
+        Some(Self {
+            start,
+            travel,
+            thumb,
+            left: start + travel * (layout.scroll().x / limit),
+            limit,
+        })
+    }
+
+    fn scroll(self, x: f32, grab: f32) -> f32 {
+        ((x - grab - self.start) / self.travel).clamp(0., 1.) * self.limit
+    }
+
+    fn paint(self, p: Palette) -> Div {
+        div()
+            .absolute()
+            .left(px(self.left))
+            .bottom(px(5.))
+            .w(px(self.thumb))
+            .h(px(6.))
+            .rounded(px(3.))
+            .bg(gpui::rgb(p.quiet))
+            .opacity(0.65)
+    }
 }
 
 impl Painted {
@@ -202,10 +349,16 @@ impl Painted {
     fn role(
         &self,
         at: Point<Pixels>,
+        renderer: &Renderer,
         live: &GridState<'_, impl std::ops::Deref<Target = TablePane>>,
     ) -> Option<Role> {
         let local = at - self.origin;
-        let layout = self.columns.layout(self.frame.view, self.scroll);
+        let layout = match &self.columns {
+            Some(columns) => columns.layout(self.frame.view, self.scroll),
+            None => self
+                .frame
+                .layout(&renderer.widths.as_ref()?.columns, self.scroll),
+        };
         let Hit::Cell { row, column } = layout.hit(local.x.as_f32(), local.y.as_f32())? else {
             return None;
         };
@@ -251,13 +404,16 @@ impl Host {
         }
         scan_numbers(&mut live, cx);
         let renderer = &scene.renderer;
+        let top = scene.desktop.map_or(px(0.), |d| d.0);
         let stage = scene
             .stage
-            .get_or_insert_with(|| Box::new(Stage::new(renderer, &live)));
-        let Some((content, painted)) = stage.draw(&live, p, bounds, window) else {
+            .get_or_insert_with(|| Box::new(Stage::new(renderer, &live, top)));
+        let Some((content, painted)) = stage.draw(&live, renderer, p, bounds, window) else {
             return root;
         };
         let wheel = painted.clone();
+        let press = painted.clone();
+        let movement = painted.clone();
         root.child(
             div()
                 .id("table-style-grid")
@@ -268,6 +424,81 @@ impl Host {
                 .aria_row_count(live.display_rows() + usize::from(!live.header()))
                 .aria_column_count(live.index().columns())
                 .child(content)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |host, event: &MouseDownEvent, _, cx| {
+                        if !host.style_open() {
+                            return;
+                        }
+                        let Some(stage) =
+                            host.table.as_mut().and_then(|scene| scene.stage.as_mut())
+                        else {
+                            return;
+                        };
+                        stage.drag = None;
+                        let Some(bar) = press.bar else { return };
+                        let at = event.position - bounds.origin;
+                        let x = at.x.as_f32();
+                        if at.y < bounds.size.height - px(16.) || x < bar.start {
+                            return;
+                        }
+                        let Some(live) = grid(&mut host.sessions) else {
+                            return;
+                        };
+                        if !stage.accepts(&press, &live) {
+                            return;
+                        }
+                        let grab = if (bar.left..=bar.left + bar.thumb).contains(&x) {
+                            x - bar.left
+                        } else {
+                            bar.thumb / 2.
+                        };
+                        stage.drag = Some(grab);
+                        stage.scroll.x = bar.scroll(x, grab);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(
+                    cx.listener(move |host, event: &MouseMoveEvent, window, cx| {
+                        if !host.style_open() {
+                            return;
+                        }
+                        let Some(stage) =
+                            host.table.as_mut().and_then(|scene| scene.stage.as_mut())
+                        else {
+                            return;
+                        };
+                        let (Some(grab), Some(bar)) = (stage.drag, movement.bar) else {
+                            return;
+                        };
+                        if event.pressed_button != Some(MouseButton::Left)
+                            || !window.is_window_active()
+                        {
+                            stage.drag = None;
+                            return;
+                        }
+                        let Some(live) = grid(&mut host.sessions) else {
+                            return;
+                        };
+                        if !stage.accepts(&movement, &live) {
+                            return;
+                        }
+                        stage.scroll.x =
+                            bar.scroll((event.position.x - bounds.origin.x).as_f32(), grab);
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|host, _, _, _| {
+                        if let Some(stage) =
+                            host.table.as_mut().and_then(|scene| scene.stage.as_mut())
+                        {
+                            stage.drag = None;
+                        }
+                    }),
+                )
                 .on_scroll(cx.listener(move |host, event: &ScrollEvent, _, cx| {
                     if !host.style_open() {
                         return;
@@ -284,9 +515,15 @@ impl Host {
                     }
                     cx.stop_propagation();
                     let view = wheel.frame.view;
-                    let height = wheel.columns.layout(view, stage.scroll).row_height();
+                    let Some(columns) = &wheel.columns else {
+                        return;
+                    };
+                    let height = columns.layout(view, stage.scroll).row_height();
                     let delta = event.delta.pixel_delta(px(height));
-                    let (x, y) = if event.modifiers.shift && delta.x == px(0.) {
+                    let (x, y) = if (event.modifiers.shift
+                        || (!wheel.vertical && wheel.bar.is_some()))
+                        && delta.x == px(0.)
+                    {
                         (-delta.y.as_f32(), 0.)
                     } else {
                         (-delta.x.as_f32(), -delta.y.as_f32())
@@ -298,15 +535,17 @@ impl Host {
                         x,
                         if wheel.vertical { y } else { 0. },
                     );
-                    stage.scroll = wheel.columns.layout(view, next).scroll();
+                    stage.scroll = columns.layout(view, next).scroll();
                     cx.notify();
                 }))
                 .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
                     if !host.style_open() || event.is_right_click() {
                         return;
                     }
-                    let Some(stage) = host.table.as_ref().and_then(|scene| scene.stage.as_ref())
-                    else {
+                    let Some(scene) = host.table.as_ref() else {
+                        return;
+                    };
+                    let Some(stage) = scene.stage.as_ref() else {
                         return;
                     };
                     let Some(live) = grid(&mut host.sessions) else {
@@ -315,7 +554,7 @@ impl Host {
                     if !stage.accepts(&painted, &live) || stage.scroll != painted.scroll {
                         return;
                     }
-                    if let Some(role) = painted.role(event.position(), &live) {
+                    if let Some(role) = painted.role(event.position(), &scene.renderer, &live) {
                         cx.stop_propagation();
                         host.style_hit(role, window, cx);
                     }
@@ -343,10 +582,10 @@ mod tests {
 
     #[test]
     fn keeps_opening_size_then_shrinks_before_scrolling() {
-        for (width, expected) in [(866., 1.25), (680., 1.), (400., 0.9)] {
+        for (width, expected) in [(866., 1.25), (680., 1.), (620., 0.9), (400., 1.)] {
             let mut view = viewport(width);
             let (columns, offset, vertical) =
-                place(&mut view, &[120.; 5], 1.25).expect("placement");
+                place(&mut view, &[120.; 5], 1.25, None).expect("placement");
             let layout = columns.layout(
                 view,
                 Scroll {
@@ -365,9 +604,47 @@ mod tests {
         }
         let mut tall = viewport(866.);
         tall.records = 10000;
-        let (columns, _, vertical) = place(&mut tall, &[120.; 5], 1.25).expect("placement");
+        let (columns, _, vertical) = place(&mut tall, &[120.; 5], 1.25, None).expect("placement");
         assert!(vertical);
         assert!(columns.layout(tall, Scroll::default()).rows().len() < 32);
+    }
+
+    #[test]
+    fn fitted_rows_only_translate_and_overflow_scrolls_to_the_last_column() {
+        let mut view = viewport(1240.);
+        view.records = 11;
+        let sizes = [104.; 5];
+        let automatic = pell_design::table::Automatic::new(&sizes, Some(11)).expect("columns");
+        let pane = Bounds {
+            left: 0.,
+            top: 0.,
+            right: 1240.,
+            bottom: 530.,
+        };
+        let layout = automatic.layout(view, Scroll::default(), pane, 2.);
+        assert_eq!(layout.row_height(), 39.5);
+        let first = 129. + layout.heading().start;
+        let offset = translation(&layout, &sizes, 866., 801., first, 2.).expect("fits");
+        assert_eq!(layout.body_top() + offset.y.as_f32(), 215.5);
+        assert!(translation(&layout, &sizes, 366., 511., first, 2.).is_none());
+        view.width = 366.;
+        view.height = 511.;
+        let (columns, _, _) =
+            place(&mut view, &sizes, layout.zoom(), Some(first)).expect("scrolls");
+        let start = columns.layout(view, Scroll::default());
+        assert_eq!(start.row_height(), 32.);
+        let bar = Scrollbar::new(&columns, view, &start).expect("thumb");
+        assert_eq!(bar.left, start.boundary());
+        let end = columns.layout(
+            view,
+            Scroll {
+                x: bar.scroll(view.width, 0.),
+                ..start.scroll()
+            },
+        );
+        let moved = Scrollbar::new(&columns, view, &end).expect("thumb");
+        assert_eq!(moved.left, bar.start + bar.travel);
+        assert_eq!(end.column(4).expect("last").end, view.width - 20.);
     }
 
     #[test]
@@ -400,7 +677,8 @@ mod tests {
             manual: live.column_widths().to_vec(),
             origin,
             frame,
-            columns: Columns::new(&[100.; 3], 1.).expect("columns"),
+            columns: Some(Columns::new(&[100.; 3], 1.).expect("columns")),
+            bar: None,
             scroll: Scroll::default(),
             vertical: false,
         };
@@ -413,7 +691,10 @@ mod tests {
             (20., 55., None),
             (400., 55., None),
         ] {
-            assert_eq!(painted.role(origin + point(px(x), px(y)), &live), role);
+            assert_eq!(
+                painted.role(origin + point(px(x), px(y)), &Renderer::default(), &live),
+                role
+            );
         }
         assert_eq!(live.selected, Some((2, 1)));
         assert_eq!(current(&live), before);

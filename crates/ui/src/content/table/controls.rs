@@ -52,6 +52,11 @@ pub(crate) struct Scene {
     index: pell_views::surface::table::IndexKey,
     renderer: Renderer,
     stage: Option<Box<stage::Stage>>,
+    desktop: Option<(
+        gpui::Pixels,
+        pell_design::placement::LowerLayout,
+        FileAvailability,
+    )>,
     _preview_mount: std::sync::Arc<()>,
     choices: Choices,
     open: Option<TableTool>,
@@ -183,6 +188,7 @@ impl Scene {
             index: grid.index_key(),
             renderer: Renderer::default(),
             stage: None,
+            desktop: None,
             _preview_mount: grid.mount_preview(),
         })
     }
@@ -253,6 +259,61 @@ impl Host {
         )
     }
 
+    /// Fade only the last desktop toolbar. Never reconcile, move focus or
+    /// render the document a second time during the style transition.
+    pub(crate) fn style_tools_backdrop(
+        &mut self,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pane = self.document_pane(window);
+        let root = div().absolute().inset_0();
+        let Some(scene) = self.table.as_ref() else {
+            return root;
+        };
+        let Some((top, lower, files)) = scene.desktop else {
+            return root;
+        };
+        let Some(placement) = Placement::in_frame(
+            pane.width(),
+            (window.viewport_size().height - top).as_f32(),
+            lower,
+        ) else {
+            return root;
+        };
+        let Some(history) = history(&self.sessions) else {
+            return root;
+        };
+        let Some(live) = grid(&mut self.sessions).filter(|live| live.index_key() == scene.index)
+        else {
+            return root;
+        };
+        let bar = Toolbar {
+            passive: true,
+            grid: &live,
+            history: &history,
+            files,
+            choices: &scene.choices,
+            pins: scene.renderer.pins(),
+            open: None,
+            choosing: false,
+            hint: None,
+            tooltips: false,
+            input: &scene.input,
+            scroll: &scene.scroll,
+            panel_scroll: &scene.panel_scroll,
+            focus: &scene.focus,
+            keyboard: false,
+            p,
+            dispatch: |_: &mut Host, _: Event, _: &mut Window, _: &mut Context<Host>| {},
+            top: top.as_f32(),
+            left: pane.start,
+        }
+        .render(placement, window, cx);
+        root.left(px(pane.start)).top(top).child(bar)
+    }
+
     pub(crate) fn desktop_grid(
         &mut self,
         p: Palette,
@@ -283,6 +344,9 @@ impl Host {
                     .when(!blocked, |el| el.track_focus(&self.grid_focus)),
             );
         };
+        if !blocked && let Some(scene) = self.table.as_mut() {
+            scene.desktop = Some((top, lower, files));
+        }
         let root = root.child(body);
         if blocked {
             return root;

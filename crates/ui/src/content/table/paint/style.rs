@@ -24,12 +24,14 @@ pub(super) struct Skin<'a> {
     scale: f32,
     radius: f32,
     plain: bool,
+    source_total: Option<usize>,
+    pinned_fill: bool,
+    total_fill: bool,
 }
 
 impl<'a> Skin<'a> {
     pub fn new(
-        style: &ts::Style,
-        geometry: ts::Layout,
+        grid: &super::GridState<'_, impl std::ops::Deref<Target = super::super::TablePane>>,
         metrics: &'a Metrics,
         font: &Font,
         p: Palette,
@@ -39,6 +41,15 @@ impl<'a> Skin<'a> {
         let theme = ts::Theme {
             dark: range::dark(p),
             contrast: contrast(p),
+        };
+        let view = frame.view;
+        let style = grid.style();
+        let geometry = ts::Layout {
+            columns: grid.index().columns(),
+            rows: view.records - usize::from(view.header),
+            header: view.header,
+            pins: layout.columns()[0].end,
+            total: grid.visible_total(),
         };
         let resolved = style.resolve(geometry, theme);
         let unit = layout.zoom();
@@ -53,6 +64,16 @@ impl<'a> Skin<'a> {
             unit,
             scale: frame.scale,
             radius,
+            pinned_fill: geometry.pins > 0
+                && geometry.rows > 0
+                && style.pinned_fill != ts::Accent::None,
+            total_fill: geometry.total && style.total_fill != ts::Accent::None,
+            source_total: grid
+                .index()
+                .records()
+                .checked_sub(1)
+                .filter(|_| grid.total())
+                .and_then(|record| grid.display_row(record)),
             plain: *style == ts::Style::default(),
         }
     }
@@ -61,6 +82,24 @@ impl<'a> Skin<'a> {
         index.map_or(Row::Header, |i| {
             Row::Body(i - usize::from(self.resolved.layout().header))
         })
+    }
+
+    pub fn arrow_ink(&self, cell: &CellPaint<'_>, col: usize, selection: Selection<'_>) -> u32 {
+        let p = self.palette;
+        let (washes, n) = range::overlays(selection, p, 0, col);
+        let bg = [cell.face, cell.band, cell.accent]
+            .into_iter()
+            .flatten()
+            .chain(washes.into_iter().take(n))
+            .fold(p.paper, |bg, layer| layer.over(bg));
+        let current =
+            !selection.sort_stale && selection.sort.is_some_and(|(column, _)| column == col);
+        Paint {
+            rgb: if current { p.accent } else { p.quiet },
+            alpha: 1.,
+        }
+        .readable(bg)
+        .rgb
     }
 
     pub fn cell(
@@ -72,7 +111,9 @@ impl<'a> Skin<'a> {
     ) -> CellPaint<'_> {
         let p = self.palette;
         let scale = self.metrics.scale(col);
-        let mark = scale.and_then(|s| s.mark(value));
+        let mark = scale
+            .filter(|_| index.is_some() && index != self.source_total)
+            .and_then(|s| s.mark(value));
         let mut cell = self
             .resolved
             .cell(self.row(index), col, scale.is_some(), mark, p.paper)
@@ -113,7 +154,9 @@ impl<'a> Skin<'a> {
 
 #[derive(Default)]
 pub(super) struct Art {
+    bases: [Vec<PaintQuad>; 2],
     bands: [Vec<PaintQuad>; 2],
+    body: bool,
     shadows: Vec<(Bounds<Pixels>, Corners<Pixels>)>,
 }
 
@@ -132,6 +175,66 @@ fn solid(b: Bounds<Pixels>, r: Corners<Pixels>, p: Paint) -> PaintQuad {
     )
 }
 
+// The inside of a turn is the area between the two straight edges and
+// a quarter circle. Paint only that area, leaving the underlying surface intact.
+fn turn(x: f32, y: f32, radius: f32, below: bool) -> gpui::PathBuilder {
+    let mut path = gpui::PathBuilder::fill();
+    let r = px(radius);
+    path.move_to(point(px(x), px(y)));
+    path.line_to(point(px(x) + r, px(y)));
+    path.arc_to(
+        point(r, r),
+        px(0.),
+        false,
+        !below,
+        point(px(x), px(y) + if below { r } else { -r }),
+    );
+    path.close();
+    path
+}
+
+impl Skin<'_> {
+    fn joins(&self, layout: &Layout<'_>) -> Vec<(gpui::PathBuilder, Paint)> {
+        let grid = self.resolved.layout();
+        let pieces = self.resolved.pieces();
+        if self.radius == 0.
+            || grid.pins == 0
+            || grid.rows <= usize::from(grid.total)
+            || matches!(pieces, Pieces::Rows | Pieces::Cells)
+        {
+            return Vec::new();
+        }
+        let accent = |row, col| -> Option<Paint> {
+            self.resolved
+                .cell(row, col, false, None, self.palette.paper)?
+                .accent
+        };
+        let Some(pin) = accent(Row::Body(0), 0) else {
+            return Vec::new();
+        };
+        let head = pieces == Pieces::Whole && grid.header && accent(Row::Header, 0) == Some(pin);
+        let total = grid.total && accent(Row::Body(grid.rows - 1), grid.pins) == Some(pin);
+        let end = layout
+            .row(self.view.records - 1)
+            .map(|r| r.start - layout.body_top());
+        let x = layout.boundary();
+        let mut radius = self.radius.min(layout.row_height() / 2.);
+        if let Some(y) = end.filter(|_| total) {
+            radius = radius.min(y / if head { 2. } else { 1. });
+        }
+        let mut paths = Vec::new();
+        if radius > 0. {
+            if head {
+                paths.push((turn(x, 0., radius, true), pin));
+            }
+            if total && let Some(y) = end {
+                paths.push((turn(x, y, radius, false), pin));
+            }
+        }
+        paths
+    }
+}
+
 impl Art {
     pub fn layer(
         self,
@@ -140,6 +243,11 @@ impl Art {
         width: f32,
     ) -> impl IntoElement + use<> {
         let clips = clips(layout, width);
+        let joins = if self.body {
+            skin.joins(layout)
+        } else {
+            Vec::new()
+        };
         let shadows = skin.theme.shadows().map(|(offset, blur, p)| {
             BoxShadow::new(px(0.), px(offset), color(p).into()).blur_radius(px(blur))
         });
@@ -150,11 +258,28 @@ impl Art {
                     b.origin += area.origin;
                     window.paint_drop_shadows(b, r, &shadows);
                 }
-                for (quads, clip) in self.bands.into_iter().zip(clips) {
+                for (((base, quads), clip), joins) in self
+                    .bases
+                    .into_iter()
+                    .zip(self.bands)
+                    .zip(clips)
+                    .zip([Vec::new(), joins])
+                {
                     let mut mask = area;
                     mask.origin.x += px(clip.start);
                     mask.size.width = px(clip.end - clip.start);
                     window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                        for mut q in base {
+                            q.bounds.origin += area.origin;
+                            window.paint_quad(q);
+                        }
+                        for (mut path, paint) in joins {
+                            path.translate(area.origin);
+                            window.paint_path(
+                                path.build().expect("rounded accent join"),
+                                color(paint),
+                            );
+                        }
                         for mut q in quads {
                             q.bounds.origin += area.origin;
                             window.paint_quad(q);
@@ -179,6 +304,7 @@ impl Art {
         let style = &skin.resolved;
         let grid = style.layout();
         let header = row == Row::Header;
+        self.body = !header;
         let first = header || !grid.header && row == Row::Body(0);
         let last = if header {
             grid.rows == 0
@@ -248,9 +374,28 @@ impl Art {
                 ));
             }
         }
-        let quads = &mut self.bands[usize::from(col >= grid.pins)];
-        for fill in [cell.face, cell.band, cell.accent].into_iter().flatten() {
-            quads.push(solid(rect, corners, fill));
+        let band = usize::from(col >= grid.pins);
+        for fill in [cell.face, cell.band].into_iter().flatten() {
+            self.bases[band].push(solid(rect, corners, fill));
+        }
+        let quads = &mut self.bands[band];
+        if let Some(accent) = cell.accent {
+            let mut ends = corners;
+            if style.free_accents() && !cells {
+                let whole_head = header && pieces == Pieces::Whole;
+                let pin = skin.pinned_fill;
+                if header {
+                    ends.bottom_left = corner(left && !(whole_head && pin));
+                    ends.bottom_right = corner(right);
+                } else if last && skin.total_fill {
+                    ends.top_left = corner(left && (!pin || rows));
+                    ends.top_right = corner(right);
+                } else if col + 1 == grid.pins {
+                    ends.top_right = corner(top);
+                    ends.bottom_right = corner(bottom);
+                }
+            }
+            quads.push(solid(rect, ends, accent));
         }
         match cell.decoration {
             Some(Decoration::Heat(paint)) => quads.push(solid(rect, corners, paint)),
@@ -408,7 +553,7 @@ mod tests {
 
     #[test]
     fn effective_pins_and_total_control_artwork_and_selection_keeps_metrics() {
-        let mut grid = synthetic(b"h,value\nx,0\ny,12\nz,12", COMMA).expect("sample");
+        let mut grid = synthetic(b"h,value\nx,0\ny,12\nz,999", COMMA).expect("sample");
         grid.set_header(true);
         grid.set_total(true);
         grid.set_requested_pins(1);
@@ -417,7 +562,6 @@ mod tests {
             .run()
             .expect("numbers");
         grid.set_selected(Some((2, 1)));
-        let metrics = Metrics::new(&grid);
         let font = gpui::font("system-ui");
         let ranges = grid.selection();
         let columns = Columns::new(&[100., 100.], 1.).expect("columns");
@@ -457,28 +601,26 @@ mod tests {
         for scheme in [ColorScheme::Light, ColorScheme::Dark] {
             let p = Palette::for_scheme(scheme);
             for preset in Preset::ALL {
-                let style = preset.style();
-                let skin = Skin::new(
-                    &style,
-                    ts::Layout {
-                        columns: 2,
-                        rows: 3,
-                        header: true,
-                        pins: layout.columns()[0].end,
-                        total: true,
-                    },
-                    &metrics,
-                    &font,
-                    p,
-                    &layout,
-                    &frame,
-                );
+                grid.set_style(preset.style());
+                let metrics = Metrics::new(&grid);
+                let skin = Skin::new(&grid, &metrics, &font, p, &layout, &frame);
+                if preset == Preset::Bold {
+                    let joins = skin.joins(&layout);
+                    assert_eq!(joins.len(), 1);
+                    for (path, ink) in joins {
+                        assert_eq!(Some(ink), skin.cell(None, 0, "h", selection).accent);
+                        path.build().expect("inner header turn");
+                    }
+                }
+                if preset == Preset::Strips {
+                    assert!(skin.joins(&layout).is_empty());
+                }
                 let mut art = Art::default();
                 for (index, col, raw, role) in [
                     (None, 1, "value", Role::Header),
                     (Some(1), 0, "x", Role::Pinned),
                     (Some(2), 1, "12", Role::Number),
-                    (Some(3), 1, "12", Role::Total),
+                    (Some(3), 1, "999", Role::Total),
                 ] {
                     let cell = skin.cell(index, col, raw, selection);
                     assert_eq!(cell.role, role);
@@ -510,6 +652,40 @@ mod tests {
                         .flatten()
                         .all(|q| q.bounds.size.width > px(0.) && q.bounds.size.height > px(0.))
                 );
+            }
+        }
+
+        // A projected total loses its total styling but stays outside the scale.
+        use pell_views::surface::table::{Direction, Order};
+        for order in [
+            Order {
+                sort: Some((1, Direction::Descending)),
+                filter: None,
+            },
+            Order {
+                sort: None,
+                filter: Some((0, "z".into())),
+            },
+        ] {
+            let reply = grid
+                .start_order(order)
+                .expect("order")
+                .run(|| false)
+                .expect("project");
+            grid.accept_order(reply).expect("apply");
+            assert_eq!(grid.file_record(1), Some(3));
+            for preset in [Preset::Bars, Preset::Heat] {
+                grid.set_style(preset.style());
+                let metrics = Metrics::new(&grid);
+                let p = Palette::for_scheme(ColorScheme::Light);
+                let skin = Skin::new(&grid, &metrics, &font, p, &layout, &frame);
+                let cell = skin.cell(Some(1), 1, "999", selection);
+                assert_eq!(cell.role, Role::Number);
+                assert!(cell.decoration.is_none());
+                assert!(skin.resolved.total_rule().is_none());
+                if grid.display_rows() > 2 {
+                    assert!(skin.cell(Some(2), 1, "12", selection).decoration.is_some());
+                }
             }
         }
     }

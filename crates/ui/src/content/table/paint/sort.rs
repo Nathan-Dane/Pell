@@ -33,7 +33,7 @@ pub(crate) fn sort_target(l: &Layout<'_>, x: f32, y: f32) -> Option<usize> {
 #[derive(Clone, Copy)]
 pub(super) struct Arrow {
     pub direction: Option<Direction>,
-    stale: bool,
+    pub(super) stale: bool,
 }
 
 impl Arrow {
@@ -46,6 +46,25 @@ impl Arrow {
 
     pub(super) fn replaces_label(self, width: f32, zoom: f32) -> bool {
         width < 56. * zoom
+    }
+
+    pub(super) fn label(self, label: &str, direction: Direction) -> String {
+        use pell_views::presentation::table_tools;
+        if self.stale {
+            table_tools::structure::sort_hint(label, Some(direction))
+        } else {
+            table_tools::sorted(label, direction)
+        }
+    }
+
+    // Break the stem as well as muting the ink. A solid heading may
+    // require the same bright ink for both states.
+    fn stem(self) -> [(f32, f32); 2] {
+        if self.stale {
+            [(10.2, 8.6), (5.6, 1.8)]
+        } else {
+            [(10.2, 6.), (6., 1.8)]
+        }
     }
 
     fn ink(self, p: Palette) -> (u32, f32) {
@@ -117,8 +136,10 @@ impl Arrow {
                                         ..Default::default()
                                     }),
                                 );
-                                path.move_to(at(6., 10.2));
-                                path.line_to(at(6., 1.8));
+                                for (start, end) in self.stem() {
+                                    path.move_to(at(6., start));
+                                    path.line_to(at(6., end));
+                                }
                                 path.move_to(at(2.6, 5.2));
                                 path.line_to(at(6., 1.8));
                                 path.line_to(at(9.4, 5.2));
@@ -149,6 +170,16 @@ fn preview_is_conditional_and_stale_arrows_retain_direction() {
     assert!(stale.replaces_label(83., 1.5));
     assert!(!stale.replaces_label(84., 1.5));
     assert_eq!(stale.direction, down);
+    let current = Arrow::new(down, false, false).expect("sorted");
+    assert_ne!(current.stem(), stale.stem());
+    assert_eq!(
+        stale.label("Amount", Direction::Descending),
+        "Sort Amount descending"
+    );
+    assert_ne!(
+        stale.label("Amount", Direction::Descending),
+        current.label("Amount", Direction::Descending)
+    );
     assert_eq!(stale.ink(p), (p.quiet, 0.5));
     assert_eq!(
         Arrow::new(down, false, false)

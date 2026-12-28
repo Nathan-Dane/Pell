@@ -62,27 +62,41 @@ pub(super) fn shape(
     line
 }
 
-pub(super) fn tracked(text: String, tracking: f32) -> impl IntoElement {
+fn group_start(align: gpui::TextAlign, room: Pixels, text: Pixels, marker: Pixels) -> Pixels {
+    let extra = (room - text - marker).max(px(0.));
+    match align {
+        gpui::TextAlign::Left => px(0.),
+        gpui::TextAlign::Center => extra / 2.,
+        gpui::TextAlign::Right => extra,
+    }
+}
+
+pub(super) fn preview(text: String, tracking: f32, turn_gap: Option<f32>) -> impl IntoElement {
     gpui::canvas(
         |_, _, _| (),
         move |area, (), window, cx| {
             let style = window.text_style();
             let size = style.font_size.to_pixels(window.rem_size());
             let make = |s: &str| shape(s, size, style.to_run(s.len()), tracking, window);
+            let marker = turn_gap.map(|gap| (px(gap), make(super::TURN)));
+            let reserved = marker
+                .as_ref()
+                .map_or(px(0.), |(gap, turn)| *gap + turn.width);
+            let room = area.size.width - reserved;
             let mut line = make(&text);
-            if line.width > area.size.width {
-                let available = area.size.width - make("…").width - size * tracking;
+            if line.width > room {
+                let available = room - make("…").width - size * tracking;
                 let end = line.index_for_x(available).unwrap_or(0);
                 line = make(&format!("{}…", &text[..end]));
             }
-            let _ = line.paint(
-                area.origin,
-                style.line_height_in_pixels(window.rem_size()),
-                style.text_align,
-                Some(area.size.width),
-                window,
-                cx,
-            );
+            let mut origin = area.origin;
+            origin.x += group_start(style.text_align, area.size.width, line.width, reserved);
+            let height = style.line_height_in_pixels(window.rem_size());
+            let _ = line.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
+            if let Some((gap, turn)) = marker {
+                origin.x += line.width + gap;
+                let _ = turn.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
+            }
         },
     )
     .size_full()
@@ -187,5 +201,16 @@ impl Metrics {
         ]
         .into_iter()
         .flatten()
+    }
+}
+
+#[test]
+fn short_multiline_preview_aligns_text_and_turn_as_one_run() {
+    use gpui::TextAlign::*;
+    for width in [20., 22.] {
+        let start = |align| group_start(align, px(100.), px(width), px(16.)).as_f32();
+        assert_eq!(start(Left), 0.);
+        assert_eq!(start(Center) + (width + 16.) / 2., 50.);
+        assert_eq!(start(Right) + width + 16., 100.);
     }
 }

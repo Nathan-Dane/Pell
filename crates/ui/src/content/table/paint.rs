@@ -98,14 +98,7 @@ pub(super) fn rows(
     let view = frame.view;
     let scale = frame.scale;
     let skin = Skin::new(
-        grid.style(),
-        ts::Layout {
-            columns: grid.index().columns(),
-            rows: view.records - usize::from(view.header),
-            header: view.header,
-            pins: layout.columns()[0].end,
-            total: grid.visible_total(),
-        },
+        grid,
         &widths.previews.metrics,
         &widths.font,
         p,
@@ -495,6 +488,7 @@ fn row(
                 });
             let mut align = ts::Align::Left;
             let mut ink_color = p.quiet;
+            let mut arrow_ink = None;
             let (mut cell, value) = if index.is_none() && !view.header {
                 let label = &data.labels[col - data.columns.start];
                 let cell = cell
@@ -525,6 +519,9 @@ fn row(
                 } else {
                     // A lifted row sits on the floating material, without its fills.
                     paint.ink = paint.ink.readable(p.card);
+                }
+                if index.is_none() {
+                    arrow_ink = Some(skin.arrow_ink(&paint, col, selection));
                 }
                 align = paint.align;
                 ink_color = paint.ink.rgb;
@@ -607,22 +604,17 @@ fn row(
             if let Some(arrow) = arrow {
                 if let Some(d) = arrow.direction {
                     let label = data.labels[col - data.columns.start].accessible_name();
-                    cell = cell
-                        .aria_label(pell_views::presentation::table_tools::sorted(label, d))
-                        .a11y_synthetic_children(move |tree| {
+                    cell = cell.aria_label(arrow.label(label, d));
+                    if !arrow.stale {
+                        cell = cell.a11y_synthetic_children(move |tree| {
                             tree.parent_node().set_sort_direction(match d {
                                 Direction::Ascending => gpui::accesskit::SortDirection::Ascending,
                                 Direction::Descending => gpui::accesskit::SortDirection::Descending,
                             })
                         });
+                    }
                 }
-                cell = cell.child(arrow.paint(
-                    width,
-                    height,
-                    zoom,
-                    p,
-                    view.header.then_some(ink_color),
-                ));
+                cell = cell.child(arrow.paint(width, height, zoom, p, arrow_ink));
             }
             band = band.child(cell);
         }
@@ -744,31 +736,20 @@ fn face(
                 .bg(rgb(ink).opacity(0.7))
         }));
     }
-    let text = |cell: Div, shown: String| {
-        if tracking > 0. {
-            cell.child(super::typography::tracked(shown, tracking))
-        } else {
-            cell.child(shown)
-        }
-    };
-    if value.kind == CellKind::Multiline {
-        return cell
-            .flex()
-            .items_center()
-            .gap(px(super::TURN_GAP * zoom))
-            .child(text(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .when(tracking > 0., |d| d.flex_1().h_full()),
-                shown.to_owned(),
-            ))
-            .child(div().flex_none().text_color(rgb(ink)).child(super::TURN));
-    }
-    if value.clipped() {
-        text(cell, format!("{shown}…"))
+    let multiline = value.kind == CellKind::Multiline;
+    let shown = if !multiline && value.clipped() {
+        format!("{shown}…")
     } else {
-        text(cell, shown.to_owned())
+        shown.to_owned()
+    };
+    if multiline || tracking > 0. {
+        cell.child(super::typography::preview(
+            shown,
+            tracking,
+            multiline.then_some(super::TURN_GAP * zoom),
+        ))
+    } else {
+        cell.child(shown)
     }
 }
 

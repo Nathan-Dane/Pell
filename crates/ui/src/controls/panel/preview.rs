@@ -90,7 +90,13 @@ pub(crate) fn table(style: &Style, p: Palette) -> impl IntoElement + use<> {
                         pen.rect([g.x, g.y, g.width, Preview::GLYPH_HEIGHT], 0.95, g.paint);
                     }
                     if let Some(q) = cell.below {
-                        pen.line(x, y + h, w, false, q);
+                        if q.pattern == Pattern::Dotted && pieces != Pieces::Cells {
+                            if c == 2 {
+                                pen.line(0., y + h, 58., false, q);
+                            }
+                        } else {
+                            pen.line(x, y + h, w, false, q);
+                        }
                     }
                     if let Some(q) = cell.right {
                         pen.line(x + w, y, h, true, q);

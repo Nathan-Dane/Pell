@@ -275,6 +275,23 @@ fn direct(s: &mut Style, role: Role) -> &mut Text {
     }
 }
 
+/// Step from the last published value so repeats never submit a stale style.
+pub fn size_step(s: &Style, role: Role, delta: i8) -> Option<Style> {
+    let current = resolved(s, role).size;
+    let size = current.saturating_add_signed(delta).clamp(10, 18);
+    let mut next = s.clone();
+    if delta == 0 {
+        linked(&mut next, role)?.size = None;
+    } else if size == current {
+        return None;
+    } else if let Some(overrides) = linked(&mut next, role) {
+        overrides.size = Some(size);
+    } else {
+        direct(&mut next, role).size = size;
+    }
+    (next != *s).then_some(next)
+}
+
 pub fn toggle(s: &mut Style, role: Role, switch: Toggle) {
     match role {
         Role::Number => s.number.toggle(&s.row, switch),
@@ -393,20 +410,17 @@ fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
     let size = list.last_mut().expect("size choices");
     // A clamped step must not turn a linked value into a local override.
     for index in [0, 2] {
-        if sizes[index] == t.size {
-            let option = &mut size.options[index];
-            option.enabled = false;
-            option.selected = false;
-            option.style = s.clone();
-        }
+        let option = &mut size.options[index];
+        let next = size_step(s, role, if index == 0 { -1 } else { 1 });
+        option.enabled = next.is_some();
+        option.selected = false;
+        option.style = next.unwrap_or_else(|| s.clone());
     }
     // The displayed value restores the parent size. Writing the displayed
     // number back as an override would silently break an existing link.
     let center = &mut size.options[1];
     center.label = t.size.to_string();
-    if let Some(overrides) = linked(&mut center.style, role) {
-        overrides.size = None;
-    }
+    center.style = size_step(s, role, 0).unwrap_or_else(|| s.clone());
     size.step = Some(Step::Size(role));
     field!(case, l::CASE, Case::ALL);
     field!(ink, l::INK, Ink::ALL);
@@ -511,6 +525,8 @@ pub fn decimal_step(s: &Style, detected: u8, direction: i8) -> Option<Style> {
     let mut next = s.clone();
     next.places = match direction {
         0 => Places::Auto,
+        i8::MIN => Places::Zero,
+        i8::MAX => Places::ALL[5],
         -1 if n > 0 => Places::ALL[n as usize],
         1 if n < 4 => Places::ALL[n as usize + 2],
         _ => return None,

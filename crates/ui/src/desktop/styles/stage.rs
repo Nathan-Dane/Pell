@@ -89,7 +89,12 @@ impl Host {
             - (viewport.width - px(pane.end)) * (1. - travel)
             - if narrow { px(0.) } else { px(374.) * travel })
         .max(px(1.));
-        let height = viewport.height * if narrow { 1. - 0.54 * travel } else { 1. };
+        let (sheet, bottom, grid_height) = styles::sheet_layout(viewport.height.into(), travel);
+        let height = if narrow {
+            px(grid_height)
+        } else {
+            viewport.height
+        };
         let bounds = Bounds::new(point(left, px(0.)), size(width, height));
         let mut root = crate::application("style-stage", p)
             .relative()
@@ -165,7 +170,7 @@ impl Host {
             px(352.)
         };
         let panel_height = if narrow {
-            viewport.height * 0.54
+            px(sheet)
         } else {
             viewport.height - px(28.)
         };
@@ -180,11 +185,7 @@ impl Host {
             } else {
                 px(14.) - px(374.) * (1. - travel)
             })
-            .bottom(if narrow {
-                px(8.) - panel_height * (1. - travel)
-            } else {
-                px(14.)
-            });
+            .bottom(if narrow { px(bottom) } else { px(14.) });
         Some(root.child(self.style_layer(slot, p, true, window, cx)))
     }
     pub(in crate::desktop) fn style_entry(

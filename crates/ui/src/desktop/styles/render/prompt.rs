@@ -15,15 +15,10 @@ impl Builder<'_, '_> {
             row: None,
             motion: Default::default(),
         });
-        TextField::element(
-            field,
-            "style-name",
-            label,
-            self.p,
-            self.host.tab_navigation,
-            self.cx,
-        )
-        .into_any_element()
+        TextField::element(field, "style-name", label, self.p, false, self.cx)
+            .border_2()
+            .focus(|s| s.border_color(rgb(self.p.focus)))
+            .into_any_element()
     }
     pub(super) fn question(&mut self, panel: &Panel, q: &Question) -> Div {
         let p = self.p;
@@ -52,6 +47,13 @@ impl Builder<'_, '_> {
                         .flex_1()
                         .min_h_0()
                         .h_full()
+                        .gap(px(4.))
+                        .text_color(rgb(if selected { kit::blue(p) } else { p.ink }))
+                        .child(art::symbol(
+                            if i == 0 { Symbol::File } else { Symbol::Tables },
+                            if selected { kit::blue(p) } else { p.ink },
+                            16.,
+                        ))
                         .child(name),
                     );
                 }
@@ -92,7 +94,9 @@ impl Builder<'_, '_> {
                     .h(px(32.))
                     .gap(px(8.))
                     .child(
-                        self.button(l::CANCEL, Kind::Normal, Action::Cancel)
+                        self.button(l::CANCEL, Kind::Quiet, Action::Cancel)
+                            .bg(rgb(kit::secondary(p)))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .flex_1(),
                     )
                     .child(self.button(answer, Kind::Affirmative, action).flex_1()),
@@ -277,7 +281,10 @@ impl Builder<'_, '_> {
         for (i, (name, font, style)) in entries.into_iter().enumerate() {
             let sample = font
                 .as_ref()
-                .map(|font| layers::sample(font, None, self.p).into_any_element())
+                .map(|font| {
+                    layers::sample(font, None, self.p, &kit::Motion::default(), true)
+                        .into_any_element()
+                })
                 .unwrap_or_else(|| {
                     art::picture(l::LINK, 0, self.p.quiet, self.p.card).into_any_element()
                 });

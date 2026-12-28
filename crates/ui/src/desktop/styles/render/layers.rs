@@ -29,7 +29,13 @@ pub(super) fn font_name(font: &Font) -> String {
         Font::Rounded => l::FONTS.1[3].into(),
     }
 }
-pub(super) fn sample(font: &Font, text: Option<&Text>, p: Palette) -> Div {
+pub(super) fn sample(
+    font: &Font,
+    text: Option<&Text>,
+    p: Palette,
+    motion: &kit::Motion,
+    reduced: bool,
+) -> Div {
     let name = font_name(font);
     let name = if let Some(t) = text {
         t.case.display(&name).into_owned()
@@ -53,8 +59,13 @@ pub(super) fn sample(font: &Font, text: Option<&Text>, p: Palette) -> Div {
                 dark: kit::dark(p),
                 contrast: p.theme.borders == BorderPolicy::HighContrast,
             };
-            e.text_color(rgb(theme.ink(t.ink, Ground::Plain).rgb))
-                .font_weight(FontWeight(t.weight.value() as f32))
+            motion
+                .sample(
+                    e,
+                    t.weight.value() as f32,
+                    theme.ink(t.ink, Ground::Plain).rgb,
+                    reduced,
+                )
                 .text_size(px(t.size as f32))
                 .when(t.italic, |e| e.italic())
                 .when(t.underline, |e| e.underline())
@@ -64,8 +75,15 @@ pub(super) fn sample(font: &Font, text: Option<&Text>, p: Palette) -> Div {
 fn chain(p: Palette) -> impl IntoElement {
     art::picture(l::LINK, 0, p.quiet, p.card)
 }
-fn faded(e: Stateful<Div>, yes: bool) -> Stateful<Div> {
-    e.when(yes, |e| e.opacity(0.42))
+fn linked_opacity(p: Palette) -> f32 {
+    if p.theme.borders == BorderPolicy::HighContrast {
+        0.6
+    } else {
+        0.42
+    }
+}
+fn faded(e: Stateful<Div>, yes: bool, p: Palette) -> Stateful<Div> {
+    e.when(yes, |e| e.opacity(linked_opacity(p)))
 }
 fn group<'a>(groups: &'a [Group], role: Role, label: &str) -> &'a Group {
     groups
@@ -153,7 +171,7 @@ impl Builder<'_, '_> {
                 .min_w_0()
                 .px_0()
                 .aria_label(l::reset_set(title))
-                .child(art::symbol(Symbol::Reset, p.quiet, 16.)),
+                .child(art::symbol(Symbol::Reset, kit::blue(p), 14.)),
             );
         }
         line = line.child(div().flex_1()).child(
@@ -183,6 +201,16 @@ impl Builder<'_, '_> {
             .map(|o| o.label.clone())
             .unwrap_or_default()
     }
+    // Resolve motion by semantic identity even as neighbouring buttons
+    // become unavailable, or passive while a question is open.
+    fn motion(&self, key: Key) -> kit::Motion {
+        self.stops
+            .iter()
+            .rev()
+            .find(|s| s.key == key)
+            .map(|s| s.motion.clone())
+            .unwrap_or_default()
+    }
     fn bar(&mut self, g: &Group) -> Div {
         let p = self.p;
         let part = self.host.tabs.styles.part;
@@ -203,7 +231,7 @@ impl Builder<'_, '_> {
             let step = g.step.filter(|_| i != 1);
             let selected = opt.selected && !inherited && label != l::SIZE;
             let ink = if selected || (label == l::SIZE && i != 1) {
-                p.accent
+                kit::blue(p)
             } else {
                 p.ink
             };
@@ -242,14 +270,31 @@ impl Builder<'_, '_> {
             } else if label == l::CASE.0 {
                 face = face.child(["Tt", "TT", "tt"][i]);
             } else if label == l::SIZE {
-                if i == 1 && inherited {
-                    face = face.child(chain(p));
+                if i == 1 {
+                    let motion = self.motion(Key::Choice(part, g.role, label, i));
+                    // The center action relinks an override, so its target
+                    // can differ from the size currently on screen.
+                    let shown = &self
+                        .host
+                        .tabs
+                        .styles
+                        .panel
+                        .as_ref()
+                        .expect("active panel")
+                        .style;
+                    let size = styles::resolved(shown, g.role.expect("size role")).size;
+                    let value = motion.roll(opt.label.clone(), size, self.reduced);
+                    face = if inherited {
+                        face.child(chain(p))
+                    } else {
+                        face.overflow_hidden().child(value)
+                    };
                 } else {
-                    face = face.child(match i {
-                        0 => "−".to_string(),
-                        1 => opt.label.clone(),
-                        _ => "+".to_string(),
-                    });
+                    face = face.child(art::symbol(
+                        if i == 0 { Symbol::Minus } else { Symbol::Plus },
+                        ink,
+                        16.,
+                    ));
                 }
             } else {
                 face =
@@ -267,6 +312,7 @@ impl Builder<'_, '_> {
             well = well.child(faded(
                 face,
                 (inherited && !link && !(label == l::SIZE && i == 1)) || quiet,
+                p,
             ));
         }
         well
@@ -288,7 +334,7 @@ impl Builder<'_, '_> {
             .min_w_0()
             .h(px(32.))
             .gap_0()
-            .pl(px(10.))
+            .pl(px(if inherit { 3. } else { 10. }))
             .pr(px(1.))
             .bg(rgb(kit::well(p)))
             .when(inherit, |e| e.child(chain(p)))
@@ -298,12 +344,22 @@ impl Builder<'_, '_> {
                     .flex_1()
                     .min_w_0()
                     .when(inherit, |e| {
-                        e.opacity(0.45).group_hover("font", |s| s.opacity(1.))
+                        e.opacity(linked_opacity(p))
+                            .group_hover("font", |s| s.opacity(1.))
                     })
-                    .when_some(font, |e, f| e.child(sample(f, text.as_ref(), p)))
-                    .when(font.is_none(), |e| e.child(l::MIXED)),
-            )
-            .child(art::picture(l::FONT, 0, p.quiet, p.card));
+                    .when_some(font, |e, f| {
+                        e.child(sample(
+                            f,
+                            text.as_ref(),
+                            p,
+                            &self.motion(Key::Family(role)),
+                            self.reduced,
+                        ))
+                    })
+                    .when(font.is_none(), |e| e.child(div().flex_1().child(l::MIXED)))
+                    .items_center()
+                    .child(art::picture(l::FONT, 0, p.quiet, p.card)),
+            );
         face.group("font")
     }
     fn places(&mut self, s: &Style, n: u8) -> Div {
@@ -348,8 +404,20 @@ impl Builder<'_, '_> {
                     e.flex_1()
                         .text_size(px(if value.len() > 4 { 11. } else { 13. }))
                 })
-                .when(d != 0, |e| e.w(px(24.)).text_color(rgb(self.p.accent)))
-                .child(value),
+                .when(d != 0, |e| {
+                    e.w(px(24.)).child(art::symbol(
+                        if d < 0 { Symbol::Minus } else { Symbol::Plus },
+                        kit::blue(self.p),
+                        16.,
+                    ))
+                })
+                .when(d == 0, |e| {
+                    let motion =
+                        self.motion(Key::Choice(Part::Rows, Some(Role::Number), l::PLACES.0, i));
+                    e.overflow_hidden()
+                        .text_color(rgb(self.p.ink))
+                        .child(motion.roll(value, s.places as u8, self.reduced))
+                }),
             );
         }
         bar

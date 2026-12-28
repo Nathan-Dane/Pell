@@ -39,6 +39,12 @@ pub(crate) fn raised(p: Palette) -> u32 {
 pub(crate) fn ground(p: Palette) -> u32 {
     if dark(p) { 0x323b4a } else { 0xfbfcff }
 }
+pub(crate) fn secondary(p: Palette) -> u32 {
+    if dark(p) { 0x536179 } else { 0xd4dbe8 }
+}
+pub(crate) fn blue(p: Palette) -> u32 {
+    if dark(p) { p.accent } else { 0x234fad }
+}
 pub(crate) fn well(p: Palette) -> u32 {
     if dark(p) { 0x424d61 } else { 0xebeff6 }
 }
@@ -84,6 +90,8 @@ struct Frame {
     selected: Option<Rect>,
     slide: Option<(Instant, Rect)>,
     focus: Option<Instant>,
+    target: Option<(f32, u32)>,
+    transition: Option<(Instant, f32, u32)>,
 }
 
 /// Measured bounds follow the semantic control even when its row wraps.
@@ -92,10 +100,55 @@ pub(crate) struct Motion(Rc<Cell<Frame>>);
 
 fn progress(start: Instant, ms: f32) -> f32 {
     let t = (start.elapsed().as_secs_f32() * 1000. / ms).min(1.);
-    1. - (1. - t).powi(3)
+    if t >= 1. {
+        return 1.;
+    }
+    // Invert the horizontal component of cubic-bezier(.3,.9,.3,1).
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..12 {
+        let u = (lo + hi) * 0.5;
+        if 0.9 * u * (1. - u) + u * u * u < t {
+            lo = u;
+        } else {
+            hi = u;
+        }
+    }
+    let u = (lo + hi) * 0.5;
+    3. * u * (1. - u) * (0.9 + 0.1 * u) + u * u * u
 }
 
 impl Motion {
+    fn transition(&self, value: f32, color: u32, reduced: bool, ms: f32) -> (f32, u32, f32) {
+        let mut frame = self.0.get();
+        if let Some((old, ink)) = frame.target.replace((value, color))
+            && (old, ink) != (value, color)
+        {
+            frame.transition = Some((Instant::now(), old, ink));
+        }
+        let (old, ink, t) = frame
+            .transition
+            .map_or((value, color, 1.), |(start, old, ink)| {
+                (old, ink, progress(start, ms))
+            });
+        if reduced || t >= 1. {
+            frame.transition = None;
+        }
+        self.0.set(frame);
+        (old, ink, if reduced { 1. } else { t })
+    }
+    pub(crate) fn roll(&self, label: String, value: u8, reduced: bool) -> Div {
+        let (old, _, t) = self.transition(value.into(), 0, reduced, 160.);
+        div()
+            .relative()
+            .top(px((f32::from(value) - old).signum() * 9.9 * (1. - t)))
+            .opacity(t)
+            .child(label)
+    }
+    pub(crate) fn sample(&self, face: Div, weight: f32, ink: u32, reduced: bool) -> Div {
+        let (old, color, t) = self.transition(weight, ink, reduced, 240.);
+        face.font_weight(gpui::FontWeight(old + (weight - old) * t))
+            .text_color(rgb(color).blend(rgb(ink).alpha(t)))
+    }
     pub(crate) fn bounds(&self) -> Option<Rect> {
         self.0.get().bounds
     }
@@ -119,6 +172,9 @@ impl Motion {
                     |_, _, _| (),
                     move |bounds, _, window, _| {
                         let mut frame = state.get();
+                        if frame.transition.is_some() {
+                            window.request_animation_frame();
+                        }
                         frame.bounds = Some(bounds);
                         if selected && frame.selected.is_none() && !reduced {
                             frame.slide = previous.map(|from| (Instant::now(), from));
@@ -127,10 +183,12 @@ impl Motion {
                         if !selected || reduced {
                             frame.slide = None;
                         }
-                        if selected && !reduced {
+                        if selected {
+                            // The absolute canvas fills the padding box. Include
+                            // the reserved two-point keyboard border in the face.
                             let mut rect = bounds;
                             if let Some((start, from)) = frame.slide {
-                                let t = progress(start, 150.);
+                                let t = progress(start, 240.);
                                 let mix = |a: Pixels, b: Pixels| a + (b - a) * t;
                                 // Interpolate the face, leaving hit targets and labels fixed.
                                 rect.origin.x = mix(from.origin.x, bounds.origin.x);
@@ -143,6 +201,17 @@ impl Motion {
                                     frame.slide = None;
                                 }
                             }
+                            rect = rect.dilate(px(2.));
+                            window.paint_drop_shadows(
+                                rect,
+                                px(6.).into(),
+                                &[gpui::BoxShadow::new(
+                                    px(0.),
+                                    px(1.),
+                                    gpui::rgba(0x18243918).into(),
+                                )
+                                .blur_radius(px(1.))],
+                            );
                             window.paint_quad(fill(rect, rgb(raised(p))).corner_radii(px(6.)));
                         }
                         if focus.is_focused(window) && !reduced {

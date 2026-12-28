@@ -58,6 +58,9 @@ pub(super) struct State {
     stops: Vec<render::Stop>,
     session: usize,
     epoch: usize,
+    repeat: Option<gpui::Task<()>>,
+    repeated: bool,
+    decimals: u8,
     run: Option<(Step, Instant, Revision)>,
     text: styles::TextFocus,
 }
@@ -117,6 +120,7 @@ impl State {
         if let Some(field) = self.field.take() {
             field.update(cx, |field, cx| field.retire(window, cx));
         }
+        self.repeat = None;
         self.question = None;
         self.stops.clear();
         self.epoch += 1;
@@ -229,6 +233,7 @@ impl Host {
                 None
             },
         };
+        state.decimals = facts.decimals.unwrap_or_default();
         if state.preview && (!live || facts.pins > 0 || facts.columns <= 1) {
             state.preview = false;
             grid.set_pinned_preview(false);
@@ -490,6 +495,50 @@ impl Host {
         }
     }
 
+    fn hold_size(&mut self, role: Role, delta: i8, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.tabs.styles;
+        state.repeated = false;
+        let executor = cx.background_executor().clone();
+        state.repeat = Some(cx.spawn_in(window, async move |host, cx| {
+            let mut delay = 380;
+            loop {
+                executor.timer(Duration::from_millis(delay)).await;
+                let keep = host.update_in(cx, |host, window, cx| {
+                    let s = &mut host.tabs.styles;
+                    if !window.is_window_active()
+                        || !s.open
+                        || s.closing
+                        || s.question.is_some()
+                        || s.error.is_some()
+                    {
+                        return false;
+                    }
+                    if s.busy || s.panel.is_none() {
+                        return true;
+                    }
+                    let Some(next) = s
+                        .panel
+                        .as_ref()
+                        .and_then(|p| styles::size_step(&p.style, role, delta))
+                    else {
+                        return false;
+                    };
+                    s.repeated = true;
+                    host.style_action(
+                        Action::Adjust(Box::new(next), Some(Step::Size(role)), Some(role)),
+                        window,
+                        cx,
+                    );
+                    host.tabs.styles.busy
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+                delay = 75;
+            }
+        }));
+    }
+
     fn style_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.styles.closing
             || self.table_blocked()
@@ -506,6 +555,7 @@ impl Host {
         }
         let state = &mut self.tabs.styles;
         if !matches!(action, Action::Adjust(_, Some(_), _)) {
+            state.repeat = None;
             state.run = None;
         }
         match action {

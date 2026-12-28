@@ -12,6 +12,10 @@ pub(crate) enum Symbol {
     Brush,
     Undo,
     Reset,
+    Minus,
+    Plus,
+    File,
+    Tables,
 }
 pub(crate) fn symbol(which: Symbol, ink: u32, side: f32) -> impl IntoElement {
     canvas(
@@ -44,6 +48,45 @@ pub(crate) fn symbol(which: Symbol, ink: u32, side: f32) -> impl IntoElement {
                 )
             };
             match which {
+                Symbol::Minus | Symbol::Plus => {
+                    path.move_to(at(4.5, 12.));
+                    path.line_to(at(19.5, 12.));
+                    if matches!(which, Symbol::Plus) {
+                        path.move_to(at(12., 4.5));
+                        path.line_to(at(12., 19.5));
+                    }
+                }
+                Symbol::File => {
+                    path.move_to(at(3., 4.));
+                    for (x, y) in [(21., 4.), (21., 20.), (3., 20.), (3., 4.)] {
+                        path.line_to(at(x, y));
+                    }
+                    for y in [9., 14.] {
+                        path.move_to(at(3., y));
+                        path.line_to(at(21., y));
+                    }
+                    path.move_to(at(10., 9.));
+                    path.line_to(at(10., 20.));
+                }
+                Symbol::Tables => {
+                    path.move_to(at(9.7, 8.5));
+                    path.line_to(at(18.8, 8.5));
+                    arc(&mut path, 2.2, false, 21., 10.7);
+                    path.line_to(at(21., 17.8));
+                    arc(&mut path, 2.2, false, 18.8, 20.);
+                    path.line_to(at(9.7, 20.));
+                    arc(&mut path, 2.2, false, 7.5, 17.8);
+                    path.line_to(at(7.5, 10.7));
+                    arc(&mut path, 2.2, false, 9.7, 8.5);
+                    path.move_to(at(7.5, 13.));
+                    path.line_to(at(21., 13.));
+                    path.move_to(at(13., 13.));
+                    path.line_to(at(13., 20.));
+                    path.move_to(at(3., 15.5));
+                    path.line_to(at(3., 6.2));
+                    arc(&mut path, 2.2, false, 5.2, 4.);
+                    path.line_to(at(16., 4.));
+                }
                 Symbol::Brush => {
                     path.move_to(at(11.2, 12.9));
                     path.line_to(at(17.6, 4.3));

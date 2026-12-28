@@ -6,6 +6,17 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+#[test]
+fn narrow_sheet_keeps_the_scrollbar_clear_during_travel() {
+    assert_eq!(sheet_layout(660., 1.), (356., 8., 288.));
+    for height in [660., 661., 733.] {
+        for travel in [0., 0.25, 0.5, 0.75, 1.] {
+            let (sheet, bottom, grid) = sheet_layout(height, travel);
+            assert_eq!(height - bottom - sheet - grid, 8.);
+        }
+    }
+}
+
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
@@ -276,6 +287,40 @@ fn row_choices_identify_their_text_role_before_edits() {
     {
         assert_eq!(group.role, Some(Role::Number));
     }
+}
+
+#[test]
+fn repeated_size_steps_use_current_values_and_stop_at_bounds() {
+    let plain = Preset::Plain.style();
+    for role in [
+        Role::Row,
+        Role::Number,
+        Role::Total,
+        Role::Header,
+        Role::Pinned,
+    ] {
+        let mut current = plain.clone();
+        for n in resolved(&plain, role).size + 1..=18 {
+            current = size_step(&current, role, 1).unwrap();
+            assert_eq!(resolved(&current, role).size, n);
+        }
+        assert!(size_step(&current, role, 1).is_none());
+        let smallest = size_step(&current, role, i8::MIN).unwrap();
+        assert_eq!(resolved(&smallest, role).size, 10);
+        assert!(size_step(&smallest, role, -1).is_none());
+        assert_eq!(size_step(&smallest, role, i8::MAX), Some(current));
+        if matches!(role, Role::Number | Role::Total | Role::Pinned) {
+            assert_eq!(size_step(&smallest, role, 0), Some(plain.clone()));
+        }
+    }
+    assert_eq!(
+        decimal_step(&plain, 2, i8::MIN).unwrap().places,
+        Places::Zero
+    );
+    assert_eq!(
+        decimal_step(&plain, 2, i8::MAX).unwrap().places,
+        Places::ALL[5]
+    );
 }
 
 #[test]

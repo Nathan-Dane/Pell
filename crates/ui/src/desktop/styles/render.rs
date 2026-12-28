@@ -109,7 +109,7 @@ impl Host {
                 popup = Some(b.popup(panel, q, window));
             }
         }
-        let alpha = if bottom { 0.36 } else { 1. };
+
         let body = kit::surface(p)
             .size_full()
             .rounded(px(16.))
@@ -122,7 +122,7 @@ impl Host {
             .track_focus(&focus)
             .role(Native::Group)
             .aria_label(l::TITLE)
-            .children(top.map(|el| el.opacity(alpha)))
+            .children(top)
             .children(failure)
             .when(state.busy && state.panel.is_some(), |e| {
                 e.child(
@@ -134,6 +134,11 @@ impl Host {
                         .child(l::BUSY),
                 )
             })
+            .capture_any_mouse_up(cx.listener(|host, _, _, _| host.tabs.styles.repeat = None))
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|host, _, _, _| host.tabs.styles.repeat = None),
+            )
             .on_key_down(cx.listener(Host::style_key))
             .child(
                 div()
@@ -143,7 +148,6 @@ impl Host {
                     .flex_1()
                     .min_h_0()
                     .gap(px(if state.part == Part::Styles { 0. } else { 16. }))
-                    .opacity(alpha)
                     .p(px(8.))
                     .overflow_y_scroll()
                     .track_scroll(&state.scroll)
@@ -154,6 +158,7 @@ impl Host {
                     div()
                         .absolute()
                         .inset_0()
+                        .bg(gpui::rgba((kit::ground(p) << 8) | 163))
                         .occlude()
                         .on_any_mouse_down(cx.listener(|host, _, window, cx| {
                             cx.stop_propagation();
@@ -287,6 +292,48 @@ impl Host {
         if field && key.key != "tab" {
             return;
         }
+        if !primary
+            && !m.alt
+            && !m.shift
+            && let Some(Key::Choice(_, Some(role), label, 1)) = active.map(|i| &s.stops[i].key)
+            && (*label == l::SIZE || *label == l::PLACES.0)
+            && let Some(panel) = &s.panel
+        {
+            let role = *role;
+            let delta = match key.key.as_str() {
+                "up" | "right" => Some(1),
+                "down" | "left" => Some(-1),
+                "home" => Some(i8::MIN),
+                "end" => Some(i8::MAX),
+                "delete" | "backspace" => Some(0),
+                _ => None,
+            };
+            if let Some(delta) = delta {
+                window.prevent_default();
+                cx.stop_propagation();
+                let (next, step) = if *label == l::SIZE {
+                    (
+                        styles::size_step(&panel.style, role, delta),
+                        Step::Size(role),
+                    )
+                } else {
+                    (
+                        styles::decimal_step(&panel.style, s.decimals, delta),
+                        Step::Places,
+                    )
+                };
+                if !s.busy
+                    && let Some(next) = next
+                {
+                    self.style_action(
+                        Action::Adjust(Box::new(next), (delta != 0).then_some(step), Some(role)),
+                        window,
+                        cx,
+                    );
+                }
+                return;
+            }
+        }
         let action = match key.key.as_str() {
             "escape" => {
                 if s.question.is_some() {
@@ -380,15 +427,20 @@ impl Builder<'_, '_> {
             _ => None,
         };
         let face = kit::action(self.host, self.cx, self.p, &focus, label, kind, tint);
-        let face = face.when(kind == Kind::Disabled, |e| {
-            e.text_color(rgb(self.p.ink)).opacity(
-                if self.p.theme.borders == pell_design::appearance::BorderPolicy::HighContrast {
-                    0.6
-                } else {
-                    0.42
-                },
-            )
-        });
+        let face = face
+            .when(kind == Kind::Selected, |e| {
+                e.font_weight(FontWeight::NORMAL)
+                    .bg(rgb(kit::raised(self.p)))
+            })
+            .when(kind == Kind::Disabled, |e| {
+                e.text_color(rgb(self.p.ink)).opacity(
+                    if self.p.theme.borders == pell_design::appearance::BorderPolicy::HighContrast {
+                        0.6
+                    } else {
+                        0.42
+                    },
+                )
+            });
         if self.passive {
             let face = super::super::passive_face(face);
             return if label == l::CHOICE || label == l::OPTIONS {
@@ -422,6 +474,13 @@ impl Builder<'_, '_> {
             previous,
             self.reduced,
         );
+        let face = face.when(kind == Kind::Selected && self.host.tab_navigation, |e| {
+            e.child(crate::surfaces::focus_cue(
+                &focus,
+                8.,
+                self.p.theme.focus_ring().stroke,
+            ))
+        });
         let anchor = motion.clone();
         let origin = key.clone();
         self.stops.push(Stop {
@@ -454,8 +513,27 @@ impl Builder<'_, '_> {
                 face.child(label)
             };
         }
+        let hold = match origin {
+            Key::Choice(_, Some(role), l::SIZE, i @ (0 | 2)) => {
+                Some((role, if i == 0 { -1 } else { 1 }))
+            }
+            _ => None,
+        };
+        let face = face.when_some(hold, |e, (role, delta)| {
+            e.on_mouse_down(
+                gpui::MouseButton::Left,
+                self.cx
+                    .listener(move |host, _, window, cx| host.hold_size(role, delta, window, cx)),
+            )
+        });
         let face = face.track_focus(&focus).on_click(self.cx.listener(
             move |host, event: &gpui::ClickEvent, window, cx| {
+                if hold.is_some()
+                    && matches!(event, gpui::ClickEvent::Mouse(_))
+                    && std::mem::take(&mut host.tabs.styles.repeated)
+                {
+                    return;
+                }
                 if host.tabs.styles.epoch == epoch {
                     if matches!(action, Action::Ask(..)) && host.tabs.styles.question.is_none() {
                         host.tabs.styles.opener = Some(origin.clone());
@@ -507,18 +585,20 @@ impl Builder<'_, '_> {
             .pl(px(4.))
             .child(title_name);
         if panel.edited {
-            title = title.child(l::EDIT_SUFFIX).child(
-                self.keyed(
-                    Key::Button(l::RESET),
-                    l::CHOICE,
-                    Kind::Quiet,
-                    Action::Apply(Intent::Reset),
-                )
-                .aria_label(l::RESET)
-                .size(px(32.))
-                .px_0()
-                .child(art::symbol(Symbol::Reset, p.quiet, 17.)),
-            );
+            title = title
+                .child(div().text_color(rgb(p.quiet)).child(l::EDIT_SUFFIX))
+                .child(
+                    self.keyed(
+                        Key::Button(l::RESET),
+                        l::CHOICE,
+                        Kind::Quiet,
+                        Action::Apply(Intent::Reset),
+                    )
+                    .aria_label(l::RESET)
+                    .size(px(32.))
+                    .px_0()
+                    .child(art::symbol(Symbol::Reset, kit::blue(p), 14.)),
+                );
         }
         title = title.child(div().flex_1()).child(
             self.keyed(
@@ -699,7 +779,11 @@ impl Builder<'_, '_> {
                         .min_w_0()
                         .px_0()
                         .bg(rgb(kit::ground(self.p)))
-                        .child("…")
+                        .child(crate::icon::icon(
+                            crate::icon::Icon::More,
+                            crate::icon::IconSize::Small,
+                            self.p.ink,
+                        ))
                         .when(!show_options, |e| {
                             e.opacity(0.).group_hover("style-tile", |s| s.opacity(1.))
                         });
@@ -788,7 +872,7 @@ impl Builder<'_, '_> {
                 .min_w_0()
                 .px_0()
                 .h(px(32.))
-                .bg(rgb(p.hover))
+                .bg(rgb(kit::secondary(p)))
                 .font_weight(FontWeight::SEMIBOLD)
         };
         if own {

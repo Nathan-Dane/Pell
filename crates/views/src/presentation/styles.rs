@@ -11,6 +11,18 @@ pub use layers::*;
 #[cfg(test)]
 mod tests;
 
+/// The bottom sheet and grid share one rounded travel distance. The
+/// exposed sheet has eight points of clearance on both sides vertically.
+pub fn sheet_layout(height: f32, travel: f32) -> (f32, f32, f32) {
+    let sheet = (height * 0.54).round();
+    let reserved = sheet + 16.;
+    (
+        sheet,
+        8. - reserved * (1. - travel),
+        (height - reserved * travel).max(1.),
+    )
+}
+
 fn key(name: &str) -> Key {
     Key::new(name).expect("static style identifier")
 }

@@ -201,6 +201,28 @@ through promotion into the [pane index](../crates/views/src/surface/table/lifeti
 Check both access paths with `cargo test --locked -p pell-views --test table_open`
 and late replies with `cargo test --locked -p pell-views --lib table`.
 
+For [resizing and inserting at boundaries](../crates/ui/src/content/table/controls/structure/edges.rs)
+see [column placement](../crates/design/src/table/fit.rs). The
+[row and column menu](../crates/ui/src/content/table/controls/structure/menu.rs)
+uses [value counts](../crates/views/src/surface/table/impact.rs) for deletion.
+[Pane history](../crates/views/src/surface/table/structure.rs) follows the
+document undo steps. Check interactions with
+`cargo test --locked -p pell-ui --lib content::table`.
+
+For [range gestures](../crates/ui/src/content/table/controls/gesture.rs)
+follow [display selection](../crates/views/src/surface/table/range.rs) into
+[contour geometry](../crates/design/src/table/range.rs) or
+[clipboard planning](../crates/views/src/surface/table/clipboard.rs).
+The [host](../crates/ui/src/content/table/controls/structure/commands.rs)
+checks the captured selection before applying a result.
+
+For [inline input and additions](../crates/ui/src/content/table/controls/edit.rs)
+follow [window admission](../crates/views/src/window/table_move.rs) through
+[checked delivery](../crates/views/src/presentation/editor/table_move.rs) to
+[tabular edits](../formats/families/tabular/src/edit.rs). Check replacement,
+projection and shared history with `cargo test --locked -p pell-views --lib table_edit`
+and byte preservation with `cargo test --locked -p pell-format-tabular --test edit`.
+
 For editable Table and Source switches follow the [presenter](../crates/views/src/presentation/editor/table_switch.rs)
 through the [record index](../crates/views/src/surface/table/index.rs) to
 [decoded field offsets](../formats/families/tabular/src/fields.rs). Check raw selections and

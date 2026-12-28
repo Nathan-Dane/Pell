@@ -1,15 +1,18 @@
 //! Table controls retain presentation state. Each event borrows the window's live sessions.
 use crate::{Host, Palette};
+mod edit;
+mod gesture;
 mod history;
 mod interaction;
 mod pointer;
+mod structure;
 pub(crate) use history::Rebuild;
 use history::{Command, Frame, MoveGuard};
 
 use crate::{
     content::table::{
         Area, Motion, Renderer,
-        tools::{DIRECTIONS, Event, FileAvailability, Placement, Target, Toolbar, items},
+        tools::{Event, FileAvailability, Placement, Target, Toolbar, items},
     },
     field::{self, TextField, search},
 };
@@ -37,7 +40,13 @@ use pell_views::{
 };
 
 pub(crate) struct Scene {
+    cell: Option<edit::CellInput>,
+    settling: Option<edit::Landing>,
+    reset_sort: FocusHandle,
+    last_cell: Option<(usize, usize)>,
     moves: MoveGuard,
+    warning: Option<gesture::Warning>,
+    structure: structure::Structure,
     motion: Motion,
     index: pell_views::surface::table::IndexKey,
     renderer: Renderer,
@@ -45,6 +54,7 @@ pub(crate) struct Scene {
     open: Option<TableTool>,
     choosing: bool,
     scroll: ScrollHandle,
+    panel_scroll: ScrollHandle,
     focus: Vec<(Target, FocusHandle)>,
     input: Entity<TextField>,
 }
@@ -135,20 +145,25 @@ impl Scene {
             focus.push((Target::Pin(i), cx.focus_handle()));
             focus.push((Target::Option(i), cx.focus_handle()));
         }
-        for i in 0..DIRECTIONS.len() {
-            focus.push((Target::Order(i), cx.focus_handle()));
-        }
+        focus.push((Target::RowNumbers, cx.focus_handle()));
         focus.push((Target::Column, cx.focus_handle()));
         focus.push((Target::Clear, cx.focus_handle()));
         focus.push((Target::Input, input.read(cx).focus().clone()));
         Some(Self {
             choices,
+            cell: None,
+            settling: None,
+            reset_sort: cx.focus_handle().tab_stop(true),
+            last_cell: None,
             open: None,
             choosing: false,
             scroll: ScrollHandle::new(),
+            panel_scroll: ScrollHandle::new(),
             focus,
             input,
             moves: MoveGuard::default(),
+            warning: None,
+            structure: Default::default(),
             motion: Motion::default(),
             index: grid.index_key(),
             renderer: Renderer::default(),
@@ -255,8 +270,8 @@ impl Host {
         if blocked {
             return root;
         }
-        root.on_scroll(cx.listener(move |host, event: &ScrollEvent, _, cx| {
-            host.scroll_table(key, origin, event, cx);
+        root.on_scroll(cx.listener(move |host, event: &ScrollEvent, window, cx| {
+            host.scroll_table(key, window, event, cx);
         }))
     }
 
@@ -281,14 +296,33 @@ impl Host {
             || self.file_lifecycle.review().is_some()
             || self.sheet_open();
         let scene = self.table.as_mut()?;
+        scene.reconcile_structure(&mut self.sessions, passive, window, cx);
         scene.motion.reduced = cx.reduce_motion() || pell_platform::reduced_motion();
-        if passive {
+        if passive
+            || (scene.moves.held.is_some()
+                && (!window.is_window_active() || !self.grid_focus.is_focused(window)))
+        {
             scene.moves.cancel(&mut self.sessions);
             scene.motion.reset();
         } else {
             scene.tick(&mut self.sessions);
         }
         let movable = matches!(self.sessions.active(), Some(Screen::Example(_)));
+        // Whole rows and restored ranges need the same native input client
+        // as a direct cell click. Do not steal focus from an active gesture.
+        if movable
+            && !passive
+            && window.is_window_active()
+            && self.grid_focus.is_focused(window)
+            && scene.cell.is_none()
+            && scene.moves.held.is_none()
+            && !scene.moves.pending
+            && !scene.structure.busy()
+            && scene.structure.clip.is_none()
+            && grid(&mut self.sessions).is_some_and(|g| g.selection_count() > 1)
+        {
+            scene.arm(&mut self.sessions, window, cx);
+        }
         let focused = scene.focused(window);
         let history = history(&self.sessions)?;
         let mut live = grid(&mut self.sessions)?;
@@ -310,6 +344,33 @@ impl Host {
             |p| p.layout.usable,
         );
         let previous_pins = scene.renderer.pins().0;
+        if scene
+            .cell
+            .as_ref()
+            .is_some_and(|cell| !cell.input.read(cx).armed())
+        {
+            scene.motion.pointer = None;
+            if live.selection_count() > 1
+                && let Some(anchor) = super::selected(&live)
+                && scene
+                    .renderer
+                    .painted_layout(&live, frame.key)
+                    .is_some_and(|l| {
+                        l.column(anchor.column).is_none() || l.row(anchor.row).is_none()
+                    })
+            {
+                live.reveal_selected();
+            }
+        }
+        let motion = &mut scene.motion;
+        motion.glass.reset();
+        if !passive
+            && (motion.preview.is_some() || motion.landing.is_some())
+            && let Some(materials) = &self.materials
+        {
+            motion.glass.enable(materials, cx);
+        }
+        scene.motion.sort_stale = live.sort_stale();
         let table = scene.renderer.render(
             &mut live,
             Area {
@@ -320,7 +381,7 @@ impl Host {
                 passive,
                 movable,
             },
-            !passive && self.grid_focus.is_focused(window),
+            !passive && (self.grid_focus.is_focused(window) || scene.cell.is_some()),
             p,
             window,
         );
@@ -343,6 +404,7 @@ impl Host {
                 tooltips,
                 input: &scene.input,
                 scroll: &scene.scroll,
+                panel_scroll: &scene.panel_scroll,
                 focus: &scene.focus,
                 keyboard: self.tab_navigation,
                 p,
@@ -364,15 +426,150 @@ impl Host {
                 key,
             ));
         }
+        let context_menu = move |host: &mut Host,
+                                 event: &MouseDownEvent,
+                                 w: &mut Window,
+                                 cx: &mut Context<Host>| {
+            host.structure_menu(
+                frame,
+                Some((
+                    (event.position.x - left).as_f32(),
+                    (event.position.y - top).as_f32(),
+                )),
+                w,
+                cx,
+            );
+            cx.stop_propagation();
+        };
+        let reset = (!passive)
+            .then(|| scene.reset_button(&live, frame, p, cx))
+            .flatten();
+        let press = move |host: &mut Host,
+                          event: &MouseDownEvent,
+                          window: &mut Window,
+                          cx: &mut Context<Host>| {
+            if host.table_blocked() || !frame.current(&host.sessions) {
+                return;
+            }
+            if window.viewport_size() != size
+                || !window.is_window_active()
+                || host
+                    .table
+                    .as_ref()
+                    .is_none_or(|s| s.input.read(cx).composing())
+            {
+                return;
+            }
+            if cfg!(target_os = "macos") && event.modifiers.control {
+                context_menu(host, event, window, cx);
+                return;
+            }
+            if host.perimeter_press(
+                frame,
+                (
+                    (event.position.x - left).as_f32(),
+                    (event.position.y - top).as_f32(),
+                ),
+                event,
+                window,
+                cx,
+            ) {
+                cx.stop_propagation();
+                return;
+            }
+            if host.finish_for_press(
+                frame,
+                (event.position.x - left).as_f32(),
+                (event.position.y - top).as_f32(),
+                window,
+                cx,
+            ) {
+                cx.stop_propagation();
+                return;
+            }
+            let Some(scene) = &mut host.table else { return };
+            if let Some(mut g) = grid(&mut host.sessions)
+                && g.index().state() == super::TableState::Complete
+                && let Some(l) = scene.renderer.hit_layout(&g, key)
+                && let Some(col) = super::paint::sort_target(
+                    &l,
+                    (event.position.x - left).as_f32(),
+                    (event.position.y - top).as_f32(),
+                )
+            {
+                if let Ok(work) = scene.choices.cycle_sort(&mut g, col) {
+                    interaction::run(&mut g, work, cx);
+                    scene.close(window, cx);
+                    scene.motion.reset();
+                    window.focus(&host.grid_focus, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            if scene.press(
+                &mut host.sessions,
+                key,
+                (
+                    (event.position.x - left).as_f32(),
+                    (event.position.y - top).as_f32(),
+                ),
+                gesture::mode(event.modifiers),
+                window.last_input_was_touch(),
+            ) {
+                window.focus(&host.grid_focus, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+        };
+        let armed = scene
+            .cell
+            .as_ref()
+            .is_some_and(|cell| cell.input.read(cx).armed());
+        let editor = scene.editor(&live, p, cx).map(|d| {
+            // The expanded editor can cover other records. Only the invisible
+            // armed field may forward a context click to the grid hit test.
+            d.when_else(
+                armed,
+                |d| {
+                    d.on_mouse_down(MouseButton::Right, cx.listener(context_menu))
+                        .capture_any_mouse_down(cx.listener(move |host, event, window, cx| {
+                            if (gesture::intercept(event)
+                                || (cfg!(target_os = "macos")
+                                    && event.button == MouseButton::Left
+                                    && event.modifiers.control))
+                                && host
+                                    .table
+                                    .as_ref()
+                                    .and_then(|s| s.cell.as_ref())
+                                    .is_some_and(|cell| {
+                                        cell.input.read(cx).armed()
+                                            && !cell.input.read(cx).composing()
+                                    })
+                            {
+                                press(host, event, window, cx);
+                            }
+                        }))
+                },
+                |d| d.on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()),
+            )
+        });
+        let overlay = scene.structure_overlay(&live, (width, height), p, cx);
         let table = table
+            .on_mouse_down(MouseButton::Right, cx.listener(context_menu))
             .track_focus(&self.grid_focus)
             .on_mouse_move(
-                cx.listener(move |host, event: &gpui::MouseMoveEvent, _, cx| {
+                cx.listener(move |host, event: &gpui::MouseMoveEvent, window, cx| {
                     let point = (
                         (event.position.x - left).as_f32(),
                         (event.position.y - top).as_f32(),
                     );
-                    host.table_hover(key, width, Some(point), cx);
+                    host.table_hover(
+                        key,
+                        width,
+                        (!window.last_input_was_touch()).then_some(point),
+                        cx,
+                    );
                 }),
             )
             .on_hover(cx.listener(move |host, over: &bool, _, cx| {
@@ -380,29 +577,7 @@ impl Host {
                     host.table_hover(key, width, None, cx);
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |host, event: &MouseDownEvent, window, cx| {
-                    if host.table_blocked() || !frame.current(&host.sessions) {
-                        return;
-                    }
-                    let Some(scene) = &mut host.table else { return };
-                    if window.viewport_size() == size
-                        && window.is_window_active()
-                        && !scene.input.read(cx).composing()
-                        && scene.press(
-                            &mut host.sessions,
-                            key,
-                            (event.position.x - left).as_f32(),
-                            (event.position.y - top).as_f32(),
-                        )
-                    {
-                        window.focus(&host.grid_focus, cx);
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(press))
             .on_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
                 if host.table_blocked() {
                     return;
@@ -421,6 +596,20 @@ impl Host {
                 let Some(mut grid) = grid(&mut host.sessions) else {
                     return;
                 };
+                if grid.selected.is_none() {
+                    let first = scene
+                        .renderer
+                        .hit_layout(&grid, key)
+                        .and_then(|l| grid.file_record(l.rows().start))
+                        .map(|r| (r, 0));
+                    let last = scene.last_cell.take().filter(|&(record, column)| {
+                        grid.display_row(record).is_some() && column < grid.index().columns()
+                    });
+                    grid.set_selected(last.or(first));
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if scene.renderer.navigate(&mut grid, key, direction) {
                     scene.moves.cancel(&mut host.sessions);
                     scene.motion.reset();
@@ -437,7 +626,32 @@ impl Host {
             .h(px(height))
             .child(table)
             .child(pointer::listen(top, left, cx))
+            .children(editor)
+            .children(reset)
+            .capture_key_down(cx.listener(move |host, event, window, cx| {
+                // Never send grid shortcuts to the document while a live
+                // draft is regaining focus after a panel closes.
+                if host.grid_focus.is_focused(window)
+                    && !host.table_blocked()
+                    && let Some(input) = host.table_cell_input()
+                    && !input.read(cx).armed()
+                    && crate::new_note::file_shortcut(event).is_none()
+                {
+                    let focus = input.read(cx).focus().clone();
+                    host.focus_control(&focus, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                if !host.structure_key(frame, event, window, cx)
+                    && !host.range_key(frame, event, window, cx)
+                {
+                    host.cell_key(frame, event, window, cx)
+                }
+            }))
             .children(tools)
+            .children(overlay)
+            .children(scene.warning.as_ref().and_then(|w| w.render(&live, p)))
             .on_key_down(cx.listener(move |host, event, window, cx| {
                 host.table_key(frame, files, event, window, cx)
             }));
@@ -455,11 +669,19 @@ impl Host {
             return;
         }
         let Some(scene) = &mut self.table else { return };
+        let editable = matches!(self.sessions.active(), Some(Screen::Example(_)));
         let Some(live) = grid(&mut self.sessions) else {
             return;
         };
         let layout = scene.renderer.painted_layout(&live, key);
-        if scene.motion.update_pointer(layout.as_ref(), width, point) {
+        let changed = scene.structure.hover(
+            layout.as_ref(),
+            point,
+            !live.edits_locked() && editable,
+            live.display_rows(),
+        );
+        let point = if scene.structure.busy() { None } else { point };
+        if scene.motion.update_pointer(layout.as_ref(), width, point) || changed {
             cx.notify();
         }
     }
@@ -467,18 +689,21 @@ impl Host {
     pub(crate) fn scroll_table(
         &mut self,
         key: SurfaceKey,
-        origin: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
         event: &ScrollEvent,
         cx: &mut Context<Self>,
     ) {
         if self.table_blocked() {
             return;
         }
-        let (left, top) = (origin.x, origin.y);
-        let Some(scene) = &mut self.table else { return };
-        if scene.moves.held.is_some() {
+        if self.commit_table_input(window, cx) {
             return;
         }
+        let Some(scene) = &mut self.table else { return };
+        if scene.moves.held.is_some() || scene.structure.busy() {
+            return;
+        }
+        scene.structure.clear();
         let delta = event.delta.pixel_delta(px(scene.renderer.row_height()));
         let (x, y) = if event.modifiers.shift && delta.x == px(0.) {
             (-delta.y.as_f32(), 0.)
@@ -489,10 +714,7 @@ impl Host {
             return;
         };
         if scene.renderer.scroll(&mut grid, key, x, y) {
-            scene.motion.pointer = Some((
-                (event.position.x - left).as_f32(),
-                (event.position.y - top).as_f32(),
-            ));
+            scene.motion.pointer = None;
             cx.notify();
         }
     }
@@ -523,7 +745,7 @@ mod tests {
     fn pointer_opened_filter_restores_keyboard_cues_on_escape_and_enter() {
         for event in [field::Event::Escape, field::Event::Submit("Clay".into())] {
             let mut keyboard = false;
-            assert!(!dismiss_filter(&event, Some(Sort), &mut keyboard));
+            assert!(!dismiss_filter(&event, Some(Pins), &mut keyboard));
             assert!(!keyboard);
             assert!(dismiss_filter(&event, Some(Filter), &mut keyboard));
             assert!(keyboard);

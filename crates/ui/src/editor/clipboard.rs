@@ -1,7 +1,7 @@
 use super::{Host, Screen, SourceCapture};
 use gpui::{AppContext, Context, Window};
 use pell_platform::{Clipboard, ClipboardError};
-use pell_views::presentation::{ClipboardCommand, ClipboardReply, ClipboardRequest};
+use pell_views::presentation::{ClipboardCommand, ClipboardReply};
 use std::sync::{Arc, Mutex, Weak};
 
 pub(super) fn shortcut(key: &str) -> Option<ClipboardCommand> {
@@ -32,15 +32,19 @@ fn serialized(
     Some(perform())
 }
 
-fn exchange(clipboard: Clipboard, request: &ClipboardRequest) -> ClipboardReply {
-    let write = request.write();
-    match clipboard.exchange(write, request.byte_limit()) {
+pub(crate) fn transfer(
+    ticket: &Weak<()>,
+    clipboard: Clipboard,
+    write: Option<&str>,
+    limit: usize,
+) -> Option<ClipboardReply> {
+    serialized(ticket, || match clipboard.exchange(write, limit) {
         Ok(value) if write.is_some() => ClipboardReply::Written(value),
         Ok(value) => ClipboardReply::Read(value),
         Err(ClipboardError::TooLarge) => ClipboardReply::TooLarge,
         Err(ClipboardError::Unavailable) => ClipboardReply::Unavailable,
         Err(ClipboardError::Failed) => ClipboardReply::Failed,
-    }
+    })
 }
 
 impl Host {
@@ -72,7 +76,7 @@ impl Host {
         let ticket = Arc::downgrade(&pending.0);
         self.editor.clipboard = Some(pending);
         let job = cx.background_spawn(async move {
-            let reply = serialized(&ticket, || exchange(clipboard, &request))?;
+            let reply = transfer(&ticket, clipboard, request.write(), request.byte_limit())?;
             Some((ticket, request, reply))
         });
         cx.spawn_in(window, async move |host, cx| {

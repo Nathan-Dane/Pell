@@ -47,13 +47,13 @@ impl Host {
             return root.track_focus(&self.grid_focus);
         };
         root.child(pane)
-            .on_scroll(cx.listener(move |host, event: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(move |host, event: &ScrollEvent, window, cx| {
                 if event.position.y < top
                     && !is_controls_caption_gap(caption, chrome, size.width, top, event.position)
                 {
                     return;
                 }
-                host.scroll_table(key, gpui::point(gpui::px(0.), top), event, cx);
+                host.scroll_table(key, window, event, cx);
             }))
     }
 }

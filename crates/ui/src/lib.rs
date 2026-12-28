@@ -208,10 +208,7 @@ fn build_host(
             .detach();
         cx.on_focus_lost(window, Host::restore_focus).detach();
         if scene == Some(GalleryScene::Table) || files.is_some() {
-            cx.on_blur(&grid_focus, window, |host, _, cx| {
-                host.cancel_table_move(cx)
-            })
-            .detach();
+            cx.on_blur(&grid_focus, window, Host::grid_blurred).detach();
             cx.observe_window_bounds(window, |host, _, cx| host.cancel_table_move(cx))
                 .detach();
         }
@@ -257,6 +254,7 @@ fn build_host(
             file_failure: None,
             file_notice: Default::default(),
             file_hold: false,
+            save_retry: None,
             tab_navigation: false,
             dialog: None,
             buttons: Default::default(),
@@ -339,6 +337,7 @@ struct Host {
     file_notice: files::Notices,
     /// An action was refused while file work is pending.
     file_hold: bool,
+    save_retry: Option<gpui::Task<()>>,
     file_lifecycle: pell_views::operations::FileLifecycle,
     #[cfg(target_os = "macos")]
     lights: Option<gpui::Pixels>,
@@ -893,6 +892,9 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         if self.dialog.is_some() || self.control_blocked(intent) || self.showing_pattern() {
+            return;
+        }
+        if self.commit_table_input(window, cx) {
             return;
         }
         if intent.is_new() {

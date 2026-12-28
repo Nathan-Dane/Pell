@@ -555,7 +555,9 @@ impl Host {
 
     /// The explanation retires with the work that caused it.
     pub(super) fn hold_feedback(&self) -> Option<&'static str> {
-        if !self.file_hold {
+        if self.save_retry.is_some() {
+            Some(text::SAVE_BUSY)
+        } else if !self.file_hold {
             None
         } else if self.sessions.opening() {
             Some(text::FILES_BUSY)
@@ -794,6 +796,13 @@ impl Host {
             if self.file_lifecycle.review().is_none() {
                 self.cancel_panel(window, cx);
             }
+            return;
+        }
+        if matches!(command, FileCommand::Save | FileCommand::SaveAs) {
+            if self.commit_before_save(command, window, cx) {
+                return;
+            }
+        } else if self.commit_table_input(window, cx) {
             return;
         }
         if matches!(command, FileCommand::New) {
@@ -1154,6 +1163,7 @@ impl Host {
         let composing = matches!(self.sessions.active(), Some(Screen::Example(p))
             if p.source_capture().is_some_and(|input| input.is_marked()));
         !composing
+            && !self.table_holds_focus()
             && !self.modal_open()
             && !self.sidebar_focused(window, cx)
             && self.dialog.is_none()

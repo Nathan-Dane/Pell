@@ -203,6 +203,9 @@ impl Host {
     }
 
     pub(super) fn switch_tab(&mut self, id: OpenId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commit_table_input(window, cx) {
+            return;
+        }
         self.mount_tab(id, Mount::Choose, window, cx);
     }
 
@@ -430,6 +433,9 @@ impl Host {
     }
 
     fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commit_table_input(window, cx) {
+            return;
+        }
         match CloseRoute::new(self.window_empty(), || self.hold_file_work(cx)) {
             CloseRoute::Window => {
                 self.request_close(window, cx);
@@ -761,6 +767,9 @@ impl Host {
         }
     }
     fn activate_desktop(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(action, Action::Command(_)) && self.commit_table_input(window, cx) {
+            return;
+        }
         if let Action::Page(page) = action {
             self.show_desktop_menu(page, window, cx);
             return;

@@ -1,10 +1,21 @@
+mod glass;
+mod range;
+mod sort;
 use super::motion::{Drawing, Row};
-use super::{Cells, GridState, Layout, Palette, TableError, Viewport};
+use super::{Cells, GridState, Hit, Layout, Palette, TableError, Viewport};
 use gpui::{
     Div, FontWeight, Role, Stateful, div, linear_color_stop, linear_gradient, prelude::*, px, rgb,
 };
+use pell_views::surface::table::Direction;
+use pell_views::surface::table::Selection as Ranges;
 use pell_views::surface::table::{Cell, CellKind, MAX_CELLS};
+pub(super) use sort::sort_target;
 use std::ops::Range;
+
+pub(super) const SORT_SPACE: f32 = 28.;
+fn contrast(p: Palette) -> bool {
+    p.theme.borders == pell_design::appearance::BorderPolicy::HighContrast
+}
 
 fn rect(x: Range<f32>, y: Range<f32>) -> Div {
     div()
@@ -21,41 +32,83 @@ pub(super) fn clips(layout: &Layout<'_>, width: f32) -> [Range<f32>; 2] {
 }
 
 #[derive(Clone, Copy)]
-struct Selection {
+struct Selection<'a> {
+    ranges: &'a Ranges,
+    hover: Option<Hit>,
+    snug: bool,
+    header: bool,
+    sort_stale: bool,
     cell: Option<super::DisplayCell>,
     focused: bool,
     top: f32,
     scale: f32,
     parting: bool,
+    hide_rule: bool,
+    sortable: bool,
+    sort: Option<(usize, Direction)>,
+}
+
+impl Selection<'_> {
+    fn includes_row(self, row: usize) -> bool {
+        !self.parting
+            && self
+                .ranges
+                .rectangles()
+                .iter()
+                .any(|q| q.rows.contains(&row))
+    }
+
+    fn highlighted(self, row: usize) -> bool {
+        !self.parting
+            && (self.hover.and_then(Hit::row) == Some(row)
+                || (!self.many() && self.cell.is_some_and(|cell| cell.row == row)))
+    }
+
+    fn many(self) -> bool {
+        self.ranges.count() > 1
+    }
 }
 
 // Only record-backed cells can be selected. A generated heading has no row.
 pub(super) fn cell_state(
+    ranges: &Ranges,
     cell: Option<super::DisplayCell>,
     row: Option<usize>,
     column: usize,
     focused: bool,
     parting: bool,
 ) -> (bool, bool) {
-    let selected = cell.is_some_and(|cell| Some(cell.row) == row && cell.column == column);
-    (selected, selected && focused && !parting)
+    let selected = row.is_some_and(|r| ranges.contains(r, column));
+    let anchor = cell.is_some_and(|cell| Some(cell.row) == row && cell.column == column);
+    (selected, selected && anchor && focused && !parting)
 }
 
 pub(super) fn rows(
     grid: &GridState<'_, impl super::Deref<Target = super::TablePane>>,
     layout: &Layout<'_>,
-    view: Viewport,
+    frame: &super::Frame,
     focused: bool,
     p: Palette,
     drawing: &Drawing,
-    scale: f32,
+    layer: &crate::surfaces::Layer,
 ) -> Result<Div, TableError> {
+    let view = frame.view;
+    let scale = frame.scale;
+    let ranges = grid.selection();
     let selection = Selection {
+        ranges: &ranges,
+        hover: drawing.hover,
+        snug: view.compact || layout.row_height() < 28.,
+        header: view.header,
+        sort_stale: drawing.sort_stale,
         cell: super::selected(grid),
         focused,
         top: layout.heading().start,
         scale,
         parting: drawing.lift.is_some(),
+        hide_rule: false,
+        sortable: grid.index().state() == super::TableState::Complete,
+        sort: grid.order().and_then(|o| o.sort),
     };
     let mut plane = div().absolute().inset_0();
     let mut body = rect(0.0..view.width, layout.body_top()..view.height).overflow_hidden();
@@ -78,15 +131,60 @@ pub(super) fn rows(
         Ok::<_, TableError>([read(pinned.clone())?, read(moving.clone())?])
     };
     let heading = request(0..usize::from(view.header))?;
-    plane = plane.child(row(layout, view, &heading, None, selection, p));
     if view.header {
         let h = layout.heading();
         plane = plane.child(
-            rect(layout.gutter().start..edge - 12. * zoom, h.clone())
+            rect(0.0..view.width, h.clone())
+                .overflow_hidden()
+                .child(range::Background::new(layout, true, selection, p).paint(h.start)),
+        );
+    }
+    plane = plane.child(row(layout, view, &heading, None, selection, p, 0.));
+    if selection.sortable {
+        for (data, clip) in heading.iter().zip(clips(layout, view.width)) {
+            for (column, label) in data.columns.clone().zip(&data.labels) {
+                let Some(span) = layout.column(column) else {
+                    continue;
+                };
+                let start = if view.header {
+                    span.end - 26. * zoom
+                } else {
+                    span.start
+                };
+                let hit = start.max(clip.start)..(span.end - 6. * zoom).min(clip.end);
+                if hit.is_empty() {
+                    continue;
+                }
+                let name = pell_views::presentation::table_tools::structure::sort_hint(
+                    label.accessible_name(),
+                    grid.next_sort(column),
+                );
+                plane = plane.child(
+                    rect(hit, layout.heading())
+                        .id(("sort-hint", column))
+                        .cursor_pointer()
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| crate::icon::Hint(p, name.clone().into())).into()
+                        }),
+                );
+            }
+        }
+    }
+    if view.header && grid.row_numbers() {
+        let h = layout.heading();
+        plane = plane.child(
+            rect(layout.gutter().start..edge - 8. * zoom, h.clone())
                 .text_right()
                 .line_height(px(h.end - h.start - 1.))
                 .text_size(px(11. * zoom))
-                .text_color(rgb(p.quiet))
+                .text_color(rgb(if selection.includes_row(0) {
+                    p.accent
+                } else {
+                    p.quiet
+                }))
+                .when(selection.cell.is_some_and(|c| c.row == 0), |d| {
+                    d.font_weight(FontWeight::BOLD)
+                })
                 .child("0"),
         );
     }
@@ -101,14 +199,34 @@ pub(super) fn rows(
     } else {
         view.width - 10.
     };
-    if let Some(top) = drawing.slot {
+    if let (Some(top), Some(lift)) = (drawing.slot, drawing.lift) {
         let y = top - layout.body_top();
         body = body.child(
-            rect(heading_start(layout)..end, y..y + height - 1.)
-                .rounded(px(8. * zoom))
-                .bg(rgb(p.hover)),
+            rect(layout.grip_start()..end, y..y + height - 1.)
+                .rounded(px(if selection.snug { 5. } else { 7. }))
+                .bg(rgb(p.accent).opacity(lift.level * if contrast(p) { 0.12 } else { 0.035 })),
         );
     }
+    let radius = if selection.snug { 6. } else { 10. };
+    let mut glass = drawing
+        .lift
+        .and_then(|lift| glass::Backdrop::new(layer, layout, lift));
+    let background = range::Background::new(layout, false, selection, p);
+    for (index, state) in visible.clone().zip(&drawing.rows) {
+        if selection.highlighted(index)
+            && (!selection.many()
+                || !matches!(ranges.columns(Some(index)).as_slice(), [span] if *span == (0..grid.index().columns())))
+        {
+            body = body.child(background.band(
+                layout,
+                state.highlight_start(layout)..right,
+                index,
+                selection,
+                p,
+            ));
+        }
+    }
+    body = body.child(background.paint(layout.body_top()));
     while !visible.is_empty() {
         let start = visible.start;
         visible.start = visible.end.min(start + batch);
@@ -116,31 +234,33 @@ pub(super) fn rows(
         for index in start..visible.start {
             let state = &drawing.rows[index - layout.rows().start];
             let y = layout.row(index).expect("visible row").start - layout.body_top();
-            let selected = selection.cell.is_some_and(|cell| cell.row == index);
-            if !selection.parting && (selected || state.hot) {
-                let radius = px(8. * zoom);
-                body = body.child(
-                    rect(heading_start(layout)..right, y..y + height - 1.)
-                        .rounded_tl(radius)
-                        .rounded_bl(radius)
-                        .when(layout.is_fitted(), |band| band.rounded(radius))
-                        .bg(rgb(p.hover)),
-                );
+            // The floating row owns the destination number until it settles.
+            if drawing.lift.is_none_or(|lift| lift.destination != index) {
+                body = body.child(gutter(
+                    layout,
+                    index,
+                    grid.file_record(index).ok_or(TableError::Stale)?,
+                    state,
+                    selection,
+                    p,
+                ));
             }
-            body = body.child(gutter(
-                layout,
-                index,
-                grid.file_record(index).ok_or(TableError::Stale)?,
-                state,
-                selected && !selection.parting,
-                p,
-            ));
-            if drawing.lift.is_none_or(|(source, _, _)| source != index) {
+            if drawing.lift.is_none_or(|lift| lift.source != index) {
+                if let Some(glass) = &mut glass {
+                    glass.record(
+                        layout,
+                        view,
+                        &windows,
+                        index,
+                        y + state.offset + layout.body_top(),
+                    );
+                }
                 let line = Selection {
                     top: y + state.offset,
+                    hide_rule: selection.highlighted(index) || selection.highlighted(index + 1),
                     ..selection
                 };
-                body = body.child(row(layout, view, &windows, Some(index), line, p));
+                body = body.child(row(layout, view, &windows, Some(index), line, p, 0.));
             }
         }
     }
@@ -158,36 +278,78 @@ pub(super) fn rows(
         let edge = layout.boundary();
         plane = plane.child(rect(edge - 1.0..edge, layout.heading().start..bottom).bg(rgb(p.line)));
     }
-    if let Some((source, place, top)) = drawing.lift {
+    if let Some(super::motion::Lift {
+        source,
+        destination,
+        top,
+        level,
+        lag,
+    }) = drawing.lift
+    {
+        let record = grid.file_record(destination).ok_or(TableError::Stale)?;
         // The source may have scrolled out of the visible window.
         let windows = request(source..source + 1)?;
-        let left = (heading_start(layout) - 6. * zoom).max(0.);
+        let left = layout.grip_start();
+        let width = (end - left).max(1.);
+        // Keep the pivot at the grip and cap the tilt near two degrees.
+        let limit = width * 0.04;
+        let drop = lag.clamp(-limit, limit);
+        let slope = drop / width;
         let line = Selection {
             top: 0.,
+            hide_rule: true,
             ..selection
         };
-        let record = grid.file_record(place).ok_or(TableError::Stale)?;
+        if let Some(glass) = glass {
+            plane = plane.child(glass.finish(p));
+        }
         let mut slab = rect(left..end, top..top + height - 1.)
-            .rounded(px(10. * zoom))
-            .overflow_hidden()
-            .bg(rgb(p.card))
-            .shadow_md()
             .child(
-                rect(-left..view.width - left, 0.0..height)
-                    .child(row(layout, view, &windows, Some(source), line, p))
-                    .child(
-                        rect(layout.gutter().start..edge - 12. * zoom, 0.0..height)
-                            .text_right()
-                            .line_height(px(height - 1.))
-                            .text_size(px(11. * zoom))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(p.accent))
-                            .child(record.to_string()),
-                    ),
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(level)
+                    .child(layer.floating(p, radius, drop)),
+            )
+            .child(
+                div().absolute().inset_0().overflow_x_hidden().child(
+                    rect(-left..view.width - left, 0.0..height)
+                        .when(level < 1., |d| {
+                            if let Some(span) = layout.row(source) {
+                                let resting = Selection {
+                                    parting: false,
+                                    hover: None,
+                                    ..selection
+                                };
+                                d.child(
+                                    range::Background::new(layout, false, resting, p)
+                                        .paint(span.start)
+                                        .opacity(1. - level),
+                                )
+                            } else {
+                                d
+                            }
+                        })
+                        .child(row(layout, view, &windows, Some(source), line, p, slope))
+                        .child(
+                            rect(layout.gutter(), 0.0..height)
+                                .child(grip(layout, record, level, p)),
+                        )
+                        .child(
+                            rect(layout.gutter().start..edge - 8. * zoom, 0.0..height)
+                                .text_right()
+                                .line_height(px(height - 1.))
+                                .text_size(px(11. * zoom))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(p.accent))
+                                .when(grid.row_numbers(), |d| d.child(record.to_string())),
+                        ),
+                ),
             );
         if !pinned.is_empty() {
             let x = layout.boundary() - left;
-            slab = slab.child(rect(x - 1.0..x, 0.0..height).bg(rgb(p.line)));
+            let dy = slope * x;
+            slab = slab.child(rect(x - 1.0..x, dy..height + dy).bg(rgb(p.line)));
         }
         plane = plane.child(slab).cursor(gpui::CursorStyle::ClosedHand);
     }
@@ -199,7 +361,7 @@ fn gutter(
     index: usize,
     record: usize,
     state: &Row,
-    selected: bool,
+    selection: Selection<'_>,
     p: Palette,
 ) -> Div {
     let zoom = layout.zoom();
@@ -207,36 +369,48 @@ fn gutter(
     let y = layout.row(index).expect("visible row").start - layout.body_top();
     let span = layout.gutter();
     let width = span.end - span.start;
-    let mut strip = rect(span, y..y + height)
+    let active = !selection.parting && selection.cell.is_some_and(|c| c.row == index);
+    let selected = selection.includes_row(index);
+    let strip = rect(span, y..y + height)
         .overflow_hidden()
         .when(state.movable, |el| el.cursor(gpui::CursorStyle::OpenHand))
         .child(
-            rect(0.0..width - 12. * zoom, 0.0..height)
+            rect(0.0..width - 8. * zoom, 0.0..height)
                 .text_right()
                 .line_height(px(height - 1.))
-                .text_color(
-                    rgb(if selected { p.accent } else { p.quiet }).opacity(state.opacity.number),
-                )
+                .text_color(rgb(if selected { p.accent } else { p.quiet }))
                 .text_size(px(11. * zoom))
-                .font_weight(if selected {
+                .font_weight(if active {
                     FontWeight::BOLD
                 } else {
                     FontWeight::MEDIUM
                 })
-                .child(record.to_string()),
+                .when(layout.row_numbers(), |d| d.child(record.to_string())),
         );
-    if state.opacity.grip > 0. {
-        for dot in 0..6 {
-            let x = width - (19. - (dot % 2) as f32 * 4.) * zoom;
-            let y = height / 2. + ((dot / 2) as f32 * 4. - 5.) * zoom;
-            strip = strip.child(
-                rect(x..x + 2. * zoom, y..y + 2. * zoom)
-                    .rounded_full()
-                    .bg(rgb(p.quiet).opacity(state.opacity.grip)),
-            );
-        }
-    }
-    strip
+    strip.when_some(state.grip, |d, opacity| {
+        d.child(grip(layout, record, opacity, p))
+    })
+}
+
+fn grip(layout: &Layout<'_>, record: usize, opacity: f32, p: Palette) -> Div {
+    let zoom = layout.zoom();
+    let height = layout.row_height();
+    let width = layout.gutter().end - layout.gutter().start;
+    let digits = record.checked_ilog10().unwrap_or(0) + 1;
+    let left = if layout.row_numbers() {
+        (24. * zoom)
+            .min(width - (16. + 7. * digits as f32) * zoom)
+            .max(0.)
+    } else {
+        width - 11. * zoom
+    };
+    div().absolute().inset_0().children((0..6).map(|dot| {
+        let x = left + (dot % 2) as f32 * 4. * zoom;
+        let y = height / 2. + ((dot / 2) as f32 * 4. - 5.) * zoom;
+        rect(x..x + 2. * zoom, y..y + 2. * zoom)
+            .rounded_full()
+            .bg(rgb(p.quiet).opacity(opacity))
+    }))
 }
 
 fn row(
@@ -244,11 +418,11 @@ fn row(
     view: Viewport,
     windows: &[Cells; 2],
     index: Option<usize>,
-    selection: Selection,
+    selection: Selection<'_>,
     p: Palette,
+    slope: f32,
 ) -> Stateful<Div> {
     let zoom = layout.zoom();
-    let gutter = layout.gutter();
     let height = if index.is_some() {
         layout.row_height()
     } else {
@@ -256,35 +430,33 @@ fn row(
     };
     let y = selection.top..selection.top + height;
     let number = index.map_or(0, |i| i + usize::from(!view.header));
-    let right = windows
-        .iter()
-        .rev()
-        .find_map(|data| data.columns.clone().last())
-        .and_then(|col| layout.column(col))
-        .map_or(gutter.end, |span| span.end);
     let record_row = index.or(view.header.then_some(0));
     let mut line = rect(0.0..view.width, y)
         .id(("row", number))
         .role(Role::Row)
         .aria_row_index(number)
-        .overflow_hidden()
+        .when(slope == 0., |line| line.overflow_hidden())
         .line_height(px(height - 1.));
     for (data, clip) in windows.iter().zip(clips(layout, view.width)) {
         if data.columns.is_empty() {
             continue;
         }
-        let mut band = rect(clip.clone(), 0.0..height).overflow_hidden();
+        let mut band = rect(clip.clone(), 0.0..height).overflow_x_hidden();
         for col in data.columns.clone() {
             let x = layout.column(col).expect("visible column");
             let span = x.start - clip.start..x.end - clip.start;
             let (selected, active) = cell_state(
+                selection.ranges,
                 selection.cell,
                 record_row,
                 col,
                 selection.focused,
                 selection.parting,
             );
-            let cell = rect(span, 0.0..height)
+            // Place each text run on the tilted baseline without resampling glyphs.
+            let center = (x.start.max(clip.start) + x.end.min(clip.end)) * 0.5;
+            let dy = slope * (center - layout.grip_start());
+            let cell = rect(span, dy..height + dy)
                 .id(("column", col))
                 .aria_column_index(col)
                 .role(if index.is_some() {
@@ -300,7 +472,7 @@ fn row(
                     .font_weight(FontWeight::MEDIUM)
                     .when(
                         selection.cell.is_some_and(|cell| cell.column == col),
-                        |el| el.text_color(rgb(p.accent)).font_weight(FontWeight::BOLD),
+                        |el| el.text_color(rgb(p.accent)),
                     )
                     .aria_label(label.accessible_name().to_owned());
                 (cell, None)
@@ -311,6 +483,9 @@ fn row(
                 let cell = cell
                     .text_size(px(13. * zoom))
                     .when(index.is_none(), |el| el.font_weight(FontWeight::SEMIBOLD))
+                    .when(selected && !selection.parting, |el| {
+                        el.text_color(rgb(range::text(p)))
+                    })
                     .aria_selected(selected)
                     .when(active, |el| el.aria_active_descendant())
                     .aria_label(name.to_string())
@@ -318,35 +493,51 @@ fn row(
                 (cell, Some(value))
             };
             let width = x.end - x.start;
+            let heading = index.is_none();
+            let near = heading && sort::hovered(selection.hover, view.header, col);
+            let direction = selection.sort.filter(|(i, _)| *i == col).map(|(_, d)| d);
+            let arrow = if heading && selection.sortable {
+                sort::Arrow::new(
+                    direction,
+                    near || selection
+                        .cell
+                        .is_some_and(|c| view.header && c.row == 0 && c.column == col),
+                    selection.sort_stale,
+                )
+            } else {
+                None
+            };
+            if near && !view.header {
+                let gap = if selection.snug { 1. } else { 3. };
+                cell = cell.child(
+                    rect(
+                        (clip.start - x.start).max(0.) + gap..width - gap - 1.,
+                        gap..height - gap - 1.,
+                    )
+                    .rounded(px(if selection.snug { 4. } else { 7. }))
+                    .bg(range::hover(p, false, false))
+                    .when(contrast(p), |d| d.border_1().border_color(rgb(p.line))),
+                );
+            }
+            let side = if view.compact { 7. } else { 10. };
             let visual = |offset: f32| {
                 let span = offset..offset + width;
-                let ink = rect(span.clone(), 0.0..height)
-                    .px(px(10. * zoom))
+                let ink = rect(span, 0.0..height)
+                    .pl(px(side * zoom))
+                    .pr(px(if arrow.is_some() {
+                        SORT_SPACE * zoom
+                    } else {
+                        side * zoom
+                    }))
                     .truncate();
-                let ink = if let Some(value) = value {
-                    face(ink, value, p, zoom, height)
-                } else {
-                    ink.child(data.labels[col - data.columns.start].preview().to_owned())
-                };
-                if !selected || selection.parting {
+                if arrow.is_some_and(|a| a.replaces_label(width, zoom)) {
                     return ink;
                 }
-                let (stroke, color) = if selection.focused {
-                    (2., p.focus)
+                if let Some(value) = value {
+                    face(ink, value, p, zoom, height, side)
                 } else {
-                    (1., p.line)
-                };
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(
-                        rect(span, 0.0..height - 1.)
-                            .rounded(px(8. * zoom))
-                            .bg(rgb(p.selected))
-                            .border(px(stroke))
-                            .border_color(rgb(color)),
-                    )
-                    .child(ink)
+                    ink.child(data.labels[col - data.columns.start].preview().to_owned())
+                }
             };
             if let Some(fade) = layout.fade().filter(|f| x.start < f.end && x.end > f.start) {
                 for (part, opacity) in fade_parts(x, fade, selection.scale) {
@@ -360,19 +551,43 @@ fn row(
             } else {
                 cell = cell.child(visual(0.));
             }
+            if let Some(arrow) = arrow {
+                if let Some(d) = arrow.direction {
+                    let label = data.labels[col - data.columns.start].accessible_name();
+                    cell = cell
+                        .aria_label(pell_views::presentation::table_tools::sorted(label, d))
+                        .a11y_synthetic_children(move |tree| {
+                            tree.parent_node().set_sort_direction(match d {
+                                Direction::Ascending => gpui::accesskit::SortDirection::Ascending,
+                                Direction::Descending => gpui::accesskit::SortDirection::Descending,
+                            })
+                        });
+                }
+                cell = cell.child(arrow.paint(width, height, zoom, p));
+            }
             band = band.child(cell);
         }
         line = line.child(band);
     }
-    let left = if index.is_none() {
-        heading_start(layout)
-    } else {
-        gutter.end
-    };
+    if selection.hide_rule {
+        return line;
+    }
+    let last = windows
+        .iter()
+        .rev()
+        .find_map(|data| data.columns.clone().last());
+    let span = separator(layout, last, index.is_none());
     let rule = |span| rect(span, height - 1.0..height);
-    let color = rgb(p.line).opacity(if index.is_none() { 1. } else { 0.55 });
+    let color = rgb(p.line).opacity(
+        if index.is_none() || p.theme.borders == pell_design::appearance::BorderPolicy::HighContrast
+        {
+            1.
+        } else {
+            0.55
+        },
+    );
     if let Some(fade) = layout.fade() {
-        let [fixed, ramp, moving] = rule_spans(left..right, fade, selection.scale);
+        let [fixed, ramp, moving] = rule_spans(span, fade, selection.scale);
         line = line.child(rule(fixed).bg(color));
         line = line.child(rule(ramp).bg(linear_gradient(
             90.,
@@ -381,8 +596,20 @@ fn row(
         )));
         line.child(rule(moving).bg(color))
     } else {
-        line.child(rule(left..right).bg(color))
+        line.child(rule(span).bg(color))
     }
+}
+
+pub(super) fn separator(layout: &Layout<'_>, last: Option<usize>, heading: bool) -> Range<f32> {
+    let start = if heading {
+        layout.number_start()
+    } else {
+        layout.gutter().end
+    };
+    start
+        ..last
+            .and_then(|col| layout.column(col))
+            .map_or(start, |span| span.end)
 }
 
 // GPUI rounds positions and widths independently, with half pixels toward zero.
@@ -429,15 +656,20 @@ fn fade_parts(
     })
 }
 
-pub(super) fn heading_start(layout: &Layout<'_>) -> f32 {
-    // The outer grip can be clipped in a fitted pane. Anchor to the cells.
-    layout.gutter().end - (pell_design::table::GUTTER - 14.) * layout.zoom()
+impl Row {
+    pub(super) fn highlight_start(&self, layout: &Layout<'_>) -> f32 {
+        if self.grip.is_some() {
+            layout.grip_start()
+        } else {
+            layout.number_start()
+        }
+    }
 }
 
-fn face(cell: Div, value: &Cell, p: Palette, zoom: f32, height: f32) -> Div {
+fn face(cell: Div, value: &Cell, p: Palette, zoom: f32, height: f32, side: f32) -> Div {
     if value.kind == CellKind::Missing {
         return cell.children((0..3).map(|i| {
-            let x = (10. + i as f32 * 3.5) * zoom;
+            let x = (side + i as f32 * 3.5) * zoom;
             rect(x..x + 2. * zoom, height / 2. - zoom..height / 2. + zoom)
                 .rounded_full()
                 .bg(rgb(p.quiet).opacity(0.7))
@@ -504,4 +736,30 @@ fn unpinned_rule_and_ink_meet_at_the_same_device_pixel() {
     let (solid, opacity) = fade_parts(44.0..144., fade, scale).last().expect("visible");
     assert_eq!(opacity, 1.);
     assert_eq!(67. - 12. + solid.start * scale, 85.);
+}
+
+pub(super) fn row_tint(p: Palette, selected: bool) -> gpui::Rgba {
+    let dark = range::dark(p);
+    let alpha = match (contrast(p), selected, dark) {
+        (false, true, _) => 0x0b,
+        (false, false, _) => 0x07,
+        (true, true, false) => 0x1c,
+        (true, true, true) => 0x1f,
+        (true, false, false) => 0x12,
+        (true, false, true) => 0x14,
+    };
+    gpui::rgba(if dark { 0xd5deed00 } else { 0x35578e00 } | alpha)
+}
+
+#[test]
+fn resting_hover_is_lighter_than_selection_in_both_schemes() {
+    use pell_design::appearance::{BorderPolicy, ColorScheme};
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let mut p = Palette::for_scheme(scheme);
+        assert!(row_tint(p, false).a < row_tint(p, true).a);
+        let normal = row_tint(p, true).a;
+        p.theme.borders = BorderPolicy::HighContrast;
+        assert!(row_tint(p, false).a > normal);
+        assert!(row_tint(p, false).a < row_tint(p, true).a);
+    }
 }

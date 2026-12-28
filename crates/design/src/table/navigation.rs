@@ -1,4 +1,4 @@
-use super::{BOTTOM_CLEARANCE, GUTTER, Layout, Scroll, bottom_scroll};
+use super::{BOTTOM_CLEARANCE, Layout, Scroll, bottom_scroll};
 
 const LEADING_MARGIN: f64 = 16.;
 const TRAILING_MARGIN: f64 = 22.;
@@ -85,12 +85,9 @@ impl Layout<'_> {
         if !self.contains_cell(cell) {
             return None;
         }
-        if self.is_fitted() {
-            return Some(self.scroll);
-        }
         let mut scroll = self.scroll;
         let base = usize::from(self.view.header);
-        if cell.row >= base {
+        if !self.is_fitted() && cell.row >= base {
             let bottom = bottom_scroll(
                 cell.row + 1,
                 base,
@@ -108,13 +105,15 @@ impl Layout<'_> {
             // Prefer the leading edge clear of the fade when both margins
             // cannot fit, including for cells wider than the scrolling area.
             let edges = &self.columns.edges;
-            let left = edges[cell.column] - edges[self.pins];
-            let right = edges[cell.column + 1] - f64::from(self.view.width - GUTTER);
+            let edge = |i| f64::from(self.edge(edges[i], 0.));
+            let left = edge(cell.column) - edge(self.pins);
+            let right = edge(cell.column + 1) - f64::from(self.view.width);
             scroll.x = f64::from(scroll.x)
                 .max(right + TRAILING_MARGIN)
                 .min(left - LEADING_MARGIN)
                 .max(0.) as f32;
         }
-        Some(self.columns.layout(self.view, scroll).scroll())
+        scroll.x = scroll.x.min(self.max_x);
+        Some(scroll)
     }
 }

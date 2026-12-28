@@ -722,8 +722,10 @@ a translucent tint over the window's own. Text scrolled beneath it is filtered
 like an island's. When the filter is
 unavailable the dock turns opaque only if the document is scrolled sideways, so
 sharp text never shows through it.
-Missing, partial, replayed or over-budget input uses opaque faces. Only the
-full-opacity desktop text path participates. Menus, dialog cards and Windows
+Missing, partial, replayed or over-budget input uses opaque faces. The full-opacity
+desktop text path and a dragged table row use separate layers. The row
+filters only nearby visible cell previews and rules at their current offsets.
+It shares the island limits and falls back to an opaque face when unavailable. Menus, dialog cards and Windows
 caption masks stay opaque. A menu paints its card in front of the same text path,
 so the shells behind it keep filtering that text. `Above::keeps_ink` in the frame
 decides this. A decision or file notice turns the shells opaque.
@@ -940,10 +942,10 @@ status layout. The trailing header and More use the same editable view
 destination. All actions uses the enabled table tools from Views. Inspection
 can change presentation but cannot move records or save the held file.
 
-Before painting an unindexed active table, Desktop runs the checked Views
-rebuild inline within the 128 KiB editing limit. Sort, filter and row move
-planning stay on workers. A move completion wakes a blocked rebuild even
-after its scene retires. One delayed retry also covers capture reservations
+Desktop rebuilds an unindexed active table within the 128 KiB editing
+limit. Views flags rebuilds that need background order checks. Desktop
+runs those, sort and filter work, and edit planning on workers. A move
+completion wakes a blocked rebuild even after its scene retires. One delayed retry also covers capture reservations
 and slots released in other windows. A failure stops retries for that binding.
 The first active paint consumes any pending selection reveal.
 
@@ -951,7 +953,8 @@ Selection, scroll and accepted order belong to the pane. A new index gets
 fresh controls and drafts. Only matching drop motion and the tab’s measured
 widths can carry over. Views decodes the first 128 file records within the
 4096-cell window, independently of display order. UI reuses measured previews
-by font, weight and size and recomputes column maxima for each new index.
+by font, weight and size. An accepted row move keeps column measurements
+across its exact revision change. Other new indexes recompute column maxima.
 Record zero always reserves heading weight. Scrolling uses 13-point widths.
 When a complete, unclipped sample could fit, UI measures the other three
 sizes before paint. Design fits using all four and the unfiltered row count.

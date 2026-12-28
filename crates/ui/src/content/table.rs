@@ -50,6 +50,7 @@ struct Widths {
     columns: Automatic,
     previews: Previews,
     refined: bool,
+    dragging: bool,
 }
 
 pub(crate) struct Area<'a> {
@@ -79,6 +80,7 @@ impl Frame {
                 height: area.height,
                 records: grid.display_rows(),
                 compact: grid.compact(),
+                row_numbers: grid.row_numbers(),
                 header: grid.header() && grid.display_rows() > 0,
                 pins: grid.requested_pins(),
             },
@@ -138,7 +140,7 @@ impl Previews {
         refined: bool,
         shape: &mut impl FnMut(&str, bool, f32) -> f32,
     ) -> Vec<f32> {
-        let mut widths = vec![48_f32; sample.columns.len()];
+        let mut widths = vec![0_f32; sample.columns.len()];
         for (row, cells) in sample.cells.chunks(widths.len().max(1)).enumerate() {
             let bold = row == 0;
             let runs = &mut self.0[usize::from(bold)];
@@ -160,8 +162,15 @@ impl Previews {
                         let raw = run.raw[i].get_or_insert_with(|| shape(text, bold, size));
                         *raw * 13. / size
                     });
-                    *width = width.max(measured.ceil() + 26.);
+                    // Reserve the sort control when the first row becomes a heading.
+                    let padding = if bold { 16. + paint::SORT_SPACE } else { 26. };
+                    *width = width.max(measured.ceil() + padding);
                 }
+            }
+        }
+        for width in &mut widths {
+            if *width == 0. {
+                *width = 64.;
             }
         }
         for runs in &mut self.0 {
@@ -189,13 +198,17 @@ impl Widths {
     ) -> Result<Self, TableError> {
         let key = grid.index_key();
         let mut sample = None;
+        let mut prior = None;
         let mut widths = match previous {
             Some(w) if w.matches(grid, font) => w,
             old => {
-                let mut previews = old
-                    .filter(|w| &w.font == font)
-                    .map(|w| w.previews)
-                    .unwrap_or_default();
+                let mut previews = Previews::default();
+                if let Some(old) = old.filter(|w| &w.font == font) {
+                    if same_pane(old.key, key) {
+                        prior = Some(old.columns);
+                    }
+                    previews = old.previews;
+                }
                 let cells = grid.width_sample(grid.surface_key())?;
                 let records = complete_records(grid, &cells);
                 let regular = previews.maxima(&cells, false, &mut shape);
@@ -207,6 +220,7 @@ impl Widths {
                     columns,
                     previews,
                     refined: false,
+                    dragging: false,
                 }
             }
         };
@@ -226,6 +240,14 @@ impl Widths {
                 .ok_or(TableError::Incomplete)?;
             widths.refined = true;
         }
+        widths.columns.settle(
+            frame.view,
+            frame.usable,
+            frame.scale,
+            grid.column_widths(),
+            prior.as_ref(),
+            widths.dragging,
+        );
         Ok(widths)
     }
 }
@@ -287,8 +309,11 @@ impl Renderer {
     ) -> Option<(&PaintedFrame, &Automatic)> {
         let frame = self.frame.as_ref()?;
         let widths = self.widths.as_ref()?;
-        (frame.key == key && key == grid.surface_key() && widths.key == grid.index_key())
-            .then_some((frame, &widths.columns))
+        (frame.key == key
+            && frame.geometry.view.row_numbers == grid.row_numbers()
+            && key == grid.surface_key()
+            && widths.key == grid.index_key())
+        .then_some((frame, &widths.columns))
     }
 
     pub(crate) fn painted(&self, key: SurfaceKey) -> bool {
@@ -386,6 +411,53 @@ impl Renderer {
         true
     }
 
+    pub(crate) fn column_size(&self, column: usize) -> Option<(f32, f32, f32)> {
+        let frame = &self.frame.as_ref()?.geometry;
+        let columns = &self.widths.as_ref()?.columns;
+        columns.column_size(&frame.layout(columns, Scroll::default()), column)
+    }
+
+    pub(crate) fn resize(
+        &mut self,
+        grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
+        column: usize,
+        width: Option<f32>,
+        dragging: bool,
+    ) -> bool {
+        let (Some(painted), Some(widths)) = (&self.frame, &mut self.widths) else {
+            return false;
+        };
+        if painted.key != grid.surface_key()
+            || widths.key != grid.index_key()
+            || column >= grid.index().columns()
+            || width.is_some_and(|w| !w.is_finite())
+        {
+            return false;
+        }
+        let frame = &painted.geometry;
+        let layout = frame.layout(&widths.columns, current(grid));
+        let Some((_, _, max)) = widths.columns.column_size(&layout, column) else {
+            return false;
+        };
+        let mut manual = grid.column_widths().to_vec();
+        manual.resize(grid.index().columns(), None);
+        manual[column] = width.map(|w| w.clamp(40., max));
+        grid.set_column_widths(manual);
+        widths.dragging = dragging;
+        widths.columns.settle(
+            frame.view,
+            frame.usable,
+            frame.scale,
+            grid.column_widths(),
+            None,
+            dragging,
+        );
+        grid.set_position(position(
+            frame.layout(&widths.columns, current(grid)).scroll(),
+        ));
+        true
+    }
+
     pub(crate) fn pins(&self) -> (usize, usize) {
         self.pins
     }
@@ -403,6 +475,7 @@ impl Renderer {
         let root = div()
             .id("table")
             .role(Role::Grid)
+            .a11y_synthetic_children(|tree| tree.parent_node().set_multiselectable())
             .aria_label(grid.accessible_name())
             .aria_row_count(grid.display_rows() + usize::from(!grid.header()))
             .aria_column_count(grid.index().columns())
@@ -466,13 +539,24 @@ impl Renderer {
         let mut layout = frame.layout(&widths.columns, current(grid));
         if !passive
             && grid.take_reveal()
+            // Keep the drop in view even when a different row was selected.
+            && motion.landing.is_none()
             && let Some(scroll) = selected(grid).and_then(|cell| layout.reveal(cell))
         {
             layout = frame.layout(&widths.columns, scroll);
         }
         let drawing = motion.sample(&layout, frame.view, !movable || grid.moves_locked());
-        let rows =
-            paint::rows(grid, &layout, frame.view, focused, p, &drawing, frame.scale).ok()?;
+        let rows = paint::rows(
+            grid,
+            &layout,
+            &frame,
+            focused,
+            p,
+            &drawing,
+            &motion.glass.layer,
+        )
+        .ok()?;
+        let rows = motion.glass.finish(rows);
         // A covered toolbar reflects the current layout without exposing hit targets.
         self.pins = (layout.columns()[0].end, layout.max_pins());
         if passive {

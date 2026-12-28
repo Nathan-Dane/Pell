@@ -309,6 +309,58 @@ impl Layer {
         )
     }
 
+    pub(crate) fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// The image and shadow primitives are axis-aligned. Sample a shallow
+    /// rotation in device-pixel steps, sharing one blur across all the strips.
+    pub(crate) fn floating(&self, p: Palette, radius: f32, drop: f32) -> Canvas<()> {
+        let frame = self.0.clone();
+        let (opaque, local) = faces(p, SurfaceRole::Island, radius);
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let scale = window.scale_factor();
+                let face = frame
+                    .as_ref()
+                    .map_or(Face::Opaque, |frame| frame.face(bounds, local, p, scale));
+                let steps = (drop.abs() * scale).round() as usize;
+                if steps == 0 {
+                    paint(opaque, local, bounds, face, window);
+                    return;
+                }
+                let clip = window.content_mask().bounds;
+                let mut start = clip.left();
+                for i in 0..=steps {
+                    let mut strip = clip;
+                    let end = if i == steps {
+                        clip.right()
+                    } else {
+                        let x =
+                            bounds.left() + bounds.size.width * ((i as f32 + 0.5) / steps as f32);
+                        px((f32::from(x) * scale).round() / scale).clamp(start, clip.right())
+                    };
+                    strip.origin.x = start;
+                    strip.size.width = end - start;
+                    if end > start {
+                        let mut shifted = bounds;
+                        shifted.origin.y += px(drop.signum() * i as f32 / scale);
+                        window.with_content_mask(
+                            Some(gpui::ContentMask { bounds: strip }),
+                            |window| {
+                                paint(opaque, local, shifted, face.clone(), window);
+                            },
+                        );
+                    }
+                    start = end;
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
     /// The face of a docked sidebar, mounted like [`Self::backdrop`]. It shows
     /// the window's own blur until text scrolls beneath it, then the filtered
     /// text. `covered` says whether text can be there when the filter cannot, and

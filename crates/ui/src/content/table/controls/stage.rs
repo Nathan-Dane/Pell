@@ -202,7 +202,7 @@ impl Stage {
             self.scroll.record = 0;
             self.scroll.offset = 0.;
         }
-        let layout = match &columns {
+        let mut layout = match &columns {
             Some(columns) => columns.preview_layout(frame.view, self.scroll),
             None => {
                 self.scroll.x = 0.;
@@ -217,11 +217,22 @@ impl Stage {
         if bar.is_none() {
             self.drag = None;
         }
-        let drawing = motion.sample(&layout, frame.view, true);
+        // The panel floats over the document. Use the window edge for
+        // painting, but keep the smaller frame for input and scrolling.
+        let mut paint_frame = Frame { ..frame };
+        if columns.is_some() {
+            let viewport = window.viewport_size();
+            let origin = bounds.origin + offset;
+            let view = &mut paint_frame.view;
+            view.width = view.width.max((viewport.width - origin.x).as_f32());
+            view.height = view.height.max((viewport.height - origin.y).as_f32());
+            layout.extend_preview_paint(view.width, view.height);
+        }
+        let drawing = motion.sample(&layout, paint_frame.view, true);
         let rows = paint::rows(
             live,
             &layout,
-            &frame,
+            &paint_frame,
             None,
             p,
             &drawing,
@@ -232,8 +243,8 @@ impl Stage {
             .absolute()
             .left(offset.x)
             .top(offset.y)
-            .w(px(frame.view.width))
-            .h(px(frame.view.height))
+            .w(px(paint_frame.view.width))
+            .h(px(paint_frame.view.height))
             .font(font)
             .child(rows);
         let content = div()
@@ -342,7 +353,7 @@ fn place(
     let top = layout.body_top();
     let tall =
         top + layout.row_height() * view.records.saturating_sub(usize::from(view.header)) as f32;
-    // The moving sheet clips the rows. Interpolate from the original header
+    // The sheet moves over the rows. Interpolate from the original header
     // even while all rows still fit, so crossing that threshold has no jump.
     let y = if sheet.is_some() {
         let top = header_position(first.unwrap_or(HEADER_TOP), sheet);
@@ -626,7 +637,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let root = div().relative().size_full().overflow_hidden();
+        let root = div().relative().size_full();
         let sheet = sheet_progress(
             window.viewport_size().width,
             self.style_progress(),
@@ -852,6 +863,41 @@ mod tests {
             records: 4,
             pins: 1,
         }
+    }
+
+    #[test]
+    fn paint_continues_under_the_panel_without_moving_the_grid_or_its_hit_targets() {
+        let columns = Columns::new(&[120.; 9], 1.).expect("wide table");
+        let mut view = viewport(366.);
+        view.records = 100;
+        view.height = 246.;
+        let mut layout = columns.preview_layout(
+            view,
+            Scroll {
+                x: 65.,
+                record: 3,
+                offset: 9.,
+            },
+        );
+        let anchor = (layout.column(0), layout.column(2), layout.row(3));
+        let scroll = layout.scroll();
+        let hits = layout.hit(222., 80.);
+        let before = (layout.columns(), layout.rows());
+        layout.extend_preview_paint(740., 611.);
+        assert_eq!(layout.scroll(), scroll);
+        assert_eq!((layout.column(0), layout.column(2), layout.row(3)), anchor);
+        assert_eq!(layout.hit(222., 80.), hits);
+        assert_eq!(layout.hit(390., 80.), None);
+        assert_eq!(layout.hit(222., 310.), None);
+        assert_eq!(layout.columns()[0], before.0[0]);
+        assert!(layout.columns()[1].end > before.0[1].end);
+        assert!(layout.rows().end > before.1.end);
+        let last = layout
+            .column(layout.columns()[1].end - 1)
+            .expect("right edge");
+        assert!(last.start < 740. && last.end >= 740.);
+        let bottom = layout.row(layout.rows().end - 1).expect("bottom edge");
+        assert!(bottom.start < 611. && bottom.end >= 611.);
     }
 
     #[test]

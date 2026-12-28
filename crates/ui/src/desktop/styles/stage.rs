@@ -158,7 +158,6 @@ impl Host {
                 .top_0()
                 .w(width)
                 .h(height)
-                .overflow_hidden()
                 .child(grid),
         );
         if self.tabs.styles.question.is_some() {
@@ -183,17 +182,29 @@ impl Host {
         } else {
             viewport.height - px(28.)
         };
+        let right = if narrow {
+            px(8.)
+        } else {
+            px(14.) - px(374.) * (1. - travel)
+        };
+        // The native drag mask is painted last. Reserve the entire panel
+        // header, including the style name, reset and undo targets.
+        if !narrow {
+            let end = viewport.width - right;
+            self.islands.workspace = Some(crate::chrome::WorkspaceIslands {
+                files: (end - panel_width, end),
+                gap: None,
+                tabs: None,
+                native_edge: viewport.width,
+            });
+        }
         let slot = div()
             .id("style-slot")
             .absolute()
             .opacity(opacity)
             .w(panel_width)
             .h(panel_height)
-            .right(if narrow {
-                px(8.)
-            } else {
-                px(14.) - px(374.) * (1. - travel)
-            })
+            .right(right)
             .bottom(if narrow { px(bottom) } else { px(14.) });
         Some(root.child(self.style_layer(slot, p, true, window, cx)))
     }

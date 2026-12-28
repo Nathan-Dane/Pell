@@ -113,10 +113,10 @@ fn delimited_adapters_share_display_history_and_checked_save() -> io::Result<()>
     #[cfg(not(unix))]
     fs::create_dir(&path)?;
     let folder = Folder(path);
-    let desktop = pell_desktop::files();
-    let registered = [("rows.CSV", CSV, ',')];
+    let files = pell_desktop::files();
+    let registered = [("rows.CSV", CSV, ','), ("rows.tsv", TSV, '\t')];
     assert!(
-        desktop
+        files
             .formats
             .iter()
             .copied()
@@ -124,11 +124,7 @@ fn delimited_adapters_share_display_history_and_checked_save() -> io::Result<()>
             .eq(registered.map(|(_, adapter, _)| adapter)),
         "cover every registered delimited format"
     );
-
-    // Exercise TSV defaults separately while Desktop still opens TSV as text.
-    let tsv = ("rows.tsv", TSV, '\t', Files::native(&[TSV]));
-    let cases = registered.map(|(name, adapter, sep)| (name, adapter, sep, desktop));
-    for (name, adapter, sep, files) in cases.into_iter().chain([tsv]) {
+    for (name, adapter, sep) in registered {
         let path = folder.0.join(name);
         let raw = [b'a', sep as u8, b'b', b'\n', 0xff];
         fs::write(&path, raw)?;

@@ -25,7 +25,6 @@ struct Builder<'a, 'b> {
     p: Palette,
     rows: Vec<AnyElement>,
     stops: Vec<Stop>,
-
     reduced: bool,
 }
 
@@ -34,7 +33,7 @@ impl Host {
         &mut self,
         p: Palette,
         facts: Facts,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut b = Builder {
@@ -43,7 +42,6 @@ impl Host {
             p,
             rows: Vec::new(),
             stops: Vec::new(),
-
             reduced: cx.reduce_motion() || pell_platform::reduced_motion(),
         };
         let state = &self.tabs.styles;
@@ -122,7 +120,18 @@ impl Host {
                     .track_scroll(&state.scroll)
                     .children(b.rows),
             );
-        self.tabs.styles.stops = b.stops;
+        let stops = b.stops;
+        // Transfer focus before GPUI retires a removed or disabled control.
+        // Leave focus outside the panel alone, including during delayed writes.
+        if let Some(old) = state
+            .stops
+            .iter()
+            .find(|stop| stop.focus.is_focused(window))
+            && !stops.iter().any(|stop| stop.focus == old.focus)
+        {
+            window.focus(&focus, cx);
+        }
+        self.tabs.styles.stops = stops;
         body.into_any_element()
     }
 
@@ -142,14 +151,22 @@ impl Host {
             cx.stop_propagation();
             return;
         }
-        if field && key.key != "tab" {
-            return;
-        }
         let primary = if cfg!(target_os = "macos") {
             m.platform
         } else {
             m.control
         };
+        if key.key == "z" && primary {
+            cx.stop_propagation();
+            window.prevent_default();
+            if !field && !m.shift && s.question.is_none() {
+                self.style_action(Action::Apply(Intent::Undo), window, cx);
+            }
+            return;
+        }
+        if field && key.key != "tab" {
+            return;
+        }
         let action = match key.key.as_str() {
             "escape" => {
                 if s.question.is_some() {
@@ -158,7 +175,6 @@ impl Host {
                     Action::Close
                 }
             }
-            "z" if primary && !m.shift && s.question.is_none() => Action::Apply(Intent::Undo),
             "b" | "i" | "u" if primary && s.question.is_none() => {
                 let role = match s.part {
                     Part::Rows => s
@@ -250,7 +266,11 @@ impl Builder<'_, '_> {
         let motion = old.map(|stop| stop.motion.clone()).unwrap_or_default();
         let face = kit::action(self.host, self.cx, self.p, &focus, label, kind);
         if kind == Kind::Disabled {
-            return face.child(label);
+            return if label == l::CHOICE {
+                face
+            } else {
+                face.child(label)
+            };
         }
         let previous = if let Key::Choice(part, role, group, _) = &key {
             state.stops.iter().find_map(|stop| match &stop.key {
@@ -539,7 +559,9 @@ impl Builder<'_, '_> {
             let label = group.label;
             for (index, option) in group.options.into_iter().enumerate() {
                 let selected = option.selected;
-                let kind = if selected {
+                let kind = if !option.enabled {
+                    Kind::Disabled
+                } else if selected {
                     Kind::Selected
                 } else {
                     Kind::Quiet
@@ -664,20 +686,24 @@ impl Builder<'_, '_> {
                     _ => l::NEW,
                 });
                 if let Some(field) = &self.host.tabs.styles.field {
-                    self.stops.push(Stop {
-                        key: Key::Field,
-                        focus: field.read(self.cx).focus().clone(),
-                        row: self.rows.len(),
-                        motion: Default::default(),
-                    });
-                    self.push(TextField::element(
-                        field,
-                        "style-name",
-                        if family { l::CUSTOM_FONT } else { l::NAME },
-                        self.p,
-                        self.host.tab_navigation,
-                        self.cx,
-                    ));
+                    if self.host.tabs.styles.busy {
+                        self.push(TextField::paint_only(field, self.p, self.cx));
+                    } else {
+                        self.stops.push(Stop {
+                            key: Key::Field,
+                            focus: field.read(self.cx).focus().clone(),
+                            row: self.rows.len(),
+                            motion: Default::default(),
+                        });
+                        self.push(TextField::element(
+                            field,
+                            "style-name",
+                            if family { l::CUSTOM_FONT } else { l::NAME },
+                            self.p,
+                            self.host.tab_navigation,
+                            self.cx,
+                        ));
+                    }
                 }
                 self.command(l::APPLY, Action::Submit);
             }

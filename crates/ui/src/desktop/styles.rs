@@ -133,6 +133,7 @@ impl Host {
             book.end_session();
         }
         state.open = false;
+        state.error = None;
         state.preview = false;
         state.owner = None;
         state.panel = None;
@@ -209,6 +210,7 @@ impl Host {
         state.busy = true;
         state.error = None;
         state.epoch += 1;
+        let session = state.session;
         let task =
             cx.background_spawn(async move { local_root().and_then(|root| Book::load(&root)) });
         cx.spawn(async move |host, cx| {
@@ -221,7 +223,8 @@ impl Host {
                         state.book = Some(book);
                         state.panel = None;
                     }
-                    Err(_) => state.error = Some(l::FAIL),
+                    Err(_) if state.session == session => state.error = Some(l::FAIL),
+                    Err(_) => {}
                 }
                 state.epoch += 1;
                 cx.notify();
@@ -241,6 +244,14 @@ impl Host {
         let Some(mut book) = state.book.take() else {
             return;
         };
+        // Freeze the submitted value synchronously. Render only its projection
+        // until publication finishes, retaining the field for a failed retry.
+        if let Some(field) = state.field.clone() {
+            if field.read(cx).focus().is_focused(window) {
+                state.focus_panel(window, cx);
+            }
+            field.update(cx, |field, cx| field.end_input(window, cx));
+        }
         state.busy = true;
         state.error = None;
         state.epoch += 1;
@@ -254,10 +265,13 @@ impl Host {
         cx.spawn_in(window, async move |host, cx| {
             let (mut book, result) = task.await;
             let _ = host.update_in(cx, |host, window, cx| {
+                let mounted = host.style_target() == owner;
+                let live = window.is_window_active() && !host.table_blocked();
                 let state = &mut host.tabs.styles;
                 // A write still belongs on disk after dismissal, but its undo
                 // must never appear in a later visit, even to the same file.
-                if state.session != session {
+                let current = mounted && state.session == session && state.owner == owner;
+                if !current {
                     book.end_session();
                 }
                 state.book = Some(book);
@@ -265,16 +279,20 @@ impl Host {
                 match result {
                     Ok(()) => {
                         state.panel = None;
-                        if state.epoch == epoch && state.owner == owner && state.question.is_some()
-                        {
+                        if current && state.epoch == epoch && state.question.is_some() {
+                            let inside =
+                                state.stops.iter().any(|stop| stop.focus.is_focused(window));
                             state.dismiss(window, cx);
-                            state.focus_panel(window, cx);
+                            if live && inside {
+                                state.focus_panel(window, cx);
+                            }
                         }
                     }
-                    Err(error) => {
+                    Err(error) if current => {
                         state.error = Some(l::error(&error));
                         state.run = None;
                     }
+                    Err(_) => {}
                 }
                 // Retire controls painted against the previous definition,
                 // including a press begun while its write was pending.
@@ -307,9 +325,19 @@ impl Host {
                     return;
                 }
                 let action = match event {
-                    Event::Submit(_) => Action::Submit,
+                    Event::Submit(value)
+                        if emitter.read(cx).submittable() == Some(value.as_str()) =>
+                    {
+                        Action::Submit
+                    }
+                    Event::Submit(_) => return,
                     Event::Escape => Action::Cancel,
                     Event::Change(_) => {
+                        // A queued native edit may arrive between submission
+                        // and the first paint of the read-only projection.
+                        if host.tabs.styles.busy {
+                            host.tabs.styles.epoch += 1;
+                        }
                         cx.notify();
                         return;
                     }

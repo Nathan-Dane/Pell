@@ -277,3 +277,50 @@ fn row_choices_identify_their_text_role_before_edits() {
         assert_eq!(group.role, Some(Role::Number));
     }
 }
+
+#[test]
+fn size_limits_preserve_parent_links() {
+    for (limit, blocked, available) in [(10, 0, 2), (18, 2, 0)] {
+        let mut style = Preset::Plain.style();
+        style.head.size = limit;
+        style.row.size = limit;
+        for (part, role) in [
+            (Part::Rows, Role::Number),
+            (Part::Pinned, Role::Pinned),
+            (Part::Total, Role::Total),
+        ] {
+            let size = groups(&style, part)
+                .into_iter()
+                .find(|g| g.step == Some(Step::Size(role)))
+                .expect("size stepper");
+            let clamped = &size.options[blocked];
+            assert!(!clamped.enabled && !clamped.selected);
+            assert_eq!(clamped.style, style);
+            assert!(size.options[available].enabled);
+            assert_ne!(size.options[available].style, style);
+        }
+    }
+}
+
+#[test]
+fn inheritance_and_reset_can_be_undone_after_their_controls_disappear() {
+    let dir = Scratch::new();
+    let target = dir.file("a.csv", b',');
+    let mut book = dir.open();
+    apply(&mut book, &target, pick("grid"));
+    book.end_session();
+    let inherited = apply(&mut book, &target, Intent::Inherit);
+    assert!(inherited.scope == Level::Plain && inherited.can_undo);
+    let restored = apply(&mut book, &target, Intent::Undo);
+    assert_eq!(restored.style, Preset::Grid.style());
+    assert!(!restored.can_undo);
+    let mut edit = restored.style;
+    edit.row.size = 18;
+    apply(
+        &mut book,
+        &target,
+        Intent::Edit(Box::new(edit.clone()), None),
+    );
+    assert!(!apply(&mut book, &target, Intent::Reset).edited);
+    assert_eq!(apply(&mut book, &target, Intent::Undo).style, edit);
+}

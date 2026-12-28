@@ -31,6 +31,7 @@ pub enum Step {
 }
 
 pub struct OptionView {
+    pub enabled: bool,
     pub label: String,
     pub selected: bool,
     pub style: Style,
@@ -56,6 +57,7 @@ fn choices<T: Clone + PartialEq>(
             let mut style = s.clone();
             set(&mut style, value.clone());
             OptionView {
+                enabled: true,
                 label: (*label).into(),
                 selected: Some(value) == current,
                 style,
@@ -271,6 +273,7 @@ fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
                 l::TEXT
             },
             options: vec![OptionView {
+                enabled: true,
                 label: if role == Role::Number {
                     l::LINK_ROW
                 } else {
@@ -298,6 +301,7 @@ fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
                 let mut style = s.clone();
                 linked(&mut style, role).expect("linked role").$name = None;
                 group.options.push(OptionView {
+                    enabled: true,
                     label: l::LINK.into(),
                     selected: o.$name.is_none(),
                     style,
@@ -317,6 +321,7 @@ fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
         let mut style = s.clone();
         toggle(&mut style, role, switch);
         switches.push(OptionView {
+            enabled: true,
             label: label.into(),
             selected,
             style,
@@ -326,6 +331,7 @@ fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
         let mut style = s.clone();
         linked(&mut style, role).expect("linked role").link_style();
         switches.push(OptionView {
+            enabled: true,
             label: l::LINK.into(),
             selected: o.weight.is_none() && o.italic.is_none() && o.underline.is_none(),
             style,
@@ -344,6 +350,15 @@ fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
     ];
     field!(size, (l::SIZE, &[l::LESS, "", l::MORE]), &sizes);
     let size = list.last_mut().expect("size choices");
+    // A clamped step must not turn a linked value into a local override.
+    for index in [0, 2] {
+        if sizes[index] == t.size {
+            let option = &mut size.options[index];
+            option.enabled = false;
+            option.selected = false;
+            option.style = s.clone();
+        }
+    }
     size.options[1].label = t.size.to_string();
     size.step = Some(Step::Size(role));
     field!(case, l::CASE, Case::ALL);

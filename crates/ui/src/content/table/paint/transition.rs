@@ -191,6 +191,30 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn replay_uses_presentation_samples_and_settles_at_every_cadence() {
+        let start = Instant::now();
+        let replay = |step: u64| {
+            let mut transition = Transition::default();
+            let mut frames = Vec::new();
+            for ms in (0..=240).step_by(step as usize) {
+                let style = match ms {
+                    0..=15 => Preset::Grid,
+                    16..=31 => Preset::Heat,
+                    _ => Preset::Plain,
+                }
+                .style();
+                let running = transition.sample(&style, false, start + Duration::from_millis(ms));
+                frames.push((running, transition.layers().to_vec()));
+            }
+            assert_eq!(frames.last(), Some(&(false, vec![])));
+            frames
+        };
+        for step in [8, 16, 32] {
+            assert_eq!(replay(step), replay(step));
+        }
+    }
+
+    #[test]
     fn short_ease_retargets_without_restarting_on_repaint() {
         let mut transition = Transition::default();
         let start = Instant::now();

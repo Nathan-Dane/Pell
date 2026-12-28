@@ -34,7 +34,7 @@ pub(super) fn native_font(base: &Font, text: &Text) -> Font {
 
 // GPUI returns its default sans face for an unknown family. Use the
 // direct mapping to distinguish that from an installed system serif.
-pub(super) fn resolved_font(base: &Font, text: &Text, window: &Window) -> Font {
+pub(crate) fn resolved_font(base: &Font, text: &Text, window: &Window) -> Font {
     let mut font = native_font(base, text);
     if text.font == Family::Serif {
         let system = window.text_system();
@@ -183,7 +183,14 @@ impl Metrics {
                 style.number.resolve(&style.row),
                 style.pinned.resolve(&style.head),
                 style.total.resolve(&style.head),
-            ],
+            ]
+            .map(|mut text| {
+                // Paint and alignment do not change advances or shaping.
+                text.ink = pell_views::table_style::Ink::Normal;
+                text.underline = false;
+                text.align = pell_views::table_style::Align::Left;
+                text
+            }),
             places: style.places,
             scales: None,
             header: false,
@@ -238,8 +245,8 @@ impl Metrics {
         let reserve_body = !header
             || total
             || numeric
-            || self.text[Role::Row as usize] != Style::default().row
-            || self.text[Role::Header as usize] != Style::default().head;
+            || self.text[Role::Row as usize] != Metrics::default().text[Role::Row as usize]
+            || self.text[Role::Header as usize] != Metrics::default().text[Role::Header as usize];
         [
             header.then_some(Role::Header),
             (body && reserve_body).then_some(data),

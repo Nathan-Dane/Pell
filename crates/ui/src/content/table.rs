@@ -2,6 +2,14 @@
 mod controls;
 pub(crate) use controls::{Rebuild, Scene, grid};
 mod typography;
+pub(crate) use typography::resolved_font;
+
+pub(crate) fn secondary_press(event: &gpui::MouseDownEvent) -> bool {
+    event.button == gpui::MouseButton::Right
+        || (cfg!(target_os = "macos")
+            && event.button == gpui::MouseButton::Left
+            && event.modifiers.control)
+}
 use typography::{Metrics, display};
 mod motion;
 mod paint;
@@ -255,13 +263,17 @@ impl Widths {
             old => {
                 let mut previews = Previews::default();
                 let mut cached_fonts = None;
-                if let Some(old) = old.filter(|w| &w.font == font) {
+                if let Some(mut old) = old.filter(|w| &w.font == font) {
                     if same_pane(old.key, key) {
                         prior = Some(old.columns);
                     }
+                    for (i, runs) in old.previews.runs.iter_mut().enumerate() {
+                        if old.previews.metrics.text[i] == metrics.text[i] {
+                            previews.runs[i] = std::mem::take(runs);
+                        }
+                    }
                     if old.previews.metrics.text == metrics.text {
                         cached_fonts = Some(old.fonts);
-                        previews = old.previews;
                     }
                 }
                 let fonts = cached_fonts

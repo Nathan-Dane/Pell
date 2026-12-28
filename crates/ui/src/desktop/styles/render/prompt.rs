@@ -326,8 +326,15 @@ impl Builder<'_, '_> {
             let sample = font
                 .as_ref()
                 .map(|font| {
-                    layers::sample(font, None, self.p, &kit::Motion::default(), true)
-                        .into_any_element()
+                    layers::sample(
+                        self.window,
+                        font,
+                        None,
+                        self.p,
+                        &kit::Motion::default(),
+                        true,
+                    )
+                    .into_any_element()
                 })
                 .unwrap_or_else(|| {
                     art::picture(l::LINK, 0, self.p.quiet, self.p.card).into_any_element()

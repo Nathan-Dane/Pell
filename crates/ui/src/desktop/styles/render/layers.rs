@@ -32,6 +32,7 @@ pub(super) fn font_name(font: &Font) -> String {
     }
 }
 pub(super) fn sample(
+    window: &Window,
     font: &Font,
     text: Option<&Text>,
     p: Palette,
@@ -44,23 +45,15 @@ pub(super) fn sample(
     } else {
         name
     };
-    let family = match font {
-        Font::Sans => None,
-        Font::Serif if cfg!(target_os = "macos") => Some(".AppleSystemUIFontSerif"),
-        Font::Serif => Some("Georgia"),
-        Font::Mono => None,
-        Font::Rounded if cfg!(target_os = "macos") => Some(".AppleSystemUIFontRounded"),
-        Font::Rounded => Some("Arial Rounded MT Bold"),
-        Font::Family(n) => Some(n.as_str()),
-    };
+    let mut spec = text.cloned().unwrap_or_else(|| Style::default().row);
+    spec.font = font.clone();
+    let native = crate::content::table::resolved_font(&window.text_style().font(), &spec, window);
     div()
         .min_w_0()
         .flex_1()
         .truncate()
-        .when(matches!(font, Font::Mono), |e| {
-            e.font_family(crate::content::line::TextRole::Mono.run(0, 0).font.family)
-        })
-        .when_some(family, |e, f| e.font_family(f.to_owned()))
+        .font_family(native.family)
+        .font_features(native.features)
         .when_some(text, |e, t| {
             let theme = Theme {
                 dark: kit::dark(p),
@@ -336,6 +329,7 @@ impl Builder<'_, '_> {
                     })
                     .when_some(font, |e, f| {
                         e.child(sample(
+                            self.window,
                             f,
                             text.as_ref(),
                             p,

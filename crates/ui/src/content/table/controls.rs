@@ -546,7 +546,7 @@ impl Host {
             {
                 return;
             }
-            if cfg!(target_os = "macos") && event.modifiers.control {
+            if super::secondary_press(event) {
                 context_menu(host, event, window, cx);
                 return;
             }

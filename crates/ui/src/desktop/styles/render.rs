@@ -71,6 +71,8 @@ fn style_error(error: &'static str) -> Stateful<Div> {
 }
 
 struct Builder<'a, 'b> {
+    now: std::time::Instant,
+    window: &'a Window,
     host: &'a Host,
     cx: &'a Context<'b, Host>,
     p: Palette,
@@ -91,6 +93,8 @@ impl Host {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut b = Builder {
+            now: std::time::Instant::now(),
+            window,
             host: self,
             cx,
             p,
@@ -455,7 +459,10 @@ impl Builder<'_, '_> {
         let focus = old
             .map(|stop| stop.focus.clone())
             .unwrap_or_else(|| self.cx.focus_handle().tab_stop(true));
-        let motion = old.map(|stop| stop.motion.clone()).unwrap_or_default();
+        let motion = old
+            .map(|stop| stop.motion.clone())
+            .unwrap_or_default()
+            .at(self.now);
         let tint = match &action {
             Action::Part(part) if *part == state.part => Some(kit::tab(self.p)),
             _ if kind == Kind::Selected => Some(kit::raised(self.p)),
@@ -562,35 +569,35 @@ impl Builder<'_, '_> {
         // The two buttons occlude their parent independently. Route both
         // secondary presses through the ellipsis for placement and focus.
         let face = face.when_some(origin.options_key(), |e, options| {
-            e.on_mouse_down(
-                gpui::MouseButton::Right,
-                self.cx.listener(move |host, _, window, cx| {
-                    let state = &mut host.tabs.styles;
-                    if state.epoch != epoch || state.busy || state.question.is_some() {
-                        return;
-                    }
-                    let Some(stop) = state.stops.iter().find(|stop| stop.key == options) else {
-                        return;
-                    };
-                    let Some(index) = state.panel.as_ref().and_then(|panel| {
-                        panel
-                            .tiles
-                            .iter()
-                            .position(|tile| Key::Tile(tile.reference.clone(), true) == options)
-                    }) else {
-                        return;
-                    };
-                    state.opener = Some(options.clone());
-                    state.anchor = Some(stop.motion.clone());
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    host.style_action(
-                        Action::Ask(Question::Options(index), String::new()),
-                        window,
-                        cx,
-                    );
-                }),
-            )
+            e.on_any_mouse_down(self.cx.listener(move |host, event, window, cx| {
+                if !crate::content::table::secondary_press(event) {
+                    return;
+                }
+                let state = &mut host.tabs.styles;
+                if state.epoch != epoch || state.busy || state.question.is_some() {
+                    return;
+                }
+                let Some(stop) = state.stops.iter().find(|stop| stop.key == options) else {
+                    return;
+                };
+                let Some(index) = state.panel.as_ref().and_then(|panel| {
+                    panel
+                        .tiles
+                        .iter()
+                        .position(|tile| Key::Tile(tile.reference.clone(), true) == options)
+                }) else {
+                    return;
+                };
+                state.opener = Some(options.clone());
+                state.anchor = Some(stop.motion.clone());
+                window.prevent_default();
+                cx.stop_propagation();
+                host.style_action(
+                    Action::Ask(Question::Options(index), String::new()),
+                    window,
+                    cx,
+                );
+            }))
         });
         let hold = match origin {
             Key::Choice(_, Some(role), l::SIZE, i @ (0 | 2)) => {

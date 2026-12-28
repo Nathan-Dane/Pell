@@ -63,8 +63,6 @@ pub const FAIL: &str = "Could not access saved styles.";
 pub const STALE: &str = "Styles changed elsewhere. Reload before editing.";
 pub const TAKEN: &str = "That style name is already in use.";
 pub const INVALID: &str = "Check the style name or appearance. Use up to 24 characters.";
-pub const BUSY: &str = "Saving styles…";
-pub const LOADING: &str = "Loading styles…";
 pub const CUSTOM_FONT: &str = "Font family";
 pub const MY_STYLE: &str = "My style";
 pub const CHOICE: &str = "Choice";
@@ -154,7 +152,6 @@ pub const INSTALLED: &str = if cfg!(target_os = "macos") {
 pub fn reload_available(error: &str, question: bool) -> bool {
     !question && !matches!(error, TAKEN | INVALID)
 }
-pub const SET: &str = "Default set";
 pub const SAVE_STYLE: &str = "Save style";
 pub const SHADE: &str = "Shade";
 pub const MIXED: &str = "Mixed";

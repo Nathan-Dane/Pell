@@ -10,6 +10,14 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 pub(crate) mod art;
 pub(crate) mod preview;
 
+// Each inset and the reduction in corner radius must match so the
+// nested arcs share a center. Keep the same geometry in all states.
+pub(crate) const CONTROL: f32 = pell_design::CONTROL_RADIUS;
+pub(crate) const INSET: f32 = super::BUTTON_BORDER;
+pub(crate) const INNER: f32 = CONTROL - INSET;
+pub(crate) const GROUP_PAD: f32 = 4.;
+pub(crate) const GROUP: f32 = CONTROL + GROUP_PAD;
+
 pub(crate) fn surface(p: Palette) -> Div {
     let mut recipe = surfaces::recipe(p, SurfaceRole::Popup);
     if contrast(p) {
@@ -66,8 +74,8 @@ pub(crate) fn strip_outline(p: Palette, first: bool, last: bool) -> impl IntoEle
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let top = if first { px(12.) } else { px(0.) };
-            let bottom = if last { px(12.) } else { px(0.) };
+            let top = if first { px(GROUP) } else { px(0.) };
+            let bottom = if last { px(GROUP) } else { px(0.) };
             window.paint_quad(
                 outline(bounds, rgb(edge(p)), Default::default())
                     .corner_radii(gpui::Corners {
@@ -115,6 +123,9 @@ pub(crate) fn secondary(p: Palette) -> u32 {
 pub(crate) fn blue(p: Palette) -> u32 {
     if dark(p) { p.accent } else { 0x234fad }
 }
+pub(crate) fn preview_ground(p: Palette) -> u32 {
+    if dark(p) { 0x232a35 } else { 0xe6ebf3 }
+}
 pub(crate) fn well(p: Palette) -> u32 {
     if dark(p) { 0x424d61 } else { 0xebeff6 }
 }
@@ -122,9 +133,9 @@ pub(crate) fn choice(p: Palette) -> Div {
     div()
         .flex()
         .min_w_0()
-        .rounded(px(8.))
+        .rounded(px(CONTROL))
         .bg(rgb(well(p)))
-        .p(px(2.))
+        .p(px(INSET))
         .map(|e| outlined(e, p))
 }
 pub(crate) fn action(
@@ -142,7 +153,7 @@ pub(crate) fn action(
         recipe.hover_foreground = None;
     }
     button_with_face(host.tab_navigation, cx, focus, label, kind, recipe, true)
-        .rounded(px(8.))
+        .rounded(px(CONTROL))
         .min_h(px(32.))
         .min_w(px(32.))
         .px(px(6.))
@@ -243,6 +254,7 @@ impl Motion {
         face: Stateful<Div>,
         p: Palette,
         selected: bool,
+        radius: f32,
         previous: Option<Rect>,
         reduced: bool,
     ) -> Stateful<Div> {
@@ -258,7 +270,14 @@ impl Motion {
                         }
                         frame.bounds = Some(bounds);
                         if selected && frame.selected.is_none() && !reduced {
-                            frame.slide = previous.map(|from| (Instant::now(), from));
+                            // Do not slide in from a different row after scrolling
+                            // or a layout change.
+                            frame.slide = previous
+                                .filter(|from| {
+                                    from.origin.y == bounds.origin.y
+                                        && from.size.height == bounds.size.height
+                                })
+                                .map(|from| (Instant::now(), from));
                         }
                         frame.selected = selected.then_some(bounds);
                         if !selected || reduced {
@@ -269,23 +288,22 @@ impl Motion {
                             // the reserved two-point keyboard border in the face.
                             let mut rect = bounds;
                             if let Some((start, from)) = frame.slide {
+                                // Keep the face vertically aligned while the list scrolls.
                                 let t = progress(start, 240.);
                                 let mix = |a: Pixels, b: Pixels| a + (b - a) * t;
                                 // Interpolate the face, leaving hit targets and labels fixed.
                                 rect.origin.x = mix(from.origin.x, bounds.origin.x);
-                                rect.origin.y = mix(from.origin.y, bounds.origin.y);
                                 rect.size.width = mix(from.size.width, bounds.size.width);
-                                rect.size.height = mix(from.size.height, bounds.size.height);
                                 if t < 1. {
                                     window.request_animation_frame();
                                 } else {
                                     frame.slide = None;
                                 }
                             }
-                            rect = rect.dilate(px(2.));
+                            rect = rect.dilate(px(super::BUTTON_BORDER));
                             window.paint_drop_shadows(
                                 rect,
-                                px(6.).into(),
+                                px(radius).into(),
                                 &[gpui::BoxShadow::new(
                                     px(0.),
                                     px(1.),
@@ -293,11 +311,11 @@ impl Motion {
                                 )
                                 .blur_radius(px(1.))],
                             );
-                            window.paint_quad(fill(rect, rgb(raised(p))).corner_radii(px(6.)));
+                            window.paint_quad(fill(rect, rgb(raised(p))).corner_radii(px(radius)));
                             if contrast(p) {
                                 window.paint_quad(
                                     outline(rect, rgb(edge(p)), Default::default())
-                                        .corner_radii(px(6.))
+                                        .corner_radii(px(radius))
                                         .border_widths(px(1.)),
                                 );
                             }

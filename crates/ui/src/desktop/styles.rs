@@ -42,7 +42,6 @@ pub(super) struct State {
     opener: Option<render::Key>,
     restore: Option<render::Key>,
     copied: Option<String>,
-    feedback: Option<&'static str>,
     all: bool,
     tile_hover: Option<(usize, bool)>,
     hover: Option<(&'static str, usize)>,
@@ -174,7 +173,6 @@ impl Host {
             book.end_session();
         }
         state.scroll = ScrollHandle::default();
-        state.feedback = None;
         state.copied = None;
         state.done_focus = false;
         state.opener = None;
@@ -331,12 +329,11 @@ impl Host {
         let session = state.session;
         let owner = state.owner.clone();
         let target = panel.target.clone();
-        let feedback = matches!(intent, Intent::Type | Intent::All).then_some(l::SET);
+        let setting_default = matches!(intent, Intent::Type | Intent::All);
         let saved = matches!(
             intent,
             Intent::Save(_) | Intent::Update | Intent::Rename(..)
         );
-        state.feedback = None;
         let task = cx.background_spawn(async move {
             // Search the whole library on the publication worker, including
             // names and the newly inserted tile beyond the visible page.
@@ -385,12 +382,11 @@ impl Host {
                             let inside =
                                 state.stops.iter().any(|stop| stop.focus.is_focused(window))
                                     || state.focus.as_ref().is_some_and(|f| f.is_focused(window));
-                            state.feedback = feedback;
                             if state.question.is_some() {
                                 if live
                                     && inside
                                     && !saved
-                                    && feedback.is_none()
+                                    && !setting_default
                                     && duplicate.is_none()
                                 {
                                     state.restore = state.opener.take();
@@ -401,7 +397,7 @@ impl Host {
                                 }
                             }
                             if live && inside {
-                                state.done_focus = saved || feedback.is_some();
+                                state.done_focus = saved || setting_default;
                                 if let Some((name, page)) = duplicate {
                                     state.page = page;
                                     state.copied = Some(name);
@@ -659,7 +655,6 @@ impl Host {
                 }
             }
             Action::Compact(on) => {
-                state.feedback = None;
                 self.style_spacing(on, false, window, cx);
             }
             Action::Scope(all) => {

@@ -3,13 +3,29 @@ use crate::{ButtonKind as Kind, controls::panel as kit};
 use gpui::{AnyElement, FontWeight, KeyDownEvent, Role as Native, Toggled, div, px, rgb};
 use pell_views::{presentation::styles::Level, table_style::Toggle};
 
+#[derive(PartialEq, Eq)]
+enum Key {
+    Button(&'static str),
+    Tile(Option<Reference>, bool),
+    Choice(Part, Option<Role>, &'static str, usize),
+    Family(Option<Role>),
+    Field,
+}
+
+pub(super) struct Stop {
+    key: Key,
+    pub(super) focus: FocusHandle,
+    row: usize,
+    motion: kit::Motion,
+}
+
 struct Builder<'a, 'b> {
     host: &'a Host,
     cx: &'a Context<'b, Host>,
     p: Palette,
     rows: Vec<AnyElement>,
-    stops: Vec<(FocusHandle, usize)>,
-    id: usize,
+    stops: Vec<Stop>,
+
     reduced: bool,
 }
 
@@ -27,7 +43,7 @@ impl Host {
             p,
             rows: Vec::new(),
             stops: Vec::new(),
-            id: 0,
+
             reduced: cx.reduce_motion() || pell_platform::reduced_motion(),
         };
         let state = &self.tabs.styles;
@@ -118,7 +134,15 @@ impl Host {
             .field
             .as_ref()
             .is_some_and(|f| f.read(cx).focus().is_focused(window));
-        if field && (key.key != "tab" || s.field.as_ref().is_some_and(|f| f.read(cx).composing())) {
+        if key.key == "tab" && m.control {
+            return;
+        }
+        if field && key.key == "tab" && s.field.as_ref().is_some_and(|f| f.read(cx).composing()) {
+            // Keep the event available to the input method, never traverse the shell.
+            cx.stop_propagation();
+            return;
+        }
+        if field && key.key != "tab" {
             return;
         }
         let primary = if cfg!(target_os = "macos") {
@@ -134,16 +158,19 @@ impl Host {
                     Action::Close
                 }
             }
-            "z" if primary
-                && !m.shift
-                && s.question.is_none()
-                && s.panel.as_ref().is_some_and(|p| p.can_undo) =>
-            {
-                Action::Apply(Intent::Undo)
-            }
+            "z" if primary && !m.shift && s.question.is_none() => Action::Apply(Intent::Undo),
             "b" | "i" | "u" if primary && s.question.is_none() => {
                 let role = match s.part {
-                    Part::Rows => s.text.unwrap_or(Role::Row),
+                    Part::Rows => s
+                        .stops
+                        .iter()
+                        .find(|stop| stop.focus.is_focused(window))
+                        .and_then(|stop| match &stop.key {
+                            Key::Choice(_, role, _, _) | Key::Family(role) => *role,
+                            _ => None,
+                        })
+                        .or(s.text)
+                        .unwrap_or(Role::Row),
                     Part::Pinned => Role::Pinned,
                     Part::Total => Role::Total,
                     Part::Header => Role::Header,
@@ -169,17 +196,20 @@ impl Host {
             {
                 let back = m.shift || matches!(key.key.as_str(), "up" | "left");
                 let n = s.stops.len();
-                let active = s.stops.iter().position(|(f, _)| f.is_focused(window));
+                let active = s
+                    .stops
+                    .iter()
+                    .position(|stop| stop.focus.is_focused(window));
                 let at = match (active, back) {
                     (Some(i), true) => (i + n - 1) % n,
                     (Some(i), false) => (i + 1) % n,
                     (None, true) => n - 1,
                     _ => 0,
                 };
-                let (focus, row) = &s.stops[at];
+                let stop = &s.stops[at];
                 self.tab_navigation = true;
-                window.focus(focus, cx);
-                s.scroll.scroll_to_item(*row);
+                window.focus(&stop.focus, cx);
+                s.scroll.scroll_to_item(stop.row);
                 window.prevent_default();
                 cx.stop_propagation();
                 cx.notify();
@@ -198,24 +228,59 @@ impl Builder<'_, '_> {
         self.rows.push(element.into_any_element());
     }
     fn button(&mut self, label: &'static str, kind: Kind, action: Action) -> Stateful<Div> {
-        let id = self.id;
-        self.id += 1;
+        let key = match &action {
+            Action::Ask(Question::Family(role), _) => Key::Family(*role),
+            _ => Key::Button(label),
+        };
+        self.keyed(key, label, kind, action)
+    }
+    fn keyed(
+        &mut self,
+        key: Key,
+        label: &'static str,
+        kind: Kind,
+        action: Action,
+    ) -> Stateful<Div> {
         let state = &self.host.tabs.styles;
         let epoch = state.epoch;
-        let face = kit::action(self.host, self.cx, self.p, id, label, kind);
+        let old = state.stops.iter().find(|stop| stop.key == key);
+        let focus = old
+            .map(|stop| stop.focus.clone())
+            .unwrap_or_else(|| self.cx.focus_handle().tab_stop(true));
+        let motion = old.map(|stop| stop.motion.clone()).unwrap_or_default();
+        let face = kit::action(self.host, self.cx, self.p, &focus, label, kind);
         if kind == Kind::Disabled {
             return face.child(label);
         }
-        let focus = state
-            .stops
-            .get(self.stops.len())
-            .map(|(f, _)| f.clone())
-            .unwrap_or_else(|| self.cx.focus_handle().tab_stop(true));
-        self.stops.push((focus.clone(), self.rows.len()));
+        let previous = if let Key::Choice(part, role, group, _) = &key {
+            state.stops.iter().find_map(|stop| match &stop.key {
+                Key::Choice(p, r, g, _) if (p, r, g) == (part, role, group) => {
+                    stop.motion.selected_bounds()
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let face = motion.decorate(
+            face,
+            &focus,
+            self.p,
+            kind == Kind::Selected,
+            previous,
+            self.reduced,
+        );
+        self.stops.push(Stop {
+            key,
+            focus: focus.clone(),
+            row: self.rows.len(),
+            motion,
+        });
         if state.busy
             && matches!(
                 action,
                 Action::Apply(_)
+                    | Action::Compact(_)
                     | Action::Submit
                     | Action::Adjust(..)
                     | Action::Edit(_)
@@ -366,7 +431,8 @@ impl Builder<'_, '_> {
                             Action::Apply(Intent::Pick(r))
                         });
                     let face = self
-                        .button(
+                        .keyed(
+                            Key::Tile(tile.reference.clone(), false),
                             l::CHOICE,
                             if tile.selected {
                                 Kind::Selected
@@ -391,7 +457,8 @@ impl Builder<'_, '_> {
                                 .child(tile.name.clone()),
                         );
                     let menu = self
-                        .button(
+                        .keyed(
+                            Key::Tile(tile.reference.clone(), true),
                             l::OPTIONS,
                             Kind::Normal,
                             Action::Ask(Question::Options(index), String::new()),
@@ -470,14 +537,14 @@ impl Builder<'_, '_> {
         for group in styles::groups(&panel.style, part) {
             let mut row = kit::choice(self.p);
             let label = group.label;
-            for option in group.options {
+            for (index, option) in group.options.into_iter().enumerate() {
                 let selected = option.selected;
                 let kind = if selected {
                     Kind::Selected
                 } else {
                     Kind::Quiet
                 };
-                let name = l::choice(label, &option.label);
+                let name = l::choice(group.role, label, &option.label);
                 let mut text = option.label;
                 if group.step.is_some() && text == l::LESS {
                     text = "−".into();
@@ -487,18 +554,26 @@ impl Builder<'_, '_> {
                 }
                 let action = Action::Adjust(Box::new(option.style), group.step, group.role);
                 let face = self
-                    .button(l::CHOICE, kind, action)
+                    .keyed(
+                        Key::Choice(part, group.role, label, index),
+                        l::CHOICE,
+                        kind,
+                        action,
+                    )
                     .aria_label(name)
                     .aria_toggled(toggled(selected))
                     .child(text);
                 row = row.child(face);
             }
             if label == l::FONT {
-                row = row.child(self.button(
-                    l::CUSTOM_FONT,
-                    Kind::Quiet,
-                    Action::Ask(Question::Family(group.role), String::new()),
-                ));
+                row = row.child(
+                    self.button(
+                        l::CUSTOM_FONT,
+                        Kind::Quiet,
+                        Action::Ask(Question::Family(group.role), String::new()),
+                    )
+                    .aria_label(l::choice(group.role, label, l::CUSTOM_FONT)),
+                );
             }
             let block = div()
                 .flex_none()
@@ -507,7 +582,7 @@ impl Builder<'_, '_> {
                 .gap(px(4.))
                 .child(div().text_size(px(12.)).line_height(px(16.)).child(label))
                 .child(row);
-            self.push(kit::reveal(block, self.rows.len(), false, self.reduced));
+            self.push(block);
         }
     }
     fn footer(&mut self, panel: &Panel) {
@@ -554,14 +629,11 @@ impl Builder<'_, '_> {
                     return;
                 };
                 self.heading(tile.name.clone());
-                self.push(kit::reveal(
+                self.push(
                     div()
                         .flex_none()
                         .child(kit::preview::table(&tile.style, self.p)),
-                    *index,
-                    true,
-                    self.reduced,
-                ));
+                );
                 if let Some(r) = &tile.reference {
                     self.command(l::EDIT, Action::Edit(r.clone()));
                     if let Reference::Custom(id) = r {
@@ -592,8 +664,12 @@ impl Builder<'_, '_> {
                     _ => l::NEW,
                 });
                 if let Some(field) = &self.host.tabs.styles.field {
-                    self.stops
-                        .push((field.read(self.cx).focus().clone(), self.rows.len()));
+                    self.stops.push(Stop {
+                        key: Key::Field,
+                        focus: field.read(self.cx).focus().clone(),
+                        row: self.rows.len(),
+                        motion: Default::default(),
+                    });
                     self.push(TextField::element(
                         field,
                         "style-name",

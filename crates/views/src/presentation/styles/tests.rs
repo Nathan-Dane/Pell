@@ -203,3 +203,77 @@ fn layer_choices_keep_links_and_recover_dependencies() {
     s.head.ink = Ink::Gold;
     assert_eq!(s.pinned.resolve(&s.head).ink, Ink::Gold);
 }
+
+#[test]
+fn undo_is_bound_to_the_open_panel_even_for_a_late_publication() {
+    let dir = Scratch::new();
+    let a = dir.file("a.csv", b',');
+    let b = dir.file("b.csv", b',');
+    let mut book = dir.open();
+    let old = apply(&mut book, &a, pick("card"));
+    assert!(old.can_undo);
+    let other = show(&book, &b);
+    assert!(!other.can_undo);
+    assert_eq!(book.apply(&other, Intent::Undo), Err(Error::Stale));
+    // The writer returns after the panel has been dismissed and reopened.
+    book.end_session();
+    assert_eq!(book.apply(&old, Intent::Undo), Err(Error::Stale));
+    assert!(!show(&book, &a).can_undo);
+    assert_eq!(show(&book, &a).style, Preset::Card.style());
+    apply(&mut book, &b, pick("grid"));
+    assert!(!apply(&mut book, &b, Intent::Undo).can_undo);
+    assert_eq!(show(&book, &a).style, Preset::Card.style());
+}
+
+#[test]
+fn spacing_interleaves_with_grouped_steps_without_a_disk_write() {
+    let dir = Scratch::new();
+    let a = dir.file("a.csv", b',');
+    let mut book = dir.open();
+    book.spacing(&show(&book, &a), false, true, false)
+        .expect("compact");
+    assert!(!dir.root().exists());
+    let first = show(&book, &a);
+    for size in [14, 15, 16] {
+        let mut style = first.style.clone();
+        style.number.size = Some(size);
+        apply(
+            &mut book,
+            &a,
+            Intent::Edit(Box::new(style), Some(first.revision)),
+        );
+    }
+    let edited = show(&book, &a);
+    book.spacing(&edited, true, false, false).expect("normal");
+    let last = show(&book, &a);
+    assert_eq!(last.undo_spacing, Some(true));
+    assert!(book.apply(&last, Intent::Undo).is_err());
+    book.spacing(&last, false, true, true).expect("undo normal");
+    assert_eq!(show(&book, &a).style.number.size, Some(16));
+    let before = apply(&mut book, &a, Intent::Undo);
+    assert_eq!(before.style, first.style);
+    assert_eq!(before.undo_spacing, Some(false));
+    book.spacing(&before, true, false, true)
+        .expect("undo compact");
+    assert!(!show(&book, &a).can_undo);
+}
+
+#[test]
+fn row_choices_identify_their_text_role_before_edits() {
+    let rows = groups(&Preset::Plain.style(), Part::Rows);
+    let names = rows
+        .iter()
+        .filter(|g| g.label == labels::SIZE)
+        .map(|g| labels::choice(g.role, g.label, &g.options[2].label))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        ["Text, Size, Increase size", "Numbers, Size, Increase size"]
+    );
+    for group in rows
+        .iter()
+        .filter(|g| g.label == labels::MARKS.0 || g.label == labels::PLACES.0)
+    {
+        assert_eq!(group.role, Some(Role::Number));
+    }
+}

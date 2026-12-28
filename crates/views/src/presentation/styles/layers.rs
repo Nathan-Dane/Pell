@@ -133,16 +133,15 @@ pub fn groups(s: &Style, part: Part) -> Vec<Group> {
             ));
             text(&mut list, s, Role::Row);
             text(&mut list, s, Role::Number);
-            list.push(choices(
-                s,
-                l::MARKS,
-                Numbers::ALL,
-                Some(&s.numbers),
-                |s, x| s.numbers = x,
-            ));
+            let mut marks = choices(s, l::MARKS, Numbers::ALL, Some(&s.numbers), |s, x| {
+                s.numbers = x
+            });
+            marks.role = Some(Role::Number);
+            list.push(marks);
             let mut decimals = choices(s, l::PLACES, Places::ALL, Some(&s.places), |s, x| {
                 s.places = x
             });
+            decimals.role = Some(Role::Number);
             decimals.step = Some(Step::Places);
             list.push(decimals);
         }

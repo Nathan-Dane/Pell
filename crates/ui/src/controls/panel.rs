@@ -1,8 +1,11 @@
 //! Compact panel primitives share appearance, input and focus with the shell.
 use super::{ButtonKind, Host, Palette, button, surfaces};
-use gpui::{Animation, AnimationExt, Context, Div, Stateful, div, prelude::*, px, rgb};
+use gpui::{
+    Bounds, Context, Div, FocusHandle, Pixels, Stateful, canvas, div, fill, outline, prelude::*,
+    px, rgb,
+};
 use pell_design::appearance::SurfaceRole;
-use std::time::Duration;
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 pub(crate) mod preview;
 
@@ -33,33 +36,109 @@ pub(crate) fn action(
     host: &Host,
     cx: &Context<Host>,
     p: Palette,
-    id: usize,
+    focus: &FocusHandle,
     label: &'static str,
     kind: ButtonKind,
 ) -> Stateful<Div> {
-    button(
-        host.tab_navigation,
-        cx,
-        p,
-        ("panel-button", id),
-        label,
-        kind,
-    )
-    .rounded(px(8.))
-    .min_h(px(32.))
-    .min_w(px(32.))
-    .px(px(6.))
-    .text_size(px(13.))
-    .line_height(px(18.))
+    button(host.tab_navigation, cx, p, focus, label, kind)
+        .rounded(px(8.))
+        .min_h(px(32.))
+        .min_w(px(32.))
+        .px(px(6.))
+        .text_size(px(13.))
+        .line_height(px(18.))
 }
-pub(crate) fn reveal(element: Div, id: usize, focus: bool, reduced: bool) -> gpui::AnyElement {
-    if reduced {
-        return element.into_any_element();
+
+type Rect = Bounds<Pixels>;
+#[derive(Default, Clone, Copy)]
+struct Frame {
+    selected: Option<Rect>,
+    slide: Option<(Instant, Rect)>,
+    focus: Option<Instant>,
+}
+
+/// Measured bounds follow the semantic control even when its row wraps.
+#[derive(Default, Clone)]
+pub(crate) struct Motion(Rc<Cell<Frame>>);
+
+fn progress(start: Instant, ms: f32) -> f32 {
+    let t = (start.elapsed().as_secs_f32() * 1000. / ms).min(1.);
+    1. - (1. - t).powi(3)
+}
+
+impl Motion {
+    pub(crate) fn selected_bounds(&self) -> Option<Rect> {
+        self.0.get().selected
     }
-    let duration = Duration::from_millis(if focus { 440 } else { 150 });
-    element
-        .with_animation(("panel-reveal", id), Animation::new(duration), |e, t| {
-            e.opacity(0.55 + 0.45 * t)
-        })
-        .into_any_element()
+    pub(crate) fn decorate(
+        &self,
+        face: Stateful<Div>,
+        focus: &FocusHandle,
+        p: Palette,
+        selected: bool,
+        previous: Option<Rect>,
+        reduced: bool,
+    ) -> Stateful<Div> {
+        let state = self.0.clone();
+        let focus = focus.clone();
+        face.when(selected && !reduced, |el| el.bg(gpui::transparent_black()))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let mut frame = state.get();
+                        if selected && frame.selected.is_none() && !reduced {
+                            frame.slide = previous.map(|from| (Instant::now(), from));
+                        }
+                        frame.selected = selected.then_some(bounds);
+                        if !selected || reduced {
+                            frame.slide = None;
+                        }
+                        if selected && !reduced {
+                            let mut rect = bounds;
+                            if let Some((start, from)) = frame.slide {
+                                let t = progress(start, 150.);
+                                let mix = |a: Pixels, b: Pixels| a + (b - a) * t;
+                                // Interpolate the face, leaving hit targets and labels fixed.
+                                rect.origin.x = mix(from.origin.x, bounds.origin.x);
+                                rect.origin.y = mix(from.origin.y, bounds.origin.y);
+                                rect.size.width = mix(from.size.width, bounds.size.width);
+                                rect.size.height = mix(from.size.height, bounds.size.height);
+                                if t < 1. {
+                                    window.request_animation_frame();
+                                } else {
+                                    frame.slide = None;
+                                }
+                            }
+                            window.paint_quad(
+                                fill(
+                                    rect.inset(px(2.)),
+                                    surfaces::color(p.theme.control(ButtonKind::Selected).fill),
+                                )
+                                .corner_radii(px(6.)),
+                            );
+                        }
+                        if focus.is_focused(window) && !reduced {
+                            let t = progress(*frame.focus.get_or_insert_with(Instant::now), 440.);
+                            if t < 1. {
+                                window.paint_quad(
+                                    outline(
+                                        bounds.inset(px(4. * (1. - t))),
+                                        rgb(p.focus),
+                                        Default::default(),
+                                    )
+                                    .corner_radii(px(8.)),
+                                );
+                                window.request_animation_frame();
+                            }
+                        } else {
+                            frame.focus = None;
+                        }
+                        state.set(frame);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+    }
 }

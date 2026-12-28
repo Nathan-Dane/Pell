@@ -104,8 +104,18 @@ pub fn edited(name: &str) -> String {
 pub fn options(name: &str) -> String {
     format!("Options for {name}")
 }
-pub fn choice(group: &str, value: &str) -> String {
-    format!("{group}, {value}")
+pub const SPACING_FAILED: &str = "Could not change table spacing.";
+pub fn choice(role: Option<crate::table_style::Role>, group: &str, value: &str) -> String {
+    use crate::table_style::Role;
+    let section = match role {
+        Some(Role::Row) => TEXT,
+        Some(Role::Number) => NUMBERS,
+        Some(Role::Pinned) => PINNED,
+        Some(Role::Total) => TOTAL,
+        Some(Role::Header) => HEADER,
+        None => return format!("{group}, {value}"),
+    };
+    format!("{section}, {group}, {value}")
 }
 pub fn duplicate(name: &str) -> String {
     format!("{} copy", name.chars().take(19).collect::<String>())

@@ -36,7 +36,8 @@ pub(super) struct State {
     field: Option<Entity<TextField>>,
     scroll: ScrollHandle,
     focus: Option<FocusHandle>,
-    stops: Vec<(FocusHandle, usize)>,
+    stops: Vec<render::Stop>,
+    session: usize,
     epoch: usize,
     run: Option<(Step, Instant, Revision)>,
     text: Option<Role>,
@@ -127,6 +128,10 @@ impl Host {
             grid.set_pinned_preview(false);
         }
         state.dismiss(window, cx);
+        state.session += 1;
+        if let Some(book) = &mut state.book {
+            book.end_session();
+        }
         state.open = false;
         state.preview = false;
         state.owner = None;
@@ -240,15 +245,21 @@ impl Host {
         state.error = None;
         state.epoch += 1;
         let epoch = state.epoch;
+        let session = state.session;
         let owner = state.owner.clone();
         let task = cx.background_spawn(async move {
             let result = book.apply(&panel, intent);
             (book, result)
         });
         cx.spawn_in(window, async move |host, cx| {
-            let (book, result) = task.await;
+            let (mut book, result) = task.await;
             let _ = host.update_in(cx, |host, window, cx| {
                 let state = &mut host.tabs.styles;
+                // A write still belongs on disk after dismissal, but its undo
+                // must never appear in a later visit, even to the same file.
+                if state.session != session {
+                    book.end_session();
+                }
                 state.book = Some(book);
                 state.busy = false;
                 match result {
@@ -313,6 +324,50 @@ impl Host {
         state.question = Some(ask);
     }
 
+    fn style_spacing(&mut self, on: bool, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.table_surface() else {
+            return;
+        };
+        let Some(before) = self.sessions.active_table_mut().map(|g| g.compact()) else {
+            return;
+        };
+        let Some(panel) = self.tabs.styles.panel.clone() else {
+            return;
+        };
+        if self.tabs.styles.busy || !self.tabs.styles.open {
+            return;
+        }
+        if before != on {
+            let focus = window
+                .focused(cx)
+                .filter(|f| self.tabs.styles.stops.iter().any(|stop| &stop.focus == f));
+            self.activate_table_tool(
+                key,
+                pell_views::presentation::table_tools::TableTool::Compact,
+                window,
+                cx,
+            );
+            if let Some(focus) = focus {
+                window.focus(&focus, cx);
+            } else {
+                self.tabs.styles.focus_panel(window, cx);
+            }
+        }
+        let state = &mut self.tabs.styles;
+        if self
+            .sessions
+            .active_table_mut()
+            .is_some_and(|g| g.compact() == on)
+            && let Some(book) = &mut state.book
+            && book.spacing(&panel, before, on, undo).is_ok()
+        {
+            state.panel = None;
+            state.epoch += 1;
+        } else {
+            state.error = Some(l::SPACING_FAILED);
+        }
+    }
+
     fn style_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if self.table_blocked()
             || self.style_target() != self.tabs.styles.owner
@@ -372,11 +427,7 @@ impl Host {
                     grid.set_pinned_preview(state.preview);
                 }
             }
-            Action::Compact(on) => {
-                if let Some(mut grid) = self.sessions.active_table_mut() {
-                    grid.set_compact(on);
-                }
-            }
+            Action::Compact(on) => self.style_spacing(on, false, window, cx),
             Action::Total(on) => {
                 if let Some(mut grid) = self.sessions.active_table_mut() {
                     grid.set_total(on);
@@ -402,6 +453,13 @@ impl Host {
                     _ => return,
                 };
                 self.write_style(intent, window, cx);
+            }
+            Action::Apply(Intent::Undo) => {
+                if let Some(on) = state.panel.as_ref().and_then(|p| p.undo_spacing) {
+                    self.style_spacing(on, true, window, cx);
+                } else if state.panel.as_ref().is_some_and(|p| p.can_undo) {
+                    self.write_style(Intent::Undo, window, cx);
+                }
             }
             Action::Apply(intent) => self.write_style(intent, window, cx),
             Action::Edit(r) => {

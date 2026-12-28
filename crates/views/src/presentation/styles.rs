@@ -101,7 +101,7 @@ fn builtin(reference: &Reference) -> Result<Option<Value>, Error> {
     }
 }
 
-pub struct Book(Library);
+pub struct Book(Library, Option<Target>);
 pub struct Panel {
     pub target: Target,
     pub revision: Revision,
@@ -110,6 +110,7 @@ pub struct Panel {
     pub edited: bool,
     pub base: Option<Reference>,
     pub can_undo: bool,
+    pub undo_spacing: Option<bool>,
     pub scope: Level,
     pub tiles: Vec<Tile>,
     pub more: bool,
@@ -147,7 +148,45 @@ pub enum Intent {
 pub const PAGE: usize = 12;
 impl Book {
     pub fn load(root: &Path) -> Result<Self, Error> {
-        Library::load_private(root).map(Self)
+        Library::load_private(root).map(|library| Self(library, None))
+    }
+
+    pub fn end_session(&mut self) {
+        self.0.end_session();
+        self.1 = None;
+    }
+
+    fn bind(&mut self, panel: &Panel, undo: bool) -> Result<(), Error> {
+        if panel.revision != self.0.revision() || (undo && !panel.can_undo) {
+            return Err(Error::Stale);
+        }
+        if self.1.as_ref() != Some(&panel.target) {
+            if undo {
+                return Err(Error::Stale);
+            }
+            if self.1.is_some() {
+                self.end_session();
+            }
+            self.1 = Some(panel.target.clone());
+        }
+        Ok(())
+    }
+
+    pub fn spacing(
+        &mut self,
+        panel: &Panel,
+        before: bool,
+        after: bool,
+        undo: bool,
+    ) -> Result<(), Error> {
+        if undo && panel.undo_spacing != Some(after) {
+            return Err(Error::Invalid);
+        }
+        self.bind(panel, undo)?;
+        if undo || before != after {
+            self.0.switched(before, undo)?;
+        }
+        Ok(())
     }
     fn resolve(&self, target: &Target, r: &Reference) -> Result<(String, Style), Error> {
         match r {
@@ -221,6 +260,7 @@ impl Book {
                 Reference::BuiltIn(key(name)),
             )?;
         }
+        let current_session = self.1.as_ref() == Some(&target);
         Ok(Panel {
             target,
             revision: self.0.revision(),
@@ -228,16 +268,15 @@ impl Book {
             name,
             edited: edited.is_some(),
             base,
-            can_undo: self.0.can_undo(),
+            can_undo: current_session && self.0.can_undo(),
+            undo_spacing: self.0.pending_switch().filter(|_| current_session),
             scope,
             tiles,
             more,
         })
     }
     pub fn apply(&mut self, panel: &Panel, intent: Intent) -> Result<(), Error> {
-        if panel.revision != self.0.revision() {
-            return Err(Error::Stale);
-        }
+        self.bind(panel, matches!(intent, Intent::Undo))?;
         let t = &panel.target.0;
         let name = |s: String| {
             let trimmed = s.trim();
@@ -290,6 +329,6 @@ impl Book {
             Intent::All => Change::SetDefault(DefaultScope::All),
             Intent::Undo => Change::Undo,
         };
-        self.0.change(panel.revision, t, change).map(|_| ())
+        self.0.change(self.0.revision(), t, change).map(|_| ())
     }
 }

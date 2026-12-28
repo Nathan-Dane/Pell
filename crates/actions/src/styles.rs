@@ -414,6 +414,12 @@ impl Family {
 
 type Families = BTreeMap<Key, Family>;
 
+enum Undo {
+    Library(Families),
+    // A view-only switch belongs in the same sequence but never on disk.
+    Switch(bool),
+}
+
 pub struct Library {
     private: bool,
     path: PathBuf,
@@ -422,7 +428,7 @@ pub struct Library {
     // Never rewind the allocator on undo, even across a restart.
     last: u64,
     families: Families,
-    undo: VecDeque<Families>,
+    undo: VecDeque<Undo>,
     gesture: Option<(Target, Revision)>,
 }
 
@@ -478,6 +484,39 @@ impl Library {
         !self.undo.is_empty()
     }
 
+    fn push_undo(&mut self, entry: Undo) {
+        if self.undo.len() == UNDO_LIMIT {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(entry);
+    }
+
+    pub fn end_session(&mut self) {
+        self.undo.clear();
+        self.gesture = None;
+        self.revision = Revision(crate::OpenId::new());
+    }
+
+    pub fn pending_switch(&self) -> Option<bool> {
+        match self.undo.back()? {
+            Undo::Switch(previous) => Some(*previous),
+            Undo::Library(_) => None,
+        }
+    }
+
+    /// Called only after the view has confirmed the requested switch.
+    pub fn switched(&mut self, previous: bool, undo: bool) -> Result<(), Error> {
+        if undo {
+            self.pending_switch().ok_or(Error::Invalid)?;
+            self.undo.pop_back();
+        } else {
+            self.push_undo(Undo::Switch(previous));
+        }
+        self.gesture = None;
+        self.revision = Revision(crate::OpenId::new());
+        Ok(())
+    }
+
     pub fn styles(&self, family: &Key) -> impl Iterator<Item = (StyleId, &str, &Value)> {
         self.families.get(family).into_iter().flat_map(|f| {
             f.styles
@@ -525,7 +564,10 @@ impl Library {
         let mut last = self.last;
         let undo = matches!(change, Change::Undo);
         let (next, created) = if undo {
-            (self.undo.back().ok_or(Error::Invalid)?.clone(), None)
+            let Some(Undo::Library(old)) = self.undo.back() else {
+                return Err(Error::Invalid);
+            };
+            (old.clone(), None)
         } else {
             let mut next = self.families.clone();
             let entry = next.entry(family.clone()).or_default();
@@ -572,16 +614,13 @@ impl Library {
                 self.gesture = None;
                 self.undo.pop_back();
             } else if gesture.is_some() && self.gesture == gesture {
-                if self.undo.back() == Some(&self.families) {
+                if matches!(self.undo.back(),Some(Undo::Library(old)) if old == &self.families) {
                     self.undo.pop_back();
                     self.gesture = None;
                 }
             } else {
                 self.gesture = gesture;
-                if self.undo.len() == UNDO_LIMIT {
-                    self.undo.pop_front();
-                }
-                self.undo.push_back(old);
+                self.push_undo(Undo::Library(old));
             }
             self.last = last;
             self.revision = Revision(crate::OpenId::new());

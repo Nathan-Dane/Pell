@@ -18,6 +18,7 @@ pub struct Scale {
     most: u8,
     code: bool,
     comparable: bool,
+    decimal_comma: bool,
     ambiguous: bool,
 }
 
@@ -165,6 +166,7 @@ impl ColumnScan {
             code,
             ambiguous: self.grouped_comma && (self.decimal_comma || !self.clear_grouping),
             comparable: !self.mixed_units,
+            decimal_comma: self.decimal_comma,
         })
     }
 }
@@ -213,7 +215,7 @@ impl Scale {
             return Cow::Borrowed(value);
         };
         // Totals are displayed with this scale but never vote in the scan.
-        if n.integer.contains(',') && n.separator.is_none() && self.separator == ',' {
+        if n.integer.contains(',') && n.separator.is_none() && self.decimal_comma {
             return Cow::Borrowed(value);
         }
         let d = places as usize - 1;

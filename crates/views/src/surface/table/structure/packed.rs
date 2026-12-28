@@ -143,4 +143,66 @@ mod tests {
         drop(b);
         assert!(weak.upgrade().is_none());
     }
+
+    #[test]
+    fn history_travel_after_eviction_restores_filtered_order_and_cursor() {
+        use super::super::{Changes, HistoryCommand, TableEdit, TablePane};
+        let mut history = Changes::default();
+        let mut pane = TablePane::default();
+        pane.set_selected(Some((3, 1)));
+        let order = Arc::new(Order {
+            sort: Some((0, super::super::super::Direction::Descending)),
+            filter: Some((1, "keep".into())),
+        });
+        pane.projection = Some(Projection {
+            order: order.clone(),
+            stale: Stale::Data,
+            records: vec![3, 1],
+            rows: vec![None, Some(1), None, Some(0)],
+        });
+        history.advance(&mut pane, Some((&TableEdit::DeleteColumn(0), (1, 0))));
+        assert!(pane.projection.is_none());
+        history.cache.intern(vec![0], 1);
+        history.travel(&mut pane, HistoryCommand::Undo);
+        let restored = pane.projection.as_ref().expect("retired projection");
+        assert_eq!(restored.order, order);
+        assert_eq!(restored.records, [3, 1]);
+        assert_eq!(pane.cursor.selected, Some((3, 1)));
+        history.travel(&mut pane, HistoryCommand::Redo);
+        assert!(pane.projection.is_none());
+        assert_eq!(pane.cursor.selected, Some((1, 0)));
+        history.travel(&mut pane, HistoryCommand::Undo);
+        history.advance(&mut pane, None);
+        pane.projection = Some(Projection {
+            order,
+            stale: Stale::Current,
+            records: vec![1, 3],
+            rows: vec![None, Some(0), None, Some(1)],
+        });
+        history.travel(&mut pane, HistoryCommand::Undo);
+        let super::super::Change::Source(Some(saved)) = &history.steps[&1].change else {
+            panic!("redo order")
+        };
+        let redo = Arc::downgrade(&saved.ranks);
+        history.advance(&mut pane, None);
+        assert!(redo.upgrade().is_none());
+        assert_eq!(history.steps.len(), 1);
+    }
+
+    #[test]
+    fn repeated_identity_orders_share_two_words() {
+        let mut cache = Cache::default();
+        let steps: Vec<_> = (0..50)
+            .map(|_| {
+                cache.pack(Projection {
+                    rows: vec![None; 120_000],
+                    records: (0..120_000).collect(),
+                    order: Arc::default(),
+                    stale: Stale::Current,
+                })
+            })
+            .collect();
+        assert_eq!(steps[0].ranks.len(), 2);
+        assert!(steps.iter().all(|p| Arc::ptr_eq(&p.ranks, &steps[0].ranks)));
+    }
 }

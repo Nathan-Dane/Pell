@@ -4,7 +4,10 @@ fn main() {
     let resources = pell_actions::DocumentResources::start().expect("start document disposal");
     pell_ui::desktop(
         pell_desktop::files(),
-        profile::read,
+        pell_ui::DesktopProfile {
+            read: profile::read,
+            change: profile::change,
+        },
         launch_paths(std::env::args_os().skip(1)),
     );
     resources.shutdown().expect("drain document disposal");

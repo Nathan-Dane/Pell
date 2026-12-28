@@ -673,9 +673,17 @@ relevant content and actions. The common shell, Design and kit controls own
 window appearance, islands, layout and resizing behavior. Reuse those rules
 unless an explicit product need justifies an exception.
 
-Desktop chooses its per-user settings location. The host runs its checked
-read on a worker and retains the result, including any refusal to rewrite.
-A read failure leaves the defaults in effect. The gallery skips this read.
+Desktop chooses the per-user settings location and creates private directories
+only for the first change. The window host runs reads and checked changes on
+a worker. It retains the exact snapshot, including any refusal to rewrite,
+across dialog lifetimes. Only proposals from the current panel and revision
+can start a change. A failure keeps the last applied values or startup defaults
+until an explicit reload. The gallery skips these operations.
+
+The native Settings panel owns search input, navigation and confirmation.
+While it is mounted the host paints passive content, holds system opens,
+and routes a close request to the panel. Dismissal restores the prior focus.
+
 The host combines saved theme and contrast choices with system appearance.
 `WindowMaterials` applies any saved opacity restriction together with the live
 system requests to both blur layers. Source uses the same line spacing and

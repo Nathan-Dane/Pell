@@ -91,6 +91,28 @@ exercised it through that entry.
 
 ## Check desktop workflows
 
+On macOS, launch the built executable with a disposable home directory.
+Use a physical path so that a temporary directory alias cannot redirect writes.
+
+```sh
+profile_home=$(mktemp -d)
+HOME=$(cd "$profile_home" && pwd -P) target/debug/pell-desktop
+```
+
+Open Settings from the cog and with ⌘, or Ctrl+, on other systems. Try a
+narrow window, an empty window and an edited note with marked text. Drag the
+top 44 pixels, traverse with Tab, search with an input method and check that
+the note receives no input. Request a system file open during Settings.
+Dismiss the panel and verify delivery. Repeat without a queued file and
+check focus returns to the previous control. A window close request should
+dismiss Settings first.
+
+Check that opening the panel creates no settings file. Change the theme,
+then inspect `Library/Application Support/Pell/settings.toml` in the temporary
+home. Change the file externally, try another setting and verify that the
+external bytes survive. Reload before retrying. Check that Cancel during
+**Reset all** leaves the file alone.
+
 With no argument, type into an untitled note. Try Save (Ctrl+S or ⌘S)
 with a new name. Choose Open…, type and save again. Edit
 the file separately on disk and try Save. Compare the versions, cancel

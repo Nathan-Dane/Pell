@@ -581,6 +581,12 @@ Use disposable paths and compare exact bytes on success and refusal.
 
 ## Read and change settings
 
+Start at the [desktop profile](../apps/desktop/src/profile.rs) for location
+and first-save directory creation. The [window host](../crates/ui/src/desktop/settings.rs)
+mounts the [Settings panel](../crates/ui/src/settings.rs), checks the sender
+and revision, and applies successful results. Check [chrome](../crates/ui/src/chrome.rs)
+for the cog and caption drag regions.
+
 1. Run [settings operations](../crates/actions/src/settings.rs) off the input
    thread. Use the same absolute path in every process. Reserve the file
    and its `<name>.lock` sibling in a dedicated local per-user directory

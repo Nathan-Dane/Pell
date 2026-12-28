@@ -21,6 +21,9 @@ mod close;
 mod content;
 mod controls;
 mod desktop;
+#[path = "desktop/settings.rs"]
+mod desktop_settings;
+pub use desktop_settings::DesktopProfile;
 mod editor;
 mod empty;
 mod field;
@@ -33,6 +36,7 @@ mod launch;
 pub use launch::FileLaunch;
 mod modal;
 mod new_note;
+mod settings;
 mod sidebar;
 mod surfaces;
 mod viewport;
@@ -45,10 +49,7 @@ use controls::{
 use gpui::{Context, Div, FocusHandle, Render, Role, Stateful, Window, div, prelude::*, px, rgb};
 use pell_design::appearance::{BorderPolicy, ColorScheme, Theme};
 use pell_views::{
-    preferences::{
-        Settings, SystemContrast, ThemeChoice,
-        storage::{ReadError, StoredSettings},
-    },
+    preferences::{Settings, SystemContrast, ThemeChoice},
     presentation::{Content, Control, Inspection, Intent, Presentation, Presenter},
     window::{Screen, WindowSessions},
 };
@@ -141,10 +142,10 @@ pub fn inspect(session: Inspection) {
 
 use pell_views::presentation::files::Files;
 
-/// Launch the desktop and run the supplied blocking profile read on a worker.
+/// Launch the desktop and run blocking profile operations on a worker.
 pub fn desktop(
     files: Files,
-    read_profile: fn() -> Result<StoredSettings, ReadError>,
+    profile: DesktopProfile,
     mut paths: impl Iterator<Item = std::path::PathBuf> + 'static,
 ) {
     let start = move |path| FileLaunch::start(path, files);
@@ -158,7 +159,7 @@ pub fn desktop(
             let initial = initial.or_else(|| events.first().map(start));
             let (_, sessions, pending) = desktop_start(initial);
             let mut host = build_host(title, sessions, Some((files, pending)), None)(window, cx);
-            host.read_profile(read_profile, window, cx);
+            host.start_profile(profile, window, cx);
             host.accept_files(paths, events, window, cx);
             host
         }
@@ -242,7 +243,7 @@ fn build_host(
         })
         .detach();
         let mut host = Host {
-            profile: None,
+            profile: Default::default(),
             // The gallery stays opaque but follows the contrast setting.
             materials: Some(pell_platform::WindowMaterials::new(
                 files.is_some(),
@@ -329,7 +330,7 @@ struct HeaderControls {
 
 struct Host {
     // Retain refusal evidence and distinguish read failures from missing files.
-    profile: Option<Result<StoredSettings, ReadError>>,
+    profile: desktop_settings::Profile,
     opening: Option<empty::Opening>,
     native_events: Option<gpui::Task<()>>,
     launch_delivery: Option<gpui::Task<()>>,
@@ -399,6 +400,13 @@ impl Host {
             }
             if let Some(workspace) = &mut self.workspace {
                 workspace.interrupt_drag(window, cx);
+            }
+            return;
+        }
+        if self.settings_open() {
+            if window.focused(cx).is_none_or(|f| !f.is_rendered(window)) {
+                let p = self.apply_appearance(window);
+                self.sync_settings(p, true, window, cx);
             }
             return;
         }
@@ -478,44 +486,6 @@ fn profile_palette(
 }
 
 impl Host {
-    fn settings(&self) -> Settings {
-        self.profile
-            .as_ref()
-            .and_then(|result| result.as_ref().ok())
-            .map(StoredSettings::settings)
-            .unwrap_or_default()
-    }
-
-    fn read_profile(
-        &mut self,
-        read: fn() -> Result<StoredSettings, ReadError>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let task = cx.background_spawn(async move { read() });
-        cx.spawn_in(window, async move |host, cx| {
-            let profile = task.await;
-            let _ = host.update_in(cx, |host, window, cx| {
-                let old_order = host.settings().folders_first;
-                host.profile = Some(profile);
-                let settings = host.settings();
-                // Only pass the stored restriction. Platform combines it
-                // with live system requests on every accessibility sample.
-                let forced = settings.contrast.increased(SystemContrast::Unavailable);
-                if let Some(materials) = &host.materials {
-                    materials.set_force_opaque(settings.transparency.solid(false, forced), window);
-                }
-                host.apply_appearance(window);
-                if old_order != settings.folders_first {
-                    host.apply_folder_order(settings.folders_first, window, cx);
-                } else {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     fn apply_appearance(&mut self, window: &Window) -> Palette {
         let settings = self.settings();
         let palette = profile_palette(
@@ -530,7 +500,7 @@ impl Host {
 }
 
 #[cfg(test)]
-mod desktop_settings {
+mod desktop_palette_tests {
     use super::*;
     use pell_design::appearance::BorderPolicy;
     use pell_views::preferences::ContrastChoice;
@@ -692,7 +662,11 @@ impl Render for Host {
             }
         }
         let workspace_gallery = self.showing_workspace();
-        let (body, p, workspace_decision) = if workspace_gallery {
+        let (body, p, workspace_decision) = if self.settings_open() {
+            let p = self.apply_appearance(window);
+            let (layer, backdrop) = self.settings_layers(p, window, cx);
+            (backdrop, p, Some(layer))
+        } else if workspace_gallery {
             let p = self.workspace_palette(window_palette(window));
             let (body, decision) = self.gallery_workspace(p, window, cx);
             (body, p, decision)
@@ -721,6 +695,7 @@ impl Render for Host {
         };
         let content = pointer_focus(interactive, cx)
             .capture_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
+                host.settings_key(event, window, cx);
                 if let Some(request) = &mut host.opening {
                     request.key_down();
                 }
@@ -737,6 +712,9 @@ impl Render for Host {
             // Native caption presses fall outside the client hitbox.
             .on_mouse_down_out(cx.listener(clear_focus_cues))
             .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
+                if host.settings_open() {
+                    return;
+                }
                 let key = &event.keystroke;
                 // Let the focused button arm first. On Windows, propagating
                 // Space to TranslateMessage can queue a character behind the
@@ -813,6 +791,7 @@ impl Render for Host {
                 window,
                 self.caption,
                 self.islands,
+                self.chrome(window),
                 p,
                 workspace_gallery,
             )
@@ -849,7 +828,8 @@ impl Host {
         }
         let Some((body, p, controls)) = self.screen_content(p, window, cx) else {
             // No document, so nothing for a header, sidebar or menu to act on.
-            return (self.empty_window(p, window, cx), p);
+            let body = self.empty_window(p, window, cx);
+            return (self.settings_button(body, p, window, cx), p);
         };
         // Decisions keep the header, and with it the title.
         let body = if self.files.is_some() {
@@ -866,6 +846,7 @@ impl Host {
                         .map(|plus| place(plus).left(chrome.new_left())),
                 )
         };
+        let body = self.settings_button(body, p, window, cx);
         let body = self.sidebar_layer(body, p, window, cx);
         if self.tabs.menu.is_some() {
             self.follow_commands(window, cx);

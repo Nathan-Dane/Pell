@@ -540,7 +540,7 @@ impl Host {
 
     /// File work that also prevents switching and navigation.
     pub(super) fn file_locked(&self) -> bool {
-        self.file_in_flight() && !self.detached_save()
+        self.settings_open() || (self.file_in_flight() && !self.detached_save())
     }
 
     /// Refuse an action that must wait for pending reads or a background save.
@@ -1059,6 +1059,9 @@ impl Host {
     }
 
     fn drain_system_opens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open() {
+            return;
+        }
         let files = self.files.expect("desktop");
         // A failure can leave a handoff pending for the very next reply.
         while self.opening.is_none() && !self.hold_next_launch(window, cx) {

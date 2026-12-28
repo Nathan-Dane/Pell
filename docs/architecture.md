@@ -17,12 +17,13 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 [Folders](#folder-browsing) ·
 [Native UI](#native-presentation) · [Gallery workspace](#gallery-workspace) ·
 [Clipboard](#plain-text-clipboard) ·
-[Formats](#extend-a-format) · [Checks](#pull-request-gates)
+[Formats](#extend-a-format) · [Table styles](#table-commands-and-styles) ·
+[Checks](#pull-request-gates)
 
 | Package group | Responsibility |
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
-| actions, mcp | Session-bound edits, opt-in draft capture and restore, file jobs, folder reads, checked settings changes and admission in Actions, an in-process edit grant in MCP |
+| actions, mcp | Session-bound edits, opt-in draft capture and restore, file jobs, folder reads, checked settings and style changes and admission in Actions, an in-process edit grant in MCP |
 | storage | Bounded inspection, folder listing, reads of listed files, disk versions, checked file publication and draft journals |
 | file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
 | navigation | Source anchors, grapheme movement and literal search with exact or case-insensitive matching |
@@ -991,6 +992,40 @@ directory, format.toml and package name. Another tabular hint adapter needs
 no edit in tools/xtask, but a new family or capability does.
 Add shared behavior and tests at the family level before enabling new capabilities.
 Keep disk writes, independent undo and UI out of adapters.
+
+## Table commands and styles
+
+Views owns the [context menu policy](../crates/views/src/presentation/table_tools/menu.rs).
+It orders commands for the selection, binds sort and rename to the target
+column and derives disabled reasons and keyboard stops from the live pane.
+Column deletion counts include hidden values. UI supplies measured width
+limits, owns focus and confirmation timing, and checks the frame, command
+and availability again before dispatch. Structural changes and their pane
+metadata follow [document history](#document-history-and-lifetime).
+
+The [registered format](#extend-a-format) supplies the style kind. A semicolon
+CSV keeps the CSV default. Views derives an opaque file key from the kind
+and absolute native path. Pathless samples have no saved choice. On a
+successful Save As, the new descriptor and path select the target even if
+the pane retains its old index. Without a supported target the grid returns
+to Plain. A refused save leaves the binding alone.
+
+Desktop supplies a separate per-user styles directory. Actions checks the
+library revision and uses Storage for checked creation or replacement.
+The library stores opaque file keys and versioned appearances. Views resolves
+file, type, all tables and Plain in that order. Panel Undo belongs to the
+current style session. UI previews picks and runs publication off the input
+thread. Views keeps only the latest queued pick and discards it on failure.
+A deferred close resumes only if every queued write succeeds. Failure
+restores the last accepted appearance and routes recovery to the matching
+panel or, after Done, a named window notice for the blocked close.
+
+UI composes the panel and live grid in one stage. It clips the grid at the
+sheet edge and draws resolved artwork beneath selection and text. A new
+pick blends from the last presented artwork for 160 ms with at most eight
+prior layers.
+A change of pieces retires incompatible rules. Geometry, hit testing and
+values use the current target throughout. Reduced motion skips the blend.
 
 ## Pull request gates
 

@@ -768,6 +768,33 @@ including a quoted multiline field, a UTF-8 BOM and mixed line endings.
    and raw byte inspection for invalid UTF-8 named `.csv`. Compare each file
    with its original after closing.
 
+### Check table styles
+
+Use a disposable local account or the [temporary home](#check-desktop-workflows)
+on macOS. The private library is separate from Settings. Its directory is
+`Library/Application Support/Pell Styles` under the Mac home, `Pell Styles`
+under `LOCALAPPDATA` on Windows or `.pell-styles` under the Linux home.
+
+1. Give CSV and TSV different defaults. Check a semicolon CSV, then set a
+   file override. Restart and verify precedence, unchanged bytes and a clean
+   tab. Use **Save As** to a new TSV name. Check the TSV default even though
+   the current grid keeps the original separator. Repeat from CSV to TXT
+   and an unknown extension. Switch away and back. Expect Plain and no
+   paintbrush. Cancel a separate Save As and check the original appearance.
+2. Pick Grid, Heat map and Plain rapidly. Check that old borders disappear,
+   text and hit targets follow the latest choice and the final style survives
+   reopening. Repeat with reduced motion. Check the last row while scrolling
+   beside the panel, then use **Done** and verify keyboard focus.
+3. For a conflict, load the same disposable library in two processes.
+   Pick a style and pause only the first process’s worker at `Book::apply`.
+   Queue another pick, request window close and change the library in the
+   second process before resuming the worker. Check rollback, an open window
+   and **Reload styles** in the panel. Reload, then repeat with **Done**
+   and switch tabs before requesting close. Expect one spoken notice naming
+   the original file and no focus change. Reopen its styles to load the
+   other process’s choice without a second alert. Repeat without a conflict
+   and verify close waits for the final pick.
+
 ## Check documentation
 
 Keep user steps in [the desktop guide](docs/guide.md), ownership rules in

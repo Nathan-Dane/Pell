@@ -9,6 +9,7 @@ Read [AGENTS.md](../AGENTS.md) for workflow rules and
 | --- | --- |
 | Wrong tab, heading, or startup file | [Window and tabs](#window-and-tabs) |
 | Unexpected read-only mode, raw bytes or format label | [Open and inspect](#open-and-inspect) |
+| Wrong table command, appearance or style save | [Table commands and styles](#table-commands-and-styles) |
 | Missing folder entries, followed links or a listing that looks complete too early | [List a folder](#list-a-folder) |
 | A listed file that is refused, or one that reads the wrong bytes | [Read a listed file](#read-a-listed-file) |
 | A listed file matched to the wrong open item, or to none | [Match a listed file to an open item](#match-a-listed-file-to-an-open-item) |
@@ -253,6 +254,37 @@ Check [reader](../crates/storage/tests/reader.rs),
 [temporary copy](../crates/views/tests/temporary_copy.rs) or
 `cargo test --locked -p pell-desktop --test utf8_admission`. Include a BOM,
 a scalar crossing a read boundary and a file one byte over the limit.
+
+## Table commands and styles
+
+1. Trace [desktop registration](../apps/desktop/src/source.rs) through
+   [Open and inspect](#open-and-inspect) to the [grid](../crates/views/src/surface/table.rs).
+   Each decoded grid window holds at most 4,096 cells. Follow file
+   coordinates through [order and filtering](../crates/views/src/surface/table/order.rs)
+   and [reversible pane changes](../crates/views/src/surface/table/structure.rs).
+   Run `cargo test --locked -p pell-views --test table_projection`.
+2. Compare the [portable offers and stops](../crates/views/src/presentation/table_tools/menu.rs)
+   with the [live menu checks](../crates/ui/src/content/table/controls/structure/menu/state.rs)
+   and [activation](../crates/ui/src/content/table/controls/structure/menu.rs).
+   Run `cargo test --locked -p pell-views --lib table_tools::menu` and
+   `cargo test --locked -p pell-ui --lib controls::structure`.
+3. Follow `record_save` in [file presentation](../crates/views/src/presentation/files.rs)
+   to `Target::reconcile` and `Book::panel` in [table styles](../crates/views/src/presentation/styles.rs).
+   Check the [desktop directory](../apps/desktop/src/profile.rs), [style library](../crates/actions/src/styles.rs)
+   and [checked writes](../crates/storage/src/save.rs). Trace deferred close
+   from the [close request](../crates/ui/src/close.rs) through the
+   [publication worker](../crates/ui/src/desktop/styles.rs) to the
+   [live notice](../crates/ui/src/frame/status.rs). Run
+   `cargo test --locked -p pell-actions --test styles`,
+   `cargo test --locked -p pell-views --lib presentation::styles` and
+   `cargo test --locked -p pell-ui --lib only_style_save_announces`.
+4. Follow [pane appearance](../crates/views/src/surface/table/appearance.rs)
+   through [style resolution](../crates/views/src/table_style/paint.rs) to
+   the [panel and grid stage](../crates/ui/src/desktop/styles/stage.rs),
+   [native artwork](../crates/ui/src/content/table/paint/style.rs) and
+   [sampled blend](../crates/ui/src/content/table/paint/transition.rs).
+   Run `cargo test --locked -p pell-ui --lib paint::transition` and
+   [check the desktop](../CONTRIBUTING.md#check-table-styles).
 
 ## List a folder
 

@@ -462,6 +462,18 @@ Setting a default clears this file’s choice.
 Setting it for all tables also clears the current type’s default. Open the
 style name at the top to return to the inherited style or clear a default.
 
+Semicolon-separated CSV files use the CSV default. **Save As** looks up
+styles for the new name and file type once the save succeeds. Saving as
+`.txt` or an unknown type leaves the current grid available in Plain and
+removes the paintbrush. Reopening the file uses the usual checks for its
+new name. If the save fails, the original style and paintbrush stay in place.
+
+If you close the window while Pell is saving a style, it waits for the
+last choice. If the write fails, the window stays open and the preview
+returns to the last saved appearance. Use **Reload styles** if offered.
+If you already chose **Done**, the notice names the affected file.
+Reopen **Table styles** for that file to reload, then try the change again.
+
 ### Check File details
 
 Choose **File**, then **File details**. Scroll with Page Up and Page Down. Back

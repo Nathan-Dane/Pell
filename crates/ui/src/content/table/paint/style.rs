@@ -668,7 +668,7 @@ mod tests {
                 if preset == Preset::Index {
                     let mut dots = Art::default();
                     for col in 0..2 {
-                        let span = layout.column(col).unwrap();
+                        let span = layout.column(col).expect("visible Index column");
                         let cell = skin.cell(Some(1), col, "1", selection);
                         dots.add(
                             &skin,

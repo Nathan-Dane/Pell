@@ -914,7 +914,7 @@ mod tests {
                     None,
                     sheet_progress(client, progress, false),
                 )
-                .unwrap();
+                .expect("moving sheet layout");
                 let layout = columns.preview_layout(view, Scroll::default());
                 let y = offset.y.as_f32();
                 assert_eq!(layout.heading().start + y, 105. - 38. * progress);
@@ -924,7 +924,7 @@ mod tests {
                 }
                 assert!(vertical);
                 assert_eq!(layout.body_top() + y, 99.);
-                assert_eq!(layout.row(6).unwrap().end + y, 291.);
+                assert_eq!(layout.row(6).expect("sixth visible row").end + y, 291.);
                 assert_eq!(layout.hit(80., 31. - y), None);
                 assert_eq!(
                     layout.hit(80., 83. - y),
@@ -941,14 +941,20 @@ mod tests {
                         ..Scroll::default()
                     },
                 );
-                assert_eq!(end.row(records - 1).unwrap().end + y, edge - 20.);
+                assert_eq!(
+                    end.row(records - 1)
+                        .expect("last source row at end of preview")
+                        .end
+                        + y,
+                    edge - 20.
+                );
             }
         }
     }
 
     #[test]
     fn preview_scroll_limit_is_local_and_short_tables_stay_put() {
-        let columns = Columns::new(&[120.; 5], 1.).unwrap();
+        let columns = Columns::new(&[120.; 5], 1.).expect("five fixed columns");
         let mut view = viewport(430.);
         view.height = 246.;
         let end = Scroll {
@@ -960,8 +966,8 @@ mod tests {
         view.records = 12;
         let normal = columns.layout(view, end);
         let preview = columns.preview_layout(view, end);
-        assert_eq!(normal.row(11).unwrap().end, 146.);
-        assert_eq!(preview.row(11).unwrap().end, 226.);
+        assert_eq!(normal.row(11).expect("last row in normal view").end, 146.);
+        assert_eq!(preview.row(11).expect("last row in preview").end, 226.);
         assert_eq!(columns.layout(view, end).scroll(), normal.scroll());
     }
 
@@ -969,9 +975,9 @@ mod tests {
     fn floating_scrollbar_owns_presses_and_releases_above_the_sheet() {
         let mut view = viewport(430.);
         view.pins = 0;
-        let columns = Columns::new(&[120.; 5], 1.).unwrap();
+        let columns = Columns::new(&[120.; 5], 1.).expect("five fixed columns");
         let layout = columns.layout(view, Scroll::default());
-        let bar = Scrollbar::new(&columns, view, &layout).unwrap();
+        let bar = Scrollbar::new(&columns, view, &layout).expect("horizontal overflow thumb");
         let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(px(430.), px(296.)));
         let bottom = bounds.bottom().as_f32() - Scrollbar::bottom(true);
         assert_eq!((bottom - BAR_HEIGHT, bottom), (287., 293.));
@@ -993,9 +999,10 @@ mod tests {
     #[test]
     fn wide_cells_fit_before_capping_and_keep_opening_widths_when_scrolled() {
         let mut wide = viewport(850.);
-        let (columns, _, _) = place(&mut wide, &[450., 120.], 1., None, &[], None, None).unwrap();
+        let (columns, _, _) = place(&mut wide, &[450., 120.], 1., None, &[], None, None)
+            .expect("wide table placement");
         let layout = columns.layout(wide, Scroll::default());
-        let first = layout.column(0).unwrap();
+        let first = layout.column(0).expect("wide first column");
         assert_eq!(first.end - first.start, 450.);
         let mut narrow = viewport(366.);
         let (columns, _, _) = place(
@@ -1007,7 +1014,7 @@ mod tests {
             Some(&[450., 118., 150.]),
             None,
         )
-        .unwrap();
+        .expect("scrolled table placement");
         let layout = columns.layout(
             narrow,
             Scroll {
@@ -1015,7 +1022,7 @@ mod tests {
                 ..Scroll::default()
             },
         );
-        let last = layout.column(2).unwrap();
+        let last = layout.column(2).expect("last column at scroll limit");
         assert_eq!(last.end - last.start, 150.);
         assert_eq!(layout.scroll().x, 60. + 450. + 118. + 150. + 20. - 366.);
     }
@@ -1025,7 +1032,8 @@ mod tests {
         let mut view = viewport(430.);
         view.height = 666.;
         let sizes = [64.; 2];
-        let automatic = pell_design::table::Automatic::new(&sizes, Some(4)).unwrap();
+        let automatic = pell_design::table::Automatic::new(&sizes, Some(4))
+            .expect("automatic two-column layout");
         let pane = Bounds {
             left: 0.,
             top: 0.,
@@ -1036,8 +1044,8 @@ mod tests {
         assert!(translation(&layout, &sizes, 430., 298., 200., 2.).is_none());
         for progress in [0., 0.5, 1., 0.5, 0.] {
             let first = header_position(200., Some(progress));
-            let offset =
-                translation(&layout, &sizes, 430., 666. - 368. * progress, first, 2.).unwrap();
+            let offset = translation(&layout, &sizes, 430., 666. - 368. * progress, first, 2.)
+                .expect("fitted sheet translation");
             assert_eq!(
                 layout.heading().start + offset.y.as_f32(),
                 200. - 133. * progress
@@ -1050,7 +1058,8 @@ mod tests {
         let mut view = viewport(430.);
         view.height = 580.;
         let sizes = [64.; 2];
-        let automatic = pell_design::table::Automatic::new(&sizes, Some(4)).unwrap();
+        let automatic = pell_design::table::Automatic::new(&sizes, Some(4))
+            .expect("automatic two-column layout");
         let pane = Bounds {
             left: 0.,
             top: 0.,
@@ -1071,7 +1080,7 @@ mod tests {
             None,
             Some(1.),
         )
-        .unwrap();
+        .expect("scrollable sheet placement");
         assert!(vertical);
         let end = columns.preview_layout(
             view,
@@ -1080,7 +1089,10 @@ mod tests {
                 ..Scroll::default()
             },
         );
-        assert_eq!(end.row(3).unwrap().end + offset.y.as_f32(), 239.);
+        assert_eq!(
+            end.row(3).expect("fourth row at scroll limit").end + offset.y.as_f32(),
+            239.
+        );
     }
 
     #[test]
@@ -1098,7 +1110,8 @@ mod tests {
 
     #[test]
     fn motion_cannot_transfer_a_press_to_another_cell() {
-        let mut live = synthetic(b"key,text\na,one\nb,two\nc,three", COMMA).unwrap();
+        let mut live =
+            synthetic(b"key,text\na,one\nb,two\nc,three", COMMA).expect("three-row CSV fixture");
         live.set_header(true);
         let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(px(430.), px(296.)));
         let mut view = viewport(430.);
@@ -1118,7 +1131,7 @@ mod tests {
                     bottom: 296.,
                 },
             },
-            columns: Some(Columns::new(&[120.; 2], 1.).unwrap()),
+            columns: Some(Columns::new(&[120.; 2], 1.).expect("two fixed columns")),
             bar: None,
             scroll: Scroll::default(),
             vertical: false,

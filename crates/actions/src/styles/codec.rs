@@ -22,7 +22,9 @@ pub(super) fn encode(last: u64, families: &Families) -> Result<String, Error> {
             }
         }
     }
-    let mut out = format!("styles 1 {last}\n");
+    // Undo keeps the high-water mark. Reserve all its digits so the old
+    // state still fits even after allocating the next power of ten.
+    let mut out = format!("styles 1 {last:020}\n");
     for (index, (value, slot)) in values.iter_mut().enumerate() {
         *slot = index;
         write!(out, "v {} ", value.version).expect("string");

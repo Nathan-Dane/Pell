@@ -218,10 +218,10 @@ fn missing_stale_busy_and_invalid_inputs_never_overwrite() {
     for bad in [
         "",
         "styles 2 0\n",
-        "styles 1 0\nf x\na unknown bplain\n",
-        "styles 1 1\nf x\na all c1\n",
-        "styles 1 0\nv 1 zz\n",
-        "styles 1 0\nf x\na all ba\na all bb\n",
+        "styles 1 00000000000000000000\nf x\na unknown bplain\n",
+        "styles 1 00000000000000000001\nf x\na all c1\n",
+        "styles 1 00000000000000000000\nv 1 zz\n",
+        "styles 1 00000000000000000000\nf x\na all ba\na all bb\n",
     ] {
         fs::write(&path, bad).expect("fixture");
         assert!(matches!(Library::load(&root), Err(Error::Invalid)));
@@ -231,4 +231,30 @@ fn missing_stale_busy_and_invalid_inputs_never_overwrite() {
     assert!(Library::load(&root).is_err());
     assert!(Value::new(0, &[1]).is_err());
     assert!(Value::new(1, &[0; MAX_VALUE_BYTES + 1]).is_err());
+}
+
+#[test]
+fn rejected_growth_preserves_disk_and_undo() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut lib = load(&dir);
+    let t = target(1, "csv");
+    let copy = |n: u8| Duplicate {
+        name: format!("Style {n}"),
+        source: builtin("plain"),
+        builtin: Some(Value::new(1, &[n; MAX_VALUE_BYTES]).expect("maximum size")),
+    };
+    for n in 1..8 {
+        apply(&mut lib, &t, copy(n));
+    }
+    let before = lib.revision();
+    let path = dir.path().join("styles");
+    let bytes = fs::read(&path).expect("saved");
+    assert!(matches!(
+        lib.change(before, &t, copy(8)),
+        Err(Error::TooLarge)
+    ));
+    assert!(lib.revision() == before);
+    assert_eq!(fs::read(path).expect("unchanged"), bytes);
+    apply(&mut lib, &t, Undo);
+    assert_eq!(load(&dir).styles(&t.family).count(), 6);
 }

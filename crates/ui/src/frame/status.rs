@@ -826,6 +826,10 @@ fn notice_text(
     )
 }
 
+fn polite_notice(node: &mut gpui::accesskit::Node) {
+    node.set_live(gpui::accesskit::Live::Polite);
+}
+
 /// Screen readers get the whole message, whatever fits on screen.
 fn notice_face(p: Palette, message: Message, shown: SharedString) -> Stateful<Div> {
     status_shell(p)
@@ -836,8 +840,12 @@ fn notice_face(p: Palette, message: Message, shown: SharedString) -> Stateful<Di
         .line_height(px(LINE_HEIGHT))
         .whitespace_normal()
         .role(Role::Status)
+        // The macOS adapter announces changes to the live value.
+        .when(message.id == "style-save", |face| {
+            face.aria_value(message.text.clone())
+        })
         .aria_label(message.text)
-        .a11y_synthetic_children(|b| b.parent_node().set_live(gpui::accesskit::Live::Polite))
+        .a11y_synthetic_children(|b| polite_notice(b.parent_node()))
         .flex()
         .gap(px(LABEL_GAP))
         .child(icon::text_lead(message.icon))
@@ -888,6 +896,40 @@ fn status_shell(p: Palette) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_style_save_announces_the_full_unclipped_notice_value() {
+        use gpui::{
+            Element,
+            accesskit::{Live, Node},
+        };
+        use pell_views::presentation::styles::labels::REOPEN;
+
+        let card = super::super::FileNotice::named("long folder/".repeat(20) + "data.csv", REOPEN);
+        let full = card.full();
+        let shown = card.fit(260., |s| s.chars().count() as f32 * 7.);
+        assert_ne!(shown, full);
+        for id in ["style-save", "other-file"] {
+            let face = notice_face(
+                Palette::new(Default::default()),
+                Message {
+                    id,
+                    icon: Icon::Warning,
+                    text: full.clone(),
+                },
+                shown.clone(),
+            );
+            assert_eq!(face.a11y_role(), Some(Role::Status));
+            let mut node = Node::new(Role::Status);
+            face.write_a11y_info(&mut node);
+            // GPUI applies the synthetic parent callback after the element.
+            polite_notice(&mut node);
+            assert_eq!(node.live(), Some(Live::Polite));
+            assert_eq!(node.label(), Some(&*full));
+            assert_eq!(node.value(), (id == "style-save").then_some(&*full));
+            assert!(node.children().is_empty());
+        }
+    }
 
     #[test]
     fn inspection_selection_updates_only_the_non_live_table_summary() {

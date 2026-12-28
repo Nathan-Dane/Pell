@@ -23,6 +23,7 @@ pub mod preferences;
 pub mod presentation;
 pub mod source;
 pub mod surface;
+pub mod table_style;
 pub mod tool;
 pub mod window;
 use pell_actions::{Edit, EditOutcome, HistoryCommand, Rejection, Session, Snapshot};

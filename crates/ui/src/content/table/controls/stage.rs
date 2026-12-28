@@ -21,7 +21,8 @@ pub(super) struct Stage {
     first: Option<f32>,
     opening: Option<Vec<f32>>,
     drag: Option<f32>,
-    pressed_bar: bool,
+    mouse: Option<Target>,
+    touch: Option<Target>,
     widths: Option<Widths>,
     scroll: Scroll,
     painted: Option<Rc<Painted>>,
@@ -65,7 +66,8 @@ impl Stage {
             opening,
             first,
             drag: None,
-            pressed_bar: false,
+            mouse: None,
+            touch: None,
             widths: None,
             scroll: current(live),
             painted: None,
@@ -149,7 +151,14 @@ impl Stage {
                     old.geometry.usable,
                     old.geometry.scale,
                 );
-                let offset = translation(&layout, &sizes, width, height, first?, frame.scale)?;
+                let offset = translation(
+                    &layout,
+                    &sizes,
+                    width,
+                    height,
+                    header_position(first?, sheet),
+                    frame.scale,
+                )?;
                 Some((view, offset))
             });
         let (columns, offset, vertical) = if let Some((view, offset)) = retained {
@@ -333,9 +342,8 @@ fn place(
         top + layout.row_height() * view.records.saturating_sub(usize::from(view.header)) as f32;
     // The moving sheet clips the rows. Interpolate from the original header
     // even while all rows still fit, so crossing that threshold has no jump.
-    let y = if let Some(travel) = sheet {
-        let start = first.unwrap_or(HEADER_TOP);
-        let top = start + (HEADER_TOP - start) * travel;
+    let y = if sheet.is_some() {
+        let top = header_position(first.unwrap_or(HEADER_TOP), sheet);
         (top - layout.heading().start).clamp(0., view.height)
     } else {
         first
@@ -353,6 +361,10 @@ fn place(
 const HEADER_TOP: f32 = crate::frame::TOP + crate::frame::GROUP + crate::frame::CLEAR;
 const BAR_LANE: f32 = 16.;
 const BAR_HEIGHT: f32 = 6.;
+
+fn header_position(first: f32, sheet: Option<f32>) -> f32 {
+    first + (HEADER_TOP - first) * sheet.unwrap_or(0.)
+}
 
 fn sheet_progress(width: Pixels, progress: f32, reduced: bool) -> Option<f32> {
     (width <= px(pell_design::placement::COMPACT_WIDTH)).then_some(if reduced {
@@ -460,13 +472,17 @@ impl Scrollbar {
     }
 }
 
-fn bar_click(
-    pressed: bool,
-    bar: Option<Scrollbar>,
-    bounds: gpui::Bounds<Pixels>,
-    at: Point<Pixels>,
-) -> bool {
-    pressed || bar.is_some_and(|bar| bar.hit(bounds, at))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Bar,
+    Cell(usize, usize, Role),
+}
+
+fn activation(pressed: Option<Target>, released: Option<Target>) -> Option<Role> {
+    match released {
+        Some(Target::Cell(_, _, role)) if pressed == released => Some(role),
+        _ => None,
+    }
 }
 
 impl Painted {
@@ -478,12 +494,19 @@ impl Painted {
             && &self.style == live.style()
     }
 
-    fn role(
+    fn target(
         &self,
+        bounds: gpui::Bounds<Pixels>,
         at: Point<Pixels>,
         renderer: &Renderer,
         live: &GridState<'_, impl std::ops::Deref<Target = TablePane>>,
-    ) -> Option<Role> {
+    ) -> Option<Target> {
+        if !bounds.contains(&at) {
+            return None;
+        }
+        if self.bar.is_some_and(|bar| bar.hit(bounds, at)) {
+            return Some(Target::Bar);
+        }
         let local = at - self.origin;
         let layout = match &self.columns {
             Some(columns) => columns.preview_layout(self.frame.view, self.scroll),
@@ -498,17 +521,49 @@ impl Painted {
         let skin = live
             .style()
             .resolve(paint::style_layout(live, view, &layout), Default::default());
-        let row = if view.header && row == 0 {
+        let kind = if view.header && row == 0 {
             pell_views::table_style::Row::Header
         } else {
             pell_views::table_style::Row::Body(row - usize::from(view.header))
         };
         let numeric = live.numeric_scales().is_some_and(|s| s[column].is_some());
-        Some(skin.cell(row, column, numeric, None, 0xffffff)?.role)
+        Some(Target::Cell(
+            row,
+            column,
+            skin.cell(kind, column, numeric, None, 0xffffff)?.role,
+        ))
     }
 }
 
 impl Host {
+    fn preview_press(
+        &mut self,
+        painted: &Rc<Painted>,
+        bounds: gpui::Bounds<Pixels>,
+        at: Point<Pixels>,
+        touch: bool,
+    ) {
+        let Some(scene) = self.table.as_mut() else {
+            return;
+        };
+        let Some(stage) = scene.stage.as_mut() else {
+            return;
+        };
+        let renderer = &scene.renderer;
+        stage.drag = None;
+        let target = grid(&mut self.sessions).and_then(|live| {
+            if !stage.accepts(painted, &live) || stage.scroll != painted.scroll {
+                return None;
+            }
+            painted.target(bounds, at, renderer, &live)
+        });
+        if touch {
+            stage.touch = target;
+        } else {
+            stage.mouse = target;
+        }
+    }
+
     pub(crate) fn clear_style_grid(&mut self) {
         if let Some(scene) = self.table.as_mut()
             && scene.stage.take().is_some()
@@ -548,6 +603,14 @@ impl Host {
         let Some((content, painted)) = stage.draw(&live, renderer, p, bounds, window, sheet) else {
             return root;
         };
+        // Observe the initial contact without claiming the gesture. GPUI
+        // synthesizes both mouse events for a tap at the release position.
+        let contact = painted.clone();
+        let touch = cx.listener(move |host, event: &gpui::TouchDragEvent, _, _| {
+            if event.phase == gpui::TouchPhase::Started && host.style_open() {
+                host.preview_press(&contact, bounds, event.start_position, true);
+            }
+        });
         let wheel = painted.clone();
         let press = painted.clone();
         let movement = painted.clone();
@@ -561,26 +624,41 @@ impl Host {
                 .aria_row_count(live.display_rows() + usize::from(!live.header()))
                 .aria_column_count(live.index().columns())
                 .child(content)
+                .child(gpui::canvas(
+                    |_, _, _| (),
+                    move |_, (), window, _| {
+                        window.on_mouse_event(
+                            move |event: &gpui::TouchDragEvent, phase, window, cx| {
+                                if phase.capture() {
+                                    touch(event, window, cx);
+                                }
+                            },
+                        );
+                    },
+                ))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |host, event: &MouseDownEvent, _, cx| {
+                    cx.listener(move |host, event: &MouseDownEvent, window, cx| {
                         if !host.style_open() {
                             return;
+                        }
+                        let touch = window.last_input_was_touch();
+                        if !touch {
+                            host.preview_press(&press, bounds, event.position, false);
                         }
                         let Some(stage) =
                             host.table.as_mut().and_then(|scene| scene.stage.as_mut())
                         else {
                             return;
                         };
-                        stage.drag = None;
-                        stage.pressed_bar = false;
+                        let original = if touch { stage.touch } else { stage.mouse };
+                        if original != Some(Target::Bar) {
+                            return;
+                        }
                         let Some(bar) = press.bar.filter(|bar| bar.hit(bounds, event.position))
                         else {
                             return;
                         };
-                        // GPUI delivers click after mouse-up, which clears drag.
-                        // Remember the press even if the sheet moves before release.
-                        stage.pressed_bar = true;
                         let x = (event.position.x - bounds.left()).as_f32();
                         let Some(live) = grid(&mut host.sessions) else {
                             return;
@@ -691,19 +769,20 @@ impl Host {
                     let Some(live) = grid(&mut host.sessions) else {
                         return;
                     };
-                    if bar_click(
-                        stage.pressed_bar && matches!(event, ClickEvent::Mouse(_)),
-                        painted.bar,
-                        bounds,
-                        event.position(),
-                    ) {
-                        cx.stop_propagation();
-                        return;
-                    }
                     if !stage.accepts(&painted, &live) || stage.scroll != painted.scroll {
                         return;
                     }
-                    if let Some(role) = painted.role(event.position(), &scene.renderer, &live) {
+                    let released = painted.target(bounds, event.position(), &scene.renderer, &live);
+                    let original = match event {
+                        ClickEvent::Keyboard(_) => released,
+                        ClickEvent::Mouse(_) if !window.last_input_was_touch() => stage.mouse,
+                        _ => stage.touch,
+                    };
+                    if original == Some(Target::Bar) || released == Some(Target::Bar) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if let Some(role) = activation(original, released) {
                         cx.stop_propagation();
                         host.style_hit(role, window, cx);
                     }
@@ -855,10 +934,14 @@ mod tests {
         let row = point(px(bar.left + 5.), px(275.));
         assert!(bar.hit(bounds, thumb));
         assert!(!bar.hit(bounds, row));
-        assert!(bar_click(true, Some(bar), bounds, row));
-        assert!(bar_click(false, Some(bar), bounds, thumb));
-        assert!(!bar_click(false, Some(bar), bounds, row));
-        assert!(bar_click(true, None, bounds, row));
+        let contact = point(px(80.), px(281.));
+        let release = point(px(80.), px(279.));
+        assert!(bar.hit(bounds, contact));
+        assert!(!bar.hit(bounds, release));
+        let cell = Some(Target::Cell(6, 0, Role::Row));
+        assert_eq!(activation(Some(Target::Bar), cell), None);
+        assert_eq!(activation(cell, Some(Target::Bar)), None);
+        assert_eq!(activation(cell, cell), Some(Role::Row));
     }
 
     #[test]
@@ -889,6 +972,72 @@ mod tests {
         let last = layout.column(2).unwrap();
         assert_eq!(last.end - last.start, 150.);
         assert_eq!(layout.scroll().x, 60. + 450. + 118. + 150. + 20. - 366.);
+    }
+
+    #[test]
+    fn fitted_sheet_moves_before_the_opening_position_would_clip() {
+        let mut view = viewport(430.);
+        view.height = 666.;
+        let sizes = [64.; 2];
+        let automatic = pell_design::table::Automatic::new(&sizes, Some(4)).unwrap();
+        let pane = Bounds {
+            left: 0.,
+            top: 0.,
+            right: 430.,
+            bottom: 500.,
+        };
+        let layout = automatic.layout(view, Scroll::default(), pane, 2.);
+        assert!(translation(&layout, &sizes, 430., 298., 200., 2.).is_none());
+        for progress in [0., 0.5, 1., 0.5, 0.] {
+            let first = header_position(200., Some(progress));
+            let offset =
+                translation(&layout, &sizes, 430., 666. - 368. * progress, first, 2.).unwrap();
+            assert_eq!(
+                layout.heading().start + offset.y.as_f32(),
+                200. - 133. * progress
+            );
+        }
+    }
+
+    #[test]
+    fn motion_cannot_transfer_a_press_to_another_cell() {
+        let mut live = synthetic(b"key,text\na,one\nb,two\nc,three", COMMA).unwrap();
+        live.set_header(true);
+        let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(px(430.), px(296.)));
+        let mut view = viewport(430.);
+        view.pins = 0;
+        let mut painted = Painted {
+            key: live.surface_key(),
+            style: live.style().clone(),
+            manual: vec![],
+            origin: point(px(0.), px(88.)),
+            frame: Frame {
+                view,
+                scale: 2.,
+                usable: Bounds {
+                    left: 0.,
+                    top: 0.,
+                    right: 430.,
+                    bottom: 296.,
+                },
+            },
+            columns: Some(Columns::new(&[120.; 2], 1.).unwrap()),
+            bar: None,
+            scroll: Scroll::default(),
+            vertical: false,
+        };
+        let at = point(px(80.), px(118.));
+        let renderer = Renderer::default();
+        let pressed = painted.target(bounds, at, &renderer, &live);
+        assert_eq!(pressed, Some(Target::Cell(0, 0, Role::Header)));
+        painted.origin.y = px(50.);
+        let released = painted.target(bounds, at, &renderer, &live);
+        assert_eq!(released, Some(Target::Cell(1, 0, Role::Row)));
+        assert_eq!(activation(pressed, released), None);
+        assert_eq!(
+            activation(Some(Target::Cell(2, 0, Role::Row)), released),
+            None
+        );
     }
 
     #[test]
@@ -982,7 +1131,17 @@ mod tests {
             (400., 55., None),
         ] {
             assert_eq!(
-                painted.role(origin + point(px(x), px(y)), &Renderer::default(), &live),
+                painted
+                    .target(
+                        gpui::Bounds::new(origin, gpui::size(px(500.), px(800.))),
+                        origin + point(px(x), px(y)),
+                        &Renderer::default(),
+                        &live
+                    )
+                    .map(|target| match target {
+                        Target::Cell(_, _, role) => role,
+                        Target::Bar => unreachable!(),
+                    }),
                 role
             );
         }

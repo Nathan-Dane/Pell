@@ -11,6 +11,7 @@ use crate::{
 };
 use std::ops::{Deref, DerefMut};
 
+pub mod menu;
 pub use en::structure;
 pub use en::{
     ADD_COLUMN, ADD_ROW, CLEAR, COLUMNS, CONTAINS, EDIT_CELL, FILTER, FILTER_BY, GROUP, HINT, NONE,

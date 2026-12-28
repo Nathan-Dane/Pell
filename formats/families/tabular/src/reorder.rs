@@ -4,7 +4,7 @@ use crate::{Dialect, End, Form, MAX_STEP_BYTES, Record, Scanner, encode};
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct RecordMove {
-    /// Absolute file byte range, excluding the last affected record's ending.
+    /// Absolute file byte range, including the BOM in offset calculations.
     pub range: Range<usize>,
     pub replacement: Vec<u8>,
 }
@@ -31,7 +31,7 @@ pub fn move_record(
     // Use the same dialect admission as cell edits.
     encode("", Form::Bare, dialect).map_err(|_| MoveError::InvalidDialect)?;
     let mut records = Vec::new();
-    scan(&[file], dialect, &mut canceled, |r| records.push(r))?;
+    scan(&[file], dialect, &mut canceled, |r, _| records.push(r))?;
     let first = source.min(destination);
     let last = source.max(destination);
     if last >= records.len() {
@@ -82,7 +82,7 @@ pub fn move_record(
     let mut expected = records.iter().enumerate();
     let mut valid = true;
     let parts = [&file[..range.start], &replacement, &file[range.end..]];
-    scan(&parts, dialect, &mut canceled, |actual| {
+    scan(&parts, dialect, &mut canceled, |actual, _| {
         valid &= expected.next().is_some_and(|(i, slot)| {
             let body = body_at(i);
             (i != 0 || actual.start == slot.start)
@@ -96,14 +96,13 @@ pub fn move_record(
     Ok(Some(RecordMove { range, replacement }))
 }
 
-fn scan(
+pub(crate) fn scan(
     parts: &[&[u8]],
     dialect: Dialect,
     canceled: &mut impl FnMut() -> bool,
-    mut record: impl FnMut(Record),
+    mut emit: impl FnMut(Record, usize),
 ) -> Result<(), MoveError> {
     let mut scanner = Scanner::new(dialect, 0);
-    let mut emit = |r, _| record(r);
     for &part in parts {
         let mut remaining = part;
         while !remaining.is_empty() {

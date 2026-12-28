@@ -49,14 +49,23 @@ pub(super) struct Stop {
     motion: kit::Motion,
 }
 
+fn describe_error(node: &mut gpui::accesskit::Node, error: &'static str) {
+    // The macOS adapter announces the live value, not the label.
+    node.set_value(error);
+    node.set_live(gpui::accesskit::Live::Assertive);
+}
+
+fn describe_update(node: &mut gpui::accesskit::Node) {
+    node.set_busy();
+    node.set_description(l::UPDATING);
+}
+
 fn style_error(error: &'static str) -> Stateful<Div> {
     div()
         .id("style-error")
         .role(Native::Alert)
         .aria_label(error)
-        .a11y_synthetic_children(|b| {
-            b.parent_node().set_live(gpui::accesskit::Live::Assertive);
-        })
+        .a11y_synthetic_children(move |b| describe_error(b.parent_node(), error))
         .w_full()
         .child(error)
 }
@@ -144,7 +153,7 @@ impl Host {
             .children(top)
             .children(failure)
             .when(state.busy, |e| {
-                e.a11y_synthetic_children(|b| b.parent_node().set_busy())
+                e.a11y_synthetic_children(|b| describe_update(b.parent_node()))
             })
             .capture_any_mouse_up(cx.listener(|host, _, _, _| host.tabs.styles.repeat = None))
             .on_mouse_up_out(
@@ -1011,6 +1020,20 @@ fn reveal_row(previous: Option<usize>, current: Option<usize>, alert_added: bool
 mod tests {
     use super::{reveal_row, update_tile_hover, viewport_shrank};
     use gpui::{px, size};
+
+    #[test]
+    fn updates_are_quiet_but_failures_have_an_announcement_value() {
+        use gpui::accesskit::{Live, Node, Role};
+        let mut group = Node::new(Role::Group);
+        super::describe_update(&mut group);
+        assert!(group.is_busy());
+        assert_eq!(group.description(), Some(super::l::UPDATING));
+        assert_eq!(group.live(), None);
+        let mut alert = Node::new(Role::Alert);
+        super::describe_error(&mut alert, super::l::FAIL);
+        assert_eq!(alert.value(), Some(super::l::FAIL));
+        assert_eq!(alert.live(), Some(Live::Assertive));
+    }
 
     #[test]
     fn nested_faces_share_their_parent_corner_centers() {

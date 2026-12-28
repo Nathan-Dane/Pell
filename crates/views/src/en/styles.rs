@@ -1,5 +1,6 @@
 pub const STYLES: &str = "Styles";
 pub const TITLE: &str = "Table styles";
+pub const UPDATING: &str = "Updating table styles";
 pub const TABLE: &str = "Table";
 pub const HEADER: &str = "Header";
 pub const ROWS: &str = "Rows";

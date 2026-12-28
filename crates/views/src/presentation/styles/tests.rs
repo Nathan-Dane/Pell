@@ -546,7 +546,7 @@ fn set_resets_keep_independent_text_and_hidden_dependencies() {
     let mut s = original.clone();
     s.number.size = Some(s.row.size);
     s.row.italic = true;
-    s.apply(Change::FillShade(Shade::Clear));
+    s.apply(crate::table_style::Change::FillShade(Shade::Clear));
     assert!(changed(&s, &original, Part::Rows));
     let s = reset_set(&s, &original, Part::Rows, labels::NUMBERS).expect("override");
     assert_eq!(s.number, original.number);

@@ -353,3 +353,14 @@ fn stripe_offsets_fifth_rules_and_miniature_inputs() {
     assert_eq!(preview.grid.metrics(false, 27., 1.).radius, 3.);
     assert_eq!(preview.grid.metrics(false, 28., 1.).radius, 5.);
 }
+
+#[test]
+fn capitals_are_display_only_and_never_change_inherited_size() {
+    let s = Preset::Index.style();
+    let value = "Straße";
+    assert_eq!(s.head.case.display(value), "STRASSE");
+    assert_eq!(s.head.tracking_em(), 0.055);
+    let pin = s.pinned.resolve(&s.head);
+    assert_eq!(pin.case.display(value), "Straße");
+    assert_eq!((s.head.size, pin.size), (11, 13));
+}

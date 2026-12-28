@@ -143,7 +143,7 @@ impl Theme {
         }
     }
     pub fn shadows(self) -> [(f32, f32, Paint); 2] {
-        let shadow = |a, b| paint(self.choose(0x172437, 0), self.choose(a, b) / 255.);
+        let shadow = |a: f32, b: f32| paint(self.choose(0x172437, 0), self.choose(a, b) / 255.);
         [(0.5, 1., shadow(31., 85.)), (4., 9., shadow(33., 68.))]
     }
     pub(super) fn header(self, h: Header) -> Option<Paint> {

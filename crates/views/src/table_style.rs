@@ -78,6 +78,17 @@ pub enum Font {
     Family(String),
 }
 
+impl Case {
+    /// Transform a bounded display run only. Editor offsets remain in the original text.
+    pub fn display(self, run: &str) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Typed => run.into(),
+            Self::Upper => run.to_uppercase().into(),
+            Self::Lower => run.to_lowercase().into(),
+        }
+    }
+}
+
 impl Weight {
     pub fn value(self) -> u16 {
         match self {

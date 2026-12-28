@@ -1,0 +1,504 @@
+//! Private presentation choices, independent of document and settings history.
+//! Run load and changes off the input thread. A family owns its built-in keys,
+//! default, and the meaning and validation of versioned full appearances.
+//! Supply only opaque file identities and presentation data, never paths or text.
+
+mod codec;
+
+/// An opaque library revision, also usable as the start of an edit run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Revision(crate::OpenId);
+use pell_storage::save;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs::TryLockError,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub const MAX_BYTES: usize = crate::EDITABLE_LIMIT;
+pub const MAX_VALUE_BYTES: usize = 8192;
+const UNDO_LIMIT: usize = 16;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    TooLarge,
+    NameTaken,
+    UnknownStyle,
+    Stale,
+    Busy,
+    Unavailable(ErrorKind),
+}
+
+/// Stable family, type or preset token, independent of its localized label.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Key(String);
+
+impl Key {
+    pub fn new(key: &str) -> Result<Self, Error> {
+        if key.is_empty()
+            || key.len() > 64
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Self(key.into()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Value {
+    version: u32,
+    bytes: Arc<[u8]>,
+}
+
+impl Value {
+    pub fn new(version: u32, bytes: &[u8]) -> Result<Self, Error> {
+        if version == 0 || bytes.is_empty() {
+            return Err(Error::Invalid);
+        }
+        if bytes.len() > MAX_VALUE_BYTES {
+            return Err(Error::TooLarge);
+        }
+        Ok(Self {
+            version,
+            bytes: bytes.into(),
+        })
+    }
+
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StyleId(u64);
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Reference {
+    BuiltIn(Key),
+    Custom(StyleId),
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scope {
+    All,
+    Type(Key),
+    File(u128),
+}
+
+/// A full edited appearance remains independent of subsequent base changes.
+/// Deleting the base detaches the edit without changing its value.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Choice {
+    Use(Reference),
+    Edited {
+        base: Option<Reference>,
+        value: Value,
+    },
+}
+
+pub struct Effective {
+    /// None for the family's fallback.
+    pub scope: Option<Scope>,
+    pub choice: Choice,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Target {
+    pub family: Key,
+    pub kind: Key,
+    /// Stable, private identity supplied by the host.
+    pub file: u128,
+    pub fallback: Key,
+}
+
+pub enum DefaultScope {
+    Type,
+    All,
+}
+
+pub enum Change {
+    Pick(Reference),
+    /// Full file appearance. Supply the family-resolved base for built-ins.
+    /// Reuse the initial revision of one continuous gesture to group successive steps.
+    Edit {
+        value: Value,
+        builtin: Option<Value>,
+        run: Option<Revision>,
+    },
+    SetDefault(DefaultScope),
+    Reset(Scope),
+    /// Name the current appearance. Only built-ins need a supplied value.
+    SaveAs {
+        name: String,
+        builtin: Option<Value>,
+    },
+    Duplicate {
+        name: String,
+        source: Reference,
+        builtin: Option<Value>,
+    },
+    Rename(StyleId, String),
+    /// Commit the current edit to its named base wherever used.
+    Update,
+    Delete(StyleId),
+    Undo,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Family {
+    styles: BTreeMap<StyleId, (String, Value)>,
+    choices: BTreeMap<Scope, Choice>,
+}
+
+fn validate_name(name: &str) -> Result<(), Error> {
+    if name.is_empty() || name.len() > 128 || name.trim() != name || name.contains(char::is_control)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+impl Target {
+    fn fallback(&self) -> Effective {
+        Effective {
+            scope: None,
+            choice: Choice::Use(Reference::BuiltIn(self.fallback.clone())),
+        }
+    }
+}
+
+impl Family {
+    fn check(&self, choice: &Choice) -> Result<(), Error> {
+        if let Choice::Use(Reference::Custom(id))
+        | Choice::Edited {
+            base: Some(Reference::Custom(id)),
+            ..
+        } = choice
+            && !self.styles.contains_key(id)
+        {
+            return Err(Error::UnknownStyle);
+        }
+        Ok(())
+    }
+
+    fn check_name(&self, name: &str, except: Option<StyleId>) -> Result<(), Error> {
+        validate_name(name)?;
+        let folded = name.to_lowercase();
+        if self
+            .styles
+            .iter()
+            .any(|(id, (other, _))| Some(*id) != except && other.to_lowercase() == folded)
+        {
+            return Err(Error::NameTaken);
+        }
+        Ok(())
+    }
+
+    fn effective(&self, target: &Target) -> Effective {
+        for scope in [
+            Scope::File(target.file),
+            Scope::Type(target.kind.clone()),
+            Scope::All,
+        ] {
+            if let Some(choice) = self.choices.get(&scope) {
+                return Effective {
+                    scope: Some(scope),
+                    choice: choice.clone(),
+                };
+            }
+        }
+        target.fallback()
+    }
+
+    fn pick(&mut self, target: &Target, reference: Reference) -> Result<(), Error> {
+        let choice = Choice::Use(reference);
+        self.check(&choice)?;
+        let file = Scope::File(target.file);
+        self.choices.remove(&file);
+        if self.effective(target).choice != choice {
+            self.choices.insert(file, choice);
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, source: Reference, builtin: Option<Value>) -> Result<Value, Error> {
+        match source {
+            Reference::BuiltIn(_) => builtin.ok_or(Error::Invalid),
+            Reference::Custom(id) => self
+                .styles
+                .get(&id)
+                .map(|(_, v)| v.clone())
+                .ok_or(Error::UnknownStyle),
+        }
+    }
+
+    fn apply(
+        &mut self,
+        target: &Target,
+        change: Change,
+        last: &mut u64,
+    ) -> Result<Option<StyleId>, Error> {
+        let file = Scope::File(target.file);
+        match change {
+            Change::Pick(reference) => self.pick(target, reference)?,
+            Change::Edit { value, builtin, .. } => {
+                let base = match self.effective(target).choice {
+                    Choice::Use(r) => Some(r),
+                    Choice::Edited { base, .. } => base,
+                };
+                if let Some(r) = &base
+                    && self.resolve(r.clone(), builtin)? == value
+                {
+                    self.pick(target, r.clone())?;
+                } else {
+                    self.choices.insert(file, Choice::Edited { base, value });
+                }
+            }
+            Change::SetDefault(level) => {
+                let choice = self.effective(target).choice;
+                self.choices.remove(&file);
+                let kind = Scope::Type(target.kind.clone());
+                let scope = match level {
+                    DefaultScope::Type => kind,
+                    DefaultScope::All => {
+                        self.choices.remove(&kind);
+                        Scope::All
+                    }
+                };
+                self.choices.insert(scope, choice);
+            }
+            Change::Reset(scope) => {
+                self.choices.remove(&scope);
+            }
+            Change::SaveAs { name, builtin } => {
+                let effective = self.effective(target);
+                let (scope, value) = match effective.choice {
+                    Choice::Use(r) => (file, self.resolve(r, builtin)?),
+                    Choice::Edited { value, .. } => (effective.scope.ok_or(Error::Invalid)?, value),
+                };
+                let id = self.add(name, value, last)?;
+                self.choices
+                    .insert(scope, Choice::Use(Reference::Custom(id)));
+                return Ok(Some(id));
+            }
+            Change::Duplicate {
+                name,
+                source,
+                builtin,
+            } => {
+                let value = self.resolve(source, builtin)?;
+                return self.add(name, value, last).map(Some);
+            }
+            Change::Rename(id, name) => {
+                self.check_name(&name, Some(id))?;
+                self.styles.get_mut(&id).ok_or(Error::UnknownStyle)?.0 = name;
+            }
+            Change::Update => {
+                let effective = self.effective(target);
+                let Choice::Edited {
+                    base: Some(Reference::Custom(id)),
+                    value,
+                } = effective.choice
+                else {
+                    return Err(Error::Invalid);
+                };
+                self.styles.get_mut(&id).ok_or(Error::UnknownStyle)?.1 = value;
+                let scope = effective.scope.ok_or(Error::Invalid)?;
+                if scope == file {
+                    self.pick(target, Reference::Custom(id))?;
+                } else {
+                    self.choices
+                        .insert(scope, Choice::Use(Reference::Custom(id)));
+                }
+            }
+            Change::Delete(id) => {
+                let (_, value) = self.styles.remove(&id).ok_or(Error::UnknownStyle)?;
+                for choice in self.choices.values_mut() {
+                    match choice {
+                        Choice::Use(Reference::Custom(base)) if *base == id => {
+                            *choice = Choice::Edited {
+                                base: None,
+                                value: value.clone(),
+                            };
+                        }
+                        Choice::Edited { base, .. } if *base == Some(Reference::Custom(id)) => {
+                            *base = None
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Change::Undo => unreachable!("undo uses the previous library"),
+        }
+        Ok(None)
+    }
+
+    fn add(&mut self, name: String, value: Value, last: &mut u64) -> Result<StyleId, Error> {
+        self.check_name(&name, None)?;
+        *last = last.checked_add(1).ok_or(Error::TooLarge)?;
+        let id = StyleId(*last);
+        self.styles.insert(id, (name, value));
+        Ok(id)
+    }
+}
+
+type Families = BTreeMap<Key, Family>;
+
+pub struct Library {
+    path: PathBuf,
+    disk: Option<save::Version>,
+    revision: Revision,
+    // Never rewind the allocator on undo, even across a restart.
+    last: u64,
+    families: Families,
+    undo: VecDeque<Families>,
+    gesture: Option<(Target, Revision)>,
+}
+
+impl Library {
+    /// Reserve styles and styles.lock under an existing absolute, private,
+    /// local directory with reliable locks. Only absence selects defaults.
+    pub fn load(root: &Path) -> Result<Self, Error> {
+        let path = root.join("styles");
+        let disk = match save::probe_within(&path, MAX_BYTES) {
+            Ok(version) => Some(version),
+            Err(e) if e.kind() == ErrorKind::NotFound && root.is_dir() => None,
+            Err(e) => return Err(Error::Unavailable(e.kind())),
+        };
+        let (last, families) = match &disk {
+            Some(version) => codec::decode(version.text())?,
+            None => (0, Families::new()),
+        };
+        Ok(Self {
+            path,
+            disk,
+            revision: Revision(crate::OpenId::new()),
+            last,
+            families,
+            undo: VecDeque::new(),
+            gesture: None,
+        })
+    }
+
+    pub fn is_missing(&self) -> bool {
+        self.disk.is_none()
+    }
+    pub fn revision(&self) -> Revision {
+        self.revision
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn styles(&self, family: &Key) -> impl Iterator<Item = (StyleId, &str, &Value)> {
+        self.families.get(family).into_iter().flat_map(|f| {
+            f.styles
+                .iter()
+                .map(|(id, (name, value))| (*id, name.as_str(), value))
+        })
+    }
+
+    pub fn style(&self, family: &Key, id: StyleId) -> Option<(&str, &Value)> {
+        self.families
+            .get(family)?
+            .styles
+            .get(&id)
+            .map(|(name, value)| (name.as_str(), value))
+    }
+
+    pub fn choice(&self, family: &Key, scope: &Scope) -> Option<&Choice> {
+        self.families.get(family)?.choices.get(scope)
+    }
+
+    pub fn effective(&self, target: &Target) -> Effective {
+        self.families
+            .get(&target.family)
+            .map_or_else(|| target.fallback(), |f| f.effective(target))
+    }
+
+    /// Check the presented revision and publish before changing memory.
+    /// Undo is library-wide, session-local and subject to the same disk checks.
+    pub fn change(
+        &mut self,
+        expected: Revision,
+        target: &Target,
+        change: Change,
+    ) -> Result<Option<StyleId>, Error> {
+        if expected != self.revision {
+            return Err(Error::Stale);
+        }
+        let family = &target.family;
+        let gesture = match &change {
+            Change::Edit {
+                run: Some(token), ..
+            } => Some((target.clone(), *token)),
+            _ => None,
+        };
+        let mut last = self.last;
+        let undo = matches!(change, Change::Undo);
+        let (next, created) = if undo {
+            (self.undo.back().ok_or(Error::Invalid)?.clone(), None)
+        } else {
+            let mut next = self.families.clone();
+            let entry = next.entry(family.clone()).or_default();
+            let created = entry.apply(target, change, &mut last)?;
+            if entry.styles.is_empty() && entry.choices.is_empty() {
+                next.remove(family);
+            }
+            (next, created)
+        };
+        let text = codec::encode(last, &next)?;
+        let written = match &self.disk {
+            Some(version) => save::replace_settings(&self.path, version, &text),
+            None if next.is_empty() => {
+                return match save::probe_within(&self.path, MAX_BYTES) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                    _ => Err(Error::Stale),
+                };
+            }
+            None => save::create(&self.path, &text).map_err(TryLockError::Error),
+        }
+        .map_err(|error| match error {
+            TryLockError::WouldBlock => Error::Busy,
+            TryLockError::Error(e) => match e.kind() {
+                ErrorKind::AlreadyExists | ErrorKind::NotFound => Error::Stale,
+                kind => Error::Unavailable(kind),
+            },
+        })?;
+        self.disk = Some(written);
+        if next != self.families {
+            let old = std::mem::replace(&mut self.families, next);
+            if undo {
+                self.gesture = None;
+                self.undo.pop_back();
+            } else if gesture.is_some() && self.gesture == gesture {
+                if self.undo.back() == Some(&self.families) {
+                    self.undo.pop_back();
+                    self.gesture = None;
+                }
+            } else {
+                self.gesture = gesture;
+                if self.undo.len() == UNDO_LIMIT {
+                    self.undo.pop_front();
+                }
+                self.undo.push_back(old);
+            }
+            self.last = last;
+            self.revision = Revision(crate::OpenId::new());
+        }
+        Ok(created)
+    }
+}

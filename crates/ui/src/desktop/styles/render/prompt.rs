@@ -7,7 +7,9 @@ impl Builder<'_, '_> {
         let state = &self.host.tabs.styles;
         let field = state.field.as_ref().expect("active style field");
         if state.busy {
-            return TextField::paint_only(field, self.p, self.cx).into_any_element();
+            return TextField::paint_only(field, self.p, self.cx)
+                .when(kit::dark(self.p), |e| e.bg(rgb(kit::well(self.p))))
+                .into_any_element();
         }
         self.stops.push(Stop {
             key: Key::Field,
@@ -17,6 +19,7 @@ impl Builder<'_, '_> {
         });
         TextField::element(field, "style-name", label, self.p, false, self.cx)
             .border_2()
+            .when(kit::dark(self.p), |e| e.bg(rgb(kit::well(self.p))))
             .when(label == l::SEARCH, |e| {
                 e.pl(px(30.)).child(
                     div()
@@ -223,10 +226,16 @@ impl Builder<'_, '_> {
         }
         list
     }
-    fn font_list(&mut self, panel: &Panel, role: Option<Role>) -> Div {
+    fn font_list(
+        &mut self,
+        panel: &Panel,
+        role: Option<Role>,
+        height: f32,
+        window: &Window,
+    ) -> Div {
         let state = &self.host.tabs.styles;
         let groups = styles::groups(&panel.style, state.part);
-        let mut col = div().flex().flex_col().gap(px(4.)).min_h_0();
+        let mut col = div().relative().flex().flex_col().gap(px(4.)).min_h_0();
         if let Some(g) = groups
             .iter()
             .find(|g| g.label == l::WEIGHT.0 && g.role == role)
@@ -273,7 +282,7 @@ impl Builder<'_, '_> {
             .overflow_y_scroll()
             .track_scroll(&state.popup_scroll)
             .min_h_0()
-            .max_h(px(192.))
+            .max_h(px((height - if role.is_some() { 80. } else { 44. }).max(1.)))
             .flex()
             .flex_col();
         let entries = styles::font_entries(&panel.style, state.part, role, &state.fonts, &query);
@@ -295,7 +304,8 @@ impl Builder<'_, '_> {
                         .items_center()
                         .pl(px(8.))
                         .text_color(rgb(self.p.quiet))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_size(px(12.))
                         .child(l::INSTALLED),
                 );
             }
@@ -330,20 +340,83 @@ impl Builder<'_, '_> {
                     e.child(icon(Icon::Check, IconSize::Small, self.p.accent))
                 });
             if let Some(stop) = self.stops.last_mut() {
-                stop.row = Some(i + usize::from(heading));
+                let row = i + usize::from(heading);
+                stop.row = Some(row);
+                if selected && state.stops.is_empty() {
+                    state.popup_scroll.scroll_to_item(row);
+                }
             }
             list = list.child(item);
         }
-        col.child(list)
+        let scroll = state.popup_scroll.clone();
+        let focused = self
+            .stops
+            .iter()
+            .find(|s| s.focus.is_focused(window))
+            .and_then(|s| s.row);
+        let color = rgb(kit::ground(self.p));
+        col.child(list).child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    let viewport = scroll.bounds();
+                    let offset = scroll.offset().y;
+                    let focus = focused.and_then(|i| scroll.bounds_for_item(i));
+                    let fade = px(22.).min(viewport.size.height / 2.);
+                    for (top, more) in [
+                        (true, -offset > px(2.)),
+                        (false, scroll.max_offset().y + offset > px(2.)),
+                    ] {
+                        if !more {
+                            continue;
+                        }
+                        let mut area = viewport;
+                        area.size.height = fade;
+                        if !top {
+                            area.origin.y = viewport.bottom() - fade;
+                        }
+                        if focus.is_some_and(|b| {
+                            b.bottom() + offset > area.top() && b.top() + offset < area.bottom()
+                        }) {
+                            continue;
+                        }
+                        window.paint_quad(gpui::fill(
+                            area,
+                            gpui::linear_gradient(
+                                if top { 0. } else { 180. },
+                                gpui::linear_color_stop(color.alpha(0.), 0.),
+                                gpui::linear_color_stop(color, 1.),
+                            ),
+                        ));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
     }
     pub(super) fn popup(&mut self, panel: &Panel, q: &Question, window: &Window) -> Div {
         let state = &self.host.tabs.styles;
+        let viewport = window.viewport_size();
+        let narrow = viewport.width <= px(630.);
+        let h = if narrow {
+            px(styles::sheet_layout(viewport.height.into(), 1.).0)
+        } else {
+            viewport.height - px(28.)
+        };
+        let panel_top = viewport.height - h - px(if narrow { 8. } else { 14. });
         let (width, height, content) = match q {
-            Question::Family(role) => (
-                280.,
-                if role.is_some() { 272. } else { 236. },
-                self.font_list(panel, *role),
-            ),
+            Question::Family(role) => {
+                let (above, below) = state.anchor.map_or((0., f32::from(h) - 8.), |b| {
+                    (
+                        f32::from(b.top() - panel_top) - 8.,
+                        f32::from(panel_top + h - b.bottom()) - 8.,
+                    )
+                });
+                let height =
+                    styles::font_popup_height(above, below, role.is_some()).min(f32::from(h) - 8.);
+                (280., height, self.font_list(panel, *role, height, window))
+            }
             Question::Colours(role) => (
                 136.,
                 if matches!(role, Role::Header | Role::Row) {
@@ -380,23 +453,16 @@ impl Builder<'_, '_> {
             ),
             _ => unreachable!(),
         };
-        let viewport = window.viewport_size();
-        let narrow = viewport.width <= px(630.);
         let w = if narrow {
             viewport.width - px(16.)
         } else {
             px(352.)
         };
-        let h = if narrow {
-            viewport.height * 0.54
-        } else {
-            viewport.height - px(28.)
-        };
         let width = px(width).min(w - px(8.));
         let height = px(height).min(h - px(8.));
         let origin = gpui::point(
             viewport.width - w - px(if narrow { 8. } else { 14. }),
-            viewport.height - h - px(if narrow { 8. } else { 14. }),
+            panel_top,
         );
         let (x, y) = state.anchor.map_or((px(8.), px(108.)), |bounds| {
             let at = bounds.origin - origin;

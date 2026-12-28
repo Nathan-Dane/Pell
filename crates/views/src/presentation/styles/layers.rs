@@ -338,11 +338,25 @@ pub fn font_entries(
             });
         }
     }
-    for name in installed
+    // Keep a selected installed face reachable even outside the first page.
+    let active = role
+        .map(|r| resolved(s, r).font)
+        .or_else(|| s.common_font().cloned());
+    let mut names: Vec<_> = installed
         .iter()
         .filter(|n| !n.starts_with('.') && matches(n))
         .take(80)
+        .collect();
+    if let Some(Font::Family(current)) = active
+        && !current.starts_with('.')
+        && matches(&current)
+        && !names.contains(&&current)
+        && let Some(name) = installed.iter().find(|n| **n == current)
     {
+        names.pop();
+        names.push(name);
+    }
+    for name in names {
         let mut style = s.clone();
         let family = Font::Family(name.clone());
         font(&mut style, role, family.clone());

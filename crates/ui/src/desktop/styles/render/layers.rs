@@ -332,6 +332,7 @@ impl Builder<'_, '_> {
         let p = self.p;
         let text = role.map(|r| styles::resolved(s, r));
         let font = text.as_ref().map(|t| &t.font).or_else(|| s.common_font());
+        let open = matches!(self.host.tabs.styles.question, Some(Question::Family(active)) if active == role);
         let value = font.map_or_else(|| l::MIXED.to_owned(), font_name);
         let face = self
             .keyed(
@@ -347,7 +348,7 @@ impl Builder<'_, '_> {
             .gap_0()
             .pl(px(if inherit { 3. } else { 10. }))
             .pr(px(1.))
-            .bg(rgb(kit::well(p)))
+            .bg(rgb(if open { kit::raised(p) } else { kit::well(p) }))
             .map(|e| kit::outlined(e, p))
             .when(inherit, |e| e.child(chain(p)))
             .child(

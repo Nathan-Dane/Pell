@@ -49,6 +49,59 @@ fn font_search_only_submits_listed_results_and_marks_current_choices() {
 }
 
 #[test]
+fn popup_leaves_a_partial_row_without_covering_the_trigger() {
+    for (above, below, weights, expected) in [
+        (100., 500., true, 360.),
+        (420., 100., false, 360.),
+        (100., 272., true, 264.),
+        (236., 100., false, 228.),
+    ] {
+        let height = font_popup_height(above, below, weights);
+        assert_eq!(height, expected);
+        let rows = height - if weights { 80. } else { 44. };
+        assert!(rows >= 64. && rows % 32. > 0.);
+    }
+}
+
+#[test]
+fn closing_retraces_only_the_visible_part_of_entry() {
+    for reduced in [true, false] {
+        let duration = if reduced { 0.16 } else { 0.44 };
+        let shown = stage_phase(duration / 4., reduced, None);
+        assert_eq!(shown, 0.25);
+        assert_eq!(stage_phase(0., reduced, Some(shown)), shown);
+        assert_eq!(stage_phase(duration / 8., reduced, Some(shown)), 0.125);
+        assert_eq!(stage_phase(duration / 4., reduced, Some(shown)), 0.);
+        assert_eq!(stage_phase(duration, reduced, Some(shown)), 0.);
+    }
+}
+
+#[test]
+fn installed_face_beyond_the_first_page_remains_selected_after_search() {
+    let names: Vec<_> = (1..=81).map(|i| format!("Family {i}")).collect();
+    let plain = Preset::Plain.style();
+    for (part, role) in [(Part::Table, None), (Part::Rows, Some(Role::Number))] {
+        let search = font_entries(&plain, part, role, &names, "Family 81");
+        let applied = submitted_font(&search, "Family 81").unwrap();
+        let reopened = font_entries(&applied, part, role, &names, "");
+        assert_eq!(
+            reopened
+                .iter()
+                .filter(|e| matches!(e.family, Some(Font::Family(_))))
+                .count(),
+            80
+        );
+        let selected: Vec<_> = reopened
+            .iter()
+            .filter(|e| e.selected)
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(selected, ["Family 81"]);
+        assert!(font_entries(&applied, part, role, &names, "missing").is_empty());
+    }
+}
+
+#[test]
 fn narrow_grid_ends_at_the_visible_sheet_during_travel() {
     assert_eq!(sheet_layout(660., 1.), (356., 8., 296.));
     for height in [660., 661., 733.] {

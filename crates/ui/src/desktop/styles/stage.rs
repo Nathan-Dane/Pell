@@ -60,8 +60,17 @@ impl Host {
             .get_or_insert_with(Instant::now)
             .elapsed()
             .as_secs_f32();
-        let t = (elapsed / if reduced { 0.16 } else { 0.44 }).min(1.);
-        if t < 1. {
+        let phase =
+            styles::stage_phase(elapsed, reduced, state.closing.then_some(state.entry_phase));
+        if !state.closing {
+            state.entry_phase = phase;
+        }
+        let moving = if state.closing {
+            phase > 0.
+        } else {
+            phase < 1.
+        };
+        if moving {
             window.request_animation_frame();
         } else if state.closing {
             self.retire_styles(window, cx);
@@ -70,7 +79,7 @@ impl Host {
             }
             return None;
         }
-        let phase = if state.closing { 1. - t } else { t };
+
         state.progress = if reduced {
             phase
         } else if phase == 1. {

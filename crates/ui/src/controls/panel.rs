@@ -49,14 +49,44 @@ pub(crate) fn contrast(p: Palette) -> bool {
 pub(crate) fn edge(p: Palette) -> u32 {
     if dark(p) { 0xa2b4cf } else { 0x79869b }
 }
-pub(crate) fn outlined(e: Stateful<Div>, p: Palette) -> Stateful<Div> {
-    e.when(contrast(p), |e| {
+pub(crate) fn outlined<E: Styled>(e: E, p: Palette) -> E {
+    if contrast(p) {
         e.shadow(vec![
             gpui::BoxShadow::new(px(0.), px(0.), rgb(edge(p)).into())
                 .spread_radius(px(1.))
                 .inset(),
         ])
-    })
+    } else {
+        e
+    }
+}
+
+/// Adjacent strips share their side strokes without adding layout borders.
+pub(crate) fn strip_outline(p: Palette, first: bool, last: bool) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let top = if first { px(12.) } else { px(0.) };
+            let bottom = if last { px(12.) } else { px(0.) };
+            window.paint_quad(
+                outline(bounds, rgb(edge(p)), Default::default())
+                    .corner_radii(gpui::Corners {
+                        top_left: top,
+                        top_right: top,
+                        bottom_left: bottom,
+                        bottom_right: bottom,
+                    })
+                    .border_widths(gpui::Edges {
+                        top: px(if first { 1. } else { 0. }),
+                        bottom: px(if last { 1. } else { 0. }),
+                        left: px(1.),
+                        right: px(1.),
+                    }),
+            );
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 pub(crate) fn tab(p: Palette) -> u32 {
     if dark(p) { 0x415272 } else { p.hover }
@@ -95,10 +125,7 @@ pub(crate) fn choice(p: Palette) -> Div {
         .rounded(px(8.))
         .bg(rgb(well(p)))
         .p(px(2.))
-        .when(
-            p.theme.borders == pell_design::appearance::BorderPolicy::HighContrast,
-            |e| e.border_1().border_color(rgb(edge(p))),
-        )
+        .map(|e| outlined(e, p))
 }
 pub(crate) fn action(
     host: &Host,

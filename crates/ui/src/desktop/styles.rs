@@ -34,6 +34,7 @@ pub(super) struct State {
     closing: bool,
     started: Option<Instant>,
     progress: f32,
+    entry_phase: f32,
     entry: Option<FocusHandle>,
     jump: Option<Role>,
     initial: bool,
@@ -43,6 +44,7 @@ pub(super) struct State {
     copied: Option<String>,
     feedback: Option<&'static str>,
     all: bool,
+    tile_hover: Option<(usize, bool)>,
     hover: Option<(&'static str, usize)>,
     anchor: Option<gpui::Bounds<gpui::Pixels>>,
     fonts: Vec<String>,
@@ -117,6 +119,16 @@ fn local_root() -> Result<PathBuf, Error> {
 }
 
 impl State {
+    fn begin_open(&mut self) {
+        self.epoch += 1;
+        self.open = true;
+        self.panel = None;
+        self.initial = true;
+        self.entry_phase = 0.;
+        self.started = Some(Instant::now());
+        self.preview = false;
+    }
+
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Host>) {
         if let Some(field) = self.field.take() {
             field.update(cx, |field, cx| field.retire(window, cx));
@@ -127,6 +139,7 @@ impl State {
         self.epoch += 1;
         self.run = None;
         self.hover = None;
+        self.tile_hover = None;
         self.popup_scroll = ScrollHandle::default();
     }
     fn focus_panel(&mut self, window: &mut Window, cx: &mut Context<Host>) {
@@ -591,13 +604,7 @@ impl Host {
         }
         match action {
             Action::Open => {
-                state.epoch += 1;
-                state.open = true;
-                state.part = Part::Styles;
-                state.panel = None;
-                state.initial = true;
-                state.started = Some(Instant::now());
-                state.preview = false;
+                state.begin_open();
                 state.focus_panel(window, cx);
             }
             Action::Close => {
@@ -735,5 +742,23 @@ impl Host {
             }
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn opening_remembers_the_part_but_drops_preview() {
+        for (part, _) in Part::ALL {
+            let mut state = State {
+                part,
+                preview: true,
+                ..Default::default()
+            };
+            state.begin_open();
+            assert!(state.part == part);
+            assert!(state.initial && !state.preview);
+        }
     }
 }

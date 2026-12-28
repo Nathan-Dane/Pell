@@ -94,7 +94,7 @@ impl Host {
         b.fixed = false;
         if let Some(panel) = state.panel.as_deref() {
             match state.part {
-                Part::Styles => b.tiles(panel),
+                Part::Styles => b.tiles(panel, window),
                 part => b.layers(panel, part, facts),
             }
         } else if state.busy {
@@ -231,6 +231,12 @@ impl Host {
         let focused = stops.iter().find(|stop| stop.focus.is_focused(window));
         // A new alert shrinks the viewport. Inserting or removing a row
         // above a retained control moves it even when its handle survives.
+        if shrank
+            && matches!(state.question, Some(Question::Family(_)))
+            && let Some(row) = focused.and_then(|stop| stop.row)
+        {
+            state.popup_scroll.scroll_to_item(row);
+        }
         if let Some(stop) = focused
             && state.question.is_none()
         {
@@ -695,7 +701,7 @@ impl Builder<'_, '_> {
             .child(title)
             .child(tabs)
     }
-    fn tiles(&mut self, panel: &Panel) {
+    fn tiles(&mut self, panel: &Panel, window: &Window) {
         let page = self.host.tabs.styles.page;
         if page > 0 || panel.more {
             let mut row = kit::row();
@@ -772,8 +778,29 @@ impl Builder<'_, '_> {
                                 .line_height(px(16.))
                                 .child(tile.name.clone()),
                         );
+                    // Each button blocks the ancestor hitbox. Listen on both
+                    // siblings and ignore a late leave from the other sibling.
+                    let cx = self.cx;
+                    let hover = |menu: bool| {
+                        cx.listener(move |host, on: &bool, _, cx| {
+                            let slot = &mut host.tabs.styles.tile_hover;
+                            let before = *slot;
+                            update_tile_hover(slot, (index, menu), *on);
+                            if *slot != before {
+                                cx.notify();
+                            }
+                        })
+                    };
+                    let face = face.when(!self.passive, |e| e.on_hover(hover(false)));
+                    let state = &self.host.tabs.styles;
+                    let focused = self.host.tab_navigation && state.stops.iter().any(|stop| {
+                        let same = matches!(&stop.key, Key::Tile(reference, _) if reference == &tile.reference);
+                        same && stop.focus.is_focused(window)
+                    });
                     let show_options = self.touch && tile.selected
-                        || matches!(self.host.tabs.styles.question,Some(Question::Options(n)) if n==index);
+                        || focused
+                        || state.tile_hover.is_some_and(|(i, _)| i == index)
+                        || matches!(state.question, Some(Question::Options(n)) if n == index);
                     let menu = self
                         .keyed(
                             Key::Tile(tile.reference.clone(), true),
@@ -795,9 +822,8 @@ impl Builder<'_, '_> {
                             crate::icon::IconSize::Small,
                             self.p.ink,
                         ))
-                        .when(!show_options, |e| {
-                            e.opacity(0.).group_hover("style-tile", |s| s.opacity(1.))
-                        });
+                        .when(!self.passive, |e| e.on_hover(hover(true)))
+                        .when(!show_options, |e| e.opacity(0.));
                     let epoch = self.host.tabs.styles.epoch;
                     let anchor = self.stops.last().map(|s| (s.key.clone(), s.motion.clone()));
                     row = row.child(
@@ -825,7 +851,6 @@ impl Builder<'_, '_> {
                                     }),
                                 )
                             })
-                            .group("style-tile")
                             .relative()
                             .flex_1()
                             .min_w_0()
@@ -844,12 +869,9 @@ impl Builder<'_, '_> {
                     .flex()
                     .flex_col()
                     .bg(rgb(ground))
+                    .relative()
                     .when(kit::contrast(self.p), |e| {
-                        e.border_color(rgb(kit::edge(self.p)))
-                            .border_l_1()
-                            .border_r_1()
-                            .when(first, |e| e.border_t_1())
-                            .when(last, |e| e.border_b_1())
+                        e.child(kit::strip_outline(self.p, first, last))
                     })
                     .px(px(4.))
                     .pt(px(if first { 4. } else { 2. }))
@@ -952,6 +974,14 @@ fn toggled(value: bool) -> Toggled {
     if value { Toggled::True } else { Toggled::False }
 }
 
+fn update_tile_hover(slot: &mut Option<(usize, bool)>, target: (usize, bool), entered: bool) {
+    if entered {
+        *slot = Some(target);
+    } else if *slot == Some(target) {
+        *slot = None;
+    }
+}
+
 fn viewport_shrank(
     old: Option<gpui::Size<gpui::Pixels>>,
     current: gpui::Size<gpui::Pixels>,
@@ -965,9 +995,20 @@ fn reveal_row(previous: Option<usize>, current: Option<usize>, alert_added: bool
 
 #[cfg(test)]
 mod tests {
-    use super::{reveal_row, viewport_shrank};
+    use super::{reveal_row, update_tile_hover, viewport_shrank};
     use gpui::{px, size};
 
+    #[test]
+    fn tile_hover_survives_crossing_onto_options() {
+        let mut slot = None;
+        update_tile_hover(&mut slot, (1, false), true);
+        assert_eq!(slot, Some((1, false)));
+        update_tile_hover(&mut slot, (1, true), true);
+        update_tile_hover(&mut slot, (1, false), false);
+        assert_eq!(slot, Some((1, true)));
+        update_tile_hover(&mut slot, (1, true), false);
+        assert_eq!(slot, None);
+    }
     #[test]
     fn unchanged_row_is_revealed_only_on_shrink() {
         let large = size(px(740.), px(800.));

@@ -20,6 +20,25 @@ pub fn sheet_layout(height: f32, travel: f32) -> (f32, f32, f32) {
     (sheet, bottom, (height - bottom - sheet).min(height).max(1.))
 }
 
+/// Reverse along the same curve from the last frame actually shown.
+pub fn stage_phase(elapsed: f32, reduced: bool, reverse_from: Option<f32>) -> f32 {
+    let step = elapsed / if reduced { 0.16 } else { 0.44 };
+    reverse_from.map_or(step.min(1.), |start| (start - step).max(0.))
+}
+
+/// Prefer the space below the button, then the larger side. Keep an
+/// incomplete row visible when the list would otherwise end on a boundary.
+pub fn font_popup_height(above: f32, below: f32, weights: bool) -> f32 {
+    let head = if weights { 80. } else { 44. };
+    let room = above.max(below).clamp(head + 64., 360.);
+    let tail = (room - head) % 32.;
+    if tail < 12. && room >= head + 72. {
+        room - tail - 8.
+    } else {
+        room
+    }
+}
+
 fn key(name: &str) -> Key {
     Key::new(name).expect("static style identifier")
 }

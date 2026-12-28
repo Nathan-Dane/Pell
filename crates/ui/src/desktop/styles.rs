@@ -28,8 +28,7 @@ pub(super) struct State {
     panel: Option<Arc<Panel>>,
     owner: Option<(OpenId, Target)>,
     busy: bool,
-    picking: bool,
-    next_pick: Option<Reference>,
+    picks: Option<styles::PendingPicks>,
     error: Option<&'static str>,
     failures: styles::PendingFailures,
     open: bool,
@@ -310,7 +309,7 @@ impl Host {
         let Some(panel) = state.panel.clone() else {
             return;
         };
-        if state.busy && !(state.picking && matches!(intent, Intent::Pick(_))) {
+        if state.busy && !(state.picks.is_some() && matches!(intent, Intent::Pick(_))) {
             return;
         }
         if let Intent::Pick(reference) = &intent
@@ -330,12 +329,14 @@ impl Host {
         }
         if state.busy {
             // Keep only the latest choice while the previous write finishes.
-            if let Intent::Pick(reference) = intent {
-                state.next_pick = Some(reference);
+            if let (Some(picks), Intent::Pick(reference)) = (&state.picks, intent) {
+                picks.replace(reference);
             }
             return;
         }
-        state.picking = matches!(intent, Intent::Pick(_));
+        // The detached task owns the pending choice even if the window closes.
+        let picks = matches!(intent, Intent::Pick(_)).then(styles::PendingPicks::default);
+        state.picks = picks.clone();
         let Some(mut book) = state.book.take() else {
             return;
         };
@@ -380,9 +381,7 @@ impl Host {
         cx.spawn_in(window, async move |host, cx| {
             let (mut book, mut result, duplicate) = task.await;
             while result.is_ok() {
-                let Ok(Some(reference)) =
-                    host.update(cx, |host, _| host.tabs.styles.next_pick.take())
-                else {
+                let Some(reference) = picks.as_ref().and_then(styles::PendingPicks::take) else {
                     break;
                 };
                 let file = target.clone();
@@ -407,8 +406,7 @@ impl Host {
                 }
                 state.book = Some(book);
                 state.busy = false;
-                state.picking = false;
-                state.next_pick = None;
+                state.picks = None;
                 // Reproject from the last successful revision even on failure.
                 state.panel = None;
                 match result {

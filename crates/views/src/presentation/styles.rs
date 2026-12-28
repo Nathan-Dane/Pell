@@ -205,6 +205,21 @@ pub enum Intent {
     Undo,
 }
 
+/// One slot shared by the panel and its detached publication task on the
+/// application thread. Dropping the panel does not cancel an accepted pick.
+#[derive(Clone, Default)]
+pub struct PendingPicks(std::rc::Rc<std::cell::Cell<Option<Reference>>>);
+
+impl PendingPicks {
+    pub fn replace(&self, reference: Reference) {
+        self.0.set(Some(reference));
+    }
+
+    pub fn take(&self) -> Option<Reference> {
+        self.0.take()
+    }
+}
+
 impl Tile {
     fn edited(style: &Style) -> Self {
         Self {

@@ -535,7 +535,7 @@ impl Builder<'_, '_> {
             motion,
         });
         if state.busy
-            && !(state.picking
+            && !(state.picks.is_some()
                 && matches!(action, Action::Apply(Intent::Pick(_)) | Action::Edit(_)))
             && matches!(
                 action,

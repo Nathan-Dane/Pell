@@ -203,6 +203,28 @@ fn pick(name: &str) -> Intent {
 }
 
 #[test]
+fn latest_pick_survives_panel_close_while_initial_write_is_pending() {
+    let dir = Scratch::new();
+    let target = dir.file("rapid.csv", b',');
+    let mut book = dir.open();
+    let panel = show(&book, &target);
+    let task = PendingPicks::default();
+    let window = task.clone();
+    window.replace(Reference::BuiltIn(key("card")));
+    window.replace(Reference::BuiltIn(key("bold")));
+    drop(window);
+    book.apply(&panel, pick("grid")).expect("initial write");
+    let last = task.take().expect("pending choice");
+    apply(&mut book, &target, Intent::Pick(last));
+    assert!(task.take().is_none());
+    assert_eq!(show(&dir.open(), &target).style, Preset::Bold.style());
+    assert_eq!(
+        apply(&mut book, &target, Intent::Undo).style,
+        Preset::Grid.style()
+    );
+}
+
+#[test]
 fn preview_precedes_publication_and_reverts_to_last_success_after_conflict() {
     let dir = Scratch::new();
     let target = dir.file("preview.csv", b',');

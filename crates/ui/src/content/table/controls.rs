@@ -197,6 +197,17 @@ fn file_availability(
     }
 }
 
+fn table_progress(label: &'static str, blocked: bool) -> gpui::Stateful<Div> {
+    let progress = div().id("table-progress").child(label);
+    if blocked {
+        progress
+            .role(gpui::Role::Group)
+            .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+    } else {
+        progress.role(gpui::Role::Status).aria_label(label)
+    }
+}
+
 impl Host {
     fn table_files(&self) -> FileAvailability {
         self.table_file_buttons(!self.table_blocked() && self.file_scope() == FileScope::Background)
@@ -228,23 +239,20 @@ impl Host {
             .w(px(pane.width()))
             .overflow_hidden();
         // Only paint may use the panel's eligibility. Live controls require background scope.
-        let files = if self.table_blocked() {
+        let blocked = self.table_blocked();
+        let files = if blocked {
             self.table_file_buttons(true)
         } else {
             self.table_files()
         };
         let Some((body, key)) = self.table_pane(p, top, Some(lower), files, window, cx) else {
-            let label = self.rebuild.label();
             return root.child(
-                div()
-                    .id("table-progress")
-                    .when(!self.table_blocked(), |el| el.track_focus(&self.grid_focus))
-                    .role(gpui::Role::Status)
-                    .child(label),
+                table_progress(self.rebuild.label(), blocked)
+                    .when(!blocked, |el| el.track_focus(&self.grid_focus)),
             );
         };
         let root = root.child(body);
-        if self.table_blocked() {
+        if blocked {
             return root;
         }
         root.on_scroll(cx.listener(move |host, event: &ScrollEvent, _, cx| {
@@ -493,6 +501,23 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_table_only_announces_progress_when_exposed() {
+        use gpui::{Element, Role};
+        for label in [
+            pell_views::commands::LOADING,
+            pell_views::commands::UNAVAILABLE,
+        ] {
+            for (blocked, role) in [(false, Role::Status), (true, Role::Group)] {
+                let progress = table_progress(label, blocked);
+                assert_eq!(progress.a11y_role(), Some(role));
+                let mut node = gpui::accesskit::Node::new(role);
+                progress.write_a11y_info(&mut node);
+                assert_eq!(node.label(), (!blocked).then_some(label));
+            }
+        }
+    }
 
     #[test]
     fn pointer_opened_filter_restores_keyboard_cues_on_escape_and_enter() {

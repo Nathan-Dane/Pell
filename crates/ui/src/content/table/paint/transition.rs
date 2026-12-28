@@ -42,7 +42,7 @@ impl Transition {
                 }
                 // Bound work even for sustained keyboard auto-repeat.
                 if self.layers.len() > 8 {
-                    // Merge the smallest contribution into its neighbour,
+                    // Merge the smallest contribution into its newer neighbour,
                     // retaining the other fractions even at high refresh rates.
                     let mut weight = 1.;
                     let mut least = (0, 1.);
@@ -53,14 +53,16 @@ impl Transition {
                         } else {
                             weight * self.layers[i - 1].1
                         };
-                        if contribution < least.1 {
+                        if i + 1 < self.layers.len() && contribution < least.1 {
                             least = (i, contribution);
                         }
                     }
                     let (i, _) = least;
                     let (_, next) = self.layers.remove(i);
                     if i > 0 {
-                        self.layers[i - 1].1 = next;
+                        // Preserve the remaining weight of all older layers.
+                        let prior = &mut self.layers[i - 1].1;
+                        *prior += (1. - *prior) * next;
                     }
                 }
             }
@@ -257,7 +259,7 @@ mod tests {
         let mut transition = Transition::default();
         let start = Instant::now();
         transition.sample(&Preset::Bold.style(), false, start);
-        for i in 0..9 {
+        for i in 0..50 {
             let style = if i % 2 == 0 {
                 Preset::Plain
             } else {
@@ -267,9 +269,17 @@ mod tests {
             let now = start + Duration::from_millis(i * 8);
             transition.sample(&style, false, now);
             transition.sample(&style, false, now + Duration::from_millis(8));
+            assert!(transition.layers().len() <= 8);
+            if i == 8 {
+                assert_eq!(transition.layers()[0].0, Preset::Bold.style());
+            }
         }
-        assert_eq!(transition.layers().len(), 8);
-        assert_eq!(transition.layers()[0].0, Preset::Bold.style());
+        assert!(
+            transition
+                .layers()
+                .iter()
+                .all(|(s, _)| *s != Preset::Bold.style())
+        );
     }
 
     #[test]

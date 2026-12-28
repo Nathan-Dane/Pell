@@ -20,6 +20,10 @@ fn settings_scrim(p: Palette) -> gpui::Hsla {
     surfaces::color(scrim)
 }
 
+fn rail_fill(p: Palette) -> gpui::Rgba {
+    rgb(p.card).blend(rgb(p.accent).opacity(0.14))
+}
+
 fn category_icon(dest: Destination, index: usize) -> Icon {
     match dest {
         Destination::Changed => Icon::Reset,
@@ -47,7 +51,7 @@ mod accessibility;
 mod menu;
 mod preview;
 mod rows;
-pub(super) use menu::{RetiredList, jump, trigger};
+pub(super) use menu::{ListFrame, RetiredList, jump, trigger};
 fn progress(start: Instant, ms: f32, w: &Window) -> f32 {
     let t = (start.elapsed().as_secs_f32() * 1000. / ms).min(1.);
     if t < 1. {
@@ -305,7 +309,8 @@ impl Frame<'_> {
         let row_height = if self.ui.style.touch { 44. } else { 32. };
         let scroll = self.ui.rail_scroll.clone();
         let visual = self.visual;
-        let selected = self.p.selected;
+        let selected = rail_fill(self.p);
+        let edge = self.high_contrast().then(|| rgb(self.p.ink));
         // A single backdrop paints before every label and never enters the
         // scroller's item list or the focus order.
         let backdrop = gpui::canvas(
@@ -318,9 +323,19 @@ impl Frame<'_> {
                     rect.origin.y += px(y);
                     rect.size.height = px(row_height);
                     window.paint_quad(
-                        gpui::fill(rect, rgb(selected).opacity(visual.visibility))
-                            .corner_radii(px(7.)),
+                        gpui::fill(rect, selected.opacity(visual.visibility)).corner_radii(px(7.)),
                     );
+                    if let Some(edge) = edge {
+                        window.paint_quad(
+                            gpui::outline(
+                                rect,
+                                edge.opacity(visual.visibility),
+                                Default::default(),
+                            )
+                            .corner_radii(px(7.))
+                            .border_widths(px(1.)),
+                        );
+                    }
                 }
             },
         )
@@ -642,6 +657,16 @@ impl Render for SettingsPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rail_highlight_separates_from_both_card_colors() {
+        for scheme in [crate::ColorScheme::Light, crate::ColorScheme::Dark] {
+            let p = Palette::for_scheme(scheme);
+            let card = rgb(p.card);
+            let highlight = rail_fill(p);
+            let luma = |c: gpui::Rgba| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+            assert!((luma(card) - luma(highlight)).abs() > 0.075);
+        }
+    }
     #[test]
     fn settings_dim_more_than_a_standard_decision() {
         for scheme in [crate::ColorScheme::Light, crate::ColorScheme::Dark] {

@@ -108,6 +108,41 @@ pub(in crate::settings) fn jump(v: &Presentation<'_>, key: &str) -> Option<Targe
     entry.map(|i| i.0)
 }
 
+// Retain the geometry actually shown, even if dismissal interrupts opening.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::settings) struct ListFrame {
+    bounds: (f32, f32, f32, f32),
+    opacity: f32,
+}
+
+impl ListFrame {
+    fn opening(
+        (x, y, width, height): (f32, f32, f32, f32),
+        opacity: f32,
+        touch: bool,
+        reduced: bool,
+    ) -> Self {
+        let travel = if reduced {
+            0.
+        } else if touch {
+            16.
+        } else {
+            4.
+        };
+        Self {
+            bounds: (x, y + (1. - opacity) * travel, width, height),
+            opacity,
+        }
+    }
+
+    fn fading(self, t: f32) -> Self {
+        Self {
+            opacity: self.opacity * (1. - t),
+            ..self
+        }
+    }
+}
+
 impl Frame<'_> {
     pub(super) fn dropdown(
         &self,
@@ -166,7 +201,7 @@ impl Frame<'_> {
     pub(super) fn list(&self, w: &Window, cx: &Context<SettingsPanel>) -> Div {
         let items = options(&self.view);
         let touch = self.ui.style.touch;
-        let (x, y, width, height) = self.fit.menu(
+        let bounds = self.fit.menu(
             self.ui
                 .anchors
                 .borrow()
@@ -187,15 +222,13 @@ impl Frame<'_> {
                 w,
             )
         });
+        let shown = ListFrame::opening(bounds, t, touch, self.ui.style.reduced_motion);
+        self.ui.list_frame.set(Some(shown));
+        let (x, y, width, height) = shown.bounds;
         let mut menu = modal::menu_card("settings-menu", self.p)
             .absolute()
             .left(px(x))
-            .top(px(y - 44.
-                + if self.ui.style.reduced_motion {
-                    0.
-                } else {
-                    (1. - t) * if touch { 16. } else { 4. }
-                }))
+            .top(px(y - 44.))
             .w(px(width))
             .h(px(height))
             .occlude()
@@ -203,7 +236,7 @@ impl Frame<'_> {
             .role(Role::ListBox)
             .aria_label(popup_row(&self.view).map_or(labels::PAGE, |r| r.name))
             .track_scroll(&self.ui.menu_scroll)
-            .opacity(t);
+            .opacity(shown.opacity);
         for (i, (target, name, selected)) in items.into_iter().enumerate() {
             let face = OptionFace::new(&self.view, i, (target, name, selected));
             if face.active && self.ui.focus_due {
@@ -253,27 +286,17 @@ impl Frame<'_> {
 /// outlives the displayed list.
 pub(in crate::settings) struct RetiredList {
     start: Instant,
-    bounds: (f32, f32, f32, f32),
+    shown: ListFrame,
     items: Vec<OptionFace>,
     scroll: Pixels,
 }
 impl RetiredList {
-    pub(in crate::settings) fn capture(
-        ui: &SettingsPanel,
-        v: &Presentation<'_>,
-        owner: Target,
-    ) -> Option<Self> {
+    pub(in crate::settings) fn capture(ui: &SettingsPanel, v: &Presentation<'_>) -> Option<Self> {
+        let shown = ui.list_frame.get()?;
         let items = options(v);
-        let anchor = ui
-            .anchors
-            .borrow()
-            .iter()
-            .find(|(t, _)| *t == owner)
-            .map(|(_, b)| *b);
-        let bounds = ui.layout?.menu(anchor, items.len(), ui.style.touch);
         Some(Self {
             start: Instant::now(),
-            bounds,
+            shown,
             scroll: ui.menu_scroll.offset().y,
             items: items
                 .into_iter()
@@ -287,7 +310,8 @@ impl RetiredList {
         if t >= 1. {
             return None;
         }
-        let (x, y, width, height) = self.bounds;
+        let frame = self.shown.fading(t);
+        let (x, y, width, height) = frame.bounds;
         let p = style.palette;
         Some(
             surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Menu))
@@ -300,7 +324,7 @@ impl RetiredList {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .opacity(1. - t)
+                .opacity(frame.opacity)
                 .children(self.items.iter().map(|face| {
                     line()
                         .relative()
@@ -321,6 +345,21 @@ impl RetiredList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn early_escape_fades_from_the_displayed_list_position_and_opacity() {
+        for (touch, reduced, top) in [
+            (false, false, 103.),
+            (true, false, 112.),
+            (true, true, 100.),
+        ] {
+            let shown = ListFrame::opening((8., 100., 228., 112.), 0.25, touch, reduced);
+            assert_eq!(shown.bounds.1, top);
+            assert_eq!(shown.fading(0.), shown);
+            assert_eq!(shown.fading(0.5).bounds, shown.bounds);
+            assert_eq!(shown.fading(0.5).opacity, 0.125);
+            assert_eq!(shown.fading(1.).opacity, 0.);
+        }
+    }
     #[test]
     fn counts_selection_has_no_check_in_live_or_retired_faces() {
         let mut panel = Panel::new(Catalog::new(Settings::default(), Access::Editable));

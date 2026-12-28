@@ -313,3 +313,12 @@ fn folders_first_rematches_closed_folders_and_rejects_late_filter_results() {
     browser.set_filter("");
     assert_eq!(labels(&browser), ["Bx", "zX", "Ax", "cx"]);
 }
+
+#[test]
+fn restored_grouping_skips_rebuilding_unchanged_rows() {
+    let mut browser = mixed_browser();
+    let tree = browser.tree.as_mut().expect("picked folder");
+    assert!(!tree.set_folders_first(false));
+    assert!(tree.set_folders_first(true));
+    assert!(!tree.set_folders_first(true));
+}

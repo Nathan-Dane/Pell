@@ -45,6 +45,10 @@ use controls::{
 use gpui::{Context, Div, FocusHandle, Render, Role, Stateful, Window, div, prelude::*, px, rgb};
 use pell_design::appearance::{BorderPolicy, ColorScheme, Theme};
 use pell_views::{
+    preferences::{
+        Settings, SystemContrast, ThemeChoice,
+        storage::{ReadError, StoredSettings},
+    },
     presentation::{Content, Control, Inspection, Intent, Presentation, Presenter},
     window::{Screen, WindowSessions},
 };
@@ -137,7 +141,12 @@ pub fn inspect(session: Inspection) {
 
 use pell_views::presentation::files::Files;
 
-pub fn desktop(files: Files, mut paths: impl Iterator<Item = std::path::PathBuf> + 'static) {
+/// Launch the desktop and run the supplied blocking profile read on a worker.
+pub fn desktop(
+    files: Files,
+    read_profile: fn() -> Result<StoredSettings, ReadError>,
+    mut paths: impl Iterator<Item = std::path::PathBuf> + 'static,
+) {
     let start = move |path| FileLaunch::start(path, files);
     let initial = paths.next().map(start);
     let title = pell_views::presentation::files::labels::EMPTY_WINDOW;
@@ -149,6 +158,7 @@ pub fn desktop(files: Files, mut paths: impl Iterator<Item = std::path::PathBuf>
             let initial = initial.or_else(|| events.first().map(start));
             let (_, sessions, pending) = desktop_start(initial);
             let mut host = build_host(title, sessions, Some((files, pending)), None)(window, cx);
+            host.read_profile(read_profile, window, cx);
             host.accept_files(paths, events, window, cx);
             host
         }
@@ -232,6 +242,7 @@ fn build_host(
         })
         .detach();
         let mut host = Host {
+            profile: None,
             // The gallery stays opaque but follows the contrast setting.
             materials: Some(pell_platform::WindowMaterials::new(
                 files.is_some(),
@@ -317,6 +328,8 @@ struct HeaderControls {
 }
 
 struct Host {
+    // Retain refusal evidence and distinguish read failures from missing files.
+    profile: Option<Result<StoredSettings, ReadError>>,
     opening: Option<empty::Opening>,
     native_events: Option<gpui::Task<()>>,
     launch_delivery: Option<gpui::Task<()>>,
@@ -443,14 +456,116 @@ impl Host {
     }
 }
 
-fn window_palette(window: &Window) -> Palette {
+fn profile_palette(
+    settings: Settings,
+    scheme: ColorScheme,
+    increased: bool,
+    scale: f32,
+) -> Palette {
+    let scheme = match settings.theme {
+        ThemeChoice::FollowSystem => scheme,
+        ThemeChoice::Light => ColorScheme::Light,
+        ThemeChoice::Dark => ColorScheme::Dark,
+    };
+    let system = if increased {
+        SystemContrast::Increased
+    } else if cfg!(target_os = "macos") {
+        SystemContrast::Standard
+    } else {
+        SystemContrast::Unavailable
+    };
+    native_palette(scheme, settings.contrast.increased(system), scale)
+}
+
+impl Host {
+    fn settings(&self) -> Settings {
+        self.profile
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(StoredSettings::settings)
+            .unwrap_or_default()
+    }
+
+    fn read_profile(
+        &mut self,
+        read: fn() -> Result<StoredSettings, ReadError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.background_spawn(async move { read() });
+        cx.spawn_in(window, async move |host, cx| {
+            let profile = task.await;
+            let _ = host.update_in(cx, |host, window, cx| {
+                let old_order = host.settings().folders_first;
+                host.profile = Some(profile);
+                let settings = host.settings();
+                // Only pass the stored restriction. Platform combines it
+                // with live system requests on every accessibility sample.
+                let forced = settings.contrast.increased(SystemContrast::Unavailable);
+                if let Some(materials) = &host.materials {
+                    materials.set_force_opaque(settings.transparency.solid(false, forced), window);
+                }
+                host.apply_appearance(window);
+                if old_order != settings.folders_first {
+                    host.apply_folder_order(settings.folders_first, window, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_appearance(&mut self, window: &Window) -> Palette {
+        let settings = self.settings();
+        let palette = profile_palette(
+            settings,
+            window_scheme(window),
+            pell_platform::increased_contrast(),
+            window.scale_factor(),
+        );
+        self.editor.set_style(palette, settings.line_spacing);
+        palette
+    }
+}
+
+#[cfg(test)]
+mod desktop_settings {
+    use super::*;
+    use pell_design::appearance::BorderPolicy;
+    use pell_views::preferences::ContrastChoice;
+
+    #[test]
+    fn overrides_follow_live_system_requests_without_changing_the_profile() {
+        let mut settings = Settings {
+            theme: ThemeChoice::Dark,
+            ..Settings::default()
+        };
+        for increased in [false, true, false] {
+            let p = profile_palette(settings, ColorScheme::Light, increased, 2.);
+            assert_eq!(p.theme.scheme, ColorScheme::Dark);
+            assert_eq!(p.theme.borders == BorderPolicy::HighContrast, increased);
+            assert_eq!(p.scale_factor, 2.);
+        }
+        settings.contrast = ContrastChoice::AlwaysOn;
+        settings.theme = ThemeChoice::FollowSystem;
+        let p = profile_palette(settings, ColorScheme::Light, false, 1.);
+        assert_eq!(p.theme.scheme, ColorScheme::Light);
+        assert_eq!(p.theme.borders, BorderPolicy::HighContrast);
+    }
+}
+
+fn window_scheme(window: &Window) -> ColorScheme {
     use gpui::WindowAppearance::*;
-    let scheme = match window.appearance() {
+    match window.appearance() {
         Light | VibrantLight => ColorScheme::Light,
         Dark | VibrantDark => ColorScheme::Dark,
-    };
+    }
+}
+
+fn window_palette(window: &Window) -> Palette {
     native_palette(
-        scheme,
+        window_scheme(window),
         pell_platform::increased_contrast(),
         window.scale_factor(),
     )
@@ -724,7 +839,7 @@ impl Render for Host {
 
 impl Host {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Stateful<Div>, Palette) {
-        let p = window_palette(window);
+        let p = self.apply_appearance(window);
         self.prepare_table(window, cx);
         if self.table_gallery {
             return (self.gallery_table(p, window, cx), p);

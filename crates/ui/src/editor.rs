@@ -14,6 +14,7 @@ use gpui::{
 };
 use layout::{Layout, Measured, RowMetrics};
 use native::Native;
+use pell_views::preferences::LineSpacing;
 use pell_views::presentation::{
     Affinity, Anchor, Direction, Presenter, Selection, SourceCapture, SourceChange, SourceCommand,
     SourceInput, Zoom, source_rows,
@@ -27,7 +28,14 @@ pub(super) struct SavedViewport {
     pub(super) follow: bool,
 }
 
+#[derive(Clone, Copy)]
+struct SourceStyle {
+    palette: crate::Palette,
+    spacing: LineSpacing,
+}
+
 pub(super) struct Editor {
+    style: SourceStyle,
     focus: FocusHandle,
     handler: Option<gpui::Entity<Native>>,
     measured: Option<Measured>,
@@ -55,8 +63,13 @@ fn zoom_key(zoom: Zoom, key: &str) -> Option<Zoom> {
     })
 }
 
-fn line_height(zoom: Zoom) -> Pixels {
-    px(pell_design::SOURCE_LINE_HEIGHT * zoom.factor())
+fn line_height(zoom: Zoom, spacing: LineSpacing) -> Pixels {
+    let base = match spacing {
+        LineSpacing::Compact => 20.,
+        LineSpacing::Standard => pell_design::SOURCE_LINE_HEIGHT,
+        LineSpacing::Relaxed => 29.,
+    };
+    px(base * zoom.factor())
 }
 
 // Return whether to reveal even if nothing moved, as for a stationary Home or End.
@@ -71,6 +84,10 @@ fn dispatch_key_command(
 }
 
 impl Editor {
+    pub(super) fn set_style(&mut self, palette: crate::Palette, spacing: LineSpacing) {
+        self.style = SourceStyle { palette, spacing };
+    }
+
     fn set_measured(&mut self, frame: Option<Measured>) {
         #[cfg(windows)]
         layout::retention::update(&mut self.displaced, self.measured.as_ref(), frame.as_ref());
@@ -99,6 +116,10 @@ impl Editor {
         })
         .detach();
         Self {
+            style: SourceStyle {
+                palette: crate::window_palette(window),
+                spacing: LineSpacing::default(),
+            },
             focus,
             handler: None,
             measured: None,
@@ -198,12 +219,14 @@ impl Editor {
             .measured
             .as_ref()
             .filter(|_| registered.is_some())
-            .and_then(|frame| frame.reusable_rows(presenter, &input, window));
+            .and_then(|frame| {
+                frame.reusable_rows(presenter, &input, self.style.palette.ink, window)
+            });
         let (rows, value) = frame_content(
             reused,
             !inert && window.is_a11y_active(),
             || presenter.source_input().expect("active source"),
-            |full| RowMetrics::measure(full, window),
+            |full| RowMetrics::measure(full, self.style.palette.ink, window),
         );
         let blank = rows.is_blank(&input);
         // The parent publishes synthetic children after canvas prepaint.
@@ -240,7 +263,11 @@ impl Editor {
                 if source_frame.needs_coordinate_refresh(
                     active,
                     editor.handler_id(),
-                    editor.bounds != Some(bounds) || editor.offset != layout.offset,
+                    editor.bounds != Some(bounds)
+                        || editor.offset != layout.offset
+                        || editor
+                            .offset_metrics
+                            .is_some_and(|metrics| metrics.height != layout.height),
                 ) {
                     window.invalidate_character_coordinates();
                 }
@@ -256,7 +283,10 @@ impl Editor {
                     {
                         window.handle_input(&focus, ElementInputHandler::new(bounds, handler), cx);
                     }
-                    if !source_frame.is_current(host, scroll, window) {
+                    if !source_frame.is_current(host, scroll, window)
+                        || frame.layout.height
+                            != line_height(frame.input.viewport().zoom, host.editor.style.spacing)
+                    {
                         return;
                     }
                     let Some(Screen::Example(presenter)) = host.sessions.active_mut() else {
@@ -306,8 +336,10 @@ impl Editor {
     }
 
     pub(super) fn scroll_line_height(&self) -> Pixels {
-        self.offset_metrics
-            .map_or_else(|| line_height(Zoom::default()), |p| p.height)
+        self.offset_metrics.map_or_else(
+            || line_height(Zoom::default(), self.style.spacing),
+            |p| p.height,
+        )
     }
 
     pub(super) fn paint_only(
@@ -318,10 +350,11 @@ impl Editor {
     ) -> Div {
         let offset = self.displayed_offset;
         let metrics = self.offset_metrics;
+        let style = self.style;
         div().size_full().overflow_hidden().child(
             canvas(
                 move |bounds, window, _| {
-                    Layout::with_viewport(&input, bounds, insets, offset, metrics, window)
+                    Layout::with_viewport(&input, bounds, insets, offset, metrics, style, window)
                         .clear_passive_caption(caption_mask)
                 },
                 |_, layout, window, cx| layout.paint_passive(window, cx),

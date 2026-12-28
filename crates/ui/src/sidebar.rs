@@ -500,6 +500,16 @@ impl Host {
         (location, has_filter)
     }
 
+    pub(super) fn apply_folder_order(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sessions.browser_mut().set_folders_first(enabled);
+        self.browsed(window, cx);
+    }
+
     /// Show Files. The search, its text and the scroll position survive from the
     /// last visit, and folders that changed since then are listed again.
     fn open_sidebar(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {

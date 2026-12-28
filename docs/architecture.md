@@ -624,9 +624,13 @@ apply to each window, not to the process.
 ### Rows and late replies
 
 A folder shows its entries in arrival order while it loads and sorts them by
-lowercase name once it is complete. A refresh keeps the current rows until the new
-listing is complete. A stopped or failed first listing keeps what it read, and a
-failed refresh keeps the rows it meant to replace. `FolderState` reports either.
+lowercase name once it is complete. When grouping folders first changes the
+order, the same worker builds a second index by partitioning the sorted entries.
+Switching indexes preserves row keys and rebuilds runs without visiting each
+file. Filter replies must still match the displayed order. A refresh keeps the
+current rows until the new listing is complete. A stopped or failed first
+listing keeps what it read, and a failed refresh keeps the rows it meant to
+replace. `FolderState` reports either.
 
 Each row keeps the entry its folder reported. `resolve_file` checks the target
 first and then asks that entry for its file, so a stale or foreign target, a folder
@@ -669,6 +673,14 @@ relevant content and actions. The common shell, Design and kit controls own
 window appearance, islands, layout and resizing behavior. Reuse those rules
 unless an explicit product need justifies an exception.
 
+Desktop chooses its per-user settings location. The host runs its checked
+read on a worker and retains the result, including any refusal to rewrite.
+A read failure leaves the defaults in effect. The gallery skips this read.
+The host combines saved theme and contrast choices with system appearance.
+`WindowMaterials` applies any saved opacity restriction together with the live
+system requests to both blur layers. Source uses the same line spacing and
+zoom for painting, hit testing and input method coordinates.
+
 Desktop launches with an untitled note or an empty workspace awaiting a file.
 The host times the opening notice and Cancel. Window sessions route cancellation
 to the workspace by request generation. The workspace keeps that worker slot
@@ -696,8 +708,8 @@ background. That or a change of contrast requests a redraw. Dropping the host
 cancels the timer. `increased_contrast` returns the last sample, and the kit's
 window palette turns it into Design's `HighContrast` borders. The gallery's
 Controls scene keeps the profile chosen there. GPUI reports no contrast setting,
-and Pell has no reader for the Windows or Linux one, so both keep the standard
-borders.
+and Pell has no reader for the Windows or Linux one, so increased contrast
+there depends on the saved choice.
 The kit paints Design's window tint once on the outer root, below the live
 or passive document. Native blur acts behind the window. Local blur has a
 separate capability under the same accessibility settings. Platform supplies

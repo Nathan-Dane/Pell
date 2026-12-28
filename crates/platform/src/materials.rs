@@ -68,6 +68,7 @@ pub fn reduced_motion() -> bool {
 struct Applied {
     /// Whether this window may ever blur.
     translucent: bool,
+    force_opaque: std::cell::Cell<bool>,
     capabilities: std::cell::Cell<MaterialCapabilities>,
     increased_contrast: std::cell::Cell<bool>,
     reduced_motion: std::cell::Cell<bool>,
@@ -84,7 +85,7 @@ impl Applied {
         reduce_motion: bool,
         set_mode: impl FnOnce(WindowBackgroundAppearance),
     ) -> bool {
-        let next = if self.translucent {
+        let next = if self.translucent && !self.force_opaque.get() {
             MaterialCapabilities::macos(reduce_transparency, increase_contrast)
         } else {
             MaterialCapabilities::default()
@@ -140,6 +141,15 @@ impl WindowMaterials {
     #[cfg(not(target_os = "macos"))]
     pub fn new(_translucent: bool, _window: &Window, _cx: &App) -> Self {
         Self {}
+    }
+
+    /// The window can opt out of both blur layers. Removing that restriction
+    /// restores blur only when the current system preferences allow it.
+    pub fn set_force_opaque(&self, _opaque: bool, _window: &Window) {
+        #[cfg(target_os = "macos")]
+        if self.current.force_opaque.replace(_opaque) != _opaque {
+            apply(_window, &self.current);
+        }
     }
 
     /// Font and glyph identifiers are local to the platform that shaped them.
@@ -273,6 +283,29 @@ mod tests {
         }
         let allowed = MaterialCapabilities::macos(false, false);
         assert!(allowed.window_blur && allowed.local_blur);
+    }
+
+    #[test]
+    fn stored_opacity_survives_system_changes_and_never_weakens_them() {
+        let applied = Applied {
+            translucent: true,
+            ..Default::default()
+        };
+        let update = |reduce, contrast| {
+            applied.update(reduce, contrast, false, |_| {});
+            applied.capabilities.get()
+        };
+        let opaque = MaterialCapabilities::default();
+        let blurred = MaterialCapabilities::macos(false, false);
+        assert_eq!(update(false, false), blurred);
+        applied.force_opaque.set(true);
+        assert_eq!(update(false, false), opaque);
+        assert_eq!(update(true, true), opaque);
+        assert_eq!(update(false, false), opaque);
+        applied.force_opaque.set(false);
+        assert_eq!(update(true, false), opaque);
+        assert_eq!(update(false, true), opaque);
+        assert_eq!(update(false, false), blurred);
     }
 
     #[test]

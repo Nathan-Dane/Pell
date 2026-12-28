@@ -238,11 +238,17 @@ impl Tree {
 
     /// Only folder positions change, never their order relative to one
     /// another. Rebuild the runs without sorting children or visiting files.
-    pub fn set_folders_first(&mut self, enabled: bool) {
+    pub fn set_folders_first(&mut self, enabled: bool) -> bool {
+        // The base listing always carries the order of the saved tree. Back
+        // normally restores it unchanged, including all its collapsed folders.
+        if self.folders[&self.base].listing.folders_first == enabled {
+            return false;
+        }
         for folder in self.folders.values_mut() {
             folder.listing.folders_first = enabled;
         }
         self.arrange_rows();
+        true
     }
 
     /// Every loaded folder, including collapsed ones.

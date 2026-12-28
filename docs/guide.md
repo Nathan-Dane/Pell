@@ -4,7 +4,12 @@
 existing file. The gallery is a separate app for trying controls with sample
 data. Its examples do not describe what is stored on your computer.
 
-On macOS, the desktop window shows a faint tint of what's behind it. The same
+At startup, Pell reads your saved theme, contrast, transparency, line spacing
+and folder grouping in the background. Until the settings arrive, or if they
+cannot be read, Pell uses its defaults. Line spacing scales with zoom in the
+editable text view. Neither changes the file.
+
+By default, the macOS window shows a faint tint of what’s behind it. The same
 tint continues behind the window buttons. Text scrolling behind them fades as it
 gets close, so the buttons stay easy to see. macOS controls the blur strength.
 Turn on **Reduce transparency** or **Increase contrast** in Accessibility →
@@ -201,17 +206,17 @@ rename, move or delete anything, so use **Open…** in **+** to open a file. The
 folder is not remembered after the window closes.
 
 Press a folder to open or close it. Entries are sorted by name, with folders and
-files together. A link is shown but never followed, and anything else, such as a
-device, is marked as unavailable. Point at a row for its full name. The list
-does not follow changes on disk by itself. Close and reopen Files to read the
-open folders again.
+files together by default. With **Folders first**, folders come before other
+entries and each group stays in name order. A link is shown but never followed.
+Other entries, such as devices, are marked as unavailable. Point at a row for
+its full name. The list does not follow changes on disk by itself. Close and
+reopen Files to read the open folders again.
 
 - **Sort and browse**, beside the search, has **Browse folders…**. It lists the
   folder you picked and, when you are inside it, the one you are browsing, which
   is marked. Choose the picked folder to return to it, or **Open folder…** to pick
   another. The current one stays until the new one is ready. Before you have
-  picked a folder, **Browse folders…** opens the picker directly. Name is the only
-  order.
+  picked a folder, **Browse folders…** opens the picker directly.
 - **Full sidebar**, in **Sort and browse**, widens Files across the window, over
   the note. **Restore sidebar** takes its place there and brings back the usual
   width.

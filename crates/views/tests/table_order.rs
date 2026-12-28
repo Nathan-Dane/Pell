@@ -63,7 +63,7 @@ fn independent_columns_use_full_values_and_preserve_file_selection_and_ranges() 
     assert_eq!(window.cell(3, 1), original.cell(1, 1));
     assert_eq!(
         window.accessible_name(3, 1).expect("name").to_string(),
-        "Record 2, column Group, multiple lines"
+        "Record 1, column Group, multiple lines"
     );
     grid.set_header(false);
     mapping(&grid, &[2, 3, 1]);
@@ -133,15 +133,16 @@ fn missing_and_empty_tie_without_losing_cell_kind() {
             filter: None,
         },
     );
-    mapping(&grid, &[1, 2, 3, 4, 0]);
+    mapping(&grid, &[4, 0, 1, 2, 3]);
     let window = grid
         .visible(grid.surface_key(), 0..5, 0..2)
         .expect("projected");
     for (row, kind) in [
+        CellKind::Malformed,
+        CellKind::Value,
         CellKind::Missing,
         CellKind::Empty,
         CellKind::Empty,
-        CellKind::Malformed,
     ]
     .into_iter()
     .enumerate()
@@ -487,4 +488,64 @@ fn width_sample_keeps_file_order_across_projection() {
             assert_eq!(sample.cell(row, 0).expect("cell").value, value);
         }
     }
+}
+
+#[test]
+fn range_sort_retains_filter_and_file_labels_while_resetting_vertical_scroll() {
+    use pell_views::{
+        presentation::table_tools::{status, structure},
+        surface::table::Position,
+    };
+    let mut grid = synthetic(
+        b"group,n\nkeep,10\nhide,9\nkeep,2\nkeep\nkeep,\nkeep,02",
+        COMMA,
+    )
+    .expect("grid");
+    grid.set_header(true);
+    grid.set_selected(Some((0, 1)));
+    assert_eq!(status(&grid).location.as_deref(), Some("Header · Col 2"));
+    grid.set_selected(Some((1, 1)));
+    assert!(grid.select_all_data());
+    assert_eq!(status(&grid).location.as_deref(), Some("12 cells"));
+    grid.set_selected(Some((1, 1)));
+    grid.set_position(Position {
+        record: 4,
+        offset: 12.,
+        x: 33.,
+    });
+    let mut choices = Choices::new(&grid);
+    choices.filter_column = 0;
+    choices.contains = "keep".into();
+    let pending = choices.submit(&mut grid).expect("pending filter");
+    for (direction, expected) in [
+        (Some(Ascending), [0, 3, 6, 1, 4, 5]),
+        (Some(Descending), [0, 1, 3, 6, 4, 5]),
+        (None, [0, 1, 3, 4, 5, 6]),
+    ] {
+        let reply = choices
+            .set_sort(&mut grid, 1, direction)
+            .expect("sort")
+            .run(|| false)
+            .expect("reply");
+        grid.accept_order(reply).expect("current");
+        mapping(&grid, &expected);
+        assert_eq!(grid.selected, Some((1, 1)));
+        assert_eq!(status(&grid).location.as_deref(), Some("Row 1 · Col 2"));
+        assert_eq!(
+            grid.position,
+            Position {
+                record: 0,
+                offset: 0.,
+                x: 33.
+            }
+        );
+        assert_eq!(grid.take_reveal(), direction.is_none());
+        assert!(!grid.sort_stale());
+    }
+    assert!(matches!(pending.run(|| false), Err(TableError::Stale)));
+    assert_eq!(structure::anchor(1, true), "After row 1");
+    assert_eq!(
+        structure::insertion(3, "keep"),
+        "Saves before “keep”, row 3"
+    );
 }

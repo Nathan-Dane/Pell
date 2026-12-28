@@ -14,11 +14,18 @@ pub enum Direction {
     Descending,
 }
 
-#[derive(Default, Debug, Eq, PartialEq)]
+#[derive(Clone, Default, Debug, Eq, PartialEq)]
 pub struct Order {
     pub sort: Option<(usize, Direction)>,
     /// Column and literal substring. An empty substring clears the filter.
     pub filter: Option<(usize, String)>,
+}
+
+impl Order {
+    pub(super) fn fits(&self, columns: usize) -> bool {
+        self.sort.is_none_or(|(c, _)| c < columns)
+            && self.filter.as_ref().is_none_or(|(c, _)| *c < columns)
+    }
 }
 
 pub(super) struct Pending {
@@ -71,9 +78,10 @@ pub struct OrderReply {
 }
 
 pub(super) struct Projection {
-    order: Arc<Order>,
-    records: Vec<usize>,
-    rows: Vec<Option<usize>>,
+    pub(super) order: Arc<Order>,
+    pub(super) records: Vec<usize>,
+    pub(super) rows: Vec<Option<usize>>,
+    pub(super) stale: Stale,
 }
 
 impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
@@ -84,12 +92,7 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
             return Err(TableError::Incomplete);
         }
         order.filter = order.filter.filter(|(_, text)| !text.is_empty());
-        if order.sort.is_some_and(|(c, _)| c >= self.index.columns())
-            || order
-                .filter
-                .as_ref()
-                .is_some_and(|(c, _)| *c >= self.index.columns())
-        {
+        if !order.fits(self.index.columns()) {
             return Err(TableError::InvalidColumn);
         }
         if order
@@ -149,8 +152,17 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
         }
         self.invalidate_frame();
         self.state.order_cleared = false;
+        let sorted = reply
+            .projection
+            .as_ref()
+            .is_some_and(|p| p.order.sort.is_some());
         self.state.projection = reply.projection;
-        self.state.reveal = true;
+        if sorted {
+            self.state.cursor.position.record = 0;
+            self.state.cursor.position.offset = 0.;
+        }
+        // Keep the selected file record, but don't scroll back to it after sorting.
+        self.state.reveal = !sorted || self.display_rows() == 0;
         self.reconcile_selection();
         Ok(())
     }
@@ -186,6 +198,33 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
         self.state.projection.as_ref().map(|p| p.order.as_ref())
     }
 
+    /// Cached during the checked rebuild. Toggling a heading never scans rows.
+    pub fn sort_stale(&self) -> bool {
+        self.state.projection.as_ref().is_some_and(|p| {
+            p.order.sort.is_some()
+                && match p.stale {
+                    Stale::Current => false,
+                    Stale::IncludingZero => !self.header(),
+                    Stale::Data => true,
+                }
+        })
+    }
+
+    /// Next heading action for tooltips, accessible names and activation.
+    /// None restores file order while keeping the filter.
+    pub fn next_sort(&self, column: usize) -> Option<Direction> {
+        let pending = self.pending_order();
+        let sort = pending
+            .or_else(|| self.order())
+            .and_then(|order| order.sort);
+        match sort.filter(|&(c, _)| c == column) {
+            None => Some(Direction::Ascending),
+            Some((_, current)) if pending.is_none() && self.sort_stale() => Some(current),
+            Some((_, Direction::Ascending)) => Some(Direction::Descending),
+            Some((_, Direction::Descending)) => None,
+        }
+    }
+
     pub fn order_pending(&self) -> bool {
         self.pending_order().is_some()
     }
@@ -198,6 +237,12 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
             .as_ref()
             .filter(|pending| Arc::weak_count(&pending.token) != 0)
             .map(|pending| pending.order.as_ref())
+    }
+
+    pub fn edits_locked(&self) -> bool {
+        self.index.state() != TableState::Complete
+            || self.order_pending()
+            || self.index.records() == 0
     }
 
     pub fn moves_locked(&self) -> bool {
@@ -292,13 +337,7 @@ impl Projection {
         for record in 0..index.records() {
             check()?;
             let (body, at) = index.record(record, &mut fields)?;
-            let lower = |column: usize| -> Result<String, TableError> {
-                Ok(
-                    Cell::decode(body, at, fields.get(column), index.key.dialect)?
-                        .value
-                        .to_lowercase(),
-                )
-            };
+            let lower = |column: usize| key_text(body, at, fields.get(column), index.key.dialect);
             if let Some((column, text)) = &filter
                 && !lower(*column)?.contains(text)
             {
@@ -313,10 +352,7 @@ impl Projection {
         if let Some((_, direction)) = order.sort {
             // Stable sorting keeps ties in file order in either direction.
             check()?;
-            keys.sort_by(|(a, _), (b, _)| match direction {
-                Direction::Ascending => natural(a, b),
-                Direction::Descending => natural(b, a),
-            });
+            keys.sort_by(|(a, _), (b, _)| ranked(a, b, direction));
             check()?;
             records.reserve(keys.len());
             for (_, record) in keys {
@@ -333,7 +369,88 @@ impl Projection {
             order,
             records,
             rows,
+            stale: Stale::Current,
         })
+    }
+}
+
+fn key_text(
+    body: &[u8],
+    at: u64,
+    field: Option<&super::Field>,
+    dialect: super::Dialect,
+) -> Result<String, TableError> {
+    Ok(Cell::decode(body, at, field, dialect)?.value.to_lowercase())
+}
+
+fn ranked(a: &str, b: &str, direction: Direction) -> Ordering {
+    a.is_empty()
+        .cmp(&b.is_empty())
+        .then_with(|| match direction {
+            Direction::Ascending => natural(a, b),
+            Direction::Descending => natural(b, a),
+        })
+}
+
+/// Record zero keeps its ordinary sort rank even when shown as the header.
+pub(super) enum Stale {
+    Current,
+    IncludingZero,
+    Data,
+}
+
+pub(super) struct SortCheck {
+    records: Vec<usize>,
+    column: usize,
+    direction: Direction,
+}
+
+impl Projection {
+    pub(super) fn sort_check(&self) -> Option<SortCheck> {
+        let (column, direction) = self.order.sort?;
+        Some(SortCheck {
+            records: self.records.clone(),
+            column,
+            direction,
+        })
+    }
+}
+
+impl SortCheck {
+    /// Compare only retained ranks, without refiltering or reordering. A
+    /// heading can be toggled later, so also compare across record zero.
+    pub(super) fn run(
+        &self,
+        index: &TableIndex<'_>,
+        canceled: impl Fn() -> bool,
+    ) -> Result<Stale, TableError> {
+        let mut fields = Vec::new();
+        let mut previous = None;
+        let mut zero = None;
+        let mut stale = Stale::Current;
+        for &record in &self.records {
+            if canceled() || record >= index.records() {
+                return Err(TableError::Stale);
+            }
+            let (body, at) = index.record(record, &mut fields)?;
+            let key = key_text(body, at, fields.get(self.column), index.key.dialect)?;
+            let inverted = |a: &String| ranked(a, &key, self.direction).is_gt();
+            if record == 0 {
+                if previous.as_ref().is_some_and(inverted) {
+                    stale = Stale::IncludingZero;
+                }
+                zero = Some(key);
+            } else {
+                if previous.as_ref().is_some_and(inverted) {
+                    return Ok(Stale::Data);
+                }
+                if zero.take().as_ref().is_some_and(inverted) {
+                    stale = Stale::IncludingZero;
+                }
+                previous = Some(key);
+            }
+        }
+        Ok(stale)
     }
 }
 

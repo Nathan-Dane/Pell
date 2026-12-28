@@ -47,6 +47,7 @@ pub use inspection::{
 pub use lines::{SourceRow, source_rows};
 pub use pell_actions::Rejection;
 use pell_actions::{HistoryCommand, Snapshot};
+pub use pell_format_tabular::TableEdit;
 pub use status::{StatusMetrics, TextMetrics};
 pub use viewport::SourceBinding;
 

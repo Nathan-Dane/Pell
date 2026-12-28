@@ -526,6 +526,10 @@ pub(crate) mod table_tools {
     pub const ORDERS: [&str; 3] = ["File order", "Ascending", "Descending"];
     pub const CONTAINS: &str = "Contains";
     pub const HINT: &str = "Contains…";
+    pub const ADD_ROW: &str = "Add row";
+    pub const ADD_COLUMN: &str = "Add column";
+    pub const EDIT_CELL: &str = "Edit cell";
+    pub mod structure;
     pub const CLEAR: &str = "Clear";
 
     pub fn first(count: usize) -> String {
@@ -584,8 +588,16 @@ pub(crate) mod table_tools {
         format!("Filtered by {column}")
     }
 
-    pub fn location(row: usize, column: usize) -> String {
-        format!("Row {row} · Col {column}")
+    pub fn location(record: usize, column: usize, header: bool) -> String {
+        if header && record == 0 {
+            format!("Header · Col {column}")
+        } else {
+            format!("Row {record} · Col {column}")
+        }
+    }
+
+    pub fn cells(count: usize) -> String {
+        format!("{count} cells")
     }
 
     pub fn size(rows: usize, columns: usize) -> String {

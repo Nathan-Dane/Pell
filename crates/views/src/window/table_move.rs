@@ -1,6 +1,6 @@
 use super::{Screen, WindowSessions};
 use crate::{
-    presentation::{Presenter, TableMove, TableMoveReply, TableMoveWork},
+    presentation::{Presenter, TableEdit, TableMove, TableMoveReply, TableMoveWork},
     surface::SurfaceKey,
 };
 use pell_actions::{OpenId, Rejection};
@@ -17,13 +17,40 @@ impl WindowSessions {
         }
     }
 
-    /// Select the source in the live grid first. Pass the original hit or keyboard frame.
+    /// Capture the active cell for a keyboard move.
     pub fn capture_table_move(&mut self, surface: SurfaceKey) -> Result<TableMove, Rejection> {
+        self.capture_row(surface, None)
+    }
+
+    /// The grip identifies a file row independently of the active cell.
+    pub fn capture_table_drag(
+        &mut self,
+        surface: SurfaceKey,
+        record: usize,
+    ) -> Result<TableMove, Rejection> {
+        self.capture_row(surface, Some(record))
+    }
+
+    fn capture_row(
+        &mut self,
+        surface: SurfaceKey,
+        drag: Option<usize>,
+    ) -> Result<TableMove, Rejection> {
         let (presenter, busy) = self.move_presenter(surface.open)?;
         if busy {
             return Err(Rejection::Busy);
         }
-        presenter.capture_move(surface)
+        presenter.capture_move(surface, None, drag)
+    }
+
+    /// Schedule against the current file selection and deliver via `deliver_table_move`.
+    pub fn start_table_edit(
+        &mut self,
+        surface: SurfaceKey,
+        edit: TableEdit,
+    ) -> Result<TableMoveWork, Rejection> {
+        let (presenter, busy) = self.move_presenter(surface.open)?;
+        presenter.plan_edit(surface, edit, busy)
     }
 
     /// Drop on a zero-based final file record. Schedule the returned work off-thread.
@@ -43,7 +70,7 @@ impl WindowSessions {
         }
     }
 
-    /// Returns false for a byte-identical move. A change requires a fresh table index.
+    /// Returns false for a byte-identical edit. A change requires a fresh table index.
     pub fn deliver_table_move(&mut self, reply: TableMoveReply) -> Result<bool, Rejection> {
         let (presenter, busy) = self.move_presenter(reply.open())?;
         presenter.apply_move(reply, busy)

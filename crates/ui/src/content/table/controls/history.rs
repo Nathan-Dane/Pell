@@ -469,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_sort_reveals_last_row_once_then_tab_restore_keeps_scroll() {
+    fn hidden_sort_starts_at_top_and_file_order_reveals_once_then_preserves_scroll() {
         use crate::content::table::{position, scrolling_renderer, selected};
         use pell_views::{
             presentation::Presenter,
@@ -503,7 +503,20 @@ mod tests {
             .painted_layout(&live, live.surface_key())
             .expect("frame");
         assert!(!layout.rows().contains(&cell.row));
+        assert!(!live.take_reveal());
+        assert_eq!(live.position.record, 0);
+        let work = live
+            .start_order(Order::default())
+            .expect("restore file order");
+        live.accept_order(work.run(|| false).expect("file order"))
+            .expect("current");
+        let cell = selected(&live).expect("same file cell");
+        assert_eq!(cell.row, 1);
         assert!(live.take_reveal());
+        let renderer = scrolling_renderer(&live);
+        let layout = renderer
+            .painted_layout(&live, live.surface_key())
+            .expect("reset frame");
         live.set_position(position(layout.reveal(cell).expect("reveal")));
         assert!(
             scrolling_renderer(&live)

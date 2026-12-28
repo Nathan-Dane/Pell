@@ -1134,3 +1134,762 @@ fn table_switch_unchanged_source_visit_keeps_grid_ownership_on_either_side_of_de
         assert_eq!(&input.text[input.selected()], "b");
     }
 }
+
+#[test]
+fn table_edit_restores_file_selection_and_undo_restores_exact_bytes() {
+    use crate::presentation::TableEdit::*;
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    for (mutation, selected, expected) in [
+        (
+            Replace("q,\"r".into()),
+            (2, 0),
+            TEXT.replace("\"港\r\n船\"", "\"q,\"\"r\""),
+        ),
+        (AppendRow, (5, 0), format!("{TEXT}\n,")),
+        (
+            AppendColumn,
+            (0, 2),
+            "\u{feff}a,b,\r\n1,2,\n\"港\r\n船\",3,\r1,2,\n1,2,".into(),
+        ),
+    ] {
+        let mut window = WindowSessions::new(opened().0);
+        let id = window.active_id().expect("active");
+        let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+        assert_eq!(grid.cell_text(2, 0).as_deref(), Some("港\r\n船"));
+        assert_eq!(grid.cell_text(usize::MAX, 0), None);
+        grid.set_selected(matches!(mutation, Replace(_)).then_some((2, 0)));
+        let frame = grid.surface_key();
+        let reply = window
+            .start_table_edit(frame, mutation)
+            .expect("edit")
+            .run(|| false)
+            .expect("plan");
+        assert_eq!(window.deliver_table_move(reply), Ok(true));
+        rebuild(&mut window);
+        let p = presenter(&mut window);
+        assert_eq!(p.table(id).expect("grid").selected, Some(selected));
+        assert_eq!(p.draft().expect("changed").text(), expected);
+        p.activate(p.present().undo.activation.expect("undo"));
+        assert_eq!(p.draft().expect("restored").text(), TEXT);
+        assert!(!p.file_identity().expect("clean").modified);
+        assert!(p.present().undo.activation.is_none());
+    }
+}
+
+#[test]
+fn table_edit_rechecks_selection_and_rejects_busy_or_oversized_edits_without_history() {
+    use crate::presentation::TableEdit::*;
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let frame = select_row(&mut window, 2);
+    let pending = window.start_table_edit(frame, AppendRow).expect("first");
+    assert!(matches!(
+        window.start_table_edit(frame, AppendColumn),
+        Err(Rejection::Busy)
+    ));
+    pending
+        .run(|| false)
+        .expect("busy retry preserves first work");
+    let reply = window
+        .start_table_edit(frame, Replace("x".into()))
+        .expect("edit")
+        .run(|| false)
+        .expect("plan");
+    select_row(&mut window, 1);
+    select_row(&mut window, 2);
+    assert_eq!(window.deliver_table_move(reply), Err(Rejection::Stale));
+    for (text, result) in [
+        ("3".into(), Ok(false)),
+        ("x".repeat(EDITABLE_LIMIT), Err(Rejection::TooLarge)),
+        ("x".repeat(EDITABLE_LIMIT + 1), Err(Rejection::TooLarge)),
+    ] {
+        let reply = window
+            .start_table_edit(frame, Replace(text))
+            .expect("edit")
+            .run(|| false)
+            .expect("plan");
+        assert_eq!(window.deliver_table_move(reply), result);
+    }
+    let p = presenter(&mut window);
+    assert_eq!(p.draft().expect("unchanged").text(), TEXT);
+    assert!(p.present().undo.activation.is_none());
+}
+
+#[test]
+fn table_edits_preserve_projected_record_identity() {
+    use crate::presentation::TableEdit::*;
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    let mut grid = presenter(&mut window).table_mut(id).expect("live grid");
+    let request = grid
+        .start_order(Order {
+            sort: None,
+            filter: Some((1, "2".into())),
+        })
+        .expect("filter");
+    grid.accept_order(request.run(|| false).expect("projection"))
+        .expect("current order");
+    for edit in [Replace("other".into()), AppendRow, AppendColumn] {
+        let surface = select_row(&mut window, 4);
+        let reply = window
+            .start_table_edit(surface, edit)
+            .expect("edit")
+            .run(|| false)
+            .expect("plan");
+        assert_eq!(window.deliver_table_move(reply), Ok(true));
+        let reply = work(&mut window).execute();
+        window.deliver_table(reply);
+        let g = presenter(&mut window).table(id).expect("rebuilt");
+        assert_eq!(g.file_record(2), Some(4));
+        assert_eq!(g.cell_text(4, 1).as_deref(), Some("other"));
+        if g.index().records() == 6 {
+            assert_eq!(g.file_record(3), Some(5));
+        }
+        assert!(g.moves_locked());
+    }
+}
+
+fn structural_edit(window: &mut WindowSessions, edit: crate::presentation::TableEdit) {
+    let id = window.active_id().expect("active");
+    let surface = presenter(window).table(id).expect("grid").surface_key();
+    let reply = window
+        .start_table_edit(surface, edit)
+        .expect("valid")
+        .run(|| false)
+        .expect("planned");
+    assert_eq!(window.deliver_table_move(reply), Ok(true));
+    rebuild(window);
+}
+
+fn structural_history(window: &mut WindowSessions, redo: bool) {
+    let p = presenter(window);
+    let view = p.present();
+    let command = if redo {
+        let super::super::Content::Source { redo, .. } = view.content else {
+            panic!("editor")
+        };
+        redo
+    } else {
+        view.undo
+    };
+    p.activate(command.activation.expect("history"));
+    rebuild(window);
+}
+
+#[test]
+fn table_edit_deleting_either_order_key_retires_both_until_undo() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    for column in [0, 1] {
+        let mut window = WindowSessions::new(opened().0);
+        let id = window.active_id().expect("tab");
+        let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+        let order = Order {
+            sort: Some((0, Direction::Descending)),
+            filter: Some((1, "2".into())),
+        };
+        let work = grid.start_order(order.clone()).expect("order");
+        grid.accept_order(work.run(|| false).expect("project"))
+            .expect("accept");
+        assert_eq!(grid.display_rows(), 3);
+        structural_edit(
+            &mut window,
+            crate::presentation::TableEdit::DeleteColumn(column),
+        );
+        for redo in [false, true] {
+            let g = presenter(&mut window).table(id).expect("file order");
+            assert_eq!(g.order(), None);
+            assert_eq!(g.display_rows(), 5);
+            assert!((0..5).all(|row| g.file_record(row) == Some(row)));
+            if !redo {
+                structural_history(&mut window, false);
+                let g = presenter(&mut window).table(id).expect("undo");
+                assert_eq!(g.order(), Some(&order));
+                assert_eq!(g.display_rows(), 3);
+                structural_history(&mut window, true);
+            }
+        }
+    }
+}
+
+#[test]
+fn table_edit_column_history_restores_width_pins_and_projected_order() {
+    use crate::presentation::TableEdit::*;
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+    assert!(grid.column_widths().is_empty());
+    grid.set_column_widths(vec![Some(90.), Some(120.)]);
+    grid.set_header(true);
+    grid.set_requested_pins(1);
+    let order = Order {
+        sort: Some((1, Direction::Descending)),
+        filter: Some((1, "2".into())),
+    };
+    let request = grid.start_order(order.clone()).expect("sort");
+    grid.accept_order(request.run(|| false).expect("order"))
+        .expect("live");
+    grid.set_selected(Some((3, 1)));
+    assert!(
+        !presenter(&mut window)
+            .file_identity()
+            .expect("file")
+            .modified
+    );
+    structural_edit(&mut window, InsertColumn(0));
+    let g = presenter(&mut window).table(id).expect("grid");
+    assert_eq!(g.selected, Some((0, 0)));
+    assert_eq!(g.requested_pins(), 2);
+    assert_eq!(g.column_widths(), [None, Some(90.), Some(120.)]);
+    assert_eq!(g.order().expect("projection").sort.expect("sort").0, 2);
+    assert_eq!(
+        g.order()
+            .expect("projection")
+            .filter
+            .as_ref()
+            .expect("filter")
+            .0,
+        2
+    );
+    structural_edit(&mut window, DeleteColumn(2));
+    let g = presenter(&mut window).table(id).expect("grid");
+    assert_eq!(g.order(), None);
+    assert_eq!(g.column_widths(), [None, Some(90.)]);
+    structural_history(&mut window, false);
+    let g = presenter(&mut window).table(id).expect("grid");
+    assert_eq!(g.display_rows(), 4);
+    assert_eq!(g.file_record(2), Some(3));
+    assert_eq!(g.column_widths()[2], Some(120.));
+    structural_history(&mut window, false);
+    let g = presenter(&mut window).table(id).expect("grid");
+    assert_eq!(g.requested_pins(), 1);
+    assert_eq!(g.column_widths(), [Some(90.), Some(120.)]);
+    assert_eq!(g.selected, Some((3, 1)));
+    assert_eq!(g.order(), Some(&order));
+    assert_eq!(presenter(&mut window).draft().expect("draft").text(), TEXT);
+    structural_history(&mut window, true);
+    structural_history(&mut window, true);
+    assert_eq!(
+        presenter(&mut window).table(id).expect("grid").order(),
+        None
+    );
+    structural_history(&mut window, false);
+    structural_edit(&mut window, DeleteColumn(1));
+    assert_eq!(
+        presenter(&mut window)
+            .table(id)
+            .expect("grid")
+            .requested_pins(),
+        1
+    );
+    structural_history(&mut window, false);
+    assert_eq!(
+        presenter(&mut window)
+            .table(id)
+            .expect("grid")
+            .requested_pins(),
+        2
+    );
+}
+
+#[test]
+fn table_edit_row_history_preserves_anchor_and_filtered_neighbors() {
+    use crate::presentation::TableEdit::*;
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+    grid.set_header(true);
+    let request = grid
+        .start_order(Order {
+            sort: Some((1, Direction::Descending)),
+            filter: Some((1, "2".into())),
+        })
+        .expect("order");
+    grid.accept_order(request.run(|| false).expect("order"))
+        .expect("order");
+    let impact = grid.deletion_impact(Some(1), 1)().expect("count all values");
+    assert_eq!((impact.row, impact.column, impact.hidden), (2, 5, 1));
+    grid.set_selected(Some((1, 1)));
+    let surface = grid.surface_key();
+    for edit in [
+        InsertRow {
+            anchor: 0,
+            after: false,
+        },
+        DeleteRow(0),
+        DeleteRow(2),
+        InsertColumn(3),
+        DeleteColumn(2),
+    ] {
+        assert!(matches!(
+            window.start_table_edit(surface, edit),
+            Err(Rejection::InvalidRange)
+        ));
+    }
+    let rows = |w: &mut WindowSessions| {
+        let g = presenter(w).table(id).expect("grid");
+        (0..g.display_rows())
+            .map(|r| g.file_record(r).expect("visible row"))
+            .collect::<Vec<_>>()
+    };
+    structural_edit(
+        &mut window,
+        InsertRow {
+            anchor: 1,
+            after: true,
+        },
+    );
+    assert_eq!(rows(&mut window), [0, 1, 2, 4, 5]);
+    assert_eq!(
+        presenter(&mut window).table(id).expect("grid").selected,
+        Some((2, 0))
+    );
+    assert_eq!(
+        presenter(&mut window).draft().expect("draft").text(),
+        TEXT.replacen("1,2\n", "1,2\n,\n", 1)
+    );
+    structural_edit(&mut window, DeleteRow(2));
+    assert_eq!(rows(&mut window), [0, 1, 3, 4]);
+    assert_eq!(
+        presenter(&mut window).table(id).expect("grid").selected,
+        Some((3, 0))
+    );
+    structural_history(&mut window, false);
+    assert_eq!(rows(&mut window), [0, 1, 2, 4, 5]);
+    structural_history(&mut window, false);
+    assert_eq!(rows(&mut window), [0, 1, 3, 4]);
+    structural_history(&mut window, true);
+    assert_eq!(rows(&mut window), [0, 1, 2, 4, 5]);
+    structural_history(&mut window, true);
+    assert_eq!(rows(&mut window), [0, 1, 3, 4]);
+}
+
+#[test]
+fn table_edit_sorted_gap_uses_file_anchor_and_pin_line_excludes_new_column() {
+    use crate::presentation::TableEdit::*;
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+    grid.set_header(true);
+    grid.set_requested_pins(1);
+    grid.set_column_widths(vec![None, Some(91.)]);
+    let request = grid
+        .start_order(Order {
+            sort: Some((1, Direction::Descending)),
+            filter: None,
+        })
+        .expect("sort");
+    grid.accept_order(request.run(|| false).expect("order"))
+        .expect("live");
+    assert_eq!(grid.file_record(1), Some(2));
+    structural_edit(
+        &mut window,
+        InsertRow {
+            anchor: 2,
+            after: false,
+        },
+    );
+    let g = presenter(&mut window).table(id).expect("rebuilt");
+    assert_eq!(g.file_record(1), Some(2));
+    assert_eq!(g.file_record(2), Some(3));
+    assert_eq!(g.file_record(3), Some(1));
+    assert_eq!(g.cell_text(2, 0).as_deref(), Some(""));
+    assert_eq!(g.cell_text(3, 0).as_deref(), Some("港\r\n船"));
+    structural_edit(&mut window, InsertColumn(1));
+    let g = presenter(&mut window).table(id).expect("rebuilt");
+    assert_eq!(g.requested_pins(), 1);
+    assert_eq!(g.column_widths(), [None, None, Some(91.)]);
+    structural_history(&mut window, false);
+    structural_history(&mut window, false);
+    let g = presenter(&mut window).table(id).expect("restored");
+    assert_eq!(g.file_record(1), Some(2));
+    assert_eq!(g.column_widths(), [None, Some(91.)]);
+    assert_eq!(g.requested_pins(), 1);
+}
+
+#[test]
+fn table_edit_losing_the_widest_row_retires_order_until_undo() {
+    use crate::presentation::TableEdit::DeleteRow;
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    let p = presenter(&mut window);
+    switch(p);
+    let input = p.source_input().expect("source");
+    p.insert_source(
+        &input,
+        Some(0..input.text.encode_utf16().count()),
+        "a,b\nx,y,z",
+    )
+    .expect("ragged source");
+    switch(p);
+    rebuild(&mut window);
+    for order in [
+        Order {
+            sort: Some((2, Direction::Descending)),
+            filter: None,
+        },
+        Order {
+            sort: None,
+            filter: Some((2, "z".into())),
+        },
+    ] {
+        let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+
+        let request = grid.start_order(order.clone()).expect("sort");
+        grid.accept_order(request.run(|| false).expect("projection"))
+            .expect("live");
+        assert_eq!(grid.file_record(0), Some(1));
+        structural_edit(&mut window, DeleteRow(1));
+        for _ in 0..2 {
+            let grid = presenter(&mut window).table(id).expect("shrunk");
+            assert_eq!(grid.index().columns(), 2);
+            assert_eq!(grid.order(), None);
+            assert!(!grid.moves_locked());
+            assert_eq!(grid.selected.map(|cell| cell.0), Some(0));
+            structural_history(&mut window, false);
+            let grid = presenter(&mut window).table(id).expect("restored");
+            assert_eq!(grid.order(), Some(&order));
+            assert_eq!(grid.file_record(0), Some(1));
+            assert_eq!(grid.file_record(1), order.filter.is_none().then_some(0));
+            structural_history(&mut window, true);
+        }
+        structural_history(&mut window, false);
+    }
+}
+
+#[test]
+fn table_edit_undo_keeps_replace_on_a_visible_filtered_row() {
+    use crate::presentation::TableEdit::Replace;
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    select_row(&mut window, 0);
+    structural_edit(&mut window, Replace("edited".into()));
+    let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+    let order = Order {
+        sort: None,
+        filter: Some((1, "3".into())),
+    };
+    let request = grid.start_order(order.clone()).expect("filter");
+    grid.accept_order(request.run(|| false).expect("projection"))
+        .expect("live");
+    structural_history(&mut window, false);
+    let grid = presenter(&mut window).table(id).expect("rebuilt");
+    assert_eq!(grid.order(), Some(&order));
+    assert_eq!(grid.selected, Some((2, 1)));
+    structural_edit(&mut window, Replace("visible".into()));
+    assert_eq!(
+        presenter(&mut window).draft().expect("draft").text(),
+        TEXT.replace(",3", ",visible")
+    );
+}
+
+#[test]
+fn range_edit_csv_copy_broadcast_clear_and_exact_history() {
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("tab");
+    select_row(&mut window, 4);
+    let grid = presenter(&mut window).table(id).expect("grid");
+    let data = grid.clipboard((0..5).collect()).expect("mapping");
+    let spans = [(2, 0..1), (4, 1..2)];
+    assert_eq!(
+        data.copy(&spans, || false).expect("tsv"),
+        "\"港\r\n船\"\t\n\t2"
+    );
+    let paste = data
+        .paste(&spans, "\"q\t\"\"r\"", || false)
+        .expect("scalar");
+    assert_eq!(paste.rectangle, None);
+    for (change, expected) in [
+        (
+            paste.edit,
+            "\u{feff}a,b\r\n1,2\n\"q\t\"\"r\",3\r1,2\n1,\"q\t\"\"r\"",
+        ),
+        (
+            data.clear(&spans, || false).expect("clear"),
+            "\u{feff}a,b\r\n1,2\n\"\",3\r1,2\n1,",
+        ),
+    ] {
+        structural_edit(&mut window, change);
+        let p = presenter(&mut window);
+        assert_eq!(p.draft().expect("draft").text(), expected);
+        assert_eq!(p.table(id).expect("grid").selected, Some((4, 1)));
+        structural_history(&mut window, false);
+        let p = presenter(&mut window);
+        assert_eq!(p.draft().expect("restored").text(), TEXT);
+        assert!(p.present().undo.activation.is_none());
+    }
+}
+
+#[test]
+fn range_edit_tsv_sorted_filtered_ragged_paste_and_exact_history() {
+    use crate::surface::table::clipboard::Failure;
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    const INPUT: &str = "\u{feff}name\tn\tv\r\nx1\t1\t\"a\"\nhidden\t3\tb\rx2\t2\tc";
+    const FORMATS: &[Builtin] = &[Builtin::Delimited(&Delimited {
+        format: Format {
+            id: "tsv",
+            extensions: &["tsv"],
+        },
+        delimiter: b'\t',
+        quote: Some(b'"'),
+        alternates: b"",
+    })];
+    let files = Files {
+        formats: FORMATS,
+        inspect: |_| {
+            Inspection::scripted(Script::new(INPUT.len() as u64, |_, _| {
+                Ok(INPUT.as_bytes().to_vec())
+            }))
+        },
+        checked: CheckedFiles::Fixture(Fixture {
+            probe: |_| Ok(DiskVersion::fixture(INPUT, 0)),
+            same_destination: |_, _| unreachable!(),
+            same_object: |_, _| unreachable!(),
+            create: |_, _| unreachable!(),
+            replace: |_, _, _| unreachable!(),
+        }),
+    };
+    let mut window = WindowSessions::new(files.open("sample.tsv".into()).expect("open").into());
+    let id = window.active_id().expect("active");
+    let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+    grid.set_header(true);
+    let order = grid
+        .start_order(Order {
+            sort: Some((1, Direction::Descending)),
+            filter: Some((0, "x".into())),
+        })
+        .expect("order");
+    grid.accept_order(order.run(|| false).expect("project"))
+        .expect("accept");
+    grid.set_selected(Some((3, 2)));
+    assert!(grid.clipboard(vec![0, 1, 3]).is_err());
+    let data = grid.clipboard(vec![0, 3, 1]).expect("mapping");
+    let spans = [(1, 2..3), (2, 1..2)];
+    assert_eq!(data.copy(&spans, || false).expect("holes"), "\tc\n1\t");
+    assert_eq!(
+        data.paste(&spans, "1\t2\t3\t4\r\n5\n6", || false),
+        Err(Failure::NoRoom {
+            rows: 1,
+            columns: 2
+        })
+    );
+    assert_eq!(
+        data.clear(&[(0, 0..1)], || false),
+        Err(Failure::InvalidRange)
+    );
+    let paste = data
+        .paste(&spans, "9\t\"q\t\"\"s\"\r\n8\n", || false)
+        .expect("grid");
+    assert_eq!(paste.rectangle, Some((1..3, 1..3)));
+    structural_edit(&mut window, paste.edit);
+    let p = presenter(&mut window);
+    assert_eq!(p.table(id).expect("grid").file_record(1), Some(3));
+    assert_eq!(
+        p.draft().expect("edited").text(),
+        "\u{feff}name\tn\tv\r\nx1\t8\t\"a\"\nhidden\t3\tb\rx2\t9\t\"q\t\"\"s\""
+    );
+    structural_history(&mut window, false);
+    let p = presenter(&mut window);
+    assert_eq!(p.draft().expect("restored").text(), INPUT);
+    assert!(p.present().undo.activation.is_none());
+}
+
+#[test]
+fn range_edit_refuses_stale_unsafe_hidden_and_read_only_without_history() {
+    use crate::{presentation::TableEdit, surface::table::clipboard::Failure};
+    use pell_format_tabular::CellValue;
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let (screen, script) = opened();
+    let mut window = WindowSessions::new(screen);
+    let id = window.active_id().expect("active");
+    let surface = select_row(&mut window, 2);
+    let grid = presenter(&mut window).table(id).expect("grid");
+    let data = grid.clipboard((0..5).collect()).expect("mapping");
+    let spans = [(2, 0..2)];
+    assert_eq!(data.copy(&spans, || true), Err(Failure::Canceled));
+    assert_eq!(
+        data.clear(&[(2, 0..2), (2, 1..2)], || false),
+        Err(Failure::InvalidRange)
+    );
+    assert_eq!(
+        data.paste(&spans, &"x".repeat(EDITABLE_LIMIT), || false),
+        Err(Failure::TooLarge)
+    );
+    assert_eq!(
+        data.paste(&spans, &"\t".repeat(4096), || false),
+        Err(Failure::NoRoom {
+            rows: 0,
+            columns: 4095
+        })
+    );
+    let unsafe_edit = data
+        .paste(&spans, "ok\tbad\0text", || false)
+        .expect("plan")
+        .edit;
+    let reply = window
+        .start_table_edit(surface, unsafe_edit)
+        .expect("edit")
+        .run(|| false)
+        .expect("plan");
+    assert_eq!(window.deliver_table_move(reply), Err(Rejection::RawControl));
+    let clear = data.clear(&spans, || false).expect("clear");
+    let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+    grid.begin_range((2, 1), crate::surface::table::RangeMode::Replace);
+    grid.drag_range((2, 0));
+    grid.end_range(true);
+    assert_eq!(grid.selection_count(), 2);
+    let reply = window
+        .start_table_edit(surface, clear.clone())
+        .expect("edit")
+        .run(|| false)
+        .expect("plan");
+    let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+    assert!(grid.escape_range());
+    assert_eq!(grid.selected, Some((2, 1)));
+    assert_eq!(window.deliver_table_move(reply), Err(Rejection::Stale));
+    let reply = window
+        .start_table_edit(surface, clear.clone())
+        .expect("edit")
+        .run(|| false)
+        .expect("plan");
+    select_row(&mut window, 1);
+    select_row(&mut window, 2);
+    assert_eq!(window.deliver_table_move(reply), Err(Rejection::Stale));
+    let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+    let order = grid
+        .start_order(Order {
+            sort: None,
+            filter: Some((1, "2".into())),
+        })
+        .expect("order");
+    grid.accept_order(order.run(|| false).expect("project"))
+        .expect("accept");
+    grid.set_selected(Some((1, 1)));
+    let surface = grid.surface_key();
+    let mixed = TableEdit::ReplaceCells(vec![
+        CellValue {
+            record: 1,
+            column: 1,
+            text: "ok".into(),
+        },
+        CellValue {
+            record: 2,
+            column: 1,
+            text: "hidden".into(),
+        },
+    ]);
+    let reply = window
+        .start_table_edit(surface, mixed)
+        .expect("edit")
+        .run(|| false)
+        .expect("plan");
+    assert_eq!(
+        window.deliver_table_move(reply),
+        Err(Rejection::InvalidRange)
+    );
+    let p = presenter(&mut window);
+    assert_eq!(p.draft().expect("unchanged").text(), TEXT);
+    assert!(p.present().undo.activation.is_none());
+
+    let mut inspection = Inspection::scripted(script)
+        .with_path("sample.csv".into())
+        .with_formats(TYPES);
+    let read = inspection.take_read().expect("read");
+    assert!(inspection.deliver(read.execute()));
+    let id = window.replace_active(Screen::Inspection(inspection));
+    let Some(Screen::Inspection(p)) = window.active_mut() else {
+        unreachable!()
+    };
+    let mut grid = p.table_mut(id).expect("grid");
+    grid.set_selected(Some((2, 1)));
+    let data = grid.clipboard((0..5).collect()).expect("mapping");
+    assert_eq!(data.copy(&spans, || false).expect("tsv"), "\"港\r\n船\"\t3");
+    let surface = grid.surface_key();
+    assert!(matches!(
+        window.start_table_edit(surface, clear),
+        Err(Rejection::Unavailable)
+    ));
+}
+
+#[test]
+fn range_sort_rechecks_retained_projection_across_edits_history_and_heading_changes() {
+    use crate::presentation::{TableEdit::Replace, table_tools::Choices};
+    let _guard = TABLE_JOB_TEST.lock().expect("exclusive slots");
+    let mut window = WindowSessions::new(opened().0);
+    let id = window.active_id().expect("active");
+    let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+    grid.set_header(true);
+    grid.set_selected(Some((0, 1)));
+    let mut choices = Choices::new(&grid);
+    let reply = choices
+        .cycle_sort(&mut grid, 1)
+        .expect("ascending")
+        .run(|| false)
+        .expect("reply");
+    grid.accept_order(reply).expect("accept");
+    assert_eq!(grid.file_record(1), Some(1));
+
+    // Record zero has the last ordinary rank. Ignore its edited key only
+    // while it is a heading, even when toggling without a rebuild.
+    structural_edit(&mut window, Replace("0".into()));
+    let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+    assert!(!grid.sort_stale());
+    grid.set_header(false);
+    assert!(grid.sort_stale());
+    grid.set_header(true);
+    grid.set_selected(Some((1, 1)));
+    structural_edit(&mut window, Replace("1".into()));
+    assert!(
+        !presenter(&mut window)
+            .table(id)
+            .expect("ordered")
+            .sort_stale()
+    );
+    let grid = presenter(&mut window).table(id).expect("grid");
+    let data = grid.clipboard(vec![0, 1, 3, 4, 2]).expect("mapping");
+    let edit = data
+        .clear(&[(1, 1..2), (2, 1..2)], || false)
+        .expect("clear");
+    let surface = grid.surface_key();
+    let reply = window
+        .start_table_edit(surface, edit)
+        .expect("edit")
+        .run(|| false)
+        .expect("plan");
+    assert_eq!(window.deliver_table_move(reply), Ok(true));
+    let job = work(&mut window);
+    assert!(job.requires_background());
+    assert_eq!(window.deliver_table(job.execute()), Accepted::Visible);
+    let grid = presenter(&mut window).table(id).expect("grid");
+    assert!(grid.sort_stale());
+    assert_eq!(grid.file_record(1), Some(1));
+    structural_history(&mut window, false);
+    assert!(!presenter(&mut window).table(id).expect("undo").sort_stale());
+    structural_history(&mut window, true);
+    let mut grid = presenter(&mut window).table_mut(id).expect("grid");
+    assert!(grid.sort_stale());
+    let mut choices = Choices::new(&grid);
+    for (direction, first) in [
+        (Some(Direction::Ascending), 4),
+        (Some(Direction::Descending), 2),
+        (None, 1),
+    ] {
+        assert_eq!(grid.next_sort(1), direction);
+        let reply = choices
+            .cycle_sort(&mut grid, 1)
+            .expect("cycle")
+            .run(|| false)
+            .expect("reply");
+        grid.accept_order(reply).expect("current");
+        assert_eq!(choices.direction, direction);
+        assert!(!grid.sort_stale());
+        assert_eq!(grid.file_record(1), Some(first));
+        assert_eq!(grid.selected, Some((1, 1)));
+    }
+}

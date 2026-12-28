@@ -250,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn table_status_names_only_the_displayed_position_and_size() {
+    fn table_status_keeps_file_rows_and_omits_hidden_positions() {
         use crate::presentation::gallery_table::{COMMA, synthetic};
         use crate::surface::table::Order;
         let mut grid = synthetic(b"hide,1\nkeep,2", COMMA).expect("grid");
@@ -259,26 +259,26 @@ mod tests {
         assert_eq!(
             status.document_labels(true),
             (
-                "Row 2 · Col 2 · 2 × 2".into(),
-                "Document details: Row 2 · Col 2 · 2 × 2".into()
+                "Row 1 · Col 2 · 2 × 2".into(),
+                "Document details: Row 1 · Col 2 · 2 × 2".into()
             )
         );
         let order = grid
             .start_order(Order {
-                filter: Some((0, "hide".into())),
+                filter: Some((0, "keep".into())),
                 sort: None,
             })
             .expect("filter")
             .run(|| false)
             .expect("projection");
         grid.accept_order(order).expect("filtered");
-        // Filtering moves the cursor to a visible record. Also exercise
+        // Filtering moves file row 1 to display row 0. Also exercise
         // an explicit selection outside the current projection.
         assert_eq!(
             table_tools::status(&grid).summary(),
             "Row 1 · Col 2 · 1 × 2"
         );
-        grid.set_selected(Some((1, 1)));
+        grid.set_selected(Some((0, 1)));
         let hidden = table_tools::status(&grid);
         assert_eq!(
             hidden.document_labels(false),

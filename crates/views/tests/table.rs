@@ -47,11 +47,11 @@ fn visible_ranges_preserve_original_bytes_and_distinguish_absence() {
     assert_eq!(all.cell(3, 1).expect("absent").kind, CellKind::Missing);
     assert_eq!(
         all.accessible_name(1, 1).expect("cell name").to_string(),
-        "Record 2, column 2, empty"
+        "Record 1, column 2, empty"
     );
     assert_eq!(
         all.accessible_name(1, 2).expect("cell name").to_string(),
-        "Record 2, column 3, missing"
+        "Record 1, column 3, missing"
     );
     for row in 0..=4 {
         for col in 0..=3 {
@@ -109,7 +109,7 @@ fn header_changes_labels_only_and_retires_old_frames() {
     );
     assert_eq!(
         after.accessible_name(0, 0).expect("cell name").to_string(),
-        "Record 1, column City"
+        "Record 0, column City"
     );
     assert_eq!(before.cells, after.cells);
     assert_eq!(grid.position.offset, 3.5);
@@ -249,7 +249,7 @@ fn headers_keep_full_names_even_when_the_painted_line_is_identical_or_blank() {
                 .accessible_name(1, i + 1)
                 .expect("cell name")
                 .to_string(),
-            format!("Record 2, column {name}")
+            format!("Record 1, column {name}")
         );
     }
     let row = grid

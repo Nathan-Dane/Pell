@@ -58,6 +58,13 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
             && self.index.records() > usize::from(self.header())
     }
 
+    /// Only the currently mounted consumer of this scan should invalidate.
+    pub fn owns_scan(&self, scan: &NumericScan) -> bool {
+        self.state.numeric.as_ref().is_some_and(|c| {
+            c.key == self.index_key() && scan.result.ptr_eq(&Arc::downgrade(&c.result))
+        })
+    }
+
     pub fn numeric_scales(&self) -> Option<Scales> {
         self.state
             .numeric
@@ -131,16 +138,16 @@ pub struct NumericScan {
 }
 
 impl NumericScan {
-    pub fn run(self) -> Result<(), TableError> {
+    pub fn run(&self) -> Result<(), TableError> {
         let index = TableIndex {
             key: self.key,
             bytes: &self.bytes,
-            offsets: self.offsets,
+            offsets: self.offsets.clone(),
         };
         let mut columns = Vec::new();
         columns.resize_with(index.columns(), ColumnScan::default);
         let mut fields = Vec::new();
-        for row in self.rows {
+        for row in self.rows.clone() {
             if self.result.strong_count() == 0 {
                 return Err(TableError::Stale);
             }

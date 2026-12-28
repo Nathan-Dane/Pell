@@ -73,10 +73,14 @@ pub(crate) fn grid(sessions: &mut WindowSessions) -> Option<GridState<'_, &mut T
 
 fn scan_numbers(live: &mut GridState<'_, &mut TablePane>, cx: &mut Context<Host>) {
     if let Some(scan) = live.start_numeric_scan() {
-        let job = cx.background_spawn(async move { scan.run() });
+        let job = cx.background_spawn(async move { scan.run().map(|()| scan) });
         cx.spawn(async move |host, cx| {
-            if job.await.is_ok() {
-                let _ = host.update(cx, |_, cx| cx.notify());
+            if let Ok(scan) = job.await {
+                let _ = host.update(cx, |host, cx| {
+                    if grid(&mut host.sessions).is_some_and(|g| g.owns_scan(&scan)) {
+                        cx.notify();
+                    }
+                });
             }
         })
         .detach();

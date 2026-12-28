@@ -17,16 +17,25 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
         row: Option<usize>,
         column: usize,
     ) -> impl FnOnce() -> Option<Impact> + Send + 'static + use<S> {
+        self.cancellable_impact(row, column, || false)
+    }
+
+    pub fn cancellable_impact<C: Fn() -> bool + Send + 'static>(
+        &self,
+        row: Option<usize>,
+        column: usize,
+        cancelled: C,
+    ) -> impl FnOnce() -> Option<Impact> + Send + 'static + use<S, C> {
         let bytes = self.index.bytes.to_vec();
         let offsets = self.index.offsets.clone();
         let key = self.index.key;
         let selection = self.selection();
-        let mapping = self.order().map(|_| {
-            (0..self.index.records())
-                .map(|r| self.display_row(r))
-                .collect::<Vec<_>>()
-        });
+        let projected = self.state.projection.as_ref().map(|p| p.records.clone());
+        let header = self.header();
         move || {
+            if cancelled() {
+                return None;
+            }
             let index = TableIndex {
                 bytes: &bytes,
                 offsets,
@@ -34,12 +43,42 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
             };
             let mut fields = Vec::new();
             let mut count = Impact::default();
-            for record in 0..index.records() {
+            // Sweep non-overlapping rectangles in display order. At a shared
+            // boundary remove the ending interval before adding its successor.
+            let mut events = selection
+                .rectangles()
+                .iter()
+                .flat_map(|r| {
+                    [
+                        (r.rows.start, true, r.columns.start, r.columns.end),
+                        (r.rows.end, false, r.columns.start, r.columns.end),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            events.sort_unstable();
+            let mut events = events.into_iter().peekable();
+            let mut active = std::collections::BTreeMap::new();
+            let mut visit = |record, display: Option<usize>| {
+                if cancelled() {
+                    return None;
+                }
+                if let Some(r) = display {
+                    while let Some((_, add, start, end)) = events.next_if(|e| e.0 <= r) {
+                        if add {
+                            active.insert(start, end);
+                        } else {
+                            active.remove(&start);
+                        }
+                    }
+                }
                 let (body, at) = index.record(record, &mut fields).ok()?;
-                let display = mapping.as_ref().map_or(Some(record), |m| m[record]);
                 for (i, f) in fields.iter().enumerate() {
                     let selected = !count.selection_filled
-                        && display.is_some_and(|r| selection.contains(r, i));
+                        && display.is_some()
+                        && active
+                            .range(..=i)
+                            .next_back()
+                            .is_some_and(|(_, end)| i < *end);
                     if (selected || i == column || Some(record) == row)
                         && !value(body, at, f, key.dialect).ok()?.is_empty()
                     {
@@ -55,8 +94,41 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
                         }
                     }
                 }
+                Some(())
+            };
+            if let Some(records) = projected {
+                let mut seen = vec![false; index.records()];
+                let visible = (0..usize::from(header && !seen.is_empty()))
+                    .chain(records.into_iter().filter(|&id| !header || id != 0));
+                for (rank, id) in visible.enumerate() {
+                    seen[id] = true;
+                    visit(id, Some(rank))?;
+                }
+                for (id, shown) in seen.into_iter().enumerate() {
+                    if !shown {
+                        visit(id, None)?;
+                    }
+                }
+            } else {
+                for id in 0..index.records() {
+                    visit(id, Some(id))?;
+                }
             }
             Some(count)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::presentation::gallery_table::example;
+    #[test]
+    fn cancellation_stops_an_active_count() {
+        let grid = example();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let work = grid.cancellable_impact(None, 0, move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2
+        });
+        assert!(work().is_none());
     }
 }

@@ -17,6 +17,8 @@ pub struct Scale {
     separator: char,
     most: u8,
     code: bool,
+    comparable: bool,
+    ambiguous: bool,
 }
 
 #[derive(Default)]
@@ -30,6 +32,10 @@ pub struct ColumnScan {
     non_integer: bool,
     leading_zero: bool,
     non_year: bool,
+    decimal_comma: bool,
+    grouped_comma: bool,
+    units: Option<(String, String)>,
+    mixed_units: bool,
 }
 
 struct Amount<'a> {
@@ -119,6 +125,18 @@ impl ColumnScan {
             self.low = n.value;
             self.high = n.value
         }
+        self.decimal_comma |= n.separator == Some(',');
+        self.grouped_comma |= n.integer.contains(',');
+        let prefix = n
+            .prefix
+            .trim_end()
+            .trim_end_matches(['+', '-', '−'])
+            .trim_end();
+        let suffix = n.suffix.trim_start();
+        let (currency, unit) = self
+            .units
+            .get_or_insert_with(|| (prefix.to_owned(), suffix.to_owned()));
+        self.mixed_units |= currency != prefix || unit != suffix;
         self.count += 1;
         self.low = self.low.min(n.value);
         self.high = self.high.max(n.value);
@@ -143,6 +161,8 @@ impl ColumnScan {
             separator: self.separator.unwrap_or('.'),
             most: self.most,
             code,
+            ambiguous: self.decimal_comma && self.grouped_comma,
+            comparable: !self.mixed_units,
         })
     }
 }
@@ -154,6 +174,9 @@ impl Scale {
     }
 
     pub fn mark(self, value: &str) -> Option<Mark> {
+        if self.ambiguous || !self.comparable {
+            return None;
+        }
         let n = parse(value)?.value;
         let a = self.low.min(0.);
         let b = self.high.max(0.);
@@ -181,7 +204,7 @@ impl Scale {
 
     /// Display only. Editing, copying, ordering and marks use the raw cell.
     pub fn display(self, value: &str, places: Places) -> Cow<'_, str> {
-        if self.code || places == Places::Auto {
+        if self.ambiguous || self.code || places == Places::Auto {
             return Cow::Borrowed(value);
         }
         let Some(n) = parse(value) else {

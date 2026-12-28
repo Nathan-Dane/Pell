@@ -10,6 +10,7 @@ use items::{Action, COUNT, Line, SORTS};
 pub(super) use items::{Intent, Part, Request, Selection};
 
 pub(super) struct Menu {
+    lifetime: std::sync::Arc<()>,
     pub(super) frame: Frame,
     at: Option<Point>,
     target: Selection,
@@ -177,6 +178,7 @@ impl Host {
             }
         });
         let mut menu = Menu {
+            lifetime: std::sync::Arc::new(()),
             _blur: blur,
             frame: Frame::new(&g, &actions),
             at,
@@ -201,7 +203,10 @@ impl Host {
             && menu
                 .actions()
                 .any(|(_, a)| a.deletion() || matches!(a, Cut | Clear)))
-        .then(|| g.deletion_impact(menu.target.row, col));
+        .then(|| {
+            let lifetime = std::sync::Arc::downgrade(&menu.lifetime);
+            g.cancellable_impact(menu.target.row, col, move || lifetime.strong_count() == 0)
+        });
         if (keyboard || at.is_none())
             && let Some(a) = menu.stops(&g).first().copied()
         {

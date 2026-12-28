@@ -1,4 +1,5 @@
 use super::*;
+use styles::{GroupId, OptionId};
 mod layers;
 mod prompt;
 use crate::{ButtonKind as Kind, controls::panel as kit};
@@ -10,18 +11,18 @@ use pell_views::{presentation::styles::Level, table_style::Toggle};
 pub(super) enum Key {
     Button(&'static str),
     Tile(Option<Reference>, bool),
-    Choice(Part, Option<Role>, &'static str, usize),
+    Choice(Part, Option<Role>, GroupId, OptionId),
+    FontEntry(Option<Role>, Option<Font>),
+    Tab(Part),
     Family(Option<Role>),
-    Reset(Part, &'static str),
+    Reset(Part, GroupId),
     Field,
 }
 
 impl Key {
     fn radius(&self) -> f32 {
         match self {
-            Self::Choice(_, _, label, _) if *label != l::CUSTOM_FONT && *label != l::INK.0 => {
-                kit::INNER
-            }
+            Self::Choice(_, _, label, _) if *label != GroupId::Ink => kit::INNER,
             Self::Tile(_, true) => kit::CONTROL - kit::GROUP_PAD,
             _ => kit::CONTROL,
         }
@@ -36,7 +37,7 @@ impl Key {
 
     fn text_role(&self) -> Option<Role> {
         match self {
-            Self::Choice(_, role, _, _) | Self::Family(role) => *role,
+            Self::Choice(_, role, _, _) | Self::Family(role) | Self::FontEntry(role, _) => *role,
             _ => None,
         }
     }
@@ -229,7 +230,7 @@ impl Host {
                 }
                 Part::ALL
                     .iter()
-                    .any(|(part, label)| *part == state.part && stop.key == Key::Button(label))
+                    .any(|(part, _)| *part == state.part && stop.key == Key::Tab(*part))
             });
             if let Some(stop) = target {
                 window.focus(&stop.focus, cx);
@@ -334,8 +335,9 @@ impl Host {
         if !primary
             && !m.alt
             && !m.shift
-            && let Some(Key::Choice(_, Some(role), label, 1)) = active.map(|i| &s.stops[i].key)
-            && (*label == l::SIZE || *label == l::PLACES.0)
+            && let Some(Key::Choice(_, Some(role), label, OptionId::Value(1))) =
+                active.map(|i| &s.stops[i].key)
+            && (*label == GroupId::Size || *label == GroupId::Places)
             && let Some(panel) = &s.panel
         {
             let role = *role;
@@ -350,7 +352,7 @@ impl Host {
             if let Some(delta) = delta {
                 window.prevent_default();
                 cx.stop_propagation();
-                let (next, step) = if *label == l::SIZE {
+                let (next, step) = if *label == GroupId::Size {
                     (
                         styles::size_step(&panel.style, role, delta),
                         Step::Size(role),
@@ -600,7 +602,7 @@ impl Builder<'_, '_> {
             }))
         });
         let hold = match origin {
-            Key::Choice(_, Some(role), l::SIZE, i @ (0 | 2)) => {
+            Key::Choice(_, Some(role), GroupId::Size, OptionId::Value(i @ (0 | 2))) => {
                 Some((role, if i == 0 { -1 } else { 1 }))
             }
             _ => None,
@@ -730,42 +732,37 @@ impl Builder<'_, '_> {
             };
             let ink = if active { p.accent } else { p.quiet };
             tabs = tabs.child(
-                self.keyed(
-                    Key::Button(label),
-                    l::CHOICE,
-                    Kind::Quiet,
-                    Action::Part(part),
-                )
-                .aria_label(label)
-                .role(Native::Tab)
-                .aria_selected(active)
-                .flex_1()
-                .min_w_0()
-                .h(px(52.))
-                .px_0()
-                .flex_col()
-                .gap(px(4.))
-                .text_size(px(12.))
-                .line_height(px(14.))
-                .text_color(rgb(ink))
-                .when(active, |e| e.bg(rgb(kit::tab(p))))
-                .when(missing && !active, |e| e.opacity(0.5))
-                .when(
-                    panel.edited && styles::changed(&panel.style, &panel.original, part),
-                    |e| {
-                        e.child(
-                            div()
-                                .absolute()
-                                .top(px(4.))
-                                .right(px(4.))
-                                .size(px(5.))
-                                .rounded(px(3.))
-                                .bg(rgb(p.accent)),
-                        )
-                    },
-                )
-                .child(art::map(part, ink, kit::contrast(p)))
-                .child(label),
+                self.keyed(Key::Tab(part), l::CHOICE, Kind::Quiet, Action::Part(part))
+                    .aria_label(label)
+                    .role(Native::Tab)
+                    .aria_selected(active)
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(52.))
+                    .px_0()
+                    .flex_col()
+                    .gap(px(4.))
+                    .text_size(px(12.))
+                    .line_height(px(14.))
+                    .text_color(rgb(ink))
+                    .when(active, |e| e.bg(rgb(kit::tab(p))))
+                    .when(missing && !active, |e| e.opacity(0.5))
+                    .when(
+                        panel.edited && styles::changed(&panel.style, &panel.original, part),
+                        |e| {
+                            e.child(
+                                div()
+                                    .absolute()
+                                    .top(px(4.))
+                                    .right(px(4.))
+                                    .size(px(5.))
+                                    .rounded(px(3.))
+                                    .bg(rgb(p.accent)),
+                            )
+                        },
+                    )
+                    .child(art::map(part, ink, kit::contrast(p)))
+                    .child(label),
             );
         }
         div()
@@ -1051,14 +1048,27 @@ mod tests {
     }
 
     #[test]
+    fn font_keys_survive_filtering_and_distinguish_installed_names() {
+        use super::{Font, Key, Role};
+        let key = |font| Key::FontEntry(Some(Role::Row), Some(font));
+        assert!(key(Font::Serif) != key(Font::Family("Serif".into())));
+        assert!(key(Font::Family("A".into())) != key(Font::Family("B".into())));
+    }
+
+    #[test]
     fn nested_faces_share_their_parent_corner_centers() {
-        use super::{Key, Part, kit, l};
+        use super::{GroupId, Key, OptionId, Part, kit};
         let tile = Key::Tile(None, false).radius();
         assert_eq!(kit::GROUP, kit::GROUP_PAD + tile);
         assert_eq!(tile, crate::controls::BUTTON_BORDER + kit::INNER);
         assert_eq!(tile, kit::GROUP_PAD + Key::Tile(None, true).radius());
-        for label in [l::DEFAULT_FOR, l::STYLE, l::SPACE, l::WEIGHT.0] {
-            let face = Key::Choice(Part::Table, None, label, 0).radius();
+        for label in [
+            GroupId::DefaultFor,
+            GroupId::Style,
+            GroupId::Space,
+            GroupId::Weight,
+        ] {
+            let face = Key::Choice(Part::Table, None, label, OptionId::Value(0)).radius();
             assert_eq!(kit::CONTROL, kit::INSET + face);
         }
     }

@@ -68,7 +68,7 @@ pub(super) struct State {
     copied: Option<String>,
     all: bool,
     tile_hover: Option<(usize, bool)>,
-    hover: Option<(&'static str, usize)>,
+    hover: Option<(styles::GroupId, styles::OptionId)>,
     anchor: Option<crate::controls::panel::Motion>,
     fonts: Vec<String>,
     popup_scroll: ScrollHandle,

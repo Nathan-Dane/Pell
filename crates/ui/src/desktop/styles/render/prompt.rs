@@ -57,7 +57,12 @@ impl Builder<'_, '_> {
                     let selected = state.all == (i == 1);
                     row = row.child(
                         self.keyed(
-                            Key::Choice(Part::Styles, None, l::DEFAULT_FOR, i),
+                            Key::Choice(
+                                Part::Styles,
+                                None,
+                                GroupId::DefaultFor,
+                                OptionId::Value(i),
+                            ),
                             l::CHOICE,
                             if selected {
                                 Kind::Selected
@@ -207,7 +212,7 @@ impl Builder<'_, '_> {
         let part = self.host.tabs.styles.part;
         let group = styles::groups(&panel.style, part)
             .into_iter()
-            .find(|g| g.label == l::INK.0 && g.role == Some(role))
+            .find(|g| g.id == GroupId::Ink && g.role == Some(role))
             .expect("ink");
         let mut list = div().flex().flex_col();
         for row in group.options.chunks(4).enumerate() {
@@ -217,13 +222,12 @@ impl Builder<'_, '_> {
                 let mark = if let Some(&v) = Ink::ALL.get(i) {
                     layers::ink_dot(self.p, v).into_any_element()
                 } else {
-                    art::picture(l::LINK, 0, self.p.quiet, self.p.card).into_any_element()
+                    art::picture(GroupId::Link, 0, self.p.quiet, self.p.card).into_any_element()
                 };
-                let selected =
-                    o.selected && (i >= 8 || !group.options.get(8).is_some_and(|o| o.selected));
+                let selected = o.selected && (o.id == OptionId::Link || !group.follows_parent());
                 line = line.child(
                     self.keyed(
-                        Key::Choice(part, Some(role), l::INK.0, i),
+                        Key::Choice(part, Some(role), GroupId::Ink, o.id),
                         l::CHOICE,
                         Kind::Quiet,
                         Action::Adjust(Box::new(o.style.clone()), None, Some(role)),
@@ -252,13 +256,13 @@ impl Builder<'_, '_> {
         let mut col = div().relative().flex().flex_col().gap(px(4.)).min_h_0();
         if let Some(g) = groups
             .iter()
-            .find(|g| g.label == l::WEIGHT.0 && g.role == role)
+            .find(|g| g.id == GroupId::Weight && g.role == role)
         {
             let mut weights = kit::choice(self.p).h(px(32.)).flex_none();
             for (i, opt) in g.options.iter().take(4).enumerate() {
                 weights = weights.child(
                     self.keyed(
-                        Key::Choice(state.part, role, l::WEIGHT.0, i),
+                        Key::Choice(state.part, role, GroupId::Weight, opt.id),
                         l::CHOICE,
                         if opt.selected {
                             Kind::Selected
@@ -337,11 +341,11 @@ impl Builder<'_, '_> {
                     .into_any_element()
                 })
                 .unwrap_or_else(|| {
-                    art::picture(l::LINK, 0, self.p.quiet, self.p.card).into_any_element()
+                    art::picture(GroupId::Link, 0, self.p.quiet, self.p.card).into_any_element()
                 });
             let item = self
                 .keyed(
-                    Key::Choice(state.part, role, l::CUSTOM_FONT, i),
+                    Key::FontEntry(role, font.clone()),
                     l::CHOICE,
                     Kind::Quiet,
                     Action::Adjust(Box::new(style), None, role),

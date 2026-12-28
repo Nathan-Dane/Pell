@@ -75,20 +75,17 @@ fn dark_shades_share_the_header_and_composite_over_the_preview() {
         (3, Header::Solid, 0x586889),
     ] {
         assert_eq!(
-            shade_sample(theme, header, labels::HEAD_FILL.0, i),
+            shade_sample(theme, header, GroupId::HeadFill, i),
             Some(color)
         );
-        assert_eq!(
-            shade_sample(theme, header, labels::ACCENT.0, 2),
-            Some(color)
-        );
+        assert_eq!(shade_sample(theme, header, GroupId::Accent, 2), Some(color));
     }
     for (label, index, alpha) in [
-        (labels::ACCENT.0, 1, 0.07),
-        (labels::LINE_SHADE.0, 0, 0.26),
-        (labels::LINE_SHADE.0, 1, 0.58),
-        (labels::FILL_SHADE.0, 0, 0.05),
-        (labels::FILL_SHADE.0, 1, 0.10),
+        (GroupId::Accent, 1, 0.07),
+        (GroupId::LineShade, 0, 0.26),
+        (GroupId::LineShade, 1, 0.58),
+        (GroupId::FillShade, 0, 0.05),
+        (GroupId::FillShade, 1, 0.10),
     ] {
         assert_eq!(
             shade_sample(theme, Header::Solid, label, index),
@@ -807,14 +804,14 @@ fn set_resets_keep_independent_text_and_hidden_dependencies() {
     s.row.italic = true;
     s.apply(crate::table_style::Change::FillShade(Shade::Clear));
     assert!(changed(&s, &original, Part::Rows));
-    let s = reset_set(&s, &original, Part::Rows, labels::NUMBERS).expect("override");
+    let s = reset_set(&s, &original, Part::Rows, GroupId::Numbers).expect("override");
     assert_eq!(s.number, original.number);
     assert!(s.row.italic);
     assert_eq!(s.fill, Fill::Alternate);
-    let s = reset_set(&s, &original, Part::Rows, labels::FILL_SHADE.0).expect("shade");
+    let s = reset_set(&s, &original, Part::Rows, GroupId::FillShade).expect("shade");
     assert_eq!(s.fill, Fill::Alternate);
     assert_eq!(s.fill_shade, original.fill_shade);
-    assert!(reset_set(&s, &original, Part::Header, labels::TEXT).is_none());
+    assert!(reset_set(&s, &original, Part::Header, GroupId::Text).is_none());
 }
 #[test]
 fn automatic_places_step_from_detected_precision_and_return_to_auto() {
@@ -851,4 +848,33 @@ fn independent_regular_text_is_not_dimmed_with_linked_numbers() {
             .iter()
             .any(|g| g.label == labels::FILL_SHADE.0 && g.inactive())
     );
+}
+
+#[test]
+fn repeated_translations_do_not_define_choice_or_reset_identity() {
+    let base = Style::default();
+    let mut edited = base.clone();
+    edited.fill = Fill::All;
+    let mut rows = groups(&edited, Part::Rows);
+    for group in &mut rows {
+        group.label = "Same";
+        for option in &mut group.options {
+            option.label = "Same".into();
+        }
+    }
+    let fill = rows.iter().find(|g| g.id == GroupId::Fill).expect("fill");
+    let reset = reset_set(&edited, &base, Part::Rows, fill.id).expect("local reset");
+    assert_eq!(reset.fill, base.fill);
+    let linked = rows
+        .iter()
+        .find(|g| g.role == Some(Role::Number) && g.id == GroupId::Font)
+        .expect("font");
+    assert!(linked.follows_parent());
+    for (i, option) in linked.options.iter().enumerate() {
+        assert!(
+            linked.options[..i]
+                .iter()
+                .all(|other| other.id != option.id)
+        );
+    }
 }

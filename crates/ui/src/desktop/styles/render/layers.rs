@@ -73,7 +73,7 @@ pub(super) fn sample(
         .child(name)
 }
 fn chain(p: Palette) -> impl IntoElement {
-    art::picture(l::LINK, 0, p.quiet, p.card)
+    art::picture(GroupId::Link, 0, p.quiet, p.card)
 }
 fn linked_opacity(p: Palette) -> f32 {
     if p.theme.borders == BorderPolicy::HighContrast {
@@ -85,13 +85,13 @@ fn linked_opacity(p: Palette) -> f32 {
 fn faded(e: Stateful<Div>, yes: bool, p: Palette) -> Stateful<Div> {
     e.when(yes, |e| e.opacity(linked_opacity(p)))
 }
-fn group<'a>(groups: &'a [Group], role: Role, label: &str) -> &'a Group {
+fn group(groups: &[Group], role: Role, label: GroupId) -> &Group {
     groups
         .iter()
-        .find(|g| g.role == Some(role) && g.label == label)
+        .find(|g| g.role == Some(role) && g.id == label)
         .expect("text set")
 }
-fn picture(p: Palette, style: &Style, label: &'static str, i: usize, ink: u32) -> AnyElement {
+fn picture(p: Palette, style: &Style, label: GroupId, i: usize, ink: u32) -> AnyElement {
     let theme = Theme {
         dark: kit::dark(p),
         contrast: kit::contrast(p),
@@ -99,7 +99,7 @@ fn picture(p: Palette, style: &Style, label: &'static str, i: usize, ink: u32) -
     if let Some(color) = styles::shade_sample(theme, style.header, label, i) {
         return dot(color, 22., p).into_any_element();
     }
-    if label == l::MARKS.0 && i == 0 {
+    if label == GroupId::Marks && i == 0 {
         return div()
             .font_weight(FontWeight::SEMIBOLD)
             .child("12")
@@ -108,21 +108,15 @@ fn picture(p: Palette, style: &Style, label: &'static str, i: usize, ink: u32) -
     art::picture(label, i, ink, kit::raised(p)).into_any_element()
 }
 impl Builder<'_, '_> {
-    fn set(
-        &mut self,
-        panel: &Panel,
-        label: &'static str,
-        value: String,
-        control: impl IntoElement,
-    ) {
+    fn set(&mut self, panel: &Panel, label: GroupId, value: String, control: impl IntoElement) {
         let part = self.host.tabs.styles.part;
         let p = self.p;
-        let title = if label == l::HEAD_FILL.0 || label == l::FILL.0 {
-            l::ACCENT.0
-        } else if label == l::FILL_SHADE.0 {
+        let title = if label == GroupId::HeadFill || label == GroupId::Fill {
+            GroupId::Accent.label()
+        } else if label == GroupId::FillShade {
             l::SHADE
         } else {
-            label
+            label.label()
         };
         let mut line = div()
             .flex()
@@ -169,8 +163,8 @@ impl Builder<'_, '_> {
             .tabs
             .styles
             .hover
-            .filter(|(label, _)| *label == g.label)
-            .and_then(|(_, i)| g.options.get(i))
+            .filter(|(label, _)| *label == g.id)
+            .and_then(|(_, i)| g.options.iter().find(|o| o.id == i))
             .or_else(|| g.options.iter().find(|o| o.selected))
             .map(|o| o.label.clone())
             .unwrap_or_default()
@@ -188,34 +182,39 @@ impl Builder<'_, '_> {
     fn bar(&mut self, g: &Group) -> Div {
         let p = self.p;
         let part = self.host.tabs.styles.part;
-        let label = g.label;
+        let label = g.id;
         let quiet = g.inactive();
         let mut well = kit::choice(p)
             .h(px(if g.role.is_some() { 32. } else { 40. }))
             .flex_1();
         let inherited = g.follows_parent();
-        for (i, opt) in g.options.iter().enumerate() {
-            let link = opt.label == l::LINK;
-            if label == l::ALIGN.0 && i == 3 && !link && g.role != Some(Role::Header) {
+        for opt in &g.options {
+            let id = opt.id;
+            let i = match id {
+                OptionId::Link => 0,
+                OptionId::Value(i) => i,
+            };
+            let link = opt.id == OptionId::Link;
+            if label == GroupId::Align && i == 3 && !link && g.role != Some(Role::Header) {
                 continue;
             }
-            if link && label == l::SIZE {
+            if link && label == GroupId::Size {
                 continue;
             }
             let step = g.step.filter(|_| i != 1);
-            let selected = opt.selected && !inherited && label != l::SIZE;
+            let selected = opt.selected && !inherited && label != GroupId::Size;
             let ink = if selected {
                 kit::chosen(p)
-            } else if label == l::SIZE && i != 1 {
+            } else if label == GroupId::Size && i != 1 {
                 kit::blue(p)
-            } else if g.role.is_some() && label != l::ALIGN.0 {
+            } else if g.role.is_some() && label != GroupId::Align {
                 p.ink
             } else {
                 kit::picture_ink(p)
             };
             let mut face = self
                 .keyed(
-                    Key::Choice(part, g.role, label, i),
+                    Key::Choice(part, g.role, label, opt.id),
                     l::CHOICE,
                     if !opt.enabled {
                         Kind::Disabled
@@ -232,12 +231,12 @@ impl Builder<'_, '_> {
                 .flex_1()
                 .h_full()
                 .text_color(rgb(ink))
-                .aria_label(l::choice(g.role, label, &opt.label))
+                .aria_label(l::choice(g.role, label.label(), &opt.label))
                 .aria_toggled(toggled(opt.selected && (!inherited || link)))
                 .when(selected && self.reduced, |e| e.bg(rgb(kit::raised(p))));
             if link {
                 face = face.child(chain(p));
-            } else if label == l::STYLE {
+            } else if label == GroupId::Style {
                 face = face.child(
                     div()
                         .when(i == 0, |e| e.font_weight(FontWeight::BOLD))
@@ -245,11 +244,11 @@ impl Builder<'_, '_> {
                         .when(i == 2, |e| e.underline())
                         .child(["B", "I", "U"][i]),
                 );
-            } else if label == l::CASE.0 {
+            } else if label == GroupId::Case {
                 face = face.child(["Tt", "TT", "tt"][i]);
-            } else if label == l::SIZE {
+            } else if label == GroupId::Size {
                 if i == 1 {
-                    let motion = self.motion(Key::Choice(part, g.role, label, i));
+                    let motion = self.motion(Key::Choice(part, g.role, label, opt.id));
                     // The center action relinks an override, so its target
                     // can differ from the size currently on screen.
                     let shown = &self
@@ -280,8 +279,8 @@ impl Builder<'_, '_> {
                         .on_hover(self.cx.listener(move |host, on: &bool, _, cx| {
                             let hover = &mut host.tabs.styles.hover;
                             if *on {
-                                *hover = Some((label, i));
-                            } else if *hover == Some((label, i)) {
+                                *hover = Some((label, id));
+                            } else if *hover == Some((label, id)) {
                                 *hover = None;
                             }
                             cx.notify();
@@ -289,7 +288,7 @@ impl Builder<'_, '_> {
             }
             well = well.child(faded(
                 face,
-                (inherited && !link && !(label == l::SIZE && i == 1)) || quiet,
+                (inherited && !link && !(label == GroupId::Size && i == 1)) || quiet,
                 p,
             ));
         }
@@ -339,7 +338,7 @@ impl Builder<'_, '_> {
                     })
                     .when(font.is_none(), |e| e.child(div().flex_1().child(l::MIXED)))
                     .items_center()
-                    .child(art::picture(l::FONT, 0, p.quiet, p.card)),
+                    .child(art::picture(GroupId::Font, 0, p.quiet, p.card)),
             );
         face.group("font")
     }
@@ -363,7 +362,12 @@ impl Builder<'_, '_> {
             };
             bar = bar.child(
                 self.keyed(
-                    Key::Choice(Part::Rows, Some(Role::Number), l::PLACES.0, i),
+                    Key::Choice(
+                        Part::Rows,
+                        Some(Role::Number),
+                        GroupId::Places,
+                        OptionId::Value(i),
+                    ),
                     l::CHOICE,
                     if next.is_some() || d == 0 {
                         Kind::Quiet
@@ -393,8 +397,12 @@ impl Builder<'_, '_> {
                     ))
                 })
                 .when(d == 0, |e| {
-                    let motion =
-                        self.motion(Key::Choice(Part::Rows, Some(Role::Number), l::PLACES.0, i));
+                    let motion = self.motion(Key::Choice(
+                        Part::Rows,
+                        Some(Role::Number),
+                        GroupId::Places,
+                        OptionId::Value(i),
+                    ));
                     e.overflow_hidden()
                         .text_color(rgb(self.p.ink))
                         .child(motion.roll(value, s.places as u8, self.reduced))
@@ -408,11 +416,16 @@ impl Builder<'_, '_> {
         let s = &panel.style;
         let text = styles::resolved(s, role);
         let g = |label| group(groups, role, label);
-        let font = self.family(s, Some(role), g(l::FONT).follows_parent());
-        let size = self.bar(g(l::SIZE));
+        let font = self.family(s, Some(role), g(GroupId::Font).follows_parent());
+        let size = self.bar(g(GroupId::Size));
         let colour = self
             .keyed(
-                Key::Choice(self.host.tabs.styles.part, Some(role), l::INK.0, 0),
+                Key::Choice(
+                    self.host.tabs.styles.part,
+                    Some(role),
+                    GroupId::Ink,
+                    OptionId::Value(0),
+                ),
                 l::CHOICE,
                 Kind::Quiet,
                 Action::Ask(Question::Colours(role), String::new()),
@@ -422,8 +435,8 @@ impl Builder<'_, '_> {
             .px_0()
             .bg(rgb(kit::well(p)))
             .map(|e| kit::outlined(e, p))
-            .when(g(l::INK.0).follows_parent(), |e| e.child(chain(p)))
-            .when(!g(l::INK.0).follows_parent(), |e| {
+            .when(g(GroupId::Ink).follows_parent(), |e| e.child(chain(p)))
+            .when(!g(GroupId::Ink).follows_parent(), |e| {
                 e.child(ink_dot(p, text.ink))
             });
         let row = || div().flex().gap(px(4.)).h(px(32.));
@@ -435,16 +448,16 @@ impl Builder<'_, '_> {
                 .child(control)
         };
         let first = row().child(font).child(short(size)).child(colour);
-        let style = self.bar(g(l::STYLE));
+        let style = self.bar(g(GroupId::Style));
         let middle = if role == Role::Number {
             self.places(s, facts.decimals.unwrap_or_default())
         } else {
-            self.bar(g(l::CASE.0))
+            self.bar(g(GroupId::Case))
         };
         let second = row()
             .child(short(style))
             .child(short(middle))
-            .child(self.bar(g(l::ALIGN.0)));
+            .child(self.bar(g(GroupId::Align)));
         let mut block = div()
             .flex()
             .flex_col()
@@ -452,14 +465,14 @@ impl Builder<'_, '_> {
             .child(first)
             .child(second);
         if role == Role::Number {
-            block = block.child(row().child(self.bar(g(l::MARKS.0))));
+            block = block.child(row().child(self.bar(g(GroupId::Marks))));
         }
         self.set(
             panel,
             if role == Role::Number {
-                l::NUMBERS
+                GroupId::Numbers
             } else {
-                l::TEXT
+                GroupId::Text
             },
             if role == Role::Number && facts.decimals.is_none() {
                 l::NO_NUMBERS.into()
@@ -500,7 +513,7 @@ impl Builder<'_, '_> {
                 .gap(px(4.))
                 .h(px(32.))
                 .flex_none()
-                .child(art::picture(l::PREVIEW, 0, p.quiet, p.card))
+                .child(art::picture(GroupId::Preview, 0, p.quiet, p.card))
                 .child(l::PREVIEW)
                 .child(div().flex_1())
                 .child(
@@ -521,20 +534,25 @@ impl Builder<'_, '_> {
         let groups = styles::groups(&panel.style, part);
         for g in &groups {
             if let Some(role) = g.role {
-                if g.label == l::FONT {
+                if g.id == GroupId::Font {
                     self.text_set(panel, &groups, role, facts);
                 }
                 continue;
             }
-            if g.label == l::FONT {
+            if g.id == GroupId::Font {
                 let font = self.family(&panel.style, None, false);
-                self.set(panel, l::FONT, String::new(), div().flex().child(font));
+                self.set(
+                    panel,
+                    GroupId::Font,
+                    String::new(),
+                    div().flex().child(font),
+                );
                 let mut row = kit::choice(p).h(px(40.));
                 for (i, label) in [l::NORMAL, l::COMPACT].into_iter().enumerate() {
                     let selected = facts.compact == (i == 1);
                     row = row.child(
                         self.keyed(
-                            Key::Choice(part, None, l::SPACE, i),
+                            Key::Choice(part, None, GroupId::Space, OptionId::Value(i)),
                             l::CHOICE,
                             if selected {
                                 Kind::Selected
@@ -547,8 +565,8 @@ impl Builder<'_, '_> {
                         .on_hover(self.cx.listener(move |host, on: &bool, _, cx| {
                             let hover = &mut host.tabs.styles.hover;
                             if *on {
-                                *hover = Some((l::SPACE, i));
-                            } else if *hover == Some((l::SPACE, i)) {
+                                *hover = Some((GroupId::Space, OptionId::Value(i)));
+                            } else if *hover == Some((GroupId::Space, OptionId::Value(i))) {
                                 *hover = None;
                             }
                             cx.notify();
@@ -558,7 +576,7 @@ impl Builder<'_, '_> {
                         .min_w_0()
                         .px_0()
                         .child(art::picture(
-                            l::SPACE,
+                            GroupId::Space,
                             i,
                             if selected {
                                 kit::chosen(p)
@@ -571,10 +589,10 @@ impl Builder<'_, '_> {
                 }
                 self.set(
                     panel,
-                    l::SPACE,
+                    GroupId::Space,
                     match self.host.tabs.styles.hover {
-                        Some((l::SPACE, 0)) => l::NORMAL,
-                        Some((l::SPACE, 1)) => l::COMPACT,
+                        Some((GroupId::Space, OptionId::Value(0))) => l::NORMAL,
+                        Some((GroupId::Space, OptionId::Value(1))) => l::COMPACT,
                         _ if facts.compact => l::COMPACT,
                         _ => l::NORMAL,
                     }
@@ -583,7 +601,7 @@ impl Builder<'_, '_> {
                 );
             } else {
                 let bar = self.bar(g).flex_none();
-                self.set(panel, g.label, self.hover_value(g), bar);
+                self.set(panel, g.id, self.hover_value(g), bar);
             }
         }
     }

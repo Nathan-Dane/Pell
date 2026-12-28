@@ -21,6 +21,7 @@ pub(super) struct Stage {
     first: Option<f32>,
     opening: Option<Vec<f32>>,
     drag: Option<f32>,
+    pressed_bar: bool,
     widths: Option<Widths>,
     scroll: Scroll,
     painted: Option<Rc<Painted>>,
@@ -64,6 +65,7 @@ impl Stage {
             opening,
             first,
             drag: None,
+            pressed_bar: false,
             widths: None,
             scroll: current(live),
             painted: None,
@@ -87,6 +89,7 @@ impl Stage {
         p: Palette,
         bounds: gpui::Bounds<Pixels>,
         window: &Window,
+        sheet: Option<f32>,
     ) -> Option<(Div, Rc<Painted>)> {
         self.painted = None;
         let width = bounds.size.width.as_f32();
@@ -163,9 +166,16 @@ impl Stage {
                         && w.previews.metrics.matches(&widths.previews.metrics)
                 })
                 .and(self.opening.as_deref());
-            let (columns, mut offset, vertical) =
-                place(&mut frame.view, &sizes, self.zoom, first, manual, original)?;
-            if vertical {
+            let (columns, mut offset, vertical) = place(
+                &mut frame.view,
+                &sizes,
+                self.zoom,
+                first,
+                manual,
+                original,
+                sheet,
+            )?;
+            if vertical && sheet.is_none() {
                 clear_window_buttons(
                     &mut frame.view,
                     &columns,
@@ -219,7 +229,7 @@ impl Stage {
             .absolute()
             .inset_0()
             .child(content)
-            .children(bar.map(|b| b.paint(p)));
+            .children(bar.map(|b| b.paint(p, sheet.is_some())));
         let painted = Rc::new(Painted {
             key: live.surface_key(),
             style: live.style().clone(),
@@ -278,6 +288,7 @@ fn place(
     first: Option<f32>,
     manual: &[Option<f32>],
     original: Option<&[f32]>,
+    sheet: Option<f32>,
 ) -> Option<(Columns, Point<Pixels>, bool)> {
     let natural = sizes.iter().sum::<f32>();
     let probe = Columns::new(&[], 1.)?;
@@ -290,6 +301,7 @@ fn place(
     let across = ((view.width - 36.) / least).min((view.width - 18.) / (least + 20.));
     let down = (view.height - 40.) / (normal.row_height() * view.records.max(1) as f32);
     let fit = zoom.min(across).min(down);
+    let mut floating = false;
     let (columns, x) = if fit >= 0.9 {
         let left = ((view.width - least * fit) / 2.).min(view.width - (least + 20.) * fit);
         // Columns uses an unscaled gutter and trailing clearance. Translate
@@ -311,7 +323,11 @@ fn place(
             })
             .collect::<Vec<_>>();
         if regular.iter().sum::<f32>() + gutter + 20. > view.width {
-            view.height = (view.height - 16.).max(0.);
+            if sheet.is_some() {
+                floating = true;
+            } else {
+                view.height = (view.height - BAR_LANE).max(0.);
+            }
         }
         (Columns::new(&regular, 1.)?, 0.)
     };
@@ -319,15 +335,36 @@ fn place(
     let top = layout.body_top();
     let tall =
         top + layout.row_height() * view.records.saturating_sub(usize::from(view.header)) as f32;
-    let vertical = tall > view.height;
-    let y = first
-        .map_or(
-            (view.height - tall - layout.heading().start) / 2.,
-            |first| first - layout.heading().start,
-        )
-        .clamp(0., (view.height - tall).max(0.));
+    // The moving sheet clips the rows. Interpolate from the original header
+    // even while all rows still fit, so crossing that threshold has no jump.
+    let y = if let Some(travel) = sheet {
+        let start = first.unwrap_or(HEADER_TOP);
+        let top = start + (HEADER_TOP - start) * travel;
+        (top - layout.heading().start).clamp(0., view.height)
+    } else {
+        first
+            .map_or(
+                (view.height - tall - layout.heading().start) / 2.,
+                |first| first - layout.heading().start,
+            )
+            .clamp(0., (view.height - tall).max(0.))
+    };
     view.height -= y;
+    let clearance = if floating { BAR_LANE } else { 0. };
+    let vertical = tall + clearance > view.height;
     Some((columns, point(px(x), px(y)), vertical))
+}
+
+const HEADER_TOP: f32 = crate::frame::TOP + crate::frame::GROUP + crate::frame::CLEAR;
+const BAR_LANE: f32 = 16.;
+const BAR_HEIGHT: f32 = 6.;
+
+fn sheet_progress(width: Pixels, progress: f32, reduced: bool) -> Option<f32> {
+    (width <= px(pell_design::placement::COMPACT_WIDTH)).then_some(if reduced {
+        1.
+    } else {
+        progress
+    })
 }
 
 // Overflow can push the fixed header up into the traffic lights. Shorten
@@ -349,7 +386,7 @@ fn clear_window_buttons(
     }
     let heading = columns.layout(*view, Scroll::default()).heading().start;
     let top = bounds.top() + offset.y + px(heading);
-    let header = px(crate::frame::TOP + crate::frame::GROUP + crate::frame::CLEAR);
+    let header = px(HEADER_TOP);
     let shift = (header - top).clamp(px(0.), px(view.height));
     offset.y += shift;
     view.height -= shift.as_f32();
@@ -398,17 +435,40 @@ impl Scrollbar {
         ((x - grab - self.start) / self.travel).clamp(0., 1.) * self.limit
     }
 
-    fn paint(self, p: Palette) -> Div {
+    fn hit(self, bounds: gpui::Bounds<Pixels>, at: Point<Pixels>) -> bool {
+        bounds.contains(&at)
+            && at.x >= bounds.left() + px(self.start)
+            && at.y >= bounds.bottom() - px(BAR_LANE)
+    }
+
+    fn bottom(floating: bool) -> f32 {
+        if floating {
+            3.
+        } else {
+            (BAR_LANE - BAR_HEIGHT) / 2.
+        }
+    }
+
+    fn paint(self, p: Palette, floating: bool) -> Div {
         div()
             .absolute()
             .left(px(self.left))
-            .bottom(px(5.))
+            .bottom(px(Self::bottom(floating)))
             .w(px(self.thumb))
-            .h(px(6.))
+            .h(px(BAR_HEIGHT))
             .rounded(px(3.))
             .bg(gpui::rgb(p.quiet))
             .opacity(0.65)
     }
+}
+
+fn bar_click(
+    pressed: bool,
+    bar: Option<Scrollbar>,
+    bounds: gpui::Bounds<Pixels>,
+    at: Point<Pixels>,
+) -> bool {
+    pressed || bar.is_some_and(|bar| bar.hit(bounds, at))
 }
 
 impl Painted {
@@ -469,6 +529,11 @@ impl Host {
         cx: &mut Context<Self>,
     ) -> Div {
         let root = div().relative().size_full().overflow_hidden();
+        let sheet = sheet_progress(
+            window.viewport_size().width,
+            self.style_progress(),
+            cx.reduce_motion() || pell_platform::reduced_motion(),
+        );
         let (Some(scene), Some(mut live)) = (self.table.as_mut(), grid(&mut self.sessions)) else {
             return root;
         };
@@ -482,7 +547,7 @@ impl Host {
         let stage = scene
             .stage
             .get_or_insert_with(|| Box::new(Stage::new(renderer, &live, top)));
-        let Some((content, painted)) = stage.draw(&live, renderer, p, bounds, window) else {
+        let Some((content, painted)) = stage.draw(&live, renderer, p, bounds, window, sheet) else {
             return root;
         };
         let wheel = painted.clone();
@@ -510,12 +575,15 @@ impl Host {
                             return;
                         };
                         stage.drag = None;
-                        let Some(bar) = press.bar else { return };
-                        let at = event.position - bounds.origin;
-                        let x = at.x.as_f32();
-                        if at.y < bounds.size.height - px(16.) || x < bar.start {
+                        stage.pressed_bar = false;
+                        let Some(bar) = press.bar.filter(|bar| bar.hit(bounds, event.position))
+                        else {
                             return;
-                        }
+                        };
+                        // GPUI delivers click after mouse-up, which clears drag.
+                        // Remember the press even if the sheet moves before release.
+                        stage.pressed_bar = true;
+                        let x = (event.position.x - bounds.left()).as_f32();
                         let Some(live) = grid(&mut host.sessions) else {
                             return;
                         };
@@ -625,6 +693,15 @@ impl Host {
                     let Some(live) = grid(&mut host.sessions) else {
                         return;
                     };
+                    if bar_click(
+                        stage.pressed_bar && matches!(event, ClickEvent::Mouse(_)),
+                        painted.bar,
+                        bounds,
+                        event.position(),
+                    ) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if !stage.accepts(&painted, &live) || stage.scroll != painted.scroll {
                         return;
                     }
@@ -665,7 +742,7 @@ mod tests {
         ] {
             let mut view = viewport(width);
             let (columns, offset, vertical) =
-                place(&mut view, &[120.; 5], 1.25, None, &[], None).expect("placement");
+                place(&mut view, &[120.; 5], 1.25, None, &[], None, None).expect("placement");
             let layout = columns.layout(
                 view,
                 Scroll {
@@ -688,52 +765,89 @@ mod tests {
         let mut tall = viewport(866.);
         tall.records = 10000;
         let (columns, _, vertical) =
-            place(&mut tall, &[120.; 5], 1.25, None, &[], None).expect("placement");
+            place(&mut tall, &[120.; 5], 1.25, None, &[], None, None).expect("placement");
         assert!(vertical);
         assert!(columns.layout(tall, Scroll::default()).rows().len() < 32);
     }
 
     #[test]
-    fn narrow_overflow_clears_window_buttons_and_keeps_scrollbar_and_hits_aligned() {
+    fn sheet_tracks_the_header_in_both_directions_even_before_rows_overflow() {
         let client = px(430.);
-        let height = 660. * 0.46;
-        let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(client, px(height)));
+        assert_eq!(sheet_progress(client, 0.2, true), Some(1.));
+        assert_eq!(sheet_progress(px(740.), 1., false), None);
+        for (records, height, sheet_top) in [(12, 660., 296.), (8, 666., 298.)] {
+            for progress in [0., 0.25, 0.5, 0.75, 1., 0.75, 0.5, 0.25, 0.] {
+                let mut view = viewport(430.);
+                view.pins = 0;
+                view.records = records;
+                let edge = height + (sheet_top - height) * progress;
+                view.height = edge;
+                let (columns, offset, vertical) = place(
+                    &mut view,
+                    &[120.; 5],
+                    1.,
+                    Some(105.),
+                    &[],
+                    None,
+                    sheet_progress(client, progress, false),
+                )
+                .unwrap();
+                let layout = columns.layout(view, Scroll::default());
+                let y = offset.y.as_f32();
+                assert_eq!(layout.heading().start + y, 105. - 38. * progress);
+                assert_eq!(view.height + y, edge);
+                if progress != 1. {
+                    continue;
+                }
+                assert!(vertical);
+                assert_eq!(layout.body_top() + y, 99.);
+                assert_eq!(layout.row(6).unwrap().end + y, 291.);
+                assert_eq!(layout.hit(80., 31. - y), None);
+                assert_eq!(
+                    layout.hit(80., 83. - y),
+                    Some(Hit::Cell { row: 0, column: 0 })
+                );
+                assert_eq!(
+                    layout.hit(80., 275. - y),
+                    Some(Hit::Cell { row: 6, column: 0 })
+                );
+                let end = columns.layout(
+                    view,
+                    Scroll {
+                        record: usize::MAX,
+                        ..Scroll::default()
+                    },
+                );
+                assert!(end.row(records - 1).unwrap().end + BAR_LANE <= view.height);
+            }
+        }
+    }
+
+    #[test]
+    fn floating_scrollbar_owns_presses_and_releases_above_the_sheet() {
         let mut view = viewport(430.);
-        view.records = 12;
-        view.height = height;
-        let (columns, mut offset, vertical) =
-            place(&mut view, &[120.; 5], 1., None, &[], None).unwrap();
-        assert!(vertical);
-        let before = columns.layout(view, Scroll::default());
-        let bar = Scrollbar::new(&columns, view, &before).unwrap();
-        let bottom = offset.y.as_f32() + view.height;
-        clear_window_buttons(
-            &mut view,
-            &columns,
-            &mut offset,
-            bounds,
-            pell_platform::Caption::TrafficLights,
-            client,
-        );
+        view.pins = 0;
+        let columns = Columns::new(&[120.; 5], 1.).unwrap();
         let layout = columns.layout(view, Scroll::default());
-        let top = offset.y.as_f32() + layout.heading().start;
-        assert_eq!(top + layout.row_height() / 2., 83.);
-        assert_eq!(top + layout.row_height(), 99.);
-        assert_eq!(offset.y.as_f32() + view.height, bottom);
-        assert_eq!(
-            Scrollbar::new(&columns, view, &layout).unwrap().thumb,
-            bar.thumb
-        );
-        let hit = |y: f32| layout.hit(80., y - offset.y.as_f32());
-        assert_eq!(hit(31.), None);
-        assert_eq!(hit(top + 16.), Some(Hit::Cell { row: 0, column: 0 }));
-        assert_eq!(hit(top + 48.), Some(Hit::Cell { row: 1, column: 0 }));
+        let bar = Scrollbar::new(&columns, view, &layout).unwrap();
+        let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(px(430.), px(296.)));
+        let bottom = bounds.bottom().as_f32() - Scrollbar::bottom(true);
+        assert_eq!((bottom - BAR_HEIGHT, bottom), (287., 293.));
+        assert_eq!(Scrollbar::bottom(false), 5.);
+        let thumb = point(px(bar.left + 5.), px(290.));
+        let row = point(px(bar.left + 5.), px(275.));
+        assert!(bar.hit(bounds, thumb));
+        assert!(!bar.hit(bounds, row));
+        assert!(bar_click(true, Some(bar), bounds, row));
+        assert!(bar_click(false, Some(bar), bounds, thumb));
+        assert!(!bar_click(false, Some(bar), bounds, row));
+        assert!(bar_click(true, None, bounds, row));
     }
 
     #[test]
     fn wide_cells_fit_before_capping_and_keep_opening_widths_when_scrolled() {
         let mut wide = viewport(850.);
-        let (columns, _, _) = place(&mut wide, &[450., 120.], 1., None, &[], None).unwrap();
+        let (columns, _, _) = place(&mut wide, &[450., 120.], 1., None, &[], None, None).unwrap();
         let layout = columns.layout(wide, Scroll::default());
         let first = layout.column(0).unwrap();
         assert_eq!(first.end - first.start, 450.);
@@ -745,6 +859,7 @@ mod tests {
             None,
             &[Some(450.)],
             Some(&[450., 118., 150.]),
+            None,
         )
         .unwrap();
         let layout = columns.layout(
@@ -779,8 +894,16 @@ mod tests {
         assert!(translation(&layout, &sizes, 366., 511., first, 2.).is_none());
         view.width = 366.;
         view.height = 511.;
-        let (columns, _, _) =
-            place(&mut view, &sizes, layout.zoom(), Some(first), &[], None).expect("scrolls");
+        let (columns, _, _) = place(
+            &mut view,
+            &sizes,
+            layout.zoom(),
+            Some(first),
+            &[],
+            None,
+            None,
+        )
+        .expect("scrolls");
         let start = columns.layout(view, Scroll::default());
         assert_eq!(start.row_height(), 32.);
         let bar = Scrollbar::new(&columns, view, &start).expect("thumb");

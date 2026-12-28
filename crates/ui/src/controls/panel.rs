@@ -129,6 +129,33 @@ pub(crate) fn preview_ground(p: Palette) -> u32 {
 pub(crate) fn well(p: Palette) -> u32 {
     if dark(p) { 0x424d61 } else { 0xebeff6 }
 }
+/// Keep the button recipe, including its keyboard cue, inside the well.
+pub(crate) fn segment_palette(mut p: Palette) -> Palette {
+    p.theme.shape.control_radius = (p.theme.shape.control_radius - INSET).max(0.);
+    p
+}
+
+pub(crate) fn linked_opacity(p: Palette) -> f32 {
+    if contrast(p) { 0.6 } else { 0.42 }
+}
+
+/// Composite the inherited hint first. Fading the entire label afterwards
+/// would lose contrast even with white ink in the dark theme.
+pub(crate) fn linked_ink(p: Palette, rgb: u32, background: u32) -> u32 {
+    use pell_views::table_style::Paint;
+    let hint = Paint {
+        rgb,
+        alpha: linked_opacity(p),
+    }
+    .over(background);
+    Paint {
+        rgb: hint,
+        alpha: 1.,
+    }
+    .readable(background)
+    .rgb
+}
+
 pub(crate) fn choice(p: Palette) -> Div {
     div()
         .flex()
@@ -303,23 +330,17 @@ impl Motion {
             .opacity(opacity)
             .child(label)
     }
-    fn sample_ink(&self, weight: f32, ink: u32, background: u32, reduced: bool) -> (f32, u32) {
-        self.transition(weight, ink, reduced, 240.);
-        let (weight, rgb) = self.0.get().presented.expect("sample just presented");
-        let paint = pell_views::table_style::Paint { rgb, alpha: 1. }.readable(background);
-        (weight, paint.rgb)
-    }
-    pub(crate) fn sample(
+    pub(crate) fn sample_ink(
         &self,
-        face: Div,
         weight: f32,
         ink: u32,
         background: u32,
         reduced: bool,
-    ) -> Div {
-        let (weight, ink) = self.sample_ink(weight, ink, background, reduced);
-        face.font_weight(gpui::FontWeight(weight))
-            .text_color(rgb(ink))
+    ) -> (f32, u32) {
+        self.transition(weight, ink, reduced, 240.);
+        let (weight, rgb) = self.0.get().presented.expect("sample just presented");
+        let paint = pell_views::table_style::Paint { rgb, alpha: 1. }.readable(background);
+        (weight, paint.rgb)
     }
     pub(crate) fn bounds(&self) -> Option<Rect> {
         self.0.get().bounds
@@ -557,12 +578,26 @@ fn font_sample_ink_keeps_contrast_mid_transition() {
                     for ms in [0, 8, 16, 32, 64, 120, 240] {
                         motion = motion.at(now + std::time::Duration::from_millis(ms));
                         let (_, ink) = motion.sample_ink(700., color(b), bg, false);
+                        assert!(contrast_ratio(linked_ink(p, ink, bg), bg) >= 4.5);
                         assert!(
                             contrast_ratio(ink, bg) >= 4.5,
                             "{a:?}->{b:?} at {ms} on {bg:x}"
                         );
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn segment_focus_and_fill_use_the_same_inset_radius() {
+    for mut p in test_palettes() {
+        for radius in [0., CONTROL] {
+            p.theme.shape.control_radius = radius;
+            let inner = segment_palette(p);
+            for kind in [ButtonKind::Quiet, ButtonKind::Selected] {
+                assert_eq!(inner.theme.control(kind).radius, (radius - INSET).max(0.));
             }
         }
     }

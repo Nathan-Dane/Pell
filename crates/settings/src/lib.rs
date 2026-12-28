@@ -4,7 +4,10 @@
 //! values a person deliberately chose. A missing value inherits the built-in
 //! default. This crate reads and writes text only. Callers own file access.
 
+mod choices;
 mod contrast;
+use choices::{CONTRASTS, COUNTS, SPACINGS, THEMES, TRANSPARENCIES, decode, encode};
+pub use choices::{LineSpacing, StatusCounts, ThemeChoice, TransparencyChoice};
 
 use std::fmt;
 use std::ops::Range;
@@ -21,12 +24,22 @@ pub const VERSION: u64 = 1;
 pub const MAX_BYTES: usize = 64 * 1024;
 
 const VERSION_KEY: &str = "version";
+const THEME_KEY: &str = "theme";
 const CONTRAST_KEY: &str = "contrast";
+const TRANSPARENCY_KEY: &str = "transparency";
+const SPACING_KEY: &str = "line_spacing";
+const COUNTS_KEY: &str = "status_counts";
+const FOLDERS_KEY: &str = "folders_first";
 
 /// Every preference this build understands. Defaults are not written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
+    pub theme: ThemeChoice,
     pub contrast: ContrastChoice,
+    pub transparency: TransparencyChoice,
+    pub line_spacing: LineSpacing,
+    pub status_counts: StatusCounts,
+    pub folders_first: bool,
 }
 
 /// A settings document that was read successfully, with what this build may
@@ -83,24 +96,35 @@ impl SettingsDocument {
             document.refuse(RewriteRefusal::NewerVersion(version));
         }
         for (key, value) in &table {
-            match &**key.get_ref() {
-                VERSION_KEY => {}
-                CONTRAST_KEY => match value.get_ref() {
-                    DeValue::String(name) => match ContrastChoice::from_name(name) {
-                        Some(choice) => document.settings.contrast = choice,
-                        None => document.refuse(RewriteRefusal::UnknownValue(CONTRAST_KEY)),
-                    },
-                    _ => document.refuse(RewriteRefusal::UnknownValue(CONTRAST_KEY)),
+            let settings = &mut document.settings;
+            let value = value.get_ref();
+            let invalid = match &**key.get_ref() {
+                VERSION_KEY => continue,
+                THEME_KEY => decode(value, &mut settings.theme, THEMES, THEME_KEY),
+                CONTRAST_KEY => decode(value, &mut settings.contrast, CONTRASTS, CONTRAST_KEY),
+                TRANSPARENCY_KEY => decode(
+                    value,
+                    &mut settings.transparency,
+                    TRANSPARENCIES,
+                    TRANSPARENCY_KEY,
+                ),
+                SPACING_KEY => decode(value, &mut settings.line_spacing, SPACINGS, SPACING_KEY),
+                COUNTS_KEY => decode(value, &mut settings.status_counts, COUNTS, COUNTS_KEY),
+                FOLDERS_KEY => match value {
+                    DeValue::Boolean(on) => {
+                        settings.folders_first = *on;
+                        None
+                    }
+                    _ => Some(RewriteRefusal::UnknownValue(FOLDERS_KEY)),
                 },
-                other => document.refuse(RewriteRefusal::UnknownKey(other.to_owned())),
+                other => Some(RewriteRefusal::UnknownKey(other.to_owned())),
+            };
+            if let Some(reason) = invalid {
+                document.refuse(reason);
             }
         }
-        // Rewriting drops comments, so a commented document is kept by refusing.
-        // The parser does not report comments, but this schema makes them easy
-        // to find once nothing else was refused: every key is `version` or
-        // `contrast` and every value is an integer or a known choice name, none
-        // of which can contain `#`. Any `#` left must start a comment. Adding a
-        // key or value that can contain `#` requires a real comment check.
+        // No accepted key, number, boolean or choice name can contain '#'.
+        // Revisit this check before accepting free text.
         if text.contains('#') {
             document.refuse(RewriteRefusal::Comments);
         }
@@ -125,11 +149,18 @@ impl SettingsDocument {
             return Err(refusal.clone());
         }
         let mut text = format!("{VERSION_KEY} = {VERSION}\n");
-        if settings.contrast != ContrastChoice::default() {
-            text.push_str(&format!(
-                "{CONTRAST_KEY} = \"{}\"\n",
-                settings.contrast.name()
-            ));
+        encode(&mut text, THEME_KEY, settings.theme, THEMES);
+        encode(&mut text, CONTRAST_KEY, settings.contrast, CONTRASTS);
+        encode(
+            &mut text,
+            TRANSPARENCY_KEY,
+            settings.transparency,
+            TRANSPARENCIES,
+        );
+        encode(&mut text, SPACING_KEY, settings.line_spacing, SPACINGS);
+        encode(&mut text, COUNTS_KEY, settings.status_counts, COUNTS);
+        if settings.folders_first {
+            text.push_str(&format!("{FOLDERS_KEY} = true\n"));
         }
         Ok(text)
     }

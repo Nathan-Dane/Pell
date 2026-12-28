@@ -2,7 +2,11 @@ use super::*;
 use std::collections::HashSet;
 
 fn contrast<T>(catalog: &Catalog<T>) -> &Row {
-    &catalog.pages()[0].groups[0].rows[0]
+    catalog.pages()[0].groups[0]
+        .rows
+        .iter()
+        .find(|r| r.id == RowId("contrast"))
+        .expect("contrast")
 }
 
 fn choices(row: &Row) -> &[Choice] {
@@ -79,7 +83,7 @@ fn contrast_projects_settings_and_resolves_only_deliberate_changes() {
     let defaults = Settings::default();
     let catalog = Catalog::new(defaults, Access::Editable);
     check_catalog(&catalog);
-    assert_eq!(catalog.pages().len(), 1);
+    assert_eq!(catalog.pages().len(), 3);
     let row = contrast(&catalog);
     assert!(!row.changed);
     assert!(row.reset.is_none());
@@ -107,6 +111,7 @@ fn contrast_projects_settings_and_resolves_only_deliberate_changes() {
 fn rejects_foreign_forged_and_withdrawn_offers() {
     let settings = Settings {
         contrast: ContrastChoice::AlwaysOn,
+        ..Settings::default()
     };
     let catalog = Catalog::new(settings, Access::Editable);
     let intent = &contrast(&catalog).reset.as_ref().expect("reset").intent;
@@ -172,8 +177,16 @@ fn page(id: &'static str, name: &'static str, rows: Vec<Row>) -> Page {
 }
 
 fn fixture(state: Fixture) -> Catalog<Outcome> {
-    let base = Catalog::new(state.settings, Access::Editable);
+    // Keep this synthetic catalog limited to contrast and the fixture rows.
+    let mut base = Catalog::new(state.settings, Access::Editable);
+    base.pages.truncate(1);
+    base.pages[0].groups[0]
+        .rows
+        .retain(|row| row.id == RowId("contrast"));
+    base.bindings
+        .retain(|(intent, _)| intent.row() == RowId("contrast"));
     let mut catalog = Catalog {
+        reset_all: None,
         pages: base.pages,
         bindings: base
             .bindings
@@ -360,14 +373,14 @@ fn key<T>(panel: &mut Panel<T>, event: Event) -> Effect<'_, T> {
 const CHANGED: Target = Target::Page(Destination::Changed);
 
 #[test]
-fn single_category_search_and_changed_retire_all_previous_offers() {
+fn category_search_and_changed_retire_all_previous_offers() {
     let catalog = Catalog::new(Settings::default(), Access::Editable);
     let row = contrast(&catalog);
     let always = Target::Choice(row.id, choices(row)[1].id);
     let mut panel = Panel::new(catalog);
     let view = panel.present();
-    assert_eq!(view.navigation.len(), 2);
-    assert_eq!(view.navigation[1].changed, 0);
+    assert_eq!(view.navigation.len(), 4);
+    assert_eq!(view.navigation[3].changed, 0);
     let action = offered(&panel, always);
     let input = offered(&panel, Target::Search);
     let page = offered(&panel, CHANGED);
@@ -401,6 +414,7 @@ fn changed_resets_one_field_and_follows_the_next_surviving_control() {
     let both = Fixture {
         settings: Settings {
             contrast: ContrastChoice::AlwaysOn,
+            ..Settings::default()
         },
         wrap: true,
     };
@@ -442,6 +456,7 @@ fn changed_resets_one_field_and_follows_the_next_surviving_control() {
 fn replacing_access_withdraws_reset_and_restores_current_choice_after_change() {
     let settings = Settings {
         contrast: ContrastChoice::AlwaysOn,
+        ..Settings::default()
     };
     let mut panel = Panel::new(Catalog::new(settings, Access::Editable));
     let reset = Target::Reset(RowId("contrast"));
@@ -466,12 +481,13 @@ fn replacing_access_withdraws_reset_and_restores_current_choice_after_change() {
 fn reset_focus_survives_temporary_withdrawal_until_navigation_or_row_removal() {
     let settings = Settings {
         contrast: ContrastChoice::AlwaysOn,
+        ..Settings::default()
     };
     let id = RowId("contrast");
     let follow = Target::Choice(id, OptionId("follow-system"));
     for (on_changed, navigate, expected) in [
         (false, false, follow),
-        (false, true, CHANGED),
+        (false, true, READING),
         (true, false, CHANGED),
     ] {
         let mut panel = Panel::new(Catalog::new(settings, Access::Editable));
@@ -496,7 +512,7 @@ fn reset_focus_survives_temporary_withdrawal_until_navigation_or_row_removal() {
         panel.replace(Catalog::new(settings, Access::Editable));
         assert_eq!(panel.dispatch(&reset, Event::Activate), None);
         if on_changed || navigate {
-            assert_eq!(panel.present().focus, CHANGED);
+            assert_eq!(panel.present().focus, expected);
         }
     }
 }
@@ -515,8 +531,6 @@ fn keyboard_movement_never_commits_and_escape_peels_one_layer() {
         key(&mut panel, Event::Activate),
         Effect::Propose(Outcome::Apply(_))
     ));
-    activate(&mut panel, Target::Help(RowId("contrast")));
-    assert_eq!(key(&mut panel, Event::Escape), Effect::Refresh);
     assert_eq!(panel.present().query, "contrast");
     assert_eq!(key(&mut panel, Event::Escape), Effect::ScrollToTop);
     assert_eq!(key(&mut panel, Event::Escape), Effect::Close);
@@ -573,17 +587,15 @@ fn check_names<T>(panel: &Panel<T>) {
 fn every_offered_control_has_a_localized_name_including_popup_items() {
     let mut panel = Panel::new(populated());
     let contrast = RowId("contrast");
-    let help = Target::Help(contrast);
     let selected = Target::Choice(contrast, OptionId("follow-system"));
     assert_eq!(
-        panel.present().label(help),
-        Some("Help for Increased contrast")
+        panel.present().sections[0].groups[0].rows[0].help,
+        Some(en::HELP)
     );
     assert_eq!(
         panel.present().label(selected),
         Some("Increased contrast, Follow system")
     );
-    activate(&mut panel, help);
     check_names(&panel);
     let pages: Vec<_> = panel
         .present()
@@ -614,6 +626,7 @@ fn every_offered_control_has_a_localized_name_including_popup_items() {
     let mut changed = Panel::new(fixture(Fixture {
         settings: Settings {
             contrast: ContrastChoice::AlwaysOn,
+            ..Settings::default()
         },
         wrap: true,
     }));
@@ -787,6 +800,7 @@ fn changed_follows_the_next_row_after_a_nonprimary_choice_removes_the_first() {
     let mut state = Fixture {
         settings: Settings {
             contrast: ContrastChoice::AlwaysOn,
+            ..Settings::default()
         },
         wrap: true,
     };
@@ -817,6 +831,7 @@ fn reset_only_stepper_returns_to_its_own_control_when_available() {
 fn changed_retains_reset_only_row_position_then_falls_back_to_the_page() {
     let contrast = Settings {
         contrast: ContrastChoice::AlwaysOn,
+        ..Settings::default()
     };
     let choice = Target::Choice(RowId("contrast"), OptionId("always-on"));
     let wrap = Target::Control(RowId("wrap"));
@@ -920,6 +935,7 @@ fn changed_restores_the_original_position_after_pending_frames() {
                     } else {
                         ContrastChoice::AlwaysOn
                     },
+                    ..Settings::default()
                 },
                 wrap: removed != Some(wrap),
             };
@@ -945,6 +961,7 @@ fn changed_restores_the_original_position_after_pending_frames() {
                     panel.replace_pending(read_only(fixture(Fixture {
                         settings: Settings {
                             contrast: ContrastChoice::AlwaysOn,
+                            ..Settings::default()
                         },
                         wrap: true,
                     })));
@@ -965,6 +982,7 @@ fn pending_focus_depends_on_publication_status_even_with_unrelated_available_row
     let state = Fixture {
         settings: Settings {
             contrast: ContrastChoice::AlwaysOn,
+            ..Settings::default()
         },
         wrap: true,
     };
@@ -991,6 +1009,7 @@ fn pending_focus_depends_on_publication_status_even_with_unrelated_available_row
         catalog
     };
     let empty = || Catalog {
+        reset_all: None,
         pages: Vec::new(),
         bindings: Vec::new(),
     };
@@ -1063,6 +1082,7 @@ fn changed_menu_focus_follows_original_neighbors_across_removal_and_withdrawal()
 
     fn menus(states: [State; 4]) -> Catalog<RowId> {
         let mut catalog = Catalog {
+            reset_all: None,
             pages: vec![],
             bindings: vec![],
         };
@@ -1153,12 +1173,14 @@ fn changed_menu_focus_follows_original_neighbors_across_removal_and_withdrawal()
 fn reset_returns_to_appearance_after_empty_pending_catalogs() {
     let settings = Settings {
         contrast: ContrastChoice::AlwaysOn,
+        ..Settings::default()
     };
     let mut panel = Panel::new(Catalog::new(settings, Access::Editable));
     let appearance = panel.present().selected;
     activate(&mut panel, Target::Reset(RowId("contrast")));
     for _ in 0..2 {
         panel.replace_pending(Catalog {
+            reset_all: None,
             pages: vec![],
             bindings: vec![],
         });
@@ -1221,6 +1243,7 @@ fn pending_page_restoration_ends_on_navigation_or_terminal_deletion() {
             activate(&mut panel, CHANGED);
         }
         panel.replace_pending(Catalog {
+            reset_all: None,
             pages: vec![],
             bindings: vec![],
         });
@@ -1273,4 +1296,189 @@ fn widening_keeps_the_highlight_without_activating_or_reusing_the_menu_offer() {
             }
         );
     }
+}
+
+#[test]
+fn visibility_controls_changes_search_and_confirmation_without_losing_hidden_values() {
+    let settings = Settings {
+        theme: ThemeChoice::Dark,
+        transparency: TransparencyChoice::AlwaysSolid,
+        folders_first: true,
+        ..Settings::default()
+    };
+    for visible in [false, true] {
+        let catalog = Catalog::project(settings, Access::Editable, false, visible);
+        check_catalog(&catalog);
+        let mut panel = Panel::new(catalog);
+        assert_eq!(panel.present().count, if visible { 3 } else { 2 });
+        assert!(panel.reset_proposal().is_none());
+        search(&mut panel, "transparency");
+        assert_eq!(panel.present().count, usize::from(visible));
+        activate(&mut panel, CHANGED);
+        assert_eq!(panel.present().count, if visible { 3 } else { 2 });
+        assert_eq!(activate(&mut panel, Target::ResetAll), Effect::ResetAll);
+        assert_eq!(
+            panel.reset_proposal(),
+            Some(Settings {
+                transparency: if visible {
+                    TransparencyChoice::FollowSystem
+                } else {
+                    settings.transparency
+                },
+                ..Settings::default()
+            })
+        );
+        assert_eq!(
+            activate(&mut panel, Target::Reset(RowId("theme"))),
+            Effect::Propose(&Settings {
+                theme: ThemeChoice::FollowSystem,
+                ..settings
+            })
+        );
+        let protected = Catalog::project(settings, Access::ReadOnly, false, visible);
+        assert!(protected.bindings.is_empty());
+        panel.replace(protected);
+        assert!(panel.reset_proposal().is_none());
+        assert!(panel.present().offer(Target::ResetAll).is_none());
+    }
+}
+
+#[test]
+fn contrast_holds_reduced_without_changing_the_preference() {
+    let settings = Settings::default();
+    let mut panel = Panel::new(Catalog::project(settings, Access::Editable, true, true));
+    {
+        let view = panel.present();
+        let row = view.sections[0].groups[0].rows[2];
+        assert!(!row.changed);
+        assert!(choices(row)[1].selected);
+        assert_eq!(choices(row)[1].label, "Reduced");
+        assert!(choices(row).iter().all(|c| c.select.is_none()));
+        assert_eq!(view.navigation[0].changed, 0);
+    }
+    assert_eq!(
+        activate(&mut panel, Target::Choice(RowId("theme"), OptionId("dark"))),
+        Effect::Propose(&Settings {
+            theme: ThemeChoice::Dark,
+            ..settings
+        })
+    );
+    panel.replace(Catalog::project(settings, Access::Editable, false, true));
+    let view = panel.present();
+    let options = choices(view.sections[0].groups[0].rows[2]);
+    assert!(options[0].selected && options[1].select.is_some());
+}
+
+#[test]
+fn one_measured_overflow_folds_the_whole_page_and_resize_retires_offers() {
+    let mut panel = Panel::new(Catalog::new(Settings::default(), Access::Editable));
+    let theme = Target::Control(RowId("theme"));
+    let selected = Target::Choice(RowId("theme"), OptionId("follow-system"));
+    panel.set_layout(true, false);
+    let stale = offered(&panel, selected);
+    let folded = panel.present().needs_fold(|row| row.name != en::CONTRAST);
+    assert!(folded);
+    panel.set_layout(false, folded);
+    assert!(panel.dispatch(&stale, Event::Activate).is_none());
+    let view = panel.present();
+    assert!(
+        view.sections[0].groups[0]
+            .rows
+            .iter()
+            .all(|r| view.is_menu(r))
+    );
+    assert!(!view.narrow && view.offer(selected).is_none());
+    activate(&mut panel, theme);
+    let old = offered(&panel, selected);
+    panel.resized();
+    assert!(panel.dispatch(&old, Event::Activate).is_none());
+    key(&mut panel, Event::Travel(Travel::Down));
+    assert_eq!(
+        key(&mut panel, Event::Travel(Travel::Next)),
+        Effect::Refresh
+    );
+    assert_eq!(panel.present().popup, None);
+    assert_eq!(panel.present().focus, Target::Control(RowId("contrast")));
+    panel.set_layout(true, false);
+    check_names(&panel);
+    activate(&mut panel, Target::Selector);
+    key(&mut panel, Event::Travel(Travel::Down));
+    assert_eq!(
+        key(&mut panel, Event::Travel(Travel::Previous)),
+        Effect::Refresh
+    );
+    assert_eq!(panel.present().focus, Target::Search);
+    assert_eq!(
+        panel.present().selected,
+        Destination::Category(PageId("appearance"))
+    );
+}
+
+#[test]
+fn counts_always_use_a_menu_and_folders_toggle_is_independent() {
+    let mut panel = Panel::new(Catalog::new(Settings::default(), Access::Editable));
+    activate(&mut panel, READING);
+    let view = panel.present();
+    let rows = &view.sections[0].groups[0].rows;
+    assert!(choices(rows[0])[1].selected);
+    let Control::Menu(items) = &rows[1].control else {
+        panic!("counts menu")
+    };
+    assert_eq!(
+        items.iter().map(|o| o.label).collect::<Vec<_>>(),
+        ["Words and characters", "Words", "Hidden"]
+    );
+    activate(&mut panel, Target::Control(RowId("status_counts")));
+    let next = Settings {
+        status_counts: StatusCounts::Hidden,
+        ..Settings::default()
+    };
+    assert_eq!(
+        activate(
+            &mut panel,
+            Target::Choice(RowId("status_counts"), OptionId("hidden"))
+        ),
+        Effect::Propose(&next)
+    );
+    panel.replace(Catalog::new(next, Access::Editable));
+    activate(
+        &mut panel,
+        Target::Page(Destination::Category(PageId("files"))),
+    );
+    assert_eq!(
+        activate(&mut panel, Target::Control(RowId("folders_first"))),
+        Effect::Propose(&Settings {
+            folders_first: true,
+            ..next
+        })
+    );
+}
+
+#[test]
+fn reset_all_can_clear_visible_overrides_while_contrast_holds_transparency() {
+    let settings = Settings {
+        contrast: ContrastChoice::AlwaysOn,
+        transparency: TransparencyChoice::AlwaysSolid,
+        ..Settings::default()
+    };
+    let mut panel = Panel::new(Catalog::project(settings, Access::Editable, false, true));
+    activate(&mut panel, CHANGED);
+    assert_eq!(panel.present().count, 2);
+    assert_eq!(activate(&mut panel, Target::ResetAll), Effect::ResetAll);
+    assert_eq!(panel.reset_proposal(), Some(Settings::default()));
+    panel.replace(Catalog::project(settings, Access::ReadOnly, false, true));
+    assert_eq!(panel.reset_proposal(), None);
+}
+
+#[test]
+fn publication_conflicts_request_a_reread_and_preview_matches_sample() {
+    use storage::{ChangeError, failure_label};
+    assert_eq!(failure_label(&ChangeError::Stale), en::STALE);
+    assert_eq!(failure_label(&ChangeError::Busy), en::BUSY);
+    assert_eq!(
+        failure_label(&ChangeError::Refused(storage::RewriteRefusal::Comments)),
+        en::READ_ONLY
+    );
+    assert_eq!(en::PREVIEW_TEXT.split_whitespace().count(), 6);
+    assert_eq!(en::PREVIEW_TEXT.chars().count(), 28);
 }

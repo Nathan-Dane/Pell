@@ -58,9 +58,6 @@ pub(super) fn stops<'a, T>(
         .flat_map(|g| &g.rows)
     {
         let id = row.id;
-        if row.help.is_some() {
-            stops.push(Stop::named(Help(id), en::help(row.name)));
-        }
         if row.unavailable.is_some() {
             continue;
         }
@@ -69,7 +66,7 @@ pub(super) fn stops<'a, T>(
         }
         match &row.control {
             super::Control::Choice(options) | super::Control::Menu(options) => {
-                let menu = matches!(row.control, super::Control::Menu(_));
+                let menu = row.control.is_menu(panel.folded);
                 if menu && panel.popup != Some(Control(id)) {
                     if options.iter().any(|o| o.select.is_some())
                         && let Some(current) = options.iter().find(|o| o.selected)
@@ -130,9 +127,7 @@ pub(super) fn stops<'a, T>(
 impl Target {
     pub(super) fn row(self) -> Option<RowId> {
         match self {
-            Choice(id, _) | Control(id) | Decrease(id) | Increase(id) | Reset(id) | Help(id) => {
-                Some(id)
-            }
+            Choice(id, _) | Control(id) | Decrease(id) | Increase(id) | Reset(id) => Some(id),
             _ => None,
         }
     }
@@ -245,9 +240,14 @@ impl<T> Panel<T> {
             Event::Focus if target == self.focus => keep_focus = true,
             Event::Focus => {}
             Event::Travel(direction) if target == self.focus => {
-                focus = view.travel(direction)?;
-                if matches!(popup, Some(Help(_))) {
-                    popup = None;
+                if matches!(direction, Travel::Next | Travel::Previous)
+                    && let Some(owner) = popup.take()
+                {
+                    self.popup = None;
+                    self.focus = owner;
+                    focus = self.present().travel(direction).unwrap_or(owner);
+                } else {
+                    focus = view.travel(direction)?;
                 }
             }
             Event::Escape if target == self.focus => {
@@ -284,11 +284,10 @@ impl<T> Panel<T> {
                     focus = self.page_focus();
                     effect = Effect::ScrollToTop;
                 }
-                Help(_) => popup = (popup != Some(target)).then_some(target),
                 Control(id) if stop.action.is_none() => {
                     popup = Some(target);
                     focus = view.row(id).and_then(|r| match &r.control {
-                        super::Control::Menu(options) => options
+                        super::Control::Choice(options) | super::Control::Menu(options) => options
                             .iter()
                             .find(|o| o.selected)
                             .map(|o| Choice(id, o.id)),
@@ -318,9 +317,6 @@ impl<T> Panel<T> {
                 }
             },
             _ => return None,
-        }
-        if matches!(popup, Some(Help(id)) if focus != Help(id)) {
-            popup = None;
         }
         if !keep_focus {
             self.pending_destination = None;

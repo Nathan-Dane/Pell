@@ -5,6 +5,11 @@ use pell_settings::{
 
 const ALWAYS_ON: Settings = Settings {
     contrast: ContrastChoice::AlwaysOn,
+    theme: pell_settings::ThemeChoice::FollowSystem,
+    transparency: pell_settings::TransparencyChoice::FollowSystem,
+    line_spacing: pell_settings::LineSpacing::Standard,
+    status_counts: pell_settings::StatusCounts::WordsAndCharacters,
+    folders_first: false,
 };
 
 fn parse(text: &str) -> Result<SettingsDocument, SettingsError> {

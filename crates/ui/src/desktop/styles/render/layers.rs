@@ -38,6 +38,7 @@ pub(super) fn sample(
     p: Palette,
     motion: &kit::Motion,
     reduced: bool,
+    background: u32,
 ) -> Div {
     let name = font_name(font);
     let name = if let Some(t) = text {
@@ -64,6 +65,7 @@ pub(super) fn sample(
                     e,
                     t.weight.value() as f32,
                     theme.ink(t.ink, Ground::Plain).rgb,
+                    background,
                     reduced,
                 )
                 .text_size(px(t.size as f32))
@@ -299,6 +301,7 @@ impl Builder<'_, '_> {
         let text = role.map(|r| styles::resolved(s, r));
         let font = text.as_ref().map(|t| &t.font).or_else(|| s.common_font());
         let open = matches!(self.host.tabs.styles.question, Some(Question::Family(active)) if active == role);
+        let background = if open { kit::raised(p) } else { kit::well(p) };
         let value = font.map_or_else(|| l::MIXED.to_owned(), font_name);
         let face = self
             .keyed(
@@ -314,7 +317,7 @@ impl Builder<'_, '_> {
             .gap_0()
             .pl(px(if inherit { 3. } else { 10. }))
             .pr(px(1.))
-            .bg(rgb(if open { kit::raised(p) } else { kit::well(p) }))
+            .bg(rgb(background))
             .map(|e| kit::outlined(e, p))
             .when(inherit, |e| e.child(chain(p)))
             .child(
@@ -334,6 +337,7 @@ impl Builder<'_, '_> {
                             p,
                             &self.motion(Key::Family(role)),
                             self.reduced,
+                            background,
                         ))
                     })
                     .when(font.is_none(), |e| e.child(div().flex_1().child(l::MIXED)))

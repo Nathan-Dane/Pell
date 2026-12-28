@@ -133,11 +133,18 @@ pub(crate) fn choice(p: Palette) -> Div {
     div()
         .flex()
         .min_w_0()
-        .rounded(px(CONTROL))
+        .rounded(px(p.theme.shape.control_radius))
         .bg(rgb(well(p)))
         .p(px(INSET))
         .map(|e| outlined(e, p))
 }
+/// Resting indicator for a selected segment. Motion can replace its fill
+/// during a slide without moving the button or its keyboard focus ring.
+pub(crate) fn indicator(face: Stateful<Div>, p: Palette) -> Stateful<Div> {
+    face.font_weight(gpui::FontWeight::NORMAL)
+        .bg(rgb(raised(p)))
+}
+
 pub(crate) fn action(
     host: &Host,
     cx: &Context<Host>,
@@ -296,10 +303,23 @@ impl Motion {
             .opacity(opacity)
             .child(label)
     }
-    pub(crate) fn sample(&self, face: Div, weight: f32, ink: u32, reduced: bool) -> Div {
-        let (old, color, t) = self.transition(weight, ink, reduced, 240.);
-        face.font_weight(gpui::FontWeight(old + (weight - old) * t))
-            .text_color(rgb(color).blend(rgb(ink).alpha(t)))
+    fn sample_ink(&self, weight: f32, ink: u32, background: u32, reduced: bool) -> (f32, u32) {
+        self.transition(weight, ink, reduced, 240.);
+        let (weight, rgb) = self.0.get().presented.expect("sample just presented");
+        let paint = pell_views::table_style::Paint { rgb, alpha: 1. }.readable(background);
+        (weight, paint.rgb)
+    }
+    pub(crate) fn sample(
+        &self,
+        face: Div,
+        weight: f32,
+        ink: u32,
+        background: u32,
+        reduced: bool,
+    ) -> Div {
+        let (weight, ink) = self.sample_ink(weight, ink, background, reduced);
+        face.font_weight(gpui::FontWeight(weight))
+            .text_color(rgb(ink))
     }
     pub(crate) fn bounds(&self) -> Option<Rect> {
         self.0.get().bounds
@@ -421,4 +441,129 @@ fn reversed_motion_starts_at_last_painted_face_and_weight() {
     let (w, c) = motion.0.get().presented.expect("sample");
     assert!(w > 400. && w < 700. && c > 0 && c < 0xffffff);
     assert_eq!(motion.transition(400., 0, false, 240.), (w, c, 0.));
+}
+
+#[cfg(test)]
+pub(crate) fn test_palettes() -> impl Iterator<Item = Palette> {
+    use pell_design::appearance::{BorderPolicy, ColorScheme, Theme};
+    [ColorScheme::Light, ColorScheme::Dark]
+        .into_iter()
+        .flat_map(|scheme| {
+            [
+                BorderPolicy::Subtle,
+                BorderPolicy::Defined,
+                BorderPolicy::Minimal,
+                BorderPolicy::HighContrast,
+            ]
+            .into_iter()
+            .map(move |borders| {
+                Palette::new(Theme {
+                    scheme,
+                    borders,
+                    ..Theme::default()
+                })
+            })
+        })
+}
+
+#[cfg(test)]
+pub(crate) fn contrast_ratio(a: u32, b: u32) -> f64 {
+    let light = |color: u32| {
+        let channel = |shift: u32| {
+            let x = f64::from((color >> shift) & 255) / 255.;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0) + 0.05
+    };
+    let (a, b) = (light(a), light(b));
+    a.max(b) / a.min(b)
+}
+
+#[test]
+fn panel_text_and_choice_artwork_keep_contrast() {
+    for p in test_palettes() {
+        for (ink, bg, min) in [
+            (chosen(p), raised(p), 4.5),
+            (p.ink, well(p), 4.5),
+            (p.ink, ground(p), 4.5),
+            (p.ink, secondary(p), 4.5),
+            (picture_ink(p), well(p), 3.),
+            (blue(p), ground(p), 3.),
+            (blue(p), well(p), 3.),
+            (p.accent, tab(p), 4.5),
+            (p.quiet, ground(p), 4.5),
+        ] {
+            let ratio = contrast_ratio(ink, bg);
+            assert!(ratio >= min, "{ink:x} on {bg:x} gives {ratio}");
+        }
+    }
+}
+
+#[test]
+fn segmented_reversals_follow_presentation_time_across_dropped_frames() {
+    use std::time::Duration;
+    let start = Instant::now();
+    for schedule in [&[0, 8, 16, 24, 32, 48, 64][..], &[0, 16, 32, 64], &[0, 64]] {
+        let a = Rect::default();
+        let mut b = a;
+        b.origin.x = px(96.);
+        b.size.width = px(40.);
+        let mut forward = Frame::default();
+        for &ms in schedule {
+            let at = start + Duration::from_millis(ms);
+            let frame = forward.face(b, Some(a), true, false, at).expect("moving");
+            let t = ease(ms as f32 / 240.);
+            assert_eq!(frame.origin.x, px(96. * t));
+            assert_eq!(frame.size.width, px(40. * t));
+        }
+        let mut back = Frame::default();
+        let at = start + Duration::from_millis(64);
+        assert_eq!(
+            back.face(a, forward.selected, true, false, at),
+            forward.selected
+        );
+        let x = forward.selected.expect("interrupt").origin.x;
+        let next = back
+            .face(a, None, true, false, at + Duration::from_millis(96))
+            .expect("return");
+        assert_eq!(next.origin.x, x - x * ease(0.4));
+        assert_eq!(
+            back.face(a, None, true, false, at + Duration::from_millis(301)),
+            Some(a)
+        );
+        assert!(back.slide.is_none());
+    }
+}
+
+#[test]
+fn font_sample_ink_keeps_contrast_mid_transition() {
+    use pell_views::table_style::{Ground, Ink, Theme};
+    let now = Instant::now();
+    for p in test_palettes() {
+        let theme = Theme {
+            dark: dark(p),
+            contrast: contrast(p),
+        };
+        let color = |ink| theme.ink(ink, Ground::Plain).rgb;
+        for &a in Ink::ALL {
+            for &b in Ink::ALL {
+                for bg in [raised(p), well(p)] {
+                    let mut motion = Motion::default().at(now);
+                    motion.sample_ink(400., color(a), bg, false);
+                    for ms in [0, 8, 16, 32, 64, 120, 240] {
+                        motion = motion.at(now + std::time::Duration::from_millis(ms));
+                        let (_, ink) = motion.sample_ink(700., color(b), bg, false);
+                        assert!(
+                            contrast_ratio(ink, bg) >= 4.5,
+                            "{a:?}->{b:?} at {ms} on {bg:x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

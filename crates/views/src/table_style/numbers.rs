@@ -90,13 +90,14 @@ fn parse(value: &str) -> Option<Amount<'_>> {
     }
     let mut separators = integer.chars().filter(|c| !c.is_ascii_digit());
     if let Some(first) = separators.next()
-        && separators.any(|c| c != first)
+        && (Some(first) == separator || separators.any(|c| c != first))
     {
         return None;
     }
     let mut groups = integer.split([',', ' ', '\'', '’']);
     let first = groups.next()?;
     if first.is_empty()
+        || (first.len() > 3 && first.len() != integer.len())
         || !first.chars().all(digit)
         || groups.any(|g| g.len() != 3 || !g.chars().all(digit))
     {
@@ -186,11 +187,24 @@ impl Scale {
         self.most
     }
 
+    fn amount(self, value: &str) -> Option<Amount<'_>> {
+        let n = parse(value)?;
+        // Totals are displayed with this scale but never vote in the scan.
+        if n.integer.contains(',')
+            && n.separator.is_none()
+            && (self.separator == ','
+                || (!self.allow_grouping && n.integer.matches(',').count() == 1))
+        {
+            return None;
+        }
+        Some(n)
+    }
+
     pub fn mark(self, value: &str) -> Option<Mark> {
         if self.ambiguous || !self.comparable {
             return None;
         }
-        let n = parse(value)?.value;
+        let n = self.amount(value)?.value;
         let a = self.low.min(0.);
         let b = self.high.max(0.);
         // Normalise before subtracting opposite extremes that could overflow.
@@ -220,17 +234,9 @@ impl Scale {
         if self.ambiguous || self.code || places == Places::Auto {
             return Cow::Borrowed(value);
         }
-        let Some(n) = parse(value) else {
+        let Some(n) = self.amount(value) else {
             return Cow::Borrowed(value);
         };
-        // Totals are displayed with this scale but never vote in the scan.
-        if n.integer.contains(',')
-            && n.separator.is_none()
-            && (self.separator == ','
-                || (!self.allow_grouping && n.integer.matches(',').count() == 1))
-        {
-            return Cow::Borrowed(value);
-        }
         let d = places as usize - 1;
         let mut digits: Vec<_> = n.integer.bytes().filter(u8::is_ascii_digit).collect();
         let whole = digits.len();

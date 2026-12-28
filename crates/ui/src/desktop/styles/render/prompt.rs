@@ -365,6 +365,7 @@ impl Builder<'_, '_> {
                         self.p,
                         &kit::Motion::default(),
                         true,
+                        kit::ground(self.p),
                     )
                     .into_any_element()
                 })

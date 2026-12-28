@@ -221,6 +221,29 @@ mod tests {
     }
 
     #[test]
+    fn reversal_uses_the_last_frame_even_after_a_stall() {
+        let start = Instant::now();
+        for times in [&[0, 8, 16, 24, 32, 40, 48][..], &[0, 16, 32, 48], &[0, 48]] {
+            let mut motion = Transition::default();
+            let a = Preset::Plain.style();
+            let b = Preset::Bold.style();
+            let at = |ms| start + Duration::from_millis(ms);
+            motion.sample(&a, false, start);
+            for &ms in times {
+                assert!(motion.sample(&b, false, at(ms)));
+            }
+            let shown = crate::controls::panel::ease(48. / 160.);
+            assert_eq!(motion.layers(), &[(a.clone(), shown)]);
+            assert!(motion.sample(&a, false, at(121)));
+            assert_eq!(motion.layers(), &[(a.clone(), shown), (b, 0.)]);
+            assert!(motion.sample(&a, false, at(201)));
+            assert_eq!(motion.layers()[1].1, crate::controls::panel::ease(0.5));
+            assert!(!motion.sample(&a, false, at(305)));
+            assert!(motion.layers().is_empty());
+        }
+    }
+
+    #[test]
     fn short_ease_retargets_without_restarting_on_repaint() {
         let mut transition = Transition::default();
         let start = Instant::now();

@@ -2,6 +2,7 @@
 //! binds both the opaque file identity and the revision it was offered for.
 pub use crate::en::styles as labels;
 use crate::table_style::{Preset, Style};
+use crate::{operations::OpenId, surface::Builtin, window::Screen};
 use pell_actions::styles::{Change, Choice, DefaultScope, Key, Library, Scope, Value};
 pub use pell_actions::styles::{Error, Reference, Revision, StyleId};
 use sha2::{Digest, Sha256};
@@ -55,31 +56,62 @@ pub struct Target(pell_actions::styles::Target);
 /// Publication may outlive the panel. Keep only the latest message per
 /// opaque file target, without retaining paths, names or submitted values.
 #[derive(Default)]
-pub struct PendingFailures(std::collections::VecDeque<(Target, &'static str)>);
+pub struct PendingFailures {
+    messages: std::collections::VecDeque<(Target, &'static str)>,
+    reload: Option<Target>,
+}
 
 impl PendingFailures {
     const LIMIT: usize = 16;
 
-    pub fn record(&mut self, target: Target, error: &Error) {
-        self.0.retain(|(file, _)| file != &target);
-        if self.0.len() == Self::LIMIT {
-            self.0.pop_front();
+    /// The window already announced this failure. Reopening its owner
+    /// should reload the library once, without a second panel alert.
+    pub fn announced(&mut self, target: Target) {
+        self.take(&target);
+        self.reload = Some(target);
+    }
+
+    pub fn take_reload(&mut self, target: &Target) -> bool {
+        if self.reload.as_ref() != Some(target) {
+            return false;
         }
-        self.0.push_back((target, labels::error(error)));
+        self.reload = None;
+        true
+    }
+
+    pub fn record(&mut self, target: Target, error: &Error) {
+        self.messages.retain(|(file, _)| file != &target);
+        if self.messages.len() == Self::LIMIT {
+            self.messages.pop_front();
+        }
+        self.messages.push_back((target, labels::error(error)));
     }
 
     pub fn take(&mut self, target: &Target) -> Option<&'static str> {
-        let index = self.0.iter().position(|(file, _)| file == target)?;
-        self.0.remove(index).map(|(_, message)| message)
+        let index = self.messages.iter().position(|(file, _)| file == target)?;
+        self.messages.remove(index).map(|(_, message)| message)
     }
 }
 
 impl Target {
-    pub fn file(path: &Path, delimiter: u8) -> Option<Self> {
+    /// The saved descriptor owns defaults even when detection chose an
+    /// alternate separator. Unknown formats and examples have no file scope.
+    pub fn mounted(screen: &Screen) -> Option<Self> {
+        let shown = match screen {
+            Screen::Example(editor) => editor.shown(),
+            Screen::Inspection(reader) => reader.shown(),
+        }?;
+        Self::file(screen.details()?.path()?, shown.recognized?)
+    }
+
+    fn file(path: &Path, registered: Builtin) -> Option<Self> {
         if !path.is_absolute() {
             return None;
         }
-        let kind = if delimiter == b'\t' { "tsv" } else { "csv" };
+        let Builtin::Delimited(entry) = registered else {
+            return None;
+        };
+        let kind = entry.format.id;
         let mut hash = Sha256::new();
         hash.update(b"pell/table/v1\0");
         hash.update(kind.as_bytes());
@@ -100,16 +132,16 @@ impl Target {
         let file = u128::from_be_bytes(hash.finalize()[..16].try_into().expect("128 bits"));
         Some(Self(pell_actions::styles::Target {
             family: key("tables"),
-            kind: key(kind),
+            kind: Key::new(kind).ok()?,
             file,
             fallback: key("plain"),
         }))
     }
-    pub fn kind(&self) -> &'static str {
-        if self.0.kind.as_str() == "csv" {
-            labels::CSV
-        } else {
-            labels::TSV
+    pub fn kind(&self) -> &str {
+        match self.0.kind.as_str() {
+            "csv" => labels::CSV,
+            "tsv" => labels::TSV,
+            id => id,
         }
     }
 }
@@ -211,12 +243,107 @@ pub enum Intent {
 pub struct PendingPicks(std::rc::Rc<std::cell::Cell<Option<Reference>>>);
 
 impl PendingPicks {
-    pub fn replace(&self, reference: Reference) {
+    fn replace(&self, reference: Reference) {
         self.0.set(Some(reference));
     }
 
-    pub fn take(&self) -> Option<Reference> {
+    /// A failed revision ends the chain, including choices already queued.
+    pub fn next_after(&self, result: &Result<(), Error>) -> Option<Reference> {
+        self.take().filter(|_| result.is_ok())
+    }
+
+    fn take(&self) -> Option<Reference> {
         self.0.take()
+    }
+}
+
+/// A submitted write owns a whole sequence of coalesced picks. A later
+/// visit can see the saved result, but cannot extend the sequence or undo it.
+pub struct Publication {
+    owner: (OpenId, Target),
+    session: usize,
+    close: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Saved,
+    Close,
+    Panel,
+    Notice,
+    Remember,
+}
+
+impl Publication {
+    pub fn start(owner: (OpenId, Target), session: usize) -> Self {
+        Self {
+            owner,
+            session,
+            close: false,
+        }
+    }
+
+    pub fn defer_close(&mut self) {
+        self.close = true;
+    }
+
+    pub fn finish(
+        self,
+        book: &mut Book,
+        mounted: Option<&(OpenId, Target)>,
+        session: usize,
+        panel_open: bool,
+        success: bool,
+    ) -> (bool, Outcome) {
+        let current = mounted == Some(&self.owner) && self.session == session;
+        if !current {
+            book.end_session();
+        }
+        let outcome = if success {
+            if self.close {
+                Outcome::Close
+            } else {
+                Outcome::Saved
+            }
+        } else if panel_open && mounted.is_some_and(|(_, file)| file == &self.owner.1) {
+            Outcome::Panel
+        } else if self.close {
+            Outcome::Notice
+        } else {
+            Outcome::Remember
+        };
+        (current, outcome)
+    }
+}
+
+pub enum Offer {
+    Ignore,
+    Queued,
+    Start(Option<PendingPicks>),
+}
+
+impl Panel {
+    pub fn offer(&self, intent: &Intent, busy: bool, picks: Option<&PendingPicks>) -> Offer {
+        if let Intent::Pick(reference) = intent {
+            if (busy || self.scope != Level::File)
+                && !self.edited
+                && self.base.as_ref() == Some(reference)
+            {
+                return Offer::Ignore;
+            }
+            if !busy {
+                return Offer::Start(Some(PendingPicks::default()));
+            }
+            if let Some(picks) = picks {
+                picks.replace(reference.clone());
+                return Offer::Queued;
+            }
+        }
+        if busy {
+            Offer::Ignore
+        } else {
+            Offer::Start(None)
+        }
     }
 }
 

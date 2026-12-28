@@ -8,6 +8,7 @@ fn main() {
             read: profile::read,
             change: profile::change,
         },
+        profile::styles_directory,
         launch_paths(std::env::args_os().skip(1)),
     );
     resources.shutdown().expect("drain document disposal");

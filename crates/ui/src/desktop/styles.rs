@@ -8,41 +8,18 @@ use pell_views::{
     presentation::{
         field::Field,
         styles::{
-            self, Book, Error, Intent, Panel, Part, Reference, Revision, Step, StyleId, Target,
-            labels as l,
+            self, Book, Error, Intent, Offer, Outcome, Panel, Part, Publication, Reference,
+            Revision, Step, StyleId, Target, labels as l,
         },
     },
     table_style::{Font, Role, Style},
 };
 use std::{
-    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
 mod render;
 mod stage;
-
-#[derive(Default, PartialEq)]
-enum Publication {
-    #[default]
-    Idle,
-    Writing,
-    CloseRequested,
-}
-
-impl Publication {
-    fn defer_close(&mut self) -> bool {
-        if *self == Self::Idle {
-            return false;
-        }
-        *self = Self::CloseRequested;
-        true
-    }
-
-    fn finish(&mut self, success: bool) -> bool {
-        std::mem::take(self) == Self::CloseRequested && success
-    }
-}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -50,7 +27,8 @@ pub(super) struct State {
     panel: Option<Arc<Panel>>,
     owner: Option<(OpenId, Target)>,
     busy: bool,
-    publication: Publication,
+    publication: Option<Publication>,
+    notice: Option<crate::frame::FileNotice>,
     picks: Option<styles::PendingPicks>,
     error: Option<&'static str>,
     failures: styles::PendingFailures,
@@ -128,19 +106,6 @@ struct Facts {
     decimals: Option<u8>,
 }
 
-fn local_root() -> Result<PathBuf, Error> {
-    #[cfg(windows)]
-    let path = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|p| p.join("Pell Styles"));
-    #[cfg(target_os = "macos")]
-    let path = std::env::home_dir().map(|p| p.join("Library/Application Support/Pell Styles"));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let path = std::env::home_dir().map(|p| p.join(".pell-styles"));
-    path.filter(|p| p.is_absolute())
-        .ok_or(Error::Unavailable(std::io::ErrorKind::NotFound))
-}
-
 impl State {
     fn begin_open(&mut self) {
         self.epoch += 1;
@@ -173,19 +138,22 @@ impl State {
 
 impl Host {
     pub(crate) fn defer_style_close(&mut self) -> bool {
-        self.tabs.styles.publication.defer_close()
+        let Some(write) = &mut self.tabs.styles.publication else {
+            return false;
+        };
+        write.defer_close();
+        true
     }
 
-    fn style_target(&mut self) -> Option<(OpenId, Target)> {
-        let open = self.table_surface()?.open;
-        let delimiter = self
-            .sessions
-            .active_table_mut()?
-            .index_key()
-            .dialect
-            .delimiter;
-        let path = self.sessions.active()?.path()?;
-        Some((open, Target::file(&path, delimiter)?))
+    pub(crate) fn style_notice(&self) -> Option<&crate::frame::FileNotice> {
+        self.tabs.styles.notice.as_ref()
+    }
+
+    fn style_target(&self) -> Option<(OpenId, Target)> {
+        Some((
+            self.table_surface()?.open,
+            Target::mounted(self.sessions.active()?)?,
+        ))
     }
 
     pub(super) fn retire_styles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -197,6 +165,8 @@ impl Host {
         }
         state.dismiss(window, cx);
         state.session += 1;
+        // The detached task still owns any accepted pick.
+        state.picks = None;
         if let Some(book) = &mut state.book {
             book.end_session();
         }
@@ -238,11 +208,15 @@ impl Host {
         let Some((_, target)) = target else {
             return root;
         };
-        if self.tabs.styles.book.is_none()
-            && !self.tabs.styles.busy
-            && self.tabs.styles.error.is_none()
-        {
-            self.load_styles(cx);
+        let state = &mut self.tabs.styles;
+        if !state.busy {
+            let reload = state.open && !state.closing && state.failures.take_reload(&target);
+            if reload {
+                state.notice = None;
+            }
+            if reload || (state.book.is_none() && state.error.is_none()) {
+                self.load_styles(cx);
+            }
         }
         let state = &mut self.tabs.styles;
         if let Some(book) = &state.book
@@ -309,8 +283,14 @@ impl Host {
         state.error = None;
         state.epoch += 1;
         let session = state.session;
-        let task =
-            cx.background_spawn(async move { local_root().and_then(|root| Book::load(&root)) });
+        let directory = self.styles_directory;
+        let task = cx.background_spawn(async move {
+            let root = directory
+                .and_then(|resolve| resolve())
+                .filter(|p| p.is_absolute())
+                .ok_or(Error::Unavailable(std::io::ErrorKind::NotFound))?;
+            Book::load(&root)
+        });
         cx.spawn(async move |host, cx| {
             let result = task.await;
             let _ = host.update(cx, |host, cx| {
@@ -336,14 +316,8 @@ impl Host {
         let Some(panel) = state.panel.clone() else {
             return;
         };
-        if state.busy && !(state.picks.is_some() && matches!(intent, Intent::Pick(_))) {
-            return;
-        }
-        if let Intent::Pick(reference) = &intent
-            && (state.busy || panel.scope != styles::Level::File)
-            && !panel.edited
-            && panel.base.as_ref() == Some(reference)
-        {
+        let offer = panel.offer(&intent, state.busy, state.picks.as_ref());
+        if matches!(offer, Offer::Ignore) {
             return;
         }
         if matches!(intent, Intent::Pick(_) | Intent::Edit(..) | Intent::Reset) {
@@ -354,15 +328,15 @@ impl Host {
             }
             state.panel = Some(preview);
         }
-        if state.busy {
-            // Keep only the latest choice while the previous write finishes.
-            if let (Some(picks), Intent::Pick(reference)) = (&state.picks, intent) {
-                picks.replace(reference);
-            }
+        let Offer::Start(picks) = offer else { return };
+        let Some(owner) = state.owner.clone() else {
             return;
-        }
-        // The detached task owns the pending choice even if the window closes.
-        let picks = matches!(intent, Intent::Pick(_)).then(styles::PendingPicks::default);
+        };
+        let name = self
+            .sessions
+            .active()
+            .and_then(|screen| screen.details())
+            .map(|details| details.destination_label());
         state.picks = picks.clone();
         let Some(mut book) = state.book.take() else {
             return;
@@ -378,10 +352,9 @@ impl Host {
         state.busy = true;
         state.error = None;
         state.epoch += 1;
-        state.publication = Publication::Writing;
+        state.publication = Some(Publication::start(owner, state.session));
         let epoch = state.epoch;
-        let session = state.session;
-        let owner = state.owner.clone();
+
         let target = panel.target.clone();
         let page = state.page;
         let setting_default = matches!(intent, Intent::Type | Intent::All);
@@ -408,10 +381,7 @@ impl Host {
         });
         cx.spawn_in(window, async move |host, cx| {
             let (mut book, mut result, duplicate) = task.await;
-            while result.is_ok() {
-                let Some(reference) = picks.as_ref().and_then(styles::PendingPicks::take) else {
-                    break;
-                };
+            while let Some(reference) = picks.as_ref().and_then(|queue| queue.next_after(&result)) {
                 let file = target.clone();
                 (book, result) = cx
                     .background_spawn(async move {
@@ -423,26 +393,30 @@ impl Host {
                     .await;
             }
             let _ = host.update_in(cx, |host, window, cx| {
-                let mounted = host.style_target() == owner;
+                let mounted = host.style_target();
                 let live = window.is_window_active() && !host.table_blocked();
                 let state = &mut host.tabs.styles;
-                // A write still belongs on disk after dismissal, but its undo
-                // must never appear in a later visit, even to the same file.
-                let current = mounted && state.session == session && state.owner == owner;
-                if !current {
-                    book.end_session();
-                }
+                let (current, outcome) = state
+                    .publication
+                    .take()
+                    .expect("active style write")
+                    .finish(
+                        &mut book,
+                        mounted.as_ref(),
+                        state.session,
+                        state.open && !state.closing && mounted == state.owner,
+                        result.is_ok(),
+                    );
                 state.book = Some(book);
                 state.busy = false;
                 state.picks = None;
-                let close = state.publication.finish(result.is_ok());
                 // Reproject from the last successful revision even on failure.
                 state.panel = None;
                 match result {
                     Ok(()) => {
                         if current
                             && saved
-                            && let Some((_, target)) = &owner
+                            && let Some((_, target)) = &state.owner
                         {
                             state.page = state
                                 .book
@@ -477,9 +451,16 @@ impl Host {
                             }
                         }
                     }
-                    Err(error) if current && !state.closing => {
+                    Err(error) if outcome == Outcome::Panel => {
                         state.error = Some(l::error(&error));
                         state.run = None;
+                    }
+                    Err(_) if outcome == Outcome::Notice => {
+                        state.failures.announced(target);
+                        state.notice = Some(name.map_or_else(
+                            || l::REOPEN.into(),
+                            |name| crate::frame::FileNotice::named(name, l::REOPEN),
+                        ));
                     }
                     Err(error) => state.failures.record(target, &error),
                 }
@@ -487,7 +468,7 @@ impl Host {
                 // including a press begun while its write was pending.
                 state.epoch += 1;
                 cx.notify();
-                if close {
+                if outcome == Outcome::Close {
                     host.request_close(window, cx);
                 }
             });
@@ -819,22 +800,6 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn close_waits_for_the_last_write_and_stays_cancelled_after_failure() {
-        let mut publication = Publication::Idle;
-        assert!(!publication.defer_close());
-        publication = Publication::Writing;
-        assert!(publication.defer_close());
-        assert!(publication.defer_close());
-        assert!(!publication.finish(false));
-        publication = Publication::Writing;
-        assert!(!publication.finish(true));
-        publication = Publication::Writing;
-        assert!(publication.defer_close());
-        assert!(publication.finish(true));
-        assert!(!publication.defer_close());
-    }
-
     #[test]
     fn opening_remembers_the_part_but_drops_preview() {
         for (part, _) in Part::ALL {

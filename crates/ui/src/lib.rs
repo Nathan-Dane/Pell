@@ -146,6 +146,7 @@ use pell_views::presentation::files::Files;
 pub fn desktop(
     files: Files,
     profile: DesktopProfile,
+    styles_directory: fn() -> Option<std::path::PathBuf>,
     mut paths: impl Iterator<Item = std::path::PathBuf> + 'static,
 ) {
     let start = move |path| FileLaunch::start(path, files);
@@ -159,6 +160,7 @@ pub fn desktop(
             let initial = initial.or_else(|| events.first().map(start));
             let (_, sessions, pending) = desktop_start(initial);
             let mut host = build_host(title, sessions, Some((files, pending)), None)(window, cx);
+            host.styles_directory = Some(styles_directory);
             host.start_profile(profile, window, cx);
             host.accept_files(paths, events, window, cx);
             host
@@ -244,6 +246,7 @@ fn build_host(
         .detach();
         let mut host = Host {
             profile: Default::default(),
+            styles_directory: None,
             // The gallery stays opaque but follows the contrast setting.
             materials: Some(pell_platform::WindowMaterials::new(
                 files.is_some(),
@@ -331,6 +334,7 @@ struct HeaderControls {
 struct Host {
     // Retain refusal evidence and distinguish read failures from missing files.
     profile: desktop_settings::Profile,
+    styles_directory: Option<fn() -> Option<std::path::PathBuf>>,
     opening: Option<empty::Opening>,
     native_events: Option<gpui::Task<()>>,
     launch_delivery: Option<gpui::Task<()>>,

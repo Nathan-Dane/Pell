@@ -6,6 +6,156 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+const fn descriptor(id: &'static str, delimiter: u8) -> pell_format_tabular::Delimited {
+    pell_format_tabular::Delimited {
+        format: pell_format_core::Format {
+            id,
+            extensions: &[],
+        },
+        delimiter,
+        quote: Some(b'"'),
+        alternates: b";",
+    }
+}
+const CSV: Builtin = Builtin::Delimited(&descriptor("csv", b','));
+const TSV: Builtin = Builtin::Delimited(&descriptor("tsv", b'\t'));
+
+#[test]
+fn registered_table_styles_preserve_legacy_overrides_and_separate_matching_dialects() {
+    let dir = Scratch::new();
+    let mut book = dir.open();
+    let path = dir.0.join("original.csv");
+    // Build the old key independently of the registered format mapping.
+    for (kind, registered, label, name, preset) in [
+        (
+            "csv",
+            Builtin::Delimited(&descriptor("csv", b';')),
+            "CSV",
+            "card",
+            Preset::Card,
+        ),
+        ("tsv", TSV, "TSV", "grid", Preset::Grid),
+    ] {
+        let mut hash = Sha256::new();
+        hash.update(b"pell/table/v1\0");
+        hash.update(kind.as_bytes());
+        #[cfg(not(windows))]
+        hash.update(path.as_os_str().as_encoded_bytes());
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            for word in path.as_os_str().encode_wide() {
+                hash.update(word.to_le_bytes());
+            }
+        }
+        let legacy = Target(pell_actions::styles::Target {
+            family: key("tables"),
+            kind: key(kind),
+            fallback: key("plain"),
+            file: u128::from_be_bytes(hash.finalize()[..16].try_into().expect("128 bits")),
+        });
+        apply(&mut book, &legacy, pick(name));
+        let target = Target::file(&path, registered).expect("registered table");
+        assert_eq!(target.kind(), label);
+        assert_eq!(show(&dir.open(), &target).style, preset.style());
+    }
+    let csv = dir.file("original.csv", CSV);
+    assert_eq!(show(&book, &csv).style, Preset::Card.style());
+    apply(&mut book, &csv, Intent::Type);
+    let third = dir.file(
+        "original.csv",
+        Builtin::Delimited(&descriptor("records", b',')),
+    );
+    assert_eq!(third.kind(), "records");
+    assert_eq!(show(&dir.open(), &third).style, Preset::Plain.style());
+    assert!(Target::file(&path, Builtin::Plain(&crate::surface::PLAIN_TEXT)).is_none());
+    assert!(Target::file(Path::new("relative.csv"), CSV).is_none());
+    assert!(
+        Target::mounted(&Screen::Example(crate::presentation::Presenter::untitled())).is_none()
+    );
+}
+
+#[test]
+fn delayed_style_close_routes_one_failure_and_retires_replaced_sessions() {
+    let dir = Scratch::new();
+    let file = dir.file("a.csv", CSV);
+    let owner = (OpenId::new(), file.clone());
+    let other = (OpenId::new(), dir.file("b.csv", CSV));
+    let reopened = (OpenId::new(), file.clone());
+    let mut book = dir.open();
+    for (active, session, panel, closing, success, current, expected) in [
+        (&owner, 1, true, true, false, true, Outcome::Panel),
+        (&owner, 1, false, true, false, true, Outcome::Notice),
+        (&owner, 2, false, false, false, false, Outcome::Remember),
+        (&other, 2, true, true, false, false, Outcome::Notice),
+        (&reopened, 2, true, true, false, false, Outcome::Panel),
+        (&owner, 2, false, true, true, false, Outcome::Close),
+        (&owner, 1, true, false, true, true, Outcome::Saved),
+    ] {
+        let mut write = Publication::start(owner.clone(), 1);
+        if closing {
+            write.defer_close();
+        }
+        let (live, outcome) = write.finish(&mut book, Some(active), session, panel, success);
+        assert_eq!((live, outcome), (current, expected));
+    }
+}
+
+#[test]
+fn delayed_style_picks_stop_on_first_or_final_conflict_and_rollback_before_close() {
+    for fail_first in [true, false] {
+        let dir = Scratch::new();
+        let file = dir.file("a.csv", CSV);
+        let owner = (OpenId::new(), file.clone());
+        let mut book = dir.open();
+        let panel = show(&book, &file);
+        let Offer::Start(Some(queue)) = panel.offer(&pick("grid"), false, None) else {
+            panic!("first pick")
+        };
+        let mut write = Publication::start(owner.clone(), 1);
+        assert!(matches!(
+            panel.offer(&Intent::Reset, true, Some(&queue)),
+            Offer::Ignore
+        ));
+        for next in ["bold", "card"] {
+            assert!(matches!(
+                panel.offer(&pick(next), true, Some(&queue)),
+                Offer::Queued
+            ));
+        }
+        if fail_first {
+            write.defer_close();
+            apply(&mut dir.open(), &file, pick("striped"));
+        }
+        let mut result = book.apply(&panel, pick("grid"));
+        if let Some(last) = queue.next_after(&result) {
+            assert!(!fail_first);
+            assert!(last == Reference::BuiltIn(key("card")));
+            write.defer_close();
+            apply(&mut dir.open(), &file, pick("striped"));
+            result = book.apply(&show(&book, &file), Intent::Pick(last));
+        }
+        assert_eq!(result, Err(Error::Stale));
+        assert!(queue.next_after(&result).is_none());
+        assert_eq!(
+            write.finish(&mut book, None, 2, false, result.is_ok()),
+            (false, Outcome::Notice)
+        );
+        let restored = show(&book, &file);
+        assert!(!restored.can_undo);
+        assert_eq!(
+            restored.style,
+            if fail_first {
+                Preset::Plain
+            } else {
+                Preset::Grid
+            }
+            .style()
+        );
+        assert_eq!(show(&dir.open(), &file).style, Preset::Striped.style());
+    }
+}
+
 #[test]
 fn validation_never_offers_reload_or_adds_a_prompt_stop() {
     for error in [labels::TAKEN, labels::INVALID] {
@@ -179,8 +329,8 @@ impl Scratch {
     fn root(&self) -> PathBuf {
         self.0.join("private")
     }
-    fn file(&self, name: &str, delimiter: u8) -> Target {
-        Target::file(&self.0.join(name), delimiter).expect("absolute")
+    fn file(&self, name: &str, format: Builtin) -> Target {
+        Target::file(&self.0.join(name), format).expect("absolute")
     }
     fn open(&self) -> Book {
         Book::load(&self.root()).expect("read")
@@ -205,7 +355,7 @@ fn pick(name: &str) -> Intent {
 #[test]
 fn latest_pick_survives_panel_close_while_initial_write_is_pending() {
     let dir = Scratch::new();
-    let target = dir.file("rapid.csv", b',');
+    let target = dir.file("rapid.csv", CSV);
     let mut book = dir.open();
     let panel = show(&book, &target);
     let task = PendingPicks::default();
@@ -227,7 +377,7 @@ fn latest_pick_survives_panel_close_while_initial_write_is_pending() {
 #[test]
 fn preview_precedes_publication_and_reverts_to_last_success_after_conflict() {
     let dir = Scratch::new();
-    let target = dir.file("preview.csv", b',');
+    let target = dir.file("preview.csv", CSV);
     let mut book = dir.open();
     let initial = show(&book, &target);
     let mut preview = initial.clone();
@@ -248,9 +398,9 @@ fn preview_precedes_publication_and_reverts_to_last_success_after_conflict() {
 #[test]
 fn file_type_all_and_restart() {
     let dir = Scratch::new();
-    let a = dir.file("private name.csv", b',');
-    let b = dir.file("b.csv", b',');
-    let t = dir.file("c.tsv", b'\t');
+    let a = dir.file("private name.csv", CSV);
+    let b = dir.file("b.csv", CSV);
+    let t = dir.file("c.tsv", TSV);
     let mut book = dir.open();
     let initial = show(&book, &a);
     assert_eq!(initial.tiles.len(), 15);
@@ -287,8 +437,8 @@ fn file_type_all_and_restart() {
 #[test]
 fn edited_steps_and_shared_appearances() {
     let dir = Scratch::new();
-    let a = dir.file("a.csv", b',');
-    let b = dir.file("b.csv", b',');
+    let a = dir.file("a.csv", CSV);
+    let b = dir.file("b.csv", CSV);
     let mut book = dir.open();
     let initial = show(&book, &a);
     let mut style = initial.style.clone();
@@ -336,7 +486,7 @@ fn edited_steps_and_shared_appearances() {
 #[test]
 fn stale_and_unavailable_never_replace() {
     let dir = Scratch::new();
-    let a = dir.file("a.csv", b',');
+    let a = dir.file("a.csv", CSV);
     let mut book = dir.open();
     let mut stale = dir.open();
     let first = show(&book, &a);
@@ -360,10 +510,10 @@ fn identity_is_non_lossy_and_linked_root_is_rejected() {
         os::unix::{ffi::OsStrExt, fs::symlink},
     };
     let dir = Scratch::new();
-    let target = |byte, delimiter| Target::file(&dir.0.join(OsStr::from_bytes(&[byte])), delimiter);
-    assert!(target(0xff, b',') != target(0xfe, b','));
-    assert!(target(0xff, b',') != target(0xff, b'\t'));
-    assert!(target(0xff, b',') == target(0xff, b','));
+    let target = |byte, format| Target::file(&dir.0.join(OsStr::from_bytes(&[byte])), format);
+    assert!(target(0xff, CSV) != target(0xfe, CSV));
+    assert!(target(0xff, CSV) != target(0xff, TSV));
+    assert!(target(0xff, CSV) == target(0xff, CSV));
     symlink(&dir.0, dir.root()).expect("link");
     assert!(Book::load(&dir.root()).is_err());
 }
@@ -406,8 +556,8 @@ fn layer_choices_keep_links_and_recover_dependencies() {
 #[test]
 fn undo_is_bound_to_the_open_panel_even_for_a_late_publication() {
     let dir = Scratch::new();
-    let a = dir.file("a.csv", b',');
-    let b = dir.file("b.csv", b',');
+    let a = dir.file("a.csv", CSV);
+    let b = dir.file("b.csv", CSV);
     let mut book = dir.open();
     let old = apply(&mut book, &a, pick("card"));
     assert!(old.can_undo);
@@ -427,7 +577,7 @@ fn undo_is_bound_to_the_open_panel_even_for_a_late_publication() {
 #[test]
 fn spacing_interleaves_with_grouped_steps_without_a_disk_write() {
     let dir = Scratch::new();
-    let a = dir.file("a.csv", b',');
+    let a = dir.file("a.csv", CSV);
     let mut book = dir.open();
     book.spacing(&show(&book, &a), false, true, false)
         .expect("compact");
@@ -542,7 +692,7 @@ fn size_limits_preserve_parent_links() {
 #[test]
 fn inheritance_and_reset_can_be_undone_after_their_controls_disappear() {
     let dir = Scratch::new();
-    let target = dir.file("a.csv", b',');
+    let target = dir.file("a.csv", CSV);
     let mut book = dir.open();
     apply(&mut book, &target, pick("grid"));
     book.end_session();
@@ -600,22 +750,35 @@ fn displayed_size_relinks_only_size_even_at_the_limits() {
 }
 
 #[test]
+fn announced_style_failure_reloads_only_its_owner_once_without_another_alert() {
+    let dir = Scratch::new();
+    let mut failures = PendingFailures::default();
+    let a = dir.file("a.csv", CSV);
+    failures.record(a.clone(), &Error::Stale);
+    failures.announced(a.clone());
+    assert!(!failures.take_reload(&dir.file("b.csv", CSV)));
+    assert!(failures.take_reload(&a));
+    assert_eq!(failures.take(&a), None);
+    assert!(!failures.take_reload(&a));
+}
+
+#[test]
 fn late_failure_follows_only_its_file_and_is_consumed_once() {
     let dir = Scratch::new();
     let mut failures = PendingFailures::default();
-    let a = dir.file("a.csv", b',');
+    let a = dir.file("a.csv", CSV);
     failures.record(a.clone(), &Error::NameTaken);
     failures.record(a.clone(), &Error::Stale);
-    assert_eq!(failures.take(&dir.file("b.csv", b',')), None);
-    assert_eq!(failures.take(&dir.file("a.csv", b'\t')), None);
-    assert_eq!(failures.take(&dir.file("a.csv", b',')), Some(labels::STALE));
+    assert_eq!(failures.take(&dir.file("b.csv", CSV)), None);
+    assert_eq!(failures.take(&dir.file("a.csv", TSV)), None);
+    assert_eq!(failures.take(&dir.file("a.csv", CSV)), Some(labels::STALE));
     assert_eq!(failures.take(&a), None);
     failures.record(a.clone(), &Error::Busy);
     for i in 0..PendingFailures::LIMIT {
-        failures.record(dir.file(&format!("{i}.csv"), b','), &Error::Busy);
+        failures.record(dir.file(&format!("{i}.csv"), CSV), &Error::Busy);
     }
     assert_eq!(failures.take(&a), None);
-    assert_eq!(failures.take(&dir.file("0.csv", b',')), Some(labels::FAIL));
+    assert_eq!(failures.take(&dir.file("0.csv", CSV)), Some(labels::FAIL));
 }
 
 #[test]
@@ -644,8 +807,8 @@ fn formatting_from_footer_remembers_the_last_focused_text_editor() {
 fn detached_discard_is_local_until_explicit_inheritance() {
     for level in [Level::File, Level::Type, Level::All] {
         let dir = Scratch::new();
-        let a = dir.file("a.csv", b',');
-        let b = dir.file("b.csv", if level == Level::All { b'\t' } else { b',' });
+        let a = dir.file("a.csv", CSV);
+        let b = dir.file("b.csv", if level == Level::All { TSV } else { CSV });
         let mut book = dir.open();
         if level == Level::File {
             apply(&mut book, &a, pick("grid"));
@@ -700,8 +863,8 @@ fn detached_discard_is_local_until_explicit_inheritance() {
 fn detached_steps_to_plain_group_and_resume_inheritance() {
     for level in [Level::File, Level::Type, Level::All] {
         let dir = Scratch::new();
-        let a = dir.file("a.csv", b',');
-        let b = dir.file("b.csv", if level == Level::All { b'\t' } else { b',' });
+        let a = dir.file("a.csv", CSV);
+        let b = dir.file("b.csv", if level == Level::All { TSV } else { CSV });
         let mut book = dir.open();
         let plain = Preset::Plain.style();
         let mut saved = plain.clone();
@@ -754,7 +917,7 @@ fn detached_steps_to_plain_group_and_resume_inheritance() {
 #[test]
 fn numbered_duplicates_leave_the_file_and_advance_across_pages() {
     let dir = Scratch::new();
-    let target = dir.file("demo.csv", b',');
+    let target = dir.file("demo.csv", CSV);
     let mut book = dir.open();
     let grid = apply(&mut book, &target, pick("grid"));
     for n in 2..=PAGE + 2 {

@@ -6,6 +6,18 @@ use pell_views::preferences::{
 };
 use std::{env, io, path::PathBuf};
 
+pub fn styles_directory() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let path = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("Pell Styles"));
+    #[cfg(target_os = "macos")]
+    let path = std::env::home_dir().map(|p| p.join("Library/Application Support/Pell Styles"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let path = std::env::home_dir().map(|p| p.join(".pell-styles"));
+    path.filter(|p| p.is_absolute())
+}
+
 pub fn read() -> Result<StoredSettings, ReadError> {
     read_profile(directory())
 }

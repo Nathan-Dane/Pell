@@ -60,6 +60,7 @@ pub const ITALIC: &str = "Italic";
 pub const UNDERLINE: &str = "Underline";
 pub const APPLY: &str = "Apply";
 pub const RETRY: &str = "Reload styles";
+pub const REOPEN: &str = "Style not saved. Reopen Styles to reload.";
 pub const FAIL: &str = "Could not access saved styles.";
 pub const STALE: &str = "Styles changed elsewhere. Reload before editing.";
 pub const TAKEN: &str = "That style name is already in use.";

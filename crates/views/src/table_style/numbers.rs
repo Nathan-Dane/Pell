@@ -16,6 +16,7 @@ pub struct Scale {
     high: f64,
     separator: char,
     most: u8,
+    code: bool,
 }
 
 #[derive(Default)]
@@ -133,7 +134,7 @@ impl ColumnScan {
     }
     pub fn finish(self) -> Option<Scale> {
         let code = !self.non_integer && (self.leading_zero || !self.non_year);
-        if self.count < 2 || self.count < self.full - self.full / 5 || code {
+        if self.count < 2 || self.count < self.full - self.full / 5 {
             return None;
         }
         Some(Scale {
@@ -141,6 +142,7 @@ impl ColumnScan {
             high: self.high,
             separator: self.separator.unwrap_or('.'),
             most: self.most,
+            code,
         })
     }
 }
@@ -179,7 +181,7 @@ impl Scale {
 
     /// Display only. Editing, copying, ordering and marks use the raw cell.
     pub fn display(self, value: &str, places: Places) -> Cow<'_, str> {
-        if places == Places::Auto {
+        if self.code || places == Places::Auto {
             return Cow::Borrowed(value);
         }
         let Some(n) = parse(value) else {

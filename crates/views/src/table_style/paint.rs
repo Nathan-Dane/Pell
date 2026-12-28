@@ -387,7 +387,7 @@ impl Resolved {
             };
         let band = striped.then(|| self.theme.stripe(s.fill_shade));
         let solid = accent.is_some_and(|p| p.alpha == 1.);
-        let decoration = if numeric
+        let mut decoration = if numeric
             && !header
             && !total
             && !solid
@@ -395,6 +395,7 @@ impl Resolved {
         {
             match s.numbers {
                 Numbers::Plain => None,
+                Numbers::Bars if m.from == m.to => None,
                 Numbers::Bars => Some(Decoration::Bar {
                     from: m.from,
                     to: m.to,
@@ -412,15 +413,17 @@ impl Resolved {
         for layer in [face, band, accent].into_iter().flatten() {
             bg = layer.over(bg)
         }
-        if let Some(Decoration::Bar { paint, .. } | Decoration::Heat(paint)) = decoration {
-            bg = paint.over(bg)
-        }
         let ground = if solid {
             Ground::Solid
         } else {
             self.ground(role)
         };
-        let ink = self.theme.ink(text.ink, ground).readable(bg);
+        let ink = self.theme.ink(text.ink, ground);
+        let ink = match &mut decoration {
+            Some(Decoration::Bar { paint, .. }) => ink.over_bar(bg, paint),
+            Some(Decoration::Heat(paint)) => ink.readable(paint.over(bg)),
+            None => ink.readable(bg),
+        };
         Some(CellPaint {
             role,
             text,

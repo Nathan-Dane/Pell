@@ -17,6 +17,40 @@ impl Paint {
         channel(16) | channel(8) | channel(0)
     }
 
+    // Even full bars have margins. Keep both backgrounds on the same
+    // side of the black/white contrast crossover, then use the harder one.
+    pub(super) fn over_bar(self, background: u32, bar: &mut Paint) -> Self {
+        let base = luminance(background);
+        let dark_ink = base > CROSSOVER;
+        let alpha = bar.alpha;
+        for step in (0..=16).rev() {
+            bar.alpha = alpha * step as f32 / 16.;
+            let covered = bar.over(background);
+            let level = luminance(covered);
+            if (level > CROSSOVER) == dark_ink {
+                let harder = if dark_ink {
+                    level.min(base)
+                } else {
+                    level.max(base)
+                };
+                // Near the crossover both black and white can pass on one
+                // portion. Require the chosen polarity across the entire bar.
+                return self.adjust(
+                    |ink| {
+                        let text = luminance(ink.rgb);
+                        if dark_ink {
+                            harder + 0.05 >= 4.5 * (text + 0.05)
+                        } else {
+                            text + 0.05 >= 4.5 * (harder + 0.05)
+                        }
+                    },
+                    dark_ink,
+                );
+            }
+        }
+        self.readable(background)
+    }
+
     /// Check again after compositing transient hover or selection overlays.
     pub fn readable(self, background: u32) -> Self {
         let l = luminance(background);
@@ -24,10 +58,14 @@ impl Paint {
             let t = luminance(p.over(background));
             (t.max(l) + 0.05) >= 4.5 * (t.min(l) + 0.05)
         };
+        self.adjust(passes, l > CROSSOVER)
+    }
+
+    fn adjust(self, passes: impl Fn(Self) -> bool, dark_ink: bool) -> Self {
         if passes(self) {
             return self;
         }
-        let target = if l > 0.179 { 0 } else { 0xffffff };
+        let target = if dark_ink { 0 } else { 0xffffff };
         let mut result = paint(target, 1.);
         for step in 1..=16 {
             let candidate = paint(paint(target, step as f32 / 16.).over(self.rgb), 1.);
@@ -39,6 +77,9 @@ impl Paint {
         result
     }
 }
+
+// Relative luminance where black and white have equal contrast.
+const CROSSOVER: f32 = 0.179_128_78;
 
 fn luminance(rgb: u32) -> f32 {
     let channel = |shift: u32| {
@@ -192,6 +233,59 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pinned_bars_keep_all_inks_readable_inside_and_outside() {
+        let layout = Layout {
+            columns: 2,
+            rows: 1,
+            header: true,
+            pins: 1,
+            total: false,
+        };
+        let mut style = Preset::Bars.style();
+        style.header = Header::Deep;
+        style.pinned_fill = Accent::Match;
+        for dark in [false, true] {
+            let canvas = if dark { 0x333a46 } else { 0xffffff };
+            for contrast in [false, true] {
+                let theme = Theme { dark, contrast };
+                for &ink in Ink::ALL {
+                    style.pinned.ink = Some(ink);
+                    let grid = style.resolve(layout, theme);
+                    for to in [0., 0.5, 1.] {
+                        let mark = Mark {
+                            from: 0.,
+                            to,
+                            heat: 0.,
+                        };
+                        let cell = grid
+                            .cell(Row::Body(0), 0, true, Some(mark), canvas)
+                            .expect("pin");
+                        let base = cell.accent.expect("deep fill").over(canvas);
+                        let check = |bg| {
+                            let a = luminance(cell.ink.over(bg));
+                            let b = luminance(bg);
+                            assert!(
+                                (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5,
+                                "{theme:?} {ink:?} {to} {bg:x}"
+                            );
+                        };
+                        check(base);
+                        if to == 0. {
+                            assert!(cell.decoration.is_none());
+                        } else {
+                            let Some(Decoration::Bar { paint, .. }) = cell.decoration else {
+                                panic!("missing bar")
+                            };
+                            assert!(paint.alpha > 0. && paint.alpha <= theme.bar().alpha);
+                            check(paint.over(base));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_ink_remains_readable_over_composite_fills() {
         for dark in [false, true] {

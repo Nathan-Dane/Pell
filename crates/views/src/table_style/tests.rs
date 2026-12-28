@@ -185,11 +185,28 @@ fn scan(values: &[&str]) -> Option<Scale> {
 }
 
 #[test]
+fn codes_and_years_keep_numeric_alignment_and_marks_without_decimals() {
+    let grid = Preset::Bars.style().resolve(TABLE, LIGHT);
+    for values in [["0042", "0084"], ["1999", "2026"]] {
+        let scale = scan(&values).expect("numeric column");
+        assert_eq!(scale.display(values[0], Places::Two), values[0]);
+        let mark = scale.mark(values[0]).expect("numeric mark");
+        assert_eq!(mark.heat, 0.);
+        assert_eq!(scale.mark(values[1]).expect("upper bound").heat, 1.);
+        let cell = grid
+            .cell(Row::Body(0), 0, true, Some(mark), 0xffffff)
+            .expect("cell");
+        assert_eq!((cell.role, cell.align), (Role::Number, Align::Right));
+        assert!(matches!(cell.decoration, Some(Decoration::Bar { .. })));
+    }
+    let mixed = scan(&["1999", "100"]).expect("ordinary integers");
+    assert_eq!(mixed.display("1999", Places::Two), "1999.00");
+}
+
+#[test]
 fn numeric_threshold_and_decimal_display() {
     for column in [
-        &["0042", "0010"][..],
-        &["1999", "2026"],
-        &["12:00", "2026-01-02"],
+        &["12:00", "2026-01-02"][..],
         &["42", ""],
         &["1", "2", "3", "no"],
     ] {

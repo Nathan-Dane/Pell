@@ -32,6 +32,7 @@ fn toggle(active: bool) -> Toggled {
 fn item(row: &Row, target: Target) -> bool {
     matches!(target,Target::Choice(id,_)|Target::Control(id)|Target::Reset(id) if id==row.id)
 }
+mod accessibility;
 mod menu;
 mod rows;
 pub(super) use menu::{RetiredList, jump, trigger};
@@ -69,7 +70,7 @@ impl Frame<'_> {
             .border_2()
             .border_color(gpui::transparent_black());
         let Some(offer) = self.view.offer(t) else {
-            return base;
+            return accessibility::passive(base, &self.view, t);
         };
         let label = self
             .view
@@ -205,7 +206,7 @@ impl Frame<'_> {
             bar = bar
                 .child(self.dropdown(
                     Target::Selector,
-                    v.title,
+                    accessibility::compact(v.selected, v.title),
                     (self.fit.width - actions).clamp(60., 210.),
                     cx,
                 ))
@@ -300,7 +301,13 @@ impl Frame<'_> {
                         category_icon(n.destination, i),
                         if active { self.p.accent } else { self.p.quiet },
                     ))
-                    .child(div().flex_1().min_w_0().truncate().child(n.name))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(accessibility::compact(n.destination, n.name)),
+                    )
                     .when(n.changed > 0, |b| b.child(n.changed.to_string())),
             );
         }
@@ -376,13 +383,10 @@ impl Frame<'_> {
         {
             let revision = state.revision;
             main = main.child(
-                line()
-                    .id("settings-status")
+                accessibility::status(message)
                     .flex_none()
                     .px(px(fit.pad))
                     .pb(px(8.))
-                    .role(Role::Status)
-                    .child(div().flex_1().min_w_0().child(message))
                     .when(state.failure.is_some() && self.view.popup.is_none(), |b| {
                         b.child(
                             line()
@@ -432,6 +436,10 @@ impl Frame<'_> {
         .capture_any_mouse_down(cx.listener(SettingsPanel::down))
         .role(Role::Dialog)
         .aria_label(labels::SETTINGS)
+        // The popup is a sibling, so hide the entire painted card beneath it.
+        .when(self.view.popup.is_some(), |card| {
+            card.a11y_synthetic_children(|b| b.parent_node().set_hidden())
+        })
         .when(!fit.narrow(), |d| d.child(self.rail(w, cx)))
         .child(main)
         .when_some(

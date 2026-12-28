@@ -7,12 +7,7 @@ impl Frame<'_> {
         let wrap = div()
             .id("settings-control")
             .flex_none()
-            .when(row.unavailable.is_some(), |d| {
-                d.role(Role::Group)
-                    .aria_label(row.name)
-                    .text_color(rgb(p.disabled))
-            })
-            .when_some(help, |d, h| d.aria_description(h));
+            .when(row.unavailable.is_some(), |d| d.text_color(rgb(p.disabled)));
         match &row.control {
             Control::Switch { on, .. } => {
                 let t = self
@@ -22,9 +17,7 @@ impl Frame<'_> {
                     .map_or(1., |(s, _)| progress(s, 190., w));
                 let position = if *on { t } else { 1. - t };
                 wrap.child(
-                    self.button(target, cx)
-                        .role(Role::Switch)
-                        .aria_toggled(toggle(*on))
+                    accessibility::toggled(self.button(target, cx), &self.view, Role::Switch, *on)
                         .when_some(help, |b, h| b.aria_description(h))
                         .child(
                             div()
@@ -71,8 +64,9 @@ impl Frame<'_> {
                 let mut group = line()
                     .id("settings-options")
                     .gap_0()
-                    .role(Role::RadioGroup)
-                    .aria_label(row.name)
+                    .when(self.view.popup.is_none(), |g| {
+                        g.role(Role::RadioGroup).aria_label(row.name)
+                    })
                     .bg(rgb(p.paper))
                     .rounded(px(9.))
                     .border_1()
@@ -119,27 +113,33 @@ impl Frame<'_> {
                     .unwrap_or(0.);
                 for c in opts {
                     group = group.child(
-                        self.button(Target::Choice(row.id, c.id), cx)
-                            .role(Role::RadioButton)
-                            .aria_toggled(toggle(c.selected))
-                            .when_some(help, |b, h| b.aria_description(h))
-                            .px(px(10.))
-                            .when(c.selected, |b| {
-                                b.relative()
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .left(px(travel))
-                                            .top_0()
-                                            .bottom_0()
-                                            .w_full()
-                                            .rounded(px(6.))
-                                            .bg(rgb(p.selected)),
-                                    )
-                                    .text_color(rgb(p.accent))
-                            })
-                            .when(!c.selected, |b| b.hover(|b| b.bg(rgb(p.hover))))
-                            .child(c.label),
+                        accessibility::toggled(
+                            self.button(Target::Choice(row.id, c.id), cx),
+                            &self.view,
+                            Role::RadioButton,
+                            c.selected,
+                        )
+                        .when_some(help, |b, h| b.aria_description(h))
+                        .px(px(10.))
+                        .when(c.selected, |b| {
+                            b.relative()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(travel))
+                                        .top_0()
+                                        .bottom_0()
+                                        .w_full()
+                                        .rounded(px(6.))
+                                        .bg(rgb(p.selected)),
+                                )
+                                .text_color(rgb(p.accent))
+                        })
+                        .when(
+                            !c.selected && c.select.is_some() && self.view.popup.is_none(),
+                            |b| b.hover(|b| b.bg(rgb(p.hover))),
+                        )
+                        .child(c.label),
                     );
                 }
                 wrap.child(group)

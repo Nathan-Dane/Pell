@@ -71,7 +71,11 @@ impl Frame<'_> {
             .justify_between()
             .px(px(if label.is_empty() { 0. } else { 7. }))
             .bg(rgb(self.p.hover))
-            .when(self.view.offer(t).is_some(), |b| b.aria_expanded(false))
+            .when(self.view.offer(t).is_some(), |b| {
+                b.aria_expanded(false).when(t == Target::Selector, |b| {
+                    b.aria_description(self.view.title)
+                })
+            })
             .when_some(
                 self.view
                     .sections

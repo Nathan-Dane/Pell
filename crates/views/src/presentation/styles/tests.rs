@@ -18,6 +18,8 @@ const fn descriptor(id: &'static str, delimiter: u8) -> pell_format_tabular::Del
     }
 }
 const CSV: Builtin = Builtin::Delimited(&descriptor("csv", b','));
+const SEMICOLON_CSV: Builtin = Builtin::Delimited(&descriptor("csv", b';'));
+const RECORDS: Builtin = Builtin::Delimited(&descriptor("records", b','));
 const TSV: Builtin = Builtin::Delimited(&descriptor("tsv", b'\t'));
 
 #[test]
@@ -27,13 +29,7 @@ fn registered_table_styles_preserve_legacy_overrides_and_separate_matching_diale
     let path = dir.0.join("original.csv");
     // Build the old key independently of the registered format mapping.
     for (kind, registered, label, name, preset) in [
-        (
-            "csv",
-            Builtin::Delimited(&descriptor("csv", b';')),
-            "CSV",
-            "card",
-            Preset::Card,
-        ),
+        ("csv", SEMICOLON_CSV, "CSV", "card", Preset::Card),
         ("tsv", TSV, "TSV", "grid", Preset::Grid),
     ] {
         let mut hash = Sha256::new();
@@ -62,10 +58,7 @@ fn registered_table_styles_preserve_legacy_overrides_and_separate_matching_diale
     let csv = dir.file("original.csv", CSV);
     assert_eq!(show(&book, &csv).style, Preset::Card.style());
     apply(&mut book, &csv, Intent::Type);
-    let third = dir.file(
-        "original.csv",
-        Builtin::Delimited(&descriptor("records", b',')),
-    );
+    let third = dir.file("original.csv", RECORDS);
     assert_eq!(third.kind(), "records");
     assert_eq!(show(&dir.open(), &third).style, Preset::Plain.style());
     assert!(Target::file(&path, Builtin::Plain(&crate::surface::PLAIN_TEXT)).is_none());

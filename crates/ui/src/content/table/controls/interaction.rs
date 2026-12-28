@@ -9,6 +9,7 @@ fn change(
 ) -> Result<Option<OrderWork>, pell_views::surface::table::TableError> {
     let command = match target {
         Target::Tool(Header) => Change::ToggleHeader,
+        Target::Tool(Total) => Change::ToggleTotal,
         Target::Tool(Compact) => Change::ToggleCompact,
         Target::Pin(n) => Change::Pin(n),
         Target::RowNumbers => Change::ToggleRowNumbers,
@@ -179,7 +180,7 @@ impl Scene {
                 self.input.update(cx, |field, cx| field.clear(window, cx));
                 next = Target::Input;
             }
-            Target::Tool(Header | Compact) | Target::Pin(_) | Target::RowNumbers => {
+            Target::Tool(Header | Total | Compact) | Target::Pin(_) | Target::RowNumbers => {
                 if matches!(key, Target::Tool(_)) {
                     self.open = None;
                     self.choosing = false;
@@ -295,7 +296,7 @@ impl Host {
             return;
         }
         scene.activate(&mut self.sessions, Target::Tool(tool), window, cx);
-        if matches!(tool, Header | Compact) {
+        if matches!(tool, Header | Total | Compact) {
             window.focus(&self.grid_focus, cx);
         }
         cx.notify();
@@ -338,7 +339,7 @@ impl Host {
             }
             Event::Activate(key) => {
                 scene.activate(&mut self.sessions, key, window, cx);
-                if matches!(key, Target::Tool(Header | Compact)) && !self.tab_navigation {
+                if matches!(key, Target::Tool(Header | Total | Compact)) && !self.tab_navigation {
                     window.focus(&self.grid_focus, cx);
                 }
             }
@@ -450,6 +451,8 @@ mod tests {
         let mut current = choices.submit(&mut grid)?.run(|| false)?;
         assert!(change(&mut grid, &mut choices, Target::RowNumbers)?.is_none());
         assert!(!grid.row_numbers());
+        assert!(change(&mut grid, &mut choices, Target::Tool(Total))?.is_none());
+        assert!(grid.total());
         assert!(grid.order_pending());
         for key in [Target::Tool(Header), Target::Tool(Compact), Target::Pin(1)] {
             let reply = current;

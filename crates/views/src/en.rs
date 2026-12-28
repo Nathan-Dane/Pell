@@ -1,4 +1,5 @@
 pub mod preferences;
+pub mod styles;
 
 pub const TABLE: &str = "Table";
 pub const VIEW_TABLE: &str = "View Table";

@@ -5,6 +5,7 @@ mod gesture;
 mod history;
 mod interaction;
 mod pointer;
+mod stage;
 mod structure;
 pub(crate) use history::Rebuild;
 use history::{Command, Frame, MoveGuard};
@@ -50,6 +51,13 @@ pub(crate) struct Scene {
     motion: Motion,
     index: pell_views::surface::table::IndexKey,
     renderer: Renderer,
+    stage: Option<Box<stage::Stage>>,
+    desktop: Option<(
+        gpui::Pixels,
+        pell_design::placement::LowerLayout,
+        FileAvailability,
+    )>,
+    _preview_mount: std::sync::Arc<()>,
     choices: Choices,
     open: Option<TableTool>,
     choosing: bool,
@@ -61,6 +69,18 @@ pub(crate) struct Scene {
 
 pub(crate) fn grid(sessions: &mut WindowSessions) -> Option<GridState<'_, &mut TablePane>> {
     sessions.active_table_mut()
+}
+
+fn scan_numbers(live: &mut GridState<'_, &mut TablePane>, cx: &mut Context<Host>) {
+    if let Some(scan) = live.start_numeric_scan() {
+        let job = cx.background_spawn(async move { scan.run() });
+        cx.spawn(async move |host, cx| {
+            if job.await.is_ok() {
+                let _ = host.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+    }
 }
 
 fn history(sessions: &WindowSessions) -> Option<[Control; 2]> {
@@ -134,7 +154,7 @@ impl Scene {
         cx: &mut Context<Host>,
     ) -> Option<Self> {
         let history = history(sessions)?;
-        let grid = grid(sessions)?;
+        let mut grid = grid(sessions)?;
         let choices = Choices::new(&grid);
         let input = Self::filter(&choices.contains, window, cx);
         let mut focus = Vec::new();
@@ -167,6 +187,9 @@ impl Scene {
             motion: Motion::default(),
             index: grid.index_key(),
             renderer: Renderer::default(),
+            stage: None,
+            desktop: None,
+            _preview_mount: grid.mount_preview(),
         })
     }
 }
@@ -236,6 +259,61 @@ impl Host {
         )
     }
 
+    /// Fade only the last desktop toolbar. Never reconcile, move focus or
+    /// render the document a second time during the style transition.
+    pub(crate) fn style_tools_backdrop(
+        &mut self,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pane = self.document_pane(window);
+        let root = div().absolute().inset_0();
+        let Some(scene) = self.table.as_ref() else {
+            return root;
+        };
+        let Some((top, lower, files)) = scene.desktop else {
+            return root;
+        };
+        let Some(placement) = Placement::in_frame(
+            pane.width(),
+            (window.viewport_size().height - top).as_f32(),
+            lower,
+        ) else {
+            return root;
+        };
+        let Some(history) = history(&self.sessions) else {
+            return root;
+        };
+        let Some(live) = grid(&mut self.sessions).filter(|live| live.index_key() == scene.index)
+        else {
+            return root;
+        };
+        let bar = Toolbar {
+            passive: true,
+            grid: &live,
+            history: &history,
+            files,
+            choices: &scene.choices,
+            pins: scene.renderer.pins(),
+            open: None,
+            choosing: false,
+            hint: None,
+            tooltips: false,
+            input: &scene.input,
+            scroll: &scene.scroll,
+            panel_scroll: &scene.panel_scroll,
+            focus: &scene.focus,
+            keyboard: false,
+            p,
+            dispatch: |_: &mut Host, _: Event, _: &mut Window, _: &mut Context<Host>| {},
+            top: top.as_f32(),
+            left: pane.start,
+        }
+        .render(placement, window, cx);
+        root.left(px(pane.start)).top(top).child(bar)
+    }
+
     pub(crate) fn desktop_grid(
         &mut self,
         p: Palette,
@@ -266,6 +344,9 @@ impl Host {
                     .when(!blocked, |el| el.track_focus(&self.grid_focus)),
             );
         };
+        if !blocked && let Some(scene) = self.table.as_mut() {
+            scene.desktop = Some((top, lower, files));
+        }
         let root = root.child(body);
         if blocked {
             return root;
@@ -370,6 +451,7 @@ impl Host {
         {
             motion.glass.enable(materials, cx);
         }
+        scan_numbers(&mut live, cx);
         scene.motion.sort_stale = live.sort_stale();
         let table = scene.renderer.render(
             &mut live,

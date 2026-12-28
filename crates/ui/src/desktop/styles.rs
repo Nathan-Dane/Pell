@@ -1,0 +1,765 @@
+//! The tab host owns one checked library. A worker exclusively owns it during
+//! reads and publication. Results are projected again for the mounted file.
+use super::{Host, Palette};
+use crate::field::{Event, TextField};
+use gpui::{Context, Div, Entity, FocusHandle, ScrollHandle, Stateful, Window, prelude::*};
+use pell_views::{
+    operations::OpenId,
+    presentation::{
+        field::Field,
+        styles::{
+            self, Book, Error, Intent, Panel, Part, Reference, Revision, Step, StyleId, Target,
+            labels as l,
+        },
+    },
+    table_style::{Font, Role, Style},
+};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+mod render;
+mod stage;
+
+#[derive(Default)]
+pub(super) struct State {
+    book: Option<Book>,
+    panel: Option<Arc<Panel>>,
+    owner: Option<(OpenId, Target)>,
+    busy: bool,
+    error: Option<&'static str>,
+    failures: styles::PendingFailures,
+    open: bool,
+    closing: bool,
+    started: Option<Instant>,
+    progress: f32,
+    entry_phase: f32,
+    entry: Option<FocusHandle>,
+    jump: Option<Role>,
+    initial: bool,
+    done_focus: bool,
+    opener: Option<render::Key>,
+    restore: Option<render::Key>,
+    copied: Option<String>,
+    feedback: Option<&'static str>,
+    all: bool,
+    tile_hover: Option<(usize, bool)>,
+    hover: Option<(&'static str, usize)>,
+    anchor: Option<crate::controls::panel::Motion>,
+    fonts: Vec<String>,
+    popup_scroll: ScrollHandle,
+    last_edit: Option<Part>,
+    part: Part,
+    page: usize,
+    viewport: Option<gpui::Size<gpui::Pixels>>,
+    preview: bool,
+    question: Option<Question>,
+    field: Option<Entity<TextField>>,
+    scroll: ScrollHandle,
+    focus: Option<FocusHandle>,
+    stops: Vec<render::Stop>,
+    session: usize,
+    epoch: usize,
+    repeat: Option<gpui::Task<()>>,
+    repeated: bool,
+    decimals: u8,
+    run: Option<(Step, Instant, Revision)>,
+    text: styles::TextFocus,
+}
+#[derive(Clone)]
+enum Question {
+    Options(usize),
+    Inheritance,
+    Name,
+    Colours(Role),
+    Rename(StyleId),
+    Family(Option<Role>),
+    Default,
+}
+#[derive(Clone)]
+enum Action {
+    Open,
+    Close,
+    Cancel,
+    Reload,
+    Part(Part),
+    Page(usize),
+    Ask(Question, String),
+    Submit,
+    Apply(Intent),
+    Edit(Reference),
+    Adjust(Box<Style>, Option<Step>, Option<Role>),
+    Compact(bool),
+    Scope(bool),
+    Duplicate(Reference, String),
+    Preview(bool),
+}
+#[derive(Clone, Copy)]
+struct Facts {
+    header: bool,
+    total: bool,
+    compact: bool,
+    pins: usize,
+    columns: usize,
+    decimals: Option<u8>,
+}
+
+fn local_root() -> Result<PathBuf, Error> {
+    #[cfg(windows)]
+    let path = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("Pell Styles"));
+    #[cfg(target_os = "macos")]
+    let path = std::env::home_dir().map(|p| p.join("Library/Application Support/Pell Styles"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let path = std::env::home_dir().map(|p| p.join(".pell-styles"));
+    path.filter(|p| p.is_absolute())
+        .ok_or(Error::Unavailable(std::io::ErrorKind::NotFound))
+}
+
+impl State {
+    fn begin_open(&mut self) {
+        self.epoch += 1;
+        self.open = true;
+        self.panel = None;
+        self.initial = true;
+        self.entry_phase = 0.;
+        self.started = Some(Instant::now());
+        self.preview = false;
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Host>) {
+        if let Some(field) = self.field.take() {
+            field.update(cx, |field, cx| field.retire(window, cx));
+        }
+        self.repeat = None;
+        self.question = None;
+        self.stops.clear();
+        self.epoch += 1;
+        self.run = None;
+        self.hover = None;
+        self.tile_hover = None;
+        self.popup_scroll = ScrollHandle::default();
+    }
+    fn focus_panel(&mut self, window: &mut Window, cx: &mut Context<Host>) {
+        let focus = self.focus.get_or_insert_with(|| cx.focus_handle());
+        window.focus(focus, cx);
+    }
+}
+
+impl Host {
+    fn style_target(&mut self) -> Option<(OpenId, Target)> {
+        let open = self.table_surface()?.open;
+        let delimiter = self
+            .sessions
+            .active_table_mut()?
+            .index_key()
+            .dialect
+            .delimiter;
+        let path = self.sessions.active()?.path()?;
+        Some((open, Target::file(&path, delimiter)?))
+    }
+
+    pub(super) fn retire_styles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.tabs.styles;
+        if state.preview
+            && let Some(mut grid) = self.sessions.active_table_mut()
+        {
+            grid.set_pinned_preview(false);
+        }
+        state.dismiss(window, cx);
+        state.session += 1;
+        if let Some(book) = &mut state.book {
+            book.end_session();
+        }
+        state.scroll = ScrollHandle::default();
+        state.feedback = None;
+        state.copied = None;
+        state.done_focus = false;
+        state.opener = None;
+        state.anchor = None;
+        state.restore = None;
+        state.open = false;
+        state.error = None;
+        state.preview = false;
+        state.owner = None;
+        state.panel = None;
+        state.page = 0;
+        state.viewport = None;
+        state.closing = false;
+        state.started = None;
+        state.progress = 0.;
+        state.jump = None;
+        state.text = Default::default();
+    }
+
+    // Only this boundary writes grid presentation. Neither document history
+    // nor table index identity is used as a saved appearance key.
+    pub(super) fn style_layer(
+        &mut self,
+        root: Stateful<Div>,
+        p: Palette,
+        live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let target = self.style_target();
+        if self.tabs.styles.owner != target {
+            self.retire_styles(window, cx);
+            self.tabs.styles.owner = target.clone();
+        }
+        let Some((_, target)) = target else {
+            return root;
+        };
+        if self.tabs.styles.book.is_none()
+            && !self.tabs.styles.busy
+            && self.tabs.styles.error.is_none()
+        {
+            self.load_styles(cx);
+        }
+        let state = &mut self.tabs.styles;
+        if let Some(book) = &state.book
+            && state.panel.is_none()
+        {
+            if state.initial && state.part == Part::Styles {
+                state.page = book.selected_page(&target);
+            }
+            match book.panel(target, state.page) {
+                Ok(panel) => state.panel = Some(Arc::new(panel)),
+                Err(_) => state.error = Some(l::FAIL),
+            }
+        }
+        let Some(mut grid) = self.sessions.active_table_mut() else {
+            return root;
+        };
+        if let Some(panel) = &state.panel
+            && grid.style() != &panel.style
+        {
+            grid.set_style(panel.style.clone());
+            cx.notify();
+        }
+        let facts = Facts {
+            header: grid.header(),
+            total: grid.total(),
+            compact: grid.compact(),
+            pins: grid.requested_pins(),
+            columns: grid.index().columns(),
+            decimals: if state.open && state.part == Part::Rows {
+                grid.numeric_scales()
+                    .and_then(|scales| scales.iter().flatten().map(|scale| scale.places()).max())
+            } else {
+                None
+            },
+        };
+        state.decimals = facts.decimals.unwrap_or_default();
+        if state.preview && (!live || facts.pins > 0 || facts.columns <= 1) {
+            state.preview = false;
+            grid.set_pinned_preview(false);
+            cx.notify();
+        }
+        if !live || self.table_blocked() {
+            return root;
+        }
+        let state = &mut self.tabs.styles;
+        if state.open
+            && state.error.is_none()
+            && let Some((_, file)) = &state.owner
+        {
+            state.error = state.failures.take(file);
+        }
+        if !state.open {
+            return root;
+        }
+        root.child(self.render_styles(p, facts, window, cx))
+    }
+
+    fn load_styles(&mut self, cx: &mut Context<Self>) {
+        let state = &mut self.tabs.styles;
+        if state.busy {
+            return;
+        }
+        state.busy = true;
+        state.error = None;
+        state.epoch += 1;
+        let session = state.session;
+        let task =
+            cx.background_spawn(async move { local_root().and_then(|root| Book::load(&root)) });
+        cx.spawn(async move |host, cx| {
+            let result = task.await;
+            let _ = host.update(cx, |host, cx| {
+                let state = &mut host.tabs.styles;
+                state.busy = false;
+                match result {
+                    Ok(book) => {
+                        state.book = Some(book);
+                        state.panel = None;
+                    }
+                    Err(_) if state.session == session => state.error = Some(l::FAIL),
+                    Err(_) => {}
+                }
+                state.epoch += 1;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn write_style(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.tabs.styles;
+        if state.busy {
+            return;
+        }
+        let Some(panel) = state.panel.clone() else {
+            return;
+        };
+        let Some(mut book) = state.book.take() else {
+            return;
+        };
+        // Freeze the submitted value synchronously. Render only its projection
+        // until publication finishes, retaining the field for a failed retry.
+        if let Some(field) = state.field.clone() {
+            if field.read(cx).focus().is_focused(window) {
+                state.focus_panel(window, cx);
+            }
+            field.update(cx, |field, cx| field.end_input(window, cx));
+        }
+        state.busy = true;
+        state.error = None;
+        state.epoch += 1;
+        let epoch = state.epoch;
+        let session = state.session;
+        let owner = state.owner.clone();
+        let target = panel.target.clone();
+        let feedback = matches!(intent, Intent::Type | Intent::All).then_some(l::SET);
+        let saved = matches!(
+            intent,
+            Intent::Save(_) | Intent::Update | Intent::Rename(..)
+        );
+        state.feedback = None;
+        let task = cx.background_spawn(async move {
+            // Search the whole library on the publication worker, including
+            // names and the newly inserted tile beyond the visible page.
+            let mut intent = intent;
+            let duplicate = if let Intent::Duplicate(_, name) = &mut intent {
+                *name = book.duplicate_name(&panel.target, name);
+                Some(name.clone())
+            } else {
+                None
+            };
+            let result = book.apply(&panel, intent);
+            let duplicate = duplicate.map(|name| {
+                let page = book.style_page(&panel.target, &name);
+                (name, page)
+            });
+            (book, result, duplicate)
+        });
+        cx.spawn_in(window, async move |host, cx| {
+            let (mut book, result, duplicate) = task.await;
+            let _ = host.update_in(cx, |host, window, cx| {
+                let mounted = host.style_target() == owner;
+                let live = window.is_window_active() && !host.table_blocked();
+                let state = &mut host.tabs.styles;
+                // A write still belongs on disk after dismissal, but its undo
+                // must never appear in a later visit, even to the same file.
+                let current = mounted && state.session == session && state.owner == owner;
+                if !current {
+                    book.end_session();
+                }
+                state.book = Some(book);
+                state.busy = false;
+                match result {
+                    Ok(()) => {
+                        state.panel = None;
+                        if current
+                            && saved
+                            && let Some((_, target)) = &owner
+                        {
+                            state.page = state
+                                .book
+                                .as_ref()
+                                .expect("returned library")
+                                .selected_page(target);
+                        }
+                        if current && state.epoch == epoch && !state.closing {
+                            let inside =
+                                state.stops.iter().any(|stop| stop.focus.is_focused(window))
+                                    || state.focus.as_ref().is_some_and(|f| f.is_focused(window));
+                            state.feedback = feedback;
+                            if state.question.is_some() {
+                                if live
+                                    && inside
+                                    && !saved
+                                    && feedback.is_none()
+                                    && duplicate.is_none()
+                                {
+                                    state.restore = state.opener.take();
+                                }
+                                state.dismiss(window, cx);
+                                if live && inside {
+                                    state.focus_panel(window, cx);
+                                }
+                            }
+                            if live && inside {
+                                state.done_focus = saved || feedback.is_some();
+                                if let Some((name, page)) = duplicate {
+                                    state.page = page;
+                                    state.copied = Some(name);
+                                }
+                            }
+                        }
+                    }
+                    Err(error) if current && !state.closing => {
+                        state.error = Some(l::error(&error));
+                        state.run = None;
+                    }
+                    Err(error) => state.failures.record(target, &error),
+                }
+                // Retire controls painted against the previous definition,
+                // including a press begun while its write was pending.
+                state.epoch += 1;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ask_style(
+        &mut self,
+        ask: Question,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = &mut self.tabs.styles;
+        state.dismiss(window, cx);
+        state.all = state
+            .panel
+            .as_ref()
+            .is_some_and(|p| p.scope == styles::Level::All);
+        if matches!(ask, Question::Family(_)) && state.fonts.is_empty() {
+            state.fonts = window.text_system().all_font_names();
+        }
+        if matches!(
+            ask,
+            Question::Default | Question::Options(_) | Question::Colours(_) | Question::Inheritance
+        ) {
+            state.focus_panel(window, cx);
+        } else {
+            let Ok(mut model) = Field::new(value, 128) else {
+                return;
+            };
+            let _ = model.select(&model.target(), 0, value.len());
+            let field = cx.new(|cx| TextField::new(model, window, cx));
+            cx.subscribe_in(&field, window, |host, emitter, event, window, cx| {
+                if host.tabs.styles.field.as_ref() != Some(emitter) {
+                    return;
+                }
+                let action = match event {
+                    Event::Submit(value)
+                        if emitter.read(cx).submittable() == Some(value.as_str()) =>
+                    {
+                        Action::Submit
+                    }
+                    Event::Submit(_) => return,
+                    Event::Escape => Action::Cancel,
+                    Event::Change(_) => {
+                        if matches!(host.tabs.styles.question, Some(Question::Family(_))) {
+                            host.tabs.styles.popup_scroll = ScrollHandle::default();
+                        }
+                        if host
+                            .tabs
+                            .styles
+                            .error
+                            .is_some_and(|e| matches!(e, l::TAKEN | l::INVALID))
+                        {
+                            host.tabs.styles.error = None;
+                        }
+                        // A queued native edit may arrive between submission
+                        // and the first paint of the read-only projection.
+                        if host.tabs.styles.busy
+                            || matches!(host.tabs.styles.question, Some(Question::Family(_)))
+                        {
+                            host.tabs.styles.epoch += 1;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                };
+                host.style_action(action, window, cx);
+            })
+            .detach();
+            let focus = field.read(cx).focus().clone();
+            window.focus(&focus, cx);
+            state.field = Some(field);
+        }
+        state.question = Some(ask);
+    }
+
+    fn style_spacing(&mut self, on: bool, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.table_surface() else {
+            return;
+        };
+        let Some(before) = self.sessions.active_table_mut().map(|g| g.compact()) else {
+            return;
+        };
+        let Some(panel) = self.tabs.styles.panel.clone() else {
+            return;
+        };
+        if self.tabs.styles.busy || !self.tabs.styles.open {
+            return;
+        }
+        if before != on {
+            let focus = window
+                .focused(cx)
+                .filter(|f| self.tabs.styles.stops.iter().any(|stop| &stop.focus == f));
+            self.activate_table_tool(
+                key,
+                pell_views::presentation::table_tools::TableTool::Compact,
+                window,
+                cx,
+            );
+            if let Some(focus) = focus {
+                window.focus(&focus, cx);
+            } else {
+                self.tabs.styles.focus_panel(window, cx);
+            }
+        }
+        let state = &mut self.tabs.styles;
+        if self
+            .sessions
+            .active_table_mut()
+            .is_some_and(|g| g.compact() == on)
+            && let Some(book) = &mut state.book
+            && book.spacing(&panel, before, on, undo).is_ok()
+        {
+            state.panel = None;
+            state.epoch += 1;
+        } else {
+            state.error = Some(l::SPACING_FAILED);
+        }
+    }
+
+    fn hold_size(&mut self, role: Role, delta: i8, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.tabs.styles;
+        state.repeated = false;
+        let executor = cx.background_executor().clone();
+        state.repeat = Some(cx.spawn_in(window, async move |host, cx| {
+            let mut delay = 380;
+            loop {
+                executor.timer(Duration::from_millis(delay)).await;
+                let keep = host.update_in(cx, |host, window, cx| {
+                    let s = &mut host.tabs.styles;
+                    if !window.is_window_active()
+                        || !s.open
+                        || s.closing
+                        || s.question.is_some()
+                        || s.error.is_some()
+                    {
+                        return false;
+                    }
+                    if s.busy || s.panel.is_none() {
+                        return true;
+                    }
+                    let Some(next) = s
+                        .panel
+                        .as_ref()
+                        .and_then(|p| styles::size_step(&p.style, role, delta))
+                    else {
+                        return false;
+                    };
+                    s.repeated = true;
+                    host.style_action(
+                        Action::Adjust(Box::new(next), Some(Step::Size(role)), Some(role)),
+                        window,
+                        cx,
+                    );
+                    host.tabs.styles.busy
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+                delay = 75;
+            }
+        }));
+    }
+
+    fn style_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.styles.closing
+            || self.table_blocked()
+            || self.style_target() != self.tabs.styles.owner
+            || self.tabs.styles.owner.is_none()
+        {
+            return;
+        }
+        if matches!(action, Action::Open) {
+            if self.commit_table_input(window, cx) {
+                return;
+            }
+            self.leave_table(window, cx);
+        }
+        let state = &mut self.tabs.styles;
+        if !matches!(action, Action::Adjust(_, Some(_), _)) {
+            state.repeat = None;
+            state.run = None;
+        }
+        match action {
+            Action::Open => {
+                state.begin_open();
+                state.focus_panel(window, cx);
+            }
+            Action::Close => {
+                state.closing = true;
+                state.started = Some(Instant::now());
+                state.preview = false;
+                if let Some(mut grid) = self.sessions.active_table_mut() {
+                    grid.set_pinned_preview(false);
+                }
+            }
+            Action::Cancel => {
+                if matches!(state.error, Some(l::TAKEN | l::INVALID)) {
+                    state.error = None;
+                }
+                state.restore = state.opener.take();
+                state.dismiss(window, cx);
+                state.focus_panel(window, cx);
+            }
+            Action::Reload => {
+                state.dismiss(window, cx);
+                state.focus_panel(window, cx);
+                self.load_styles(cx);
+            }
+            Action::Page(page) => {
+                state.page = page;
+                state.panel = None;
+                state.dismiss(window, cx);
+                state.focus_panel(window, cx);
+            }
+            Action::Part(part) => {
+                state.scroll = ScrollHandle::default();
+                state.part = part;
+                if part == Part::Styles {
+                    state.panel = None;
+                }
+                if part != Part::Styles {
+                    state.last_edit = Some(part);
+                }
+                state.initial = true;
+                state.preview = false;
+                state.dismiss(window, cx);
+                state.focus_panel(window, cx);
+                if let Some(mut grid) = self.sessions.active_table_mut() {
+                    grid.set_pinned_preview(false);
+                }
+            }
+            Action::Preview(on) => {
+                state.preview = on && state.part == Part::Pinned;
+                if let Some(mut grid) = self.sessions.active_table_mut() {
+                    grid.set_pinned_preview(state.preview);
+                }
+            }
+            Action::Compact(on) => {
+                state.feedback = None;
+                self.style_spacing(on, false, window, cx);
+            }
+            Action::Scope(all) => {
+                state.all = all;
+                state.epoch += 1;
+            }
+            Action::Duplicate(reference, source) => {
+                self.write_style(Intent::Duplicate(reference, source), window, cx);
+            }
+            Action::Ask(ask, value) => self.ask_style(ask, &value, window, cx),
+            Action::Submit => {
+                let Some(value) = state.field.as_ref().and_then(|f| f.read(cx).submittable())
+                else {
+                    return;
+                };
+                let value = value.trim().to_owned();
+                let intent = match state.question.clone() {
+                    Some(Question::Name) => Intent::Save(value),
+                    Some(Question::Rename(id)) => Intent::Rename(id, value),
+                    Some(Question::Family(role)) => {
+                        let Some(panel) = &state.panel else { return };
+                        let entries = styles::font_entries(
+                            &panel.style,
+                            state.part,
+                            role,
+                            &state.fonts,
+                            &value,
+                        );
+                        let Some(style) = styles::submitted_font(&entries, &value) else {
+                            return;
+                        };
+                        return self.style_action(
+                            Action::Adjust(Box::new(style), None, role),
+                            window,
+                            cx,
+                        );
+                    }
+                    _ => return,
+                };
+                self.write_style(intent, window, cx);
+            }
+            Action::Apply(Intent::Undo) => {
+                if let Some(on) = state.panel.as_ref().and_then(|p| p.undo_spacing) {
+                    self.style_spacing(on, true, window, cx);
+                } else if state.panel.as_ref().is_some_and(|p| p.can_undo) {
+                    self.write_style(Intent::Undo, window, cx);
+                }
+            }
+            Action::Apply(intent) => self.write_style(intent, window, cx),
+            Action::Edit(r) => {
+                state.scroll = ScrollHandle::default();
+                state.initial = true;
+                state.part = state.last_edit.unwrap_or(Part::Table);
+                state.dismiss(window, cx);
+                state.focus_panel(window, cx);
+                self.write_style(Intent::Pick(r), window, cx);
+            }
+            Action::Adjust(style, step, role) => {
+                let Some(panel) = &state.panel else { return };
+                state.text.visit(role);
+                if *style == panel.style {
+                    if state.question.is_some() {
+                        state.restore = state.opener.take();
+                        state.dismiss(window, cx);
+                        state.focus_panel(window, cx);
+                        cx.notify();
+                    }
+                    return;
+                }
+                let run = step.map(|step| {
+                    let token = state
+                        .run
+                        .filter(|(last, time, _)| {
+                            *last == step && time.elapsed() < Duration::from_millis(800)
+                        })
+                        .map_or(panel.revision, |(_, _, token)| token);
+                    state.run = Some((step, Instant::now(), token));
+                    token
+                });
+                self.write_style(Intent::Edit(style, run), window, cx);
+            }
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn opening_remembers_the_part_but_drops_preview() {
+        for (part, _) in Part::ALL {
+            let mut state = State {
+                part,
+                preview: true,
+                ..Default::default()
+            };
+            state.begin_open();
+            assert!(state.part == part);
+            assert!(state.initial && !state.preview);
+        }
+    }
+}

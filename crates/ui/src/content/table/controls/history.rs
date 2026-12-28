@@ -947,7 +947,12 @@ mod tests {
         let painted = frame(&mut s);
         let mut live = grid(&mut s).expect("sample");
         let mut choices = Choices::new(&live);
-        for change in [Change::ToggleHeader, Change::ToggleCompact, Change::Pin(1)] {
+        for change in [
+            Change::ToggleTotal,
+            Change::ToggleHeader,
+            Change::ToggleCompact,
+            Change::Pin(1),
+        ] {
             assert!(choices.apply(&mut live, change).expect("setting").is_none());
         }
         assert!(!painted.current(&s));
@@ -981,8 +986,9 @@ mod tests {
                 save_as: !save,
             };
             let bar = items(&live, 0, &controls, files).expect("toolbar");
-            assert_eq!(bar[7].enabled, save);
-            assert_eq!(bar[8].enabled, !save);
+            assert_eq!(bar[8].enabled, save);
+            assert_eq!(bar[9].target, Target::Command(Tool::SaveAs));
+            assert_eq!(bar[9].enabled, !save);
         }
     }
 
@@ -1004,21 +1010,22 @@ mod tests {
             let history = history(s).expect("sample");
             let items =
                 items(&grid(s).expect("visible"), 0, &history, SAMPLE_FILES).expect("toolbar");
-            assert_eq!(items.len(), 9);
+            assert_eq!(items.len(), 10);
             assert_eq!(
-                items[..5]
+                items[..6]
                     .iter()
                     .map(|item| item.target)
                     .collect::<Vec<_>>(),
                 [
                     Target::Tool(Header),
                     Target::Tool(Pins),
+                    Target::Tool(Total),
                     Target::Tool(Compact),
                     Target::Tool(Filter),
                     Target::Structure
                 ]
             );
-            items[5..]
+            items[6..]
                 .iter()
                 .map(|item| (item.target, item.enabled))
                 .collect::<Vec<_>>()

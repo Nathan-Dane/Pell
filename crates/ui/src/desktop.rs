@@ -43,6 +43,7 @@ mod details;
 mod outline;
 mod overview;
 mod reorder;
+mod styles;
 pub(super) mod tab_list;
 
 /// Window state that belongs to one tab. The mounted tab's copy lives in `Host`.
@@ -72,6 +73,7 @@ impl NativeState {
 
 #[derive(Default)]
 pub(super) struct Tabs {
+    styles: styles::State,
     pub(super) byte_metrics: crate::content::ByteMetrics,
     /// Native state of every inactive tab. `WindowSessions` alone owns their order.
     parked: HashMap<OpenId, NativeState>,
@@ -225,6 +227,9 @@ impl Host {
             return;
         }
         reason.before_switch(&mut self.sessions, id);
+        if self.sessions.active_id() != Some(id) {
+            self.retire_styles(window, cx);
+        }
         // Retire input against the outgoing document before it is parked.
         self.end_input(window, cx);
         let previous = self.sessions.active_id();
@@ -1366,7 +1371,7 @@ impl Host {
         root: Stateful<Div>,
         p: Palette,
         controls: HeaderControls,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let chrome = self.chrome(window);
@@ -1393,7 +1398,18 @@ impl Host {
             overflow_width(window, tabs.len()),
         );
         input.view = destination.is_some();
-        let header = header_layout::document_header(input);
+        let table_live = self.table_surface().is_some();
+        let brush = table_live || destination.is_some();
+        let extra = if brush {
+            f32::from(chrome.button) + header_layout::GAP
+        } else {
+            0.
+        };
+        input.trailing += extra;
+        let mut header = header_layout::document_header(input);
+        header.trailing.end += extra;
+        header.more.start += extra;
+        header.more.end += extra;
         self.islands.workspace = Some(super::chrome::WorkspaceIslands::document(
             &header,
             self.caption,
@@ -1403,6 +1419,11 @@ impl Host {
             self.dialog.is_some(),
             self.file_locked() || self.menu_open(),
         );
+        let state = if self.style_open() {
+            HeaderState::Passive
+        } else {
+            state
+        };
         let passive = state == HeaderState::Passive;
         let movable = state == HeaderState::Live && tabs.len() > 1;
         // Nothing listens for the release behind a menu or decision.
@@ -1642,6 +1663,14 @@ impl Host {
                 &header,
                 file,
                 destination.map(IntoElement::into_any_element),
+                brush.then(|| {
+                    self.style_entry(
+                        p,
+                        chrome.button,
+                        table_live && state == HeaderState::Live,
+                        cx,
+                    )
+                }),
                 more.into_any_element(),
             ));
         let strip = strip
@@ -1653,18 +1682,23 @@ impl Host {
         } else {
             root
         };
-        root.child(
-            layer
-                .island(p)
-                .when(covered, |el| el.occlude())
-                .absolute()
-                .top(px(frame::TOP))
-                .left(files_left)
-                .child(files),
-        )
-        .child(strip)
-        .child(trailing)
-        .when(!passive, |root| root.child(self.move_status()))
+        let root = root
+            .child(
+                layer
+                    .island(p)
+                    .when(covered, |el| el.occlude())
+                    .absolute()
+                    .top(px(frame::TOP))
+                    .left(files_left)
+                    .child(files),
+            )
+            .child(strip)
+            .child(trailing)
+            .when(!passive, |root| root.child(self.move_status()));
+        if self.style_open() {
+            return root;
+        }
+        self.style_layer(root, p, !passive && !covered, window, cx)
     }
 }
 
@@ -1690,11 +1724,13 @@ fn trailing_controls<T>(
     header: &header_layout::DocumentHeader,
     file: Option<T>,
     view: Option<T>,
+    brush: Option<T>,
     more: T,
 ) -> impl Iterator<Item = T> + use<T> {
     [
         file.filter(|_| header.file.is_some()),
         view.filter(|_| header.view.is_some()),
+        brush,
         Some(more),
     ]
     .into_iter()
@@ -2343,11 +2379,17 @@ mod tests {
                     view,
                     ..header_input(client, 0, 43.)
                 });
-                let order = trailing_controls(&header, Some("file"), Some("view"), "more")
-                    .collect::<Vec<_>>();
+                let order = trailing_controls(
+                    &header,
+                    Some("file"),
+                    Some("view"),
+                    view.then_some("brush"),
+                    "more",
+                )
+                .collect::<Vec<_>>();
                 let expected = match (client > 430., view) {
-                    (true, true) => vec!["file", "view", "more"],
-                    (false, true) => vec!["view", "more"],
+                    (true, true) => vec!["file", "view", "brush", "more"],
+                    (false, true) => vec!["view", "brush", "more"],
                     (true, false) => vec!["file", "more"],
                     (false, false) => vec!["more"],
                 };

@@ -72,6 +72,7 @@ fn master(icon: Icon) -> (Family, fn(&Grid) -> Drawing) {
         Icon::Results => (Symbol, documents::results),
         Icon::HeaderRow => (Symbol, table::header_row),
         Icon::PinColumns => (Symbol, table::pin_columns),
+        Icon::TotalRow => (Symbol, table::total_row),
         Icon::CompactSpacing => (Symbol, table::compact_spacing),
         Icon::SortRows => (Symbol, table::sort_rows),
         Icon::SortAscending => (Symbol, table::sort_ascending),

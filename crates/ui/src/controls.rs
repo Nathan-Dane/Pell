@@ -13,6 +13,7 @@ use pell_design::appearance::{
 use pell_views::presentation::{Control, State};
 
 pub(super) use pell_design::appearance::ControlRole as ButtonKind;
+pub(crate) mod panel;
 
 pub(super) const BUTTON_BORDER: f32 = 2.;
 pub(super) const BUTTON_PADDING: f32 = 9.;
@@ -83,7 +84,15 @@ pub(super) fn button(
     label: &'static str,
     kind: ButtonKind,
 ) -> Stateful<Div> {
-    button_with_face(tab_navigation, cx, id, label, kind, p.theme.control(kind))
+    button_with_face(
+        tab_navigation,
+        cx,
+        id,
+        label,
+        kind,
+        p.theme.control(kind),
+        false,
+    )
 }
 
 fn button_with_face(
@@ -93,6 +102,7 @@ fn button_with_face(
     label: &'static str,
     kind: ButtonKind,
     face: ControlRecipe,
+    reveal: bool,
 ) -> Stateful<Div> {
     let base = div()
         .id(id)
@@ -128,11 +138,13 @@ fn button_with_face(
     .focusable()
     .tab_stop(true)
     .cursor_pointer()
+    .when(reveal, |el| el.focus_visible(|s| s.opacity(1.)))
     .when_some(face.focus.filter(|_| tab_navigation), |el, focus| {
         el.focus(|style| style.border_color(surfaces::color(focus.color)))
     })
     .hover(|style| {
         let style = style.bg(surfaces::color(face.hover));
+        let style = if reveal { style.opacity(1.) } else { style };
         match face.hover_foreground {
             Some(foreground) => style.text_color(surfaces::color(foreground)),
             None => style,
@@ -158,7 +170,7 @@ pub(super) fn styled_menu_row(
 ) -> Stateful<Div> {
     let face = menu.palette.theme.menu_row(kind);
     menu_row_geometry(
-        button_with_face(false, cx, id, label, kind, face),
+        button_with_face(false, cx, id, label, kind, face, false),
         menu.row_height,
     )
     .when_some(face.focus.filter(|_| tab_navigation), |el, stroke| {

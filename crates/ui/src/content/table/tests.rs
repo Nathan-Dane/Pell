@@ -146,6 +146,28 @@ fn moving_cells_clip_at_the_pin_and_body_edges() {
     );
 }
 
+fn fixed_widths(grid: &GridState<'_, impl Deref<Target = TablePane>>) -> Widths {
+    let font = gpui::font("system-ui");
+    let metrics = Metrics::new(grid);
+    let natural = vec![100.; grid.index().columns()];
+    Widths {
+        key: grid.index_key(),
+        fonts: metrics
+            .text
+            .each_ref()
+            .map(|text| typography::native_font(&font, text)),
+        font,
+        columns: Automatic::new(&natural, None).expect("positive widths"),
+        previews: Previews {
+            metrics,
+            natural,
+            ..Previews::default()
+        },
+        refined: false,
+        dragging: false,
+    }
+}
+
 pub(crate) fn scrolling_renderer(grid: &GridState<'_, impl Deref<Target = TablePane>>) -> Renderer {
     let frame = Frame {
         view: Viewport {
@@ -165,18 +187,12 @@ pub(crate) fn scrolling_renderer(grid: &GridState<'_, impl Deref<Target = TableP
             bottom: 280.,
         },
     };
-    let columns =
-        Automatic::new(&vec![100.; grid.index().columns()], None).expect("positive widths");
-    let row_height = frame.layout(&columns, Scroll::default()).row_height();
+    let widths = fixed_widths(grid);
+    let row_height = frame
+        .layout(&widths.columns, Scroll::default())
+        .row_height();
     Renderer {
-        widths: Some(Widths {
-            key: grid.index_key(),
-            font: gpui::font("system-ui"),
-            previews: Previews::default(),
-            refined: false,
-            dragging: false,
-            columns,
-        }),
+        widths: Some(widths),
         frame: Some(PaintedFrame {
             displaced: false,
             key: grid.surface_key(),
@@ -307,13 +323,9 @@ fn fitted_heading_keeps_its_margin_when_the_grip_is_clipped() {
         frame.view.row_numbers = row_numbers;
         let layout = frame.layout(&columns, Scroll::default());
         let first = layout.column(0).expect("first column");
-        let last = layout.column(1).expect("last column");
-        assert_eq!(
-            paint::separator(&layout, Some(1), false),
-            first.start..last.end
-        );
+        assert_eq!(layout.gutter().end, first.start);
         let start = if row_numbers { 44. } else { first.start };
-        assert_eq!(paint::separator(&layout, Some(1), true), start..last.end);
+        assert_eq!(layout.number_start(), start);
     }
 }
 
@@ -340,8 +352,11 @@ fn samples_fit_only_with_full_coverage_and_reserve_the_multiline_marker() {
         .find(|c| c.kind == CellKind::Multiline)
         .expect("multiline note");
     let measure = |s: &str| if s == TURN { 13. } else { 70. };
-    assert_eq!(preview_width(multiline, measure), 90.);
-    assert_eq!(preview_width(&sample.cells[0], measure), 70.);
+    assert_eq!(preview_width(multiline, multiline.preview(), measure), 90.);
+    assert_eq!(
+        preview_width(&sample.cells[0], sample.cells[0].preview(), measure),
+        70.
+    );
 }
 
 #[test]
@@ -351,14 +366,7 @@ fn selection_uses_projected_rows_and_reveals_cells_across_pins() {
         synthetic(b"h,a,b,c,d,e\nz1,1\nhidden,2\nz3,3\nz2,4", COMMA).expect("valid table");
     grid.set_header(true);
     grid.set_requested_pins(1);
-    let widths = Widths {
-        key: grid.index_key(),
-        font: gpui::font("system-ui"),
-        previews: Previews::default(),
-        refined: false,
-        dragging: false,
-        columns: Automatic::new(&[100.; 6], None).expect("valid columns"),
-    };
+    let widths = fixed_widths(&grid);
     let reply = grid
         .start_order(Order {
             filter: Some((0, "z".into())),
@@ -660,11 +668,18 @@ fn measured(
     font: &Font,
 ) -> (Widths, usize) {
     let mut calls = 0;
-    let widths = Widths::prepare(old, grid, font, frame, |text, bold, size| {
-        calls += 1;
-        let advance = if bold { 12. } else { 8. };
-        (text.len() as f32 * advance + if size == 16. { 3. } else { 0. }) * size / 13.
-    })
+    let widths = Widths::prepare(
+        old,
+        grid,
+        font,
+        frame,
+        typography::native_font,
+        |_, text, style, size| {
+            calls += 1;
+            let advance = if style.weight.value() >= 600 { 12. } else { 8. };
+            (text.len() as f32 * advance + if size == 16. { 3. } else { 0. }) * size / 13.
+        },
+    )
     .expect("measure");
     (widths, calls)
 }
@@ -732,13 +747,14 @@ fn filtered_resize_and_compact_refine_once_and_keep_scrolling_widths() {
 #[test]
 fn sample_boundary_evicts_departed_previews_and_reuses_multiline_marker() {
     let mut previews = Previews::default();
+    let fonts = std::array::from_fn(|_| gpui::font("system-ui"));
     let mut read = |last: &str, outside: &str| {
         let source = format!("head\n{}{}\n{}", "\"a\nb\"\n".repeat(126), last, outside);
         let grid = synthetic(source.as_bytes(), COMMA).expect("sample");
         let cells = grid.width_sample(grid.surface_key()).expect("width sample");
         assert_eq!(cells.records, 0..128);
         let mut calls = Vec::new();
-        let widths = previews.maxima(&cells, false, &mut |text, _, _| {
+        let widths = previews.maxima(&cells, false, &fonts, &mut |_, text, _, _| {
             calls.push(text.to_owned());
             text.len() as f32 * 8.
         });
@@ -885,4 +901,127 @@ fn lift_and_landing_follow_the_painted_row_even_on_an_exact_drop() {
     motion.land(false);
     let cancel = frame(&mut motion, 410).lift.expect("return");
     assert_eq!((cancel.source, cancel.destination), (0, 0));
+}
+
+#[test]
+fn appearance_uses_source_scales_and_preserves_original_cells() {
+    use pell_views::table_style::{Case, Places, Preset};
+    let mut grid = synthetic(b"amount,id,year\n1.005,0042,1999\n0,0043,2000\n3,0044,2001\n4,0045,2002\nn/a,0046,2003\n999,0047,2004", COMMA).expect("sample");
+    assert_eq!(grid.style(), &Preset::Plain.style());
+    assert!(!grid.total());
+    let old = grid.start_numeric_scan().expect("initial");
+    grid.set_header(true);
+    grid.set_total(true);
+    assert_eq!(old.run(), Err(TableError::Stale));
+    grid.start_numeric_scan()
+        .expect("new")
+        .run()
+        .expect("analysis");
+    assert!(grid.visible_total());
+    let mut style = Preset::Bars.style();
+    style.places = Places::Two;
+    style.row.case = Case::Upper;
+    let pending = grid
+        .start_order(Order {
+            sort: None,
+            filter: Some((0, "1".into())),
+        })
+        .expect("filter");
+    grid.set_style(style);
+    let metrics = Metrics::new(&grid);
+    let scale = metrics.scale(0).expect("four out of five");
+    assert_eq!(scale.mark("4").expect("maximum").to, 1.);
+    let zero = scale.mark("0").expect("zero");
+    assert_eq!(zero.from, zero.to);
+    let cells = grid.width_sample(grid.surface_key()).expect("sample");
+    for (col, expected) in ["1.01", "0042", "1999"].into_iter().enumerate() {
+        let value = cells.cell(1, col).expect("data");
+        assert_eq!(
+            display(value, &grid.style().row, metrics.scale(col), metrics.places),
+            expected
+        );
+    }
+    assert_eq!(grid.cell_text(1, 0).as_deref(), Some("1.005"));
+    grid.accept_order(pending.run(|| false).expect("run"))
+        .expect("style did not cancel filter");
+    assert!(grid.total() && !grid.visible_total());
+    assert!(grid.start_numeric_scan().is_none());
+    assert_eq!(Metrics::new(&grid).scale(0), Some(scale));
+}
+
+#[test]
+fn temporary_pin_changes_geometry_only_until_real_pins_take_over() {
+    let mut grid = synthetic(b"a,b,c\n1,2,3", COMMA).expect("table");
+    grid.set_selected(Some((1, 1)));
+    grid.set_column_widths(vec![Some(90.), None, None]);
+    let key = grid.surface_key();
+    let mut motion = Motion::default();
+    let area = Area {
+        width: 400.,
+        height: 280.,
+        usable: sizing_frame(2, 400., 280., false).usable,
+        motion: &mut motion,
+        passive: false,
+        movable: true,
+    };
+    let mount = grid.mount_preview();
+    grid.set_pinned_preview(true);
+    let frame = Frame::new(&grid, &area, 1.);
+    let columns = Automatic::new(&[100.; 3], None).expect("columns");
+    let layout = frame.layout(&columns, Scroll::default());
+    assert_eq!(layout.columns()[0], 0..1);
+    assert_eq!(grid.requested_pins(), 0);
+    assert_eq!(grid.selected, Some((1, 1)));
+    assert_eq!(grid.column_widths(), [Some(90.), None, None]);
+    grid.set_pinned_preview(false);
+    assert_eq!(grid.surface_key(), key);
+    assert_eq!(grid.layout_pins(), 0);
+    grid.set_pinned_preview(true);
+    drop(mount);
+    assert_eq!(grid.layout_pins(), 0);
+    let _remounted = grid.mount_preview();
+    grid.set_pinned_preview(true);
+    grid.set_requested_pins(2);
+    assert_eq!(grid.layout_pins(), 2);
+    grid.set_requested_pins(0);
+    assert_eq!(grid.layout_pins(), 0);
+    let mut one = synthetic(b"a\nb", COMMA).expect("one column");
+    one.set_pinned_preview(true);
+    assert_eq!(one.layout_pins(), 0);
+}
+
+#[test]
+fn measurement_tracks_transformed_text_and_size_without_changing_source() {
+    use pell_views::table_style::{Case, Preset, Weight};
+    let mut grid = synthetic("head,b\nstraße,2".as_bytes(), COMMA).expect("table");
+    grid.set_header(true);
+    let mut style = Preset::Editorial.style();
+    style.row.case = Case::Upper;
+    style.row.size = 18;
+    style.row.weight = Weight::Heavy;
+    grid.set_style(style);
+    let frame = sizing_frame(2, 180., 150., false);
+    let font = gpui::font("system-ui");
+    let mut found = false;
+    let widths = Widths::prepare(
+        None,
+        &grid,
+        &font,
+        &frame,
+        typography::native_font,
+        |face, text, style, size| {
+            if text == "STRASSE" {
+                assert_eq!(style.weight, Weight::Heavy);
+                assert_eq!(face.weight, FontWeight(800.));
+                assert_eq!(size, 18.);
+                found = true;
+            }
+            50.
+        },
+    )
+    .expect("widths");
+    assert!(found);
+    assert_eq!(grid.cell_text(1, 0).as_deref(), Some("straße"));
+    grid.set_style(Preset::Plain.style());
+    assert!(measured(Some(widths), &grid, &frame, &font).1 > 0);
 }

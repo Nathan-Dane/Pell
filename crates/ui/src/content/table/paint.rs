@@ -1,11 +1,12 @@
+mod style;
+use pell_views::table_style as ts;
+use style::{Art, Skin};
 mod glass;
 mod range;
 mod sort;
 use super::motion::{Drawing, Row};
 use super::{Cells, GridState, Hit, Layout, Palette, TableError, Viewport};
-use gpui::{
-    Div, FontWeight, Role, Stateful, div, linear_color_stop, linear_gradient, prelude::*, px, rgb,
-};
+use gpui::{Div, FontWeight, Role, Stateful, div, prelude::*, px, rgb};
 use pell_views::surface::table::Direction;
 use pell_views::surface::table::Selection as Ranges;
 use pell_views::surface::table::{Cell, CellKind, MAX_CELLS};
@@ -43,7 +44,6 @@ struct Selection<'a> {
     top: f32,
     scale: f32,
     parting: bool,
-    hide_rule: bool,
     sortable: bool,
     sort: Option<(usize, Direction)>,
 }
@@ -83,35 +83,64 @@ pub(super) fn cell_state(
     (selected, selected && anchor && focused && !parting)
 }
 
+pub(super) fn style_layout(
+    grid: &GridState<'_, impl super::Deref<Target = super::TablePane>>,
+    view: Viewport,
+    layout: &Layout<'_>,
+) -> ts::Layout {
+    ts::Layout {
+        columns: grid.index().columns(),
+        rows: view.records - usize::from(view.header),
+        header: view.header,
+        pins: layout.columns()[0].end,
+        total: grid.visible_total(),
+    }
+}
+
 pub(super) fn rows(
     grid: &GridState<'_, impl super::Deref<Target = super::TablePane>>,
     layout: &Layout<'_>,
     frame: &super::Frame,
-    focused: bool,
+    focused: Option<bool>,
     p: Palette,
     drawing: &Drawing,
-    layer: &crate::surfaces::Layer,
+    artwork: (&crate::surfaces::Layer, &super::Widths),
 ) -> Result<Div, TableError> {
+    let (layer, widths) = artwork;
     let view = frame.view;
     let scale = frame.scale;
-    let ranges = grid.selection();
+    let skin = Skin::new(
+        grid,
+        &widths.previews.metrics,
+        &widths.fonts,
+        p,
+        layout,
+        frame,
+    );
+    let mut art = Art::default();
+    // The style stage borrows the live records, never the active selection.
+    let interactive = focused.is_some();
+    let ranges = if interactive {
+        grid.selection()
+    } else {
+        Ranges::default()
+    };
     let selection = Selection {
         ranges: &ranges,
         hover: drawing.hover,
         snug: view.compact || layout.row_height() < 28.,
         header: view.header,
         sort_stale: drawing.sort_stale,
-        cell: super::selected(grid),
-        focused,
+        cell: focused.and_then(|_| super::selected(grid)),
+        focused: focused.unwrap_or(false),
         top: layout.heading().start,
         scale,
         parting: drawing.lift.is_some(),
-        hide_rule: false,
-        sortable: grid.index().state() == super::TableState::Complete,
+        sortable: interactive && grid.index().state() == super::TableState::Complete,
         sort: grid.order().and_then(|o| o.sort),
     };
     let mut plane = div().absolute().inset_0();
-    let mut body = rect(0.0..view.width, layout.body_top()..view.height).overflow_hidden();
+    let mut body = div().absolute().inset_0();
     let zoom = layout.zoom();
     let height = layout.row_height();
     let edge = layout.gutter().end;
@@ -131,6 +160,9 @@ pub(super) fn rows(
         Ok::<_, TableError>([read(pinned.clone())?, read(moving.clone())?])
     };
     let heading = request(0..usize::from(view.header))?;
+    let title = row(layout, &skin, &heading, None, selection, Some(&mut art), 0.);
+    plane = plane.child(art.layer(&skin, layout, view.width));
+    let mut art = Art::default();
     if view.header {
         let h = layout.heading();
         plane = plane.child(
@@ -139,7 +171,7 @@ pub(super) fn rows(
                 .child(range::Background::new(layout, true, selection, p).paint(h.start)),
         );
     }
-    plane = plane.child(row(layout, view, &heading, None, selection, p, 0.));
+    plane = plane.child(title);
     if selection.sortable {
         for (data, clip) in heading.iter().zip(clips(layout, view.width)) {
             for (column, label) in data.columns.clone().zip(&data.labels) {
@@ -257,27 +289,26 @@ pub(super) fn rows(
                 }
                 let line = Selection {
                     top: y + state.offset,
-                    hide_rule: selection.highlighted(index) || selection.highlighted(index + 1),
                     ..selection
                 };
-                body = body.child(row(layout, view, &windows, Some(index), line, p, 0.));
+                body = body.child(row(
+                    layout,
+                    &skin,
+                    &windows,
+                    Some(index),
+                    line,
+                    Some(&mut art),
+                    0.,
+                ));
             }
         }
     }
-    plane = plane.child(body);
-    if !pinned.is_empty() {
-        let bottom = if layout.is_fitted() {
-            layout
-                .rows()
-                .last()
-                .and_then(|i| layout.row(i))
-                .map_or(layout.body_top(), |r| r.end)
-        } else {
-            view.height
-        };
-        let edge = layout.boundary();
-        plane = plane.child(rect(edge - 1.0..edge, layout.heading().start..bottom).bg(rgb(p.line)));
-    }
+    plane = plane.child(
+        rect(0.0..view.width, layout.body_top()..view.height)
+            .overflow_hidden()
+            .child(art.layer(&skin, layout, view.width))
+            .child(body),
+    );
     if let Some(super::motion::Lift {
         source,
         destination,
@@ -297,7 +328,6 @@ pub(super) fn rows(
         let slope = drop / width;
         let line = Selection {
             top: 0.,
-            hide_rule: true,
             ..selection
         };
         if let Some(glass) = glass {
@@ -330,7 +360,15 @@ pub(super) fn rows(
                                 d
                             }
                         })
-                        .child(row(layout, view, &windows, Some(source), line, p, slope))
+                        .child(row(
+                            layout,
+                            &skin,
+                            &windows,
+                            Some(source),
+                            line,
+                            None,
+                            slope,
+                        ))
                         .child(
                             rect(layout.gutter(), 0.0..height)
                                 .child(grip(layout, record, level, p)),
@@ -415,14 +453,16 @@ fn grip(layout: &Layout<'_>, record: usize, opacity: f32, p: Palette) -> Div {
 
 fn row(
     layout: &Layout<'_>,
-    view: Viewport,
+    skin: &Skin<'_>,
     windows: &[Cells; 2],
     index: Option<usize>,
     selection: Selection<'_>,
-    p: Palette,
+    mut art: Option<&mut Art>,
     slope: f32,
 ) -> Stateful<Div> {
     let zoom = layout.zoom();
+    let view = skin.view;
+    let p = skin.palette;
     let height = if index.is_some() {
         layout.row_height()
     } else {
@@ -464,6 +504,9 @@ fn row(
                 } else {
                     Role::ColumnHeader
                 });
+            let mut align = ts::Align::Left;
+            let mut ink_color = p.quiet;
+            let mut arrow_ink = None;
             let (mut cell, value) = if index.is_none() && !view.header {
                 let label = &data.labels[col - data.columns.start];
                 let cell = cell
@@ -480,17 +523,38 @@ fn row(
                 let i = index.unwrap_or(0);
                 let value = data.cell(i, col).expect("complete window");
                 let name = data.accessible_name(i, col).expect("visible cell");
+                let mut paint = skin.cell(index, col, &value.value, selection);
+                if let Some(art) = art.as_mut() {
+                    let top = selection.top;
+                    art.add(
+                        skin,
+                        skin.row(index),
+                        col,
+                        style::bounds(x.start, top, x.end, top + height),
+                        &paint,
+                        layout,
+                    );
+                } else {
+                    // A lifted row sits on the floating material, without its fills.
+                    paint.ink = paint.ink.readable(p.card);
+                }
+                if index.is_none() {
+                    arrow_ink = Some(skin.arrow_ink(&paint, col, selection));
+                }
+                align = paint.align;
+                ink_color = paint.ink.rgb;
+                let scale = index.and_then(|_| skin.metrics.scale(col));
+                let shown = super::display(value, paint.text, scale, skin.metrics.places);
                 let cell = cell
-                    .text_size(px(13. * zoom))
-                    .when(index.is_none(), |el| el.font_weight(FontWeight::SEMIBOLD))
-                    .when(selected && !selection.parting, |el| {
-                        el.text_color(rgb(range::text(p)))
-                    })
+                    .font(skin.fonts[paint.role as usize].clone())
+                    .text_size(px(f32::from(paint.text.size) * zoom))
+                    .text_color(style::color(paint.ink))
+                    .when(paint.text.underline, |el| el.underline())
                     .aria_selected(selected)
                     .when(active, |el| el.aria_active_descendant())
                     .aria_label(name.to_string())
                     .aria_value(value.value.clone());
-                (cell, Some(value))
+                (cell, Some((value, shown, paint.text.tracking_em())))
             };
             let width = x.end - x.start;
             let heading = index.is_none();
@@ -524,17 +588,21 @@ fn row(
                 let span = offset..offset + width;
                 let ink = rect(span, 0.0..height)
                     .pl(px(side * zoom))
-                    .pr(px(if arrow.is_some() {
-                        SORT_SPACE * zoom
-                    } else {
-                        side * zoom
-                    }))
+                    .pr(px(
+                        if heading && selection.sortable && width >= 56. * zoom {
+                            SORT_SPACE * zoom
+                        } else {
+                            side * zoom
+                        },
+                    ))
+                    .when(align == ts::Align::Right, |d| d.text_right())
+                    .when(align == ts::Align::Center, |d| d.text_center())
                     .truncate();
                 if arrow.is_some_and(|a| a.replaces_label(width, zoom)) {
                     return ink;
                 }
-                if let Some(value) = value {
-                    face(ink, value, p, zoom, height, side)
+                if let Some((value, shown, tracking)) = &value {
+                    face(ink, value, shown, ink_color, skin, height, *tracking)
                 } else {
                     ink.child(data.labels[col - data.columns.start].preview().to_owned())
                 }
@@ -554,77 +622,29 @@ fn row(
             if let Some(arrow) = arrow {
                 if let Some(d) = arrow.direction {
                     let label = data.labels[col - data.columns.start].accessible_name();
-                    cell = cell
-                        .aria_label(pell_views::presentation::table_tools::sorted(label, d))
-                        .a11y_synthetic_children(move |tree| {
+                    cell = cell.aria_label(arrow.label(label, d));
+                    if !arrow.stale {
+                        cell = cell.a11y_synthetic_children(move |tree| {
                             tree.parent_node().set_sort_direction(match d {
                                 Direction::Ascending => gpui::accesskit::SortDirection::Ascending,
                                 Direction::Descending => gpui::accesskit::SortDirection::Descending,
                             })
                         });
+                    }
                 }
-                cell = cell.child(arrow.paint(width, height, zoom, p));
+                cell = cell.child(arrow.paint(width, height, zoom, p, arrow_ink));
             }
             band = band.child(cell);
         }
         line = line.child(band);
     }
-    if selection.hide_rule {
-        return line;
-    }
-    let last = windows
-        .iter()
-        .rev()
-        .find_map(|data| data.columns.clone().last());
-    let span = separator(layout, last, index.is_none());
-    let rule = |span| rect(span, height - 1.0..height);
-    let color = rgb(p.line).opacity(
-        if index.is_none() || p.theme.borders == pell_design::appearance::BorderPolicy::HighContrast
-        {
-            1.
-        } else {
-            0.55
-        },
-    );
-    if let Some(fade) = layout.fade() {
-        let [fixed, ramp, moving] = rule_spans(span, fade, selection.scale);
-        line = line.child(rule(fixed).bg(color));
-        line = line.child(rule(ramp).bg(linear_gradient(
-            90.,
-            linear_color_stop(color.opacity(0.), 0.),
-            linear_color_stop(color, 1.),
-        )));
-        line.child(rule(moving).bg(color))
-    } else {
-        line.child(rule(span).bg(color))
-    }
-}
-
-pub(super) fn separator(layout: &Layout<'_>, last: Option<usize>, heading: bool) -> Range<f32> {
-    let start = if heading {
-        layout.number_start()
-    } else {
-        layout.gutter().end
-    };
-    start
-        ..last
-            .and_then(|col| layout.column(col))
-            .map_or(start, |span| span.end)
+    // A generated number strip has no style rule. The grid owns its top edge.
+    line
 }
 
 // GPUI rounds positions and widths independently, with half pixels toward zero.
 fn snap(x: f32, scale: f32) -> f32 {
     ((x.abs() * scale - 0.5).ceil() / scale).copysign(x)
-}
-
-fn rule_spans(rule: Range<f32>, fade: Range<f32>, scale: f32) -> [Range<f32>; 3] {
-    let start = snap(fade.start, scale);
-    let end = snap(fade.end, scale);
-    [
-        snap(rule.start, scale)..start,
-        start..end,
-        end..snap(rule.end, scale),
-    ]
 }
 
 // Fade only the visible ink, never the window behind it. Keep one accessible
@@ -666,32 +686,39 @@ impl Row {
     }
 }
 
-fn face(cell: Div, value: &Cell, p: Palette, zoom: f32, height: f32, side: f32) -> Div {
+fn face(
+    cell: Div,
+    value: &Cell,
+    shown: &str,
+    ink: u32,
+    skin: &Skin<'_>,
+    height: f32,
+    tracking: f32,
+) -> Div {
+    let zoom = skin.unit;
+    let side = if skin.view.compact { 7. } else { 10. };
     if value.kind == CellKind::Missing {
         return cell.children((0..3).map(|i| {
             let x = (side + i as f32 * 3.5) * zoom;
             rect(x..x + 2. * zoom, height / 2. - zoom..height / 2. + zoom)
                 .rounded_full()
-                .bg(rgb(p.quiet).opacity(0.7))
+                .bg(rgb(ink).opacity(0.7))
         }));
     }
-    if value.kind == CellKind::Multiline {
-        return cell
-            .flex()
-            .items_center()
-            .gap(px(super::TURN_GAP * zoom))
-            .child(div().min_w_0().truncate().child(value.preview().to_owned()))
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(rgb(p.quiet))
-                    .child(super::TURN),
-            );
-    }
-    if value.clipped() {
-        cell.child(format!("{}…", value.preview()))
+    let multiline = value.kind == CellKind::Multiline;
+    let shown = if !multiline && value.clipped() {
+        format!("{shown}…")
     } else {
-        cell.child(value.preview().to_owned())
+        shown.to_owned()
+    };
+    if multiline || tracking > 0. {
+        cell.child(super::typography::preview(
+            shown,
+            tracking,
+            multiline.then_some(super::TURN_GAP * zoom),
+        ))
+    } else {
+        cell.child(shown)
     }
 }
 
@@ -721,17 +748,9 @@ fn scrolling_ink_fades_from_the_pin_without_overlapping_clips() {
 }
 
 #[test]
-fn unpinned_rule_and_ink_meet_at_the_same_device_pixel() {
+fn unpinned_ink_starts_at_the_snapped_band_edge() {
     let scale = 1.25;
     let fade = 54.0..68.;
-    let [fixed, ramp, moving] = rule_spans(54.0..400., fade.clone(), scale);
-    assert_eq!(fixed.start, fixed.end);
-    assert_eq!(ramp.start * scale, 67.);
-    let width = ((ramp.end - ramp.start) * scale).round();
-    assert_eq!(width, 18.);
-    assert_eq!(ramp.start * scale + width, moving.start * scale);
-    assert_eq!(moving.start * scale, 85.);
-
     // The band starts at pixel 67 and the cell sits 12 pixels to its left.
     let (solid, opacity) = fade_parts(44.0..144., fade, scale).last().expect("visible");
     assert_eq!(opacity, 1.);

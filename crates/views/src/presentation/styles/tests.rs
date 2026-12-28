@@ -1,0 +1,801 @@
+use super::*;
+use crate::table_style::*;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+#[test]
+fn validation_never_offers_reload_or_adds_a_prompt_stop() {
+    for error in [labels::TAKEN, labels::INVALID] {
+        assert!(!labels::reload_available(error, true));
+        assert!(!labels::reload_available(error, false));
+    }
+    assert!(!labels::reload_available(labels::STALE, true));
+    assert!(labels::reload_available(labels::STALE, false));
+}
+
+#[test]
+fn font_search_only_submits_listed_results_and_marks_current_choices() {
+    let mut style = Preset::Plain.style();
+    let installed = ["Acme".into(), "Acme Serif".into(), ".Hidden".into()];
+    let list = |s: &Style, role, query| font_entries(s, Part::Rows, Some(role), &installed, query);
+    for query in ["", "ac", "Hidden", "missing"] {
+        assert!(submitted_font(&list(&style, Role::Row, query), query).is_none());
+    }
+    for (query, expected) in [
+        ("Acme", Font::Family("Acme".into())),
+        ("me ser", Font::Family("Acme Serif".into())),
+        ("Serif", Font::Serif),
+    ] {
+        let entries = list(&style, Role::Row, query);
+        style = submitted_font(&entries, query).unwrap();
+        assert_eq!(style.row.font, expected);
+        let all = list(&style, Role::Row, "");
+        let selected: Vec<_> = all.iter().filter(|e| e.selected).collect();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].family.as_ref(), Some(&expected));
+    }
+    let linked = list(&style, Role::Number, "");
+    assert_eq!(linked.iter().filter(|e| e.selected).count(), 1);
+    assert!(linked.iter().any(|e| e.selected && e.family.is_none()));
+    let rows = groups(&style, Part::Rows);
+    let weight = rows
+        .iter()
+        .find(|g| g.role == Some(Role::Row) && g.label == labels::WEIGHT.0)
+        .unwrap();
+    assert_eq!(weight.options.iter().filter(|o| o.selected).count(), 1);
+}
+
+#[test]
+fn growing_sheet_can_shorten_the_font_list() {
+    let height = |window, button_y| {
+        let (sheet, _, _) = sheet_layout(window, 1.);
+        font_popup_height(button_y - 8., sheet - button_y - 40., true) - 80.
+    };
+    let old = height(800., 268.);
+    let short = height(900., 230.);
+    assert!(short < old);
+    assert_eq!(font_reveal(old, short, Some(12)), Some(12));
+    assert_eq!(font_reveal(short, short, Some(12)), None);
+    assert_eq!(font_reveal(short, old, Some(12)), None);
+    assert_eq!(font_reveal(old, short, None), None);
+}
+
+#[test]
+fn dark_shades_share_the_header_and_composite_over_the_preview() {
+    let theme = Theme {
+        dark: true,
+        contrast: false,
+    };
+    for (i, header, color) in [
+        (1, Header::Tint, 0x343c48),
+        (2, Header::Deep, 0x424b5a),
+        (3, Header::Solid, 0x586889),
+    ] {
+        assert_eq!(
+            shade_sample(theme, header, labels::HEAD_FILL.0, i),
+            Some(color)
+        );
+        assert_eq!(
+            shade_sample(theme, header, labels::ACCENT.0, 2),
+            Some(color)
+        );
+    }
+    for (label, index, alpha) in [
+        (labels::ACCENT.0, 1, 0.07),
+        (labels::LINE_SHADE.0, 0, 0.26),
+        (labels::LINE_SHADE.0, 1, 0.58),
+        (labels::FILL_SHADE.0, 0, 0.05),
+        (labels::FILL_SHADE.0, 1, 0.10),
+    ] {
+        assert_eq!(
+            shade_sample(theme, Header::Solid, label, index),
+            Some(theme.slate(alpha).over(0x232a35))
+        );
+    }
+}
+
+#[test]
+fn popup_leaves_a_partial_row_without_covering_the_trigger() {
+    for (above, below, weights, expected) in [
+        (100., 500., true, 360.),
+        (420., 100., false, 360.),
+        (100., 272., true, 264.),
+        (236., 100., false, 228.),
+    ] {
+        let height = font_popup_height(above, below, weights);
+        assert_eq!(height, expected);
+        let rows = height - if weights { 80. } else { 44. };
+        assert!(rows >= 64. && rows % 32. > 0.);
+    }
+}
+
+#[test]
+fn closing_retraces_only_the_visible_part_of_entry() {
+    for reduced in [true, false] {
+        let duration = if reduced { 0.16 } else { 0.44 };
+        let shown = stage_phase(duration / 4., reduced, None);
+        assert_eq!(shown, 0.25);
+        assert_eq!(stage_phase(0., reduced, Some(shown)), shown);
+        assert_eq!(stage_phase(duration / 8., reduced, Some(shown)), 0.125);
+        assert_eq!(stage_phase(duration / 4., reduced, Some(shown)), 0.);
+        assert_eq!(stage_phase(duration, reduced, Some(shown)), 0.);
+    }
+}
+
+#[test]
+fn installed_face_beyond_the_first_page_remains_selected_after_search() {
+    let names: Vec<_> = (1..=81).map(|i| format!("Family {i}")).collect();
+    let plain = Preset::Plain.style();
+    for (part, role) in [(Part::Table, None), (Part::Rows, Some(Role::Number))] {
+        let search = font_entries(&plain, part, role, &names, "Family 81");
+        let applied = submitted_font(&search, "Family 81").unwrap();
+        let reopened = font_entries(&applied, part, role, &names, "");
+        assert_eq!(
+            reopened
+                .iter()
+                .filter(|e| matches!(e.family, Some(Font::Family(_))))
+                .count(),
+            80
+        );
+        let selected: Vec<_> = reopened
+            .iter()
+            .filter(|e| e.selected)
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(selected, ["Family 81"]);
+        assert!(font_entries(&applied, part, role, &names, "missing").is_empty());
+    }
+}
+
+#[test]
+fn narrow_grid_ends_at_the_visible_sheet_during_travel() {
+    assert_eq!(sheet_layout(660., 1.), (356., 8., 296.));
+    for height in [660., 661., 733.] {
+        for travel in [0., 0.25, 0.5, 0.75, 1.] {
+            let (sheet, bottom, grid) = sheet_layout(height, travel);
+            assert_eq!(grid, (height - bottom - sheet).min(height));
+        }
+    }
+}
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("pell-styles-{}-{n}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                result => result.expect("new disposable root"),
+            }
+            return Self(dir.canonicalize().expect("absolute path"));
+        }
+    }
+    fn root(&self) -> PathBuf {
+        self.0.join("private")
+    }
+    fn file(&self, name: &str, delimiter: u8) -> Target {
+        Target::file(&self.0.join(name), delimiter).expect("absolute")
+    }
+    fn open(&self) -> Book {
+        Book::load(&self.root()).expect("read")
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).expect("cleanup");
+    }
+}
+fn show(book: &Book, target: &Target) -> Panel {
+    book.panel(target.clone(), 0).expect("panel")
+}
+fn apply(book: &mut Book, target: &Target, intent: Intent) -> Panel {
+    book.apply(&show(book, target), intent).expect("publish");
+    show(book, target)
+}
+fn pick(name: &str) -> Intent {
+    Intent::Pick(Reference::BuiltIn(key(name)))
+}
+
+#[test]
+fn file_type_all_and_restart() {
+    let dir = Scratch::new();
+    let a = dir.file("private name.csv", b',');
+    let b = dir.file("b.csv", b',');
+    let t = dir.file("c.tsv", b'\t');
+    let mut book = dir.open();
+    let initial = show(&book, &a);
+    assert_eq!(initial.tiles.len(), 15);
+    assert_eq!(initial.style, Preset::Plain.style());
+    assert_eq!(
+        book.apply(&initial, Intent::Save("No changes".into())),
+        Err(Error::Invalid)
+    );
+    assert!(!dir.root().exists());
+    apply(&mut book, &a, pick("grid"));
+    apply(&mut book, &a, Intent::All);
+    apply(&mut book, &a, pick("striped"));
+    apply(&mut book, &a, Intent::Type);
+    apply(&mut book, &a, pick("card"));
+    let mut book = dir.open();
+    assert_eq!(show(&book, &a).style, Preset::Card.style());
+    assert_eq!(show(&book, &b).style, Preset::Striped.style());
+    assert_eq!(show(&book, &t).style, Preset::Grid.style());
+    assert!(apply(&mut book, &a, pick("striped")).scope == Level::Type);
+    apply(&mut book, &t, pick("heat"));
+    apply(&mut book, &t, Intent::Type);
+    apply(&mut book, &a, pick("bars"));
+    apply(&mut book, &a, Intent::All);
+    assert!(show(&book, &a).scope == Level::All);
+    assert_eq!(show(&book, &b).style, Preset::Bars.style());
+    assert_eq!(show(&book, &t).style, Preset::Heat.style());
+    assert!(
+        !fs::read_to_string(dir.root().join("styles"))
+            .expect("library")
+            .contains("private name")
+    );
+}
+
+#[test]
+fn edited_steps_and_shared_appearances() {
+    let dir = Scratch::new();
+    let a = dir.file("a.csv", b',');
+    let b = dir.file("b.csv", b',');
+    let mut book = dir.open();
+    let initial = show(&book, &a);
+    let mut style = initial.style.clone();
+    for size in [14, 15, 16] {
+        style.row.size = size;
+        assert!(
+            apply(
+                &mut book,
+                &a,
+                Intent::Edit(Box::new(style.clone()), Some(initial.revision))
+            )
+            .edited
+        );
+    }
+    assert_eq!(apply(&mut book, &a, Intent::Undo).style, initial.style);
+    apply(&mut book, &a, Intent::Edit(Box::new(style.clone()), None));
+    assert!(!apply(&mut book, &a, Intent::Edit(Box::new(initial.style), None)).edited);
+    apply(&mut book, &a, Intent::Edit(Box::new(style.clone()), None));
+    let saved = apply(&mut book, &a, Intent::Save("Måne".into()));
+    let Some(Reference::Custom(id)) = saved.base else {
+        panic!("custom")
+    };
+    apply(&mut book, &b, Intent::Pick(Reference::Custom(id)));
+    apply(&mut book, &a, Intent::Rename(id, "Night".into()));
+    assert_eq!(show(&book, &b).name, "Night");
+    style.total.ink = Some(Ink::Green);
+    apply(&mut book, &a, Intent::Edit(Box::new(style.clone()), None));
+    apply(&mut book, &a, Intent::Update);
+    assert_eq!(show(&book, &b).style, style);
+    let copy = apply(
+        &mut book,
+        &a,
+        Intent::Duplicate(Reference::Custom(id), "Copy".into()),
+    );
+    assert_eq!(copy.tiles.len(), 17);
+    apply(&mut book, &a, Intent::Delete(id));
+    let book = dir.open();
+    for target in [a, b] {
+        let panel = show(&book, &target);
+        assert!(panel.edited && panel.base.is_none());
+        assert_eq!(panel.style, style);
+    }
+}
+
+#[test]
+fn stale_and_unavailable_never_replace() {
+    let dir = Scratch::new();
+    let a = dir.file("a.csv", b',');
+    let mut book = dir.open();
+    let mut stale = dir.open();
+    let first = show(&book, &a);
+    apply(&mut book, &a, pick("card"));
+    assert_eq!(book.apply(&first, pick("grid")), Err(Error::Stale));
+    assert!(stale.apply(&show(&stale, &a), pick("grid")).is_err());
+    assert_eq!(show(&dir.open(), &a).style, Preset::Card.style());
+    fs::write(dir.root().join("styles"), "damaged").expect("damage");
+    assert!(Book::load(&dir.root()).is_err());
+    assert_eq!(
+        fs::read(dir.root().join("styles")).expect("read"),
+        b"damaged"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn identity_is_non_lossy_and_linked_root_is_rejected() {
+    use std::{
+        ffi::OsStr,
+        os::unix::{ffi::OsStrExt, fs::symlink},
+    };
+    let dir = Scratch::new();
+    let target = |byte, delimiter| Target::file(&dir.0.join(OsStr::from_bytes(&[byte])), delimiter);
+    assert!(target(0xff, b',') != target(0xfe, b','));
+    assert!(target(0xff, b',') != target(0xff, b'\t'));
+    assert!(target(0xff, b',') == target(0xff, b','));
+    symlink(&dir.0, dir.root()).expect("link");
+    assert!(Book::load(&dir.root()).is_err());
+}
+
+#[test]
+fn layer_choices_keep_links_and_recover_dependencies() {
+    let mut s = Preset::Plain.style();
+    for p in Preset::ALL {
+        for (part, _) in Part::ALL {
+            for group in groups(&p.style(), part) {
+                for choice in group.options {
+                    assert_eq!(
+                        decode(&encode(&choice.style).expect("encode")).expect("decode"),
+                        choice.style
+                    );
+                }
+            }
+        }
+    }
+    let change = |s: &Style, part, label, option: &str| {
+        groups(s, part)
+            .into_iter()
+            .find(|g| g.label == label)
+            .expect("group")
+            .options
+            .into_iter()
+            .find(|o| o.label == option)
+            .expect("choice")
+            .style
+    };
+    s = change(&s, Part::Lines, labels::PATTERN.0, "Dotted");
+    assert_eq!(s.visible().pattern, Some(Pattern::Dotted));
+    s = change(&s, Part::Pinned, labels::INK.0, "Green");
+    assert_eq!(s.pinned.ink, Some(Ink::Green));
+    s = change(&s, Part::Pinned, labels::INK.0, labels::LINK);
+    s.head.ink = Ink::Gold;
+    assert_eq!(s.pinned.resolve(&s.head).ink, Ink::Gold);
+}
+
+#[test]
+fn undo_is_bound_to_the_open_panel_even_for_a_late_publication() {
+    let dir = Scratch::new();
+    let a = dir.file("a.csv", b',');
+    let b = dir.file("b.csv", b',');
+    let mut book = dir.open();
+    let old = apply(&mut book, &a, pick("card"));
+    assert!(old.can_undo);
+    let other = show(&book, &b);
+    assert!(!other.can_undo);
+    assert_eq!(book.apply(&other, Intent::Undo), Err(Error::Stale));
+    // The writer returns after the panel has been dismissed and reopened.
+    book.end_session();
+    assert_eq!(book.apply(&old, Intent::Undo), Err(Error::Stale));
+    assert!(!show(&book, &a).can_undo);
+    assert_eq!(show(&book, &a).style, Preset::Card.style());
+    apply(&mut book, &b, pick("grid"));
+    assert!(!apply(&mut book, &b, Intent::Undo).can_undo);
+    assert_eq!(show(&book, &a).style, Preset::Card.style());
+}
+
+#[test]
+fn spacing_interleaves_with_grouped_steps_without_a_disk_write() {
+    let dir = Scratch::new();
+    let a = dir.file("a.csv", b',');
+    let mut book = dir.open();
+    book.spacing(&show(&book, &a), false, true, false)
+        .expect("compact");
+    assert!(!dir.root().exists());
+    let first = show(&book, &a);
+    for size in [14, 15, 16] {
+        let mut style = first.style.clone();
+        style.number.size = Some(size);
+        apply(
+            &mut book,
+            &a,
+            Intent::Edit(Box::new(style), Some(first.revision)),
+        );
+    }
+    let edited = show(&book, &a);
+    book.spacing(&edited, true, false, false).expect("normal");
+    let last = show(&book, &a);
+    assert_eq!(last.undo_spacing, Some(true));
+    assert!(book.apply(&last, Intent::Undo).is_err());
+    book.spacing(&last, false, true, true).expect("undo normal");
+    assert_eq!(show(&book, &a).style.number.size, Some(16));
+    let before = apply(&mut book, &a, Intent::Undo);
+    assert_eq!(before.style, first.style);
+    assert_eq!(before.undo_spacing, Some(false));
+    book.spacing(&before, true, false, true)
+        .expect("undo compact");
+    assert!(!show(&book, &a).can_undo);
+}
+
+#[test]
+fn row_choices_identify_their_text_role_before_edits() {
+    let rows = groups(&Preset::Plain.style(), Part::Rows);
+    let names = rows
+        .iter()
+        .filter(|g| g.label == labels::SIZE)
+        .map(|g| labels::choice(g.role, g.label, &g.options[2].label))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        ["Text, Size, Increase size", "Numbers, Size, Increase size"]
+    );
+    for group in rows
+        .iter()
+        .filter(|g| g.label == labels::MARKS.0 || g.label == labels::PLACES.0)
+    {
+        assert_eq!(group.role, Some(Role::Number));
+    }
+}
+
+#[test]
+fn repeated_size_steps_use_current_values_and_stop_at_bounds() {
+    let plain = Preset::Plain.style();
+    for role in [
+        Role::Row,
+        Role::Number,
+        Role::Total,
+        Role::Header,
+        Role::Pinned,
+    ] {
+        let mut current = plain.clone();
+        for n in resolved(&plain, role).size + 1..=18 {
+            current = size_step(&current, role, 1).unwrap();
+            assert_eq!(resolved(&current, role).size, n);
+        }
+        assert!(size_step(&current, role, 1).is_none());
+        let smallest = size_step(&current, role, i8::MIN).unwrap();
+        assert_eq!(resolved(&smallest, role).size, 10);
+        assert!(size_step(&smallest, role, -1).is_none());
+        assert_eq!(size_step(&smallest, role, i8::MAX), Some(current));
+        if matches!(role, Role::Number | Role::Total | Role::Pinned) {
+            assert_eq!(size_step(&smallest, role, 0), Some(plain.clone()));
+        }
+    }
+    assert_eq!(
+        decimal_step(&plain, 2, i8::MIN).unwrap().places,
+        Places::Zero
+    );
+    assert_eq!(
+        decimal_step(&plain, 2, i8::MAX).unwrap().places,
+        Places::ALL[5]
+    );
+}
+
+#[test]
+fn size_limits_preserve_parent_links() {
+    for (limit, blocked, available) in [(10, 0, 2), (18, 2, 0)] {
+        let mut style = Preset::Plain.style();
+        style.head.size = limit;
+        style.row.size = limit;
+        for (part, role) in [
+            (Part::Rows, Role::Number),
+            (Part::Pinned, Role::Pinned),
+            (Part::Total, Role::Total),
+        ] {
+            let size = groups(&style, part)
+                .into_iter()
+                .find(|g| g.step == Some(Step::Size(role)))
+                .expect("size stepper");
+            let clamped = &size.options[blocked];
+            assert!(!clamped.enabled && !clamped.selected);
+            assert_eq!(clamped.style, style);
+            assert!(size.options[available].enabled);
+            assert_ne!(size.options[available].style, style);
+        }
+    }
+}
+
+#[test]
+fn inheritance_and_reset_can_be_undone_after_their_controls_disappear() {
+    let dir = Scratch::new();
+    let target = dir.file("a.csv", b',');
+    let mut book = dir.open();
+    apply(&mut book, &target, pick("grid"));
+    book.end_session();
+    let inherited = apply(&mut book, &target, Intent::Inherit);
+    assert!(inherited.scope == Level::Plain && inherited.can_undo);
+    let restored = apply(&mut book, &target, Intent::Undo);
+    assert_eq!(restored.style, Preset::Grid.style());
+    assert!(!restored.can_undo);
+    let mut edit = restored.style;
+    edit.row.size = 18;
+    apply(
+        &mut book,
+        &target,
+        Intent::Edit(Box::new(edit.clone()), None),
+    );
+    assert!(!apply(&mut book, &target, Intent::Reset).edited);
+    assert_eq!(apply(&mut book, &target, Intent::Undo).style, edit);
+}
+
+#[test]
+fn displayed_size_relinks_only_size_even_at_the_limits() {
+    for (part, role) in [
+        (Part::Rows, Role::Number),
+        (Part::Pinned, Role::Pinned),
+        (Part::Total, Role::Total),
+    ] {
+        let center = |style: &Style| {
+            groups(style, part)
+                .into_iter()
+                .find(|group| group.step == Some(Step::Size(role)))
+                .expect("size stepper")
+                .options[1]
+                .style
+                .clone()
+        };
+        for size in [10, 14, 18] {
+            let mut linked = Preset::Plain.style();
+            linked.head.size = size;
+            linked.row.size = size;
+            toggle(&mut linked, role, Toggle::Italic);
+            assert_eq!(center(&linked), linked);
+            for local in [10, 14, 18] {
+                let mut overridden = linked.clone();
+                let text = match role {
+                    Role::Number => &mut overridden.number,
+                    Role::Pinned => &mut overridden.pinned,
+                    Role::Total => &mut overridden.total,
+                    _ => unreachable!(),
+                };
+                text.size = Some(local);
+                assert_eq!(center(&overridden), linked);
+            }
+        }
+    }
+}
+
+#[test]
+fn late_failure_follows_only_its_file_and_is_consumed_once() {
+    let dir = Scratch::new();
+    let mut failures = PendingFailures::default();
+    let a = dir.file("a.csv", b',');
+    failures.record(a.clone(), &Error::NameTaken);
+    failures.record(a.clone(), &Error::Stale);
+    assert_eq!(failures.take(&dir.file("b.csv", b',')), None);
+    assert_eq!(failures.take(&dir.file("a.csv", b'\t')), None);
+    assert_eq!(failures.take(&dir.file("a.csv", b',')), Some(labels::STALE));
+    assert_eq!(failures.take(&a), None);
+    failures.record(a.clone(), &Error::Busy);
+    for i in 0..PendingFailures::LIMIT {
+        failures.record(dir.file(&format!("{i}.csv"), b','), &Error::Busy);
+    }
+    assert_eq!(failures.take(&a), None);
+    assert_eq!(failures.take(&dir.file("0.csv", b',')), Some(labels::FAIL));
+}
+
+#[test]
+fn formatting_from_footer_remembers_the_last_focused_text_editor() {
+    let mut focus = TextFocus::default();
+    let mut style = Preset::Plain.style();
+    let row = style.row.clone();
+    assert_eq!(focus.target(Part::Rows), Some(Role::Row));
+    focus.visit(Some(Role::Number));
+    focus.visit(None);
+    toggle(
+        &mut style,
+        focus.target(Part::Rows).expect("editor"),
+        Toggle::Bold,
+    );
+    assert_eq!(style.row, row);
+    assert_eq!(style.number.weight, Some(Weight::Bold));
+    focus.visit(Some(Role::Row));
+    focus.visit(None);
+    assert_eq!(focus.target(Part::Rows), Some(Role::Row));
+    assert_eq!(focus.target(Part::Header), Some(Role::Header));
+    assert_eq!(focus.target(Part::Styles), None);
+}
+
+#[test]
+fn detached_discard_is_local_until_explicit_inheritance() {
+    for level in [Level::File, Level::Type, Level::All] {
+        let dir = Scratch::new();
+        let a = dir.file("a.csv", b',');
+        let b = dir.file("b.csv", if level == Level::All { b'\t' } else { b',' });
+        let mut book = dir.open();
+        if level == Level::File {
+            apply(&mut book, &a, pick("grid"));
+            apply(&mut book, &a, Intent::Type);
+        }
+        let style = Preset::Card.style();
+        apply(&mut book, &a, Intent::Edit(Box::new(style.clone()), None));
+        let Some(Reference::Custom(id)) = apply(&mut book, &a, Intent::Save("Mine".into())).base
+        else {
+            panic!("custom")
+        };
+        if level != Level::File {
+            apply(
+                &mut book,
+                &a,
+                if level == Level::Type {
+                    Intent::Type
+                } else {
+                    Intent::All
+                },
+            );
+        }
+        apply(&mut book, &a, Intent::Delete(id));
+        let other = if level == Level::File {
+            Preset::Grid.style()
+        } else {
+            style.clone()
+        };
+        let mut book = dir.open();
+        let discarded = apply(&mut book, &a, Intent::Reset);
+        assert!(discarded.scope == Level::File && !discarded.edited);
+        assert_eq!(discarded.style, Preset::Plain.style());
+        assert_eq!(show(&book, &b).style, other);
+        let restored = apply(&mut book, &a, Intent::Undo);
+        assert!(restored.scope == level && restored.edited && restored.base.is_none());
+        assert_eq!(restored.style, style);
+        apply(&mut book, &a, Intent::Reset);
+        let mut book = dir.open();
+        assert_eq!(show(&book, &a).style, Preset::Plain.style());
+        assert_eq!(show(&book, &b).style, other);
+        let inherited = apply(&mut book, &a, Intent::Inherit);
+        assert_eq!(inherited.style, other);
+        assert!(inherited.scope == show(&book, &b).scope);
+        apply(&mut book, &a, Intent::Inherit);
+        assert!(show(&book, &b).scope == Level::Plain);
+        apply(&mut book, &a, Intent::Undo);
+        assert_eq!(show(&book, &b).style, other);
+    }
+}
+
+#[test]
+fn detached_steps_to_plain_group_and_resume_inheritance() {
+    for level in [Level::File, Level::Type, Level::All] {
+        let dir = Scratch::new();
+        let a = dir.file("a.csv", b',');
+        let b = dir.file("b.csv", if level == Level::All { b'\t' } else { b',' });
+        let mut book = dir.open();
+        let plain = Preset::Plain.style();
+        let mut saved = plain.clone();
+        saved.row.size = 14;
+        apply(&mut book, &a, Intent::Edit(Box::new(saved.clone()), None));
+        let Some(Reference::Custom(id)) = apply(&mut book, &a, Intent::Save("Mine".into())).base
+        else {
+            panic!("custom")
+        };
+        match level {
+            Level::Type => {
+                apply(&mut book, &a, Intent::Type);
+            }
+            Level::All => {
+                apply(&mut book, &a, Intent::All);
+            }
+            _ => {}
+        }
+        apply(&mut book, &a, Intent::Delete(id));
+        let mut book = dir.open();
+        let run = Some(show(&book, &a).revision);
+        let mut smaller = plain.clone();
+        smaller.row.size = 12;
+        let edited = apply(&mut book, &a, Intent::Edit(Box::new(smaller), run));
+        assert!(edited.edited && edited.base.is_none());
+        let reverted = apply(&mut book, &a, Intent::Edit(Box::new(plain.clone()), run));
+        assert!(!reverted.edited);
+        let restored = apply(&mut book, &a, Intent::Undo);
+        assert!(restored.edited && restored.base.is_none() && !restored.can_undo);
+        assert_eq!(restored.style, saved);
+        apply(&mut book, &a, Intent::Edit(Box::new(plain.clone()), None));
+        let mut book = dir.open();
+        let current = show(&book, &a);
+        assert!(!current.edited);
+        assert_eq!(current.style, plain);
+        if level == Level::File {
+            assert!(current.scope == Level::Plain);
+            apply(&mut book, &b, pick("grid"));
+            apply(&mut book, &b, Intent::Type);
+            assert_eq!(show(&dir.open(), &a).style, Preset::Grid.style());
+        } else {
+            assert!(current.scope == Level::File);
+            let other = show(&book, &b);
+            assert!(other.scope == level && other.edited && other.base.is_none());
+            assert_eq!(other.style, saved);
+        }
+    }
+}
+
+#[test]
+fn numbered_duplicates_leave_the_file_and_advance_across_pages() {
+    let dir = Scratch::new();
+    let target = dir.file("demo.csv", b',');
+    let mut book = dir.open();
+    let grid = apply(&mut book, &target, pick("grid"));
+    for n in 2..=PAGE + 2 {
+        let name = book.duplicate_name(&target, if n == 2 { "Plain" } else { "Plain 2" });
+        assert_eq!(name, format!("Plain {n}"));
+        let current = apply(
+            &mut book,
+            &target,
+            Intent::Duplicate(Reference::BuiltIn(key("plain")), name.clone()),
+        );
+        assert_eq!(current.style, grid.style);
+        let page = book.style_page(&target, &name);
+        assert_eq!(page, (n - 2) / PAGE);
+        assert!(
+            book.panel(target.clone(), page)
+                .expect("copy page")
+                .tiles
+                .iter()
+                .any(|t| t.name == name && !t.selected)
+        );
+    }
+    assert_eq!(show(&dir.open(), &target).style, grid.style);
+    let last = book.panel(target.clone(), 1).unwrap().tiles[0]
+        .reference
+        .clone()
+        .unwrap();
+    apply(&mut book, &target, Intent::Pick(last.clone()));
+    let reopened = dir.open();
+    let page = reopened.selected_page(&target);
+    assert_eq!(page, 1);
+    let panel = reopened.panel(target, page).unwrap();
+    assert!(
+        panel
+            .tiles
+            .iter()
+            .any(|tile| tile.selected && tile.reference.as_ref() == Some(&last))
+    );
+}
+
+#[test]
+fn set_resets_keep_independent_text_and_hidden_dependencies() {
+    let original = Preset::Plain.style();
+    let mut s = original.clone();
+    s.number.size = Some(s.row.size);
+    s.row.italic = true;
+    s.apply(crate::table_style::Change::FillShade(Shade::Clear));
+    assert!(changed(&s, &original, Part::Rows));
+    let s = reset_set(&s, &original, Part::Rows, labels::NUMBERS).expect("override");
+    assert_eq!(s.number, original.number);
+    assert!(s.row.italic);
+    assert_eq!(s.fill, Fill::Alternate);
+    let s = reset_set(&s, &original, Part::Rows, labels::FILL_SHADE.0).expect("shade");
+    assert_eq!(s.fill, Fill::Alternate);
+    assert_eq!(s.fill_shade, original.fill_shade);
+    assert!(reset_set(&s, &original, Part::Header, labels::TEXT).is_none());
+}
+#[test]
+fn automatic_places_step_from_detected_precision_and_return_to_auto() {
+    let s = Preset::Plain.style();
+    assert!(decimal_step(&s, 4, 1).is_none());
+    assert!(decimal_step(&s, 0, -1).is_none());
+    let two = decimal_step(&s, 1, 1).expect("two");
+    assert_eq!(two.places, Places::Two);
+    assert_eq!(decimal_step(&two, 4, -1).expect("one").places, Places::One);
+    assert_eq!(decimal_step(&two, 4, 0).expect("auto"), s);
+}
+
+#[test]
+fn independent_regular_text_is_not_dimmed_with_linked_numbers() {
+    let mut style = Preset::Plain.style();
+    for role in [Role::Row, Role::Number] {
+        let groups = groups(&style, Part::Rows);
+        let switches = groups
+            .iter()
+            .find(|g| g.label == labels::STYLE && g.role == Some(role))
+            .expect("switches");
+        assert!(!switches.inactive());
+        assert_eq!(switches.follows_parent(), role == Role::Number);
+    }
+    style.number.italic = Some(false);
+    let groups = groups(&style, Part::Rows);
+    let switches = groups
+        .iter()
+        .find(|g| g.label == labels::STYLE && g.role == Some(Role::Number))
+        .expect("overridden");
+    assert!(!switches.inactive() && !switches.follows_parent());
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.label == labels::FILL_SHADE.0 && g.inactive())
+    );
+}

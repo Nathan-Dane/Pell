@@ -68,6 +68,7 @@ icons! {
     // Table tools.
     HeaderRow,
     PinColumns,
+    TotalRow,
     CompactSpacing,
     SortRows,
     SortAscending,

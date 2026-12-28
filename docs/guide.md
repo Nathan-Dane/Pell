@@ -434,6 +434,33 @@ Reduce Motion skips the lift, tilt and landing animations.
 A move changes the document. Both views share Undo, Redo and
 [Save](#save-without-losing-either-version).
 
+### Style a table
+
+Choose the paintbrush (**Table styles**) in the table view. Pick a style
+or click part of the table to change it. Click a number to adjust number
+formatting. The table scrolls while you style it. Choose **Done** to return
+to your selection. Changes to case and decimal places affect only the
+display. Editing, copying and sorting use the original values.
+
+Use **Total row** in the table tools to mark the last row in the file
+as a total. Sorting or filtering temporarily hides its special formatting.
+With no columns pinned, **Preview on the first column** lets you see
+pinned formatting without pinning a column.
+
+Changes apply to this file and stay private on this device. They leave the
+file contents and document Undo history unchanged. Use **Undo** in the
+panel to step back during the current session. After editing a style,
+choose **Save as new style** to reuse it. **Save** updates an existing
+style everywhere it is used. Deleting a saved style keeps the appearance
+of tables that used it.
+
+**Set default** applies the current appearance to this file type or to
+**All tables**. Pell checks for a file choice first, then a CSV or TSV
+default, then **All tables**. If none applies, it uses Plain.
+Setting a default clears this file’s choice.
+Setting it for all tables also clears the current type’s default. Open the
+style name at the top to return to the inherited style or clear a default.
+
 ### Check File details
 
 Choose **File**, then **File details**. Scroll with Page Up and Page Down. Back

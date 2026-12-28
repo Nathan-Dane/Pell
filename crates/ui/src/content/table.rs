@@ -1,6 +1,8 @@
 //! Native measurement and rendering for a retained grid.
 mod controls;
 pub(crate) use controls::{Rebuild, Scene, grid};
+mod typography;
+use typography::{Metrics, display};
 mod motion;
 mod paint;
 pub(crate) use motion::Motion;
@@ -47,6 +49,7 @@ struct PaintedFrame {
 struct Widths {
     key: IndexKey,
     font: Font,
+    fonts: [Font; 5],
     columns: Automatic,
     previews: Previews,
     refined: bool,
@@ -82,7 +85,7 @@ impl Frame {
                 compact: grid.compact(),
                 row_numbers: grid.row_numbers(),
                 header: grid.header() && grid.display_rows() > 0,
-                pins: grid.requested_pins(),
+                pins: grid.layout_pins(),
             },
             scale,
             usable: area.usable,
@@ -111,8 +114,8 @@ fn complete_records(
 const TURN: &str = "↵";
 const TURN_GAP: f32 = 7.;
 
-fn preview_width(cell: &Cell, mut measure: impl FnMut(&str) -> f32) -> f32 {
-    let width = measure(cell.preview());
+fn preview_width(cell: &Cell, shown: &str, mut measure: impl FnMut(&str) -> f32) -> f32 {
+    let width = measure(shown);
     if cell.kind == CellKind::Multiline {
         width + TURN_GAP + measure(TURN)
     } else {
@@ -128,43 +131,65 @@ struct Measured {
     used: bool,
 }
 
-// Separate regular and semibold runs. Only retain text in the current
-// sample, including the return marker when a multiline field needs it.
+// Keep only runs used by the bounded source sample.
 #[derive(Default)]
-struct Previews([HashMap<String, Measured>; 2]);
+struct Previews {
+    natural: Vec<f32>,
+    metrics: Metrics,
+    runs: [HashMap<String, Measured>; 5],
+}
 
 impl Previews {
     fn maxima(
         &mut self,
         sample: &Cells,
         refined: bool,
-        shape: &mut impl FnMut(&str, bool, f32) -> f32,
+        fonts: &[Font; 5],
+        shape: &mut impl FnMut(&Font, &str, &pell_views::table_style::Text, f32) -> f32,
     ) -> Vec<f32> {
         let mut widths = vec![0_f32; sample.columns.len()];
         for (row, cells) in sample.cells.chunks(widths.len().max(1)).enumerate() {
-            let bold = row == 0;
-            let runs = &mut self.0[usize::from(bold)];
-            for (width, cell) in widths.iter_mut().zip(cells) {
+            for (column, (width, cell)) in widths.iter_mut().zip(cells).enumerate() {
                 if cell.value.is_empty() {
                     continue;
                 }
-                let sizes = if refined { SIZES.len() } else { 1 };
-                for (i, &size) in SIZES[..sizes].iter().enumerate() {
-                    let measured = preview_width(cell, |text| {
-                        if text.is_empty() {
-                            return 0.;
-                        }
-                        let run = match runs.get_mut(text) {
-                            Some(run) => run,
-                            None => runs.entry(text.to_owned()).or_default(),
+                let metrics = &self.metrics;
+                for role in metrics.roles(row, column) {
+                    let text_style = &metrics.text[role as usize];
+                    let runs = &mut self.runs[role as usize];
+                    let scale = (role != pell_views::table_style::Role::Header)
+                        .then(|| metrics.scale(column))
+                        .flatten();
+                    let shown = display(cell, text_style, scale, metrics.places);
+                    let sizes = if refined { SIZES.len() } else { 1 };
+                    for (i, &size) in SIZES[..sizes].iter().enumerate() {
+                        let measured = preview_width(cell, &shown, |text| {
+                            if text.is_empty() {
+                                return 0.;
+                            }
+                            let run = match runs.get_mut(text) {
+                                Some(run) => run,
+                                None => runs.entry(text.to_owned()).or_default(),
+                            };
+                            run.used = true;
+                            let raw = run.raw[i].get_or_insert_with(|| {
+                                shape(
+                                    &fonts[role as usize],
+                                    text,
+                                    text_style,
+                                    size * f32::from(text_style.size) / 13.,
+                                )
+                            });
+                            *raw * 13. / size
+                        });
+                        // Reserve the sort control when the first row becomes a heading.
+                        let padding = if role == pell_views::table_style::Role::Header {
+                            16. + paint::SORT_SPACE
+                        } else {
+                            26.
                         };
-                        run.used = true;
-                        let raw = run.raw[i].get_or_insert_with(|| shape(text, bold, size));
-                        *raw * 13. / size
-                    });
-                    // Reserve the sort control when the first row becomes a heading.
-                    let padding = if bold { 16. + paint::SORT_SPACE } else { 26. };
-                    *width = width.max(measured.ceil() + padding);
+                        *width = width.max(measured.ceil() + padding);
+                    }
                 }
             }
         }
@@ -173,7 +198,7 @@ impl Previews {
                 *width = 64.;
             }
         }
-        for runs in &mut self.0 {
+        for runs in &mut self.runs {
             runs.retain(|_, run| std::mem::take(&mut run.used));
         }
         widths
@@ -185,6 +210,30 @@ fn same_pane(a: IndexKey, b: IndexKey) -> bool {
 }
 
 impl Widths {
+    fn measure(
+        previous: Option<Self>,
+        grid: &GridState<'_, impl Deref<Target = TablePane>>,
+        font: &Font,
+        frame: &Frame,
+        window: &Window,
+    ) -> Option<Self> {
+        Self::prepare(
+            previous,
+            grid,
+            font,
+            frame,
+            |base, style| typography::resolved_font(base, style, window),
+            |face, text, style, size| {
+                let mut run = window.text_style().to_run(text.len());
+                run.font = face.clone();
+                typography::shape(text, px(size), run, style.tracking_em(), window)
+                    .width
+                    .as_f32()
+            },
+        )
+        .ok()
+    }
+
     fn matches(&self, grid: &GridState<'_, impl Deref<Target = TablePane>>, font: &Font) -> bool {
         self.key == grid.index_key() && &self.font == font
     }
@@ -194,29 +243,40 @@ impl Widths {
         grid: &GridState<'_, impl Deref<Target = TablePane>>,
         font: &Font,
         frame: &Frame,
-        mut shape: impl FnMut(&str, bool, f32) -> f32,
+        resolve: impl Fn(&Font, &pell_views::table_style::Text) -> Font,
+        mut shape: impl FnMut(&Font, &str, &pell_views::table_style::Text, f32) -> f32,
     ) -> Result<Self, TableError> {
         let key = grid.index_key();
+        let metrics = Metrics::new(grid);
         let mut sample = None;
         let mut prior = None;
         let mut widths = match previous {
-            Some(w) if w.matches(grid, font) => w,
+            Some(w) if w.matches(grid, font) && w.previews.metrics.matches(&metrics) => w,
             old => {
                 let mut previews = Previews::default();
+                let mut cached_fonts = None;
                 if let Some(old) = old.filter(|w| &w.font == font) {
                     if same_pane(old.key, key) {
                         prior = Some(old.columns);
                     }
-                    previews = old.previews;
+                    if old.previews.metrics.text == metrics.text {
+                        cached_fonts = Some(old.fonts);
+                        previews = old.previews;
+                    }
                 }
+                let fonts = cached_fonts
+                    .unwrap_or_else(|| metrics.text.each_ref().map(|style| resolve(font, style)));
+                previews.metrics = metrics;
                 let cells = grid.width_sample(grid.surface_key())?;
                 let records = complete_records(grid, &cells);
-                let regular = previews.maxima(&cells, false, &mut shape);
+                let regular = previews.maxima(&cells, false, &fonts, &mut shape);
                 let columns = Automatic::new(&regular, records).ok_or(TableError::Incomplete)?;
+                previews.natural = regular;
                 sample = Some(cells);
                 Self {
                     key,
                     font: font.clone(),
+                    fonts,
                     columns,
                     previews,
                     refined: false,
@@ -233,11 +293,14 @@ impl Widths {
                 Some(cells) => cells,
                 None => grid.width_sample(grid.surface_key())?,
             };
-            let full = widths.previews.maxima(&cells, true, &mut shape);
+            let full = widths
+                .previews
+                .maxima(&cells, true, &widths.fonts, &mut shape);
             widths
                 .columns
                 .refine_fit(&full)
                 .ok_or(TableError::Incomplete)?;
+            widths.previews.natural = full;
             widths.refined = true;
         }
         widths.columns.settle(
@@ -310,6 +373,7 @@ impl Renderer {
         let frame = self.frame.as_ref()?;
         let widths = self.widths.as_ref()?;
         (frame.key == key
+            && frame.geometry.view.pins == grid.layout_pins()
             && frame.geometry.view.row_numbers == grid.row_numbers()
             && key == grid.surface_key()
             && widths.key == grid.index_key())
@@ -485,25 +549,7 @@ impl Renderer {
             .h(px(area.height))
             .font(font.clone());
         let frame = Frame::new(grid, &area, window.scale_factor());
-        self.widths = Widths::prepare(
-            self.widths.take(),
-            grid,
-            &font,
-            &frame,
-            |text, bold, size| {
-                let mut run = window.text_style().to_run(text.len());
-                run.font = font.clone();
-                if bold {
-                    run.font.weight = FontWeight::SEMIBOLD;
-                }
-                window
-                    .text_system()
-                    .shape_line(text.to_owned().into(), px(size), &[run], None)
-                    .width
-                    .as_f32()
-            },
-        )
-        .ok();
+        self.widths = Widths::measure(self.widths.take(), grid, &font, &frame, window);
         let Some((rows, animate)) = self.draw(grid, area, focused, p, frame) else {
             return root;
         };
@@ -550,10 +596,10 @@ impl Renderer {
             grid,
             &layout,
             &frame,
-            focused,
+            Some(focused),
             p,
             &drawing,
-            &motion.glass.layer,
+            (&motion.glass.layer, widths),
         )
         .ok()?;
         let rows = motion.glass.finish(rows);

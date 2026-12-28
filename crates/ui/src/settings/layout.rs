@@ -38,8 +38,11 @@ impl Layout {
     pub fn narrow(self) -> bool {
         self.rail == 0.
     }
-    pub fn preview(self, view: &Presentation<'_>) -> bool {
-        self.height >= 360. && view.query.trim().is_empty() && view.selected != Destination::Changed
+    pub fn preview_height(self, view: &Presentation<'_>) -> Option<f32> {
+        (self.height >= 360.
+            && view.query.trim().is_empty()
+            && view.selected != Destination::Changed)
+            .then_some(if self.narrow() { 138. } else { 172. })
     }
     pub fn menu(
         self,
@@ -110,8 +113,18 @@ mod tests {
             assert_eq!(fit.height, if rail == 0. { 404. } else { 470. });
         }
         let panel = Panel::new(Catalog::new(Settings::default(), Access::Editable));
-        assert!(!Layout::fit(320., 411.).preview(&panel.present()));
-        assert!(Layout::fit(320., 412.).preview(&panel.present()));
+        assert_eq!(
+            Layout::fit(320., 411.).preview_height(&panel.present()),
+            None
+        );
+        assert_eq!(
+            Layout::fit(320., 412.).preview_height(&panel.present()),
+            Some(138.)
+        );
+        assert_eq!(
+            Layout::fit(820., 432.).preview_height(&panel.present()),
+            Some(172.)
+        );
     }
     #[test]
     fn list_flips_and_sheet_stays_below_caption() {

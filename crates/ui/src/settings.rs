@@ -19,6 +19,7 @@ use pell_views::{
 };
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
+mod interaction;
 mod layout;
 mod paint;
 use layout::Layout;
@@ -85,14 +86,13 @@ pub(crate) struct SettingsPanel {
     closing: Option<Instant>,
     dismissed: bool,
     page: Option<(Instant, f32)>,
-    drag_menu: bool,
+    pointer: interaction::Pointer,
+    watched: usize,
     retired_list: Option<paint::RetiredList>,
     rail_scroll: ScrollHandle,
     list: Option<Instant>,
     previous: Option<(Instant, Settings)>,
     resetting: Option<(Instant, RowId)>,
-    // GPUI can deliver release to a redrawn element with the same id.
-    press: Option<Offer>,
 }
 
 impl EventEmitter<Event> for SettingsPanel {}
@@ -107,6 +107,11 @@ impl SettingsPanel {
         let search =
             cx.new(|cx| search::input(Field::new("", 4096).expect("empty query"), window, cx));
         cx.subscribe_in(&search, window, Self::field_event).detach();
+        let reload = cx.focus_handle();
+        let search_focus = search.read(cx).focus().clone();
+        cx.on_focus(&search_focus, window, Self::native_focus)
+            .detach();
+        cx.on_focus(&reload, window, Self::native_focus).detach();
         let mut panel = Panel::new(state.catalog(style));
         let size = window.viewport_size();
         let narrow = Layout::fit(size.width.into(), size.height.into()).narrow();
@@ -124,7 +129,7 @@ impl SettingsPanel {
             panel,
             search,
             handles: Default::default(),
-            reload: cx.focus_handle(),
+            reload,
             on_reload: false,
             finder: false,
             cue: false,
@@ -139,13 +144,13 @@ impl SettingsPanel {
             closing: None,
             dismissed: false,
             page: None,
-            drag_menu: false,
+            pointer: Default::default(),
+            watched: 0,
             retired_list: None,
             rail_scroll: ScrollHandle::new(),
             list: None,
             previous: None,
             resetting: None,
-            press: None,
         }
     }
 
@@ -171,9 +176,8 @@ impl SettingsPanel {
 
     fn invalidate(&mut self) {
         self.armed = false;
-        self.drag_menu = false;
+        self.pointer.clear();
         self.retired_list = None;
-        self.press = None;
         self.hint = None;
         self.focus_due = true;
     }
@@ -245,14 +249,13 @@ impl SettingsPanel {
         let search =
             matches!(input, Input::Focus | Input::Activate) && o.target() == Target::Search;
         let input = if search { Input::Focus } else { input };
+        let armed = self.armed && self.handle_reset_focused(w);
         let Some(effect) = self.panel.dispatch(o, input) else {
             return;
         };
-        let armed = self.armed;
-        self.drag_menu = false;
+        self.pointer.clear();
         self.armed = false;
         self.hint = None;
-        self.press = None;
         self.focus_due = true;
         self.on_reload = false;
         let revision = self.state.revision;
@@ -324,6 +327,17 @@ impl SettingsPanel {
         }
         let k = &e.keystroke;
         let m = k.modifiers;
+        let agrees = self.focus_matches(w, cx);
+        if !agrees {
+            if !self.focus_due {
+                self.native_focus(w, cx)
+            }
+            if matches!(k.key.as_str(), "enter" | "space") || !self.focus_matches(w, cx) {
+                w.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
         let view = self.panel.present();
         let target = view.focus;
         let typing = self.search.read(cx).focus().is_focused(w);
@@ -392,6 +406,12 @@ impl SettingsPanel {
             return;
         }
         if m.alt || m.control || m.platform {
+            return;
+        }
+        if let Some((offer, input)) = interaction::navigation(&view, k.key.as_str()) {
+            w.prevent_default();
+            cx.stop_propagation();
+            self.send(&offer, input, w, cx);
             return;
         }
         let mut dest = target;

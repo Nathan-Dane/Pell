@@ -142,6 +142,7 @@ impl Frame<'_> {
             .w(px(width))
             .h(px(height))
             .occlude()
+            .capture_any_mouse_down(cx.listener(SettingsPanel::down))
             .role(Role::ListBox)
             .aria_label(
                 self.view
@@ -166,7 +167,7 @@ impl Frame<'_> {
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |ui, _, w, cx| {
-                            if std::mem::take(&mut ui.drag_menu) {
+                            if ui.pointer.take_drag() {
                                 ui.send(&choice, Input::Activate, w, cx)
                             }
                         }),
@@ -178,7 +179,15 @@ impl Frame<'_> {
                     .h(px(if touch { 46. } else { 34. }))
                     .when(active, |b| b.bg(rgb(self.p.selected)))
                     .hover(|b| b.bg(rgb(self.p.hover)))
-                    .child(name)
+                    .when_some(
+                        if let Target::Page(dest) = target {
+                            Some(category_icon(dest, i))
+                        } else {
+                            None
+                        },
+                        |b, i| b.child(icon::lead(i, self.p.quiet)),
+                    )
+                    .child(div().flex_1().child(name))
                     .when(selected, |b| b.child(controls::check(self.p))),
             );
         }
@@ -190,6 +199,7 @@ impl Frame<'_> {
             .absolute()
             .inset_0()
             .occlude()
+            .capture_any_mouse_down(cx.listener(SettingsPanel::down))
             .child(div().absolute().inset_0().on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |ui, _, w, cx| {

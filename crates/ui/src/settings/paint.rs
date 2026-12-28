@@ -9,6 +9,16 @@ struct Frame<'a> {
     p: Palette,
 }
 
+fn category_icon(dest: Destination, index: usize) -> Icon {
+    match dest {
+        Destination::Changed => Icon::Reset,
+        Destination::Category(_) => match index {
+            0 => Icon::Light,
+            1 => Icon::TextDetails,
+            _ => Icon::Folder,
+        },
+    }
+}
 fn line() -> Div {
     div().flex().items_center().gap(px(6.)).min_w_0()
 }
@@ -83,16 +93,19 @@ impl Frame<'_> {
                     ui.cue = false;
                     if trigger {
                         ui.send(&press, Input::Activate, w, cx);
-                        ui.drag_menu = ui.panel.present().popup == Some(t);
+                        ui.pointer.opening = ui.panel.present().popup == Some(t);
                     } else {
-                        ui.press = Some(press.clone());
+                        ui.pointer.press = Some(press.clone());
                     }
                 }),
             )
             .on_click(cx.listener(move |ui, e: &gpui::ClickEvent, w, cx| {
                 cx.stop_propagation();
                 let original = if matches!(e, gpui::ClickEvent::Mouse(_)) {
-                    ui.press.take().filter(|o| o.target() == t)
+                    ui.pointer.click(t)
+                } else if e.is_keyboard() && (!h.is_focused(w) || ui.panel.present().focus != t) {
+                    ui.native_focus(w, cx);
+                    None
                 } else {
                     Some(offer.clone())
                 };
@@ -108,123 +121,152 @@ impl Frame<'_> {
             .hover(|b| b.bg(rgb(self.p.hover)))
             .child(icon::lead(i, self.p.quiet))
     }
+    fn search(&self, cx: &Context<SettingsPanel>) -> Div {
+        let v = &self.view;
+        let mut bar = line().gap(px(2.));
+        let field = &self.ui.search;
+        let input = if v.popup.is_none() {
+            let offer = v.offer(Target::Search).expect("search in active panel");
+            TextField::element(
+                field,
+                "settings-search",
+                labels::SEARCH,
+                self.p,
+                self.ui.cue,
+                cx,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |ui, _, w, cx| {
+                    ui.cue = false;
+                    ui.send(&offer, Input::Focus, w, cx)
+                }),
+            )
+            .into_any_element()
+        } else {
+            TextField::paint_only(field, self.p, cx).into_any_element()
+        };
+        let blank = field.read(cx).blank();
+        bar = bar.child(
+            div()
+                .relative()
+                .min_w_0()
+                .flex_1()
+                .child(input)
+                .when(blank, |b| {
+                    b.child(
+                        div()
+                            .absolute()
+                            .left(px(10.))
+                            .top(px(7.))
+                            .text_size(px(12.))
+                            .text_color(rgb(self.p.quiet))
+                            .child(gpui::Text::new_inaccessible(labels::SEARCH.into())),
+                    )
+                }),
+        );
+        if !v.query.is_empty() {
+            bar = bar.child(self.icon(Target::Clear, Icon::Close, cx))
+        }
+
+        bar
+    }
     fn header(&self, cx: &Context<SettingsPanel>) -> Div {
         let v = &self.view;
-        let slim = v.narrow;
-        let mut bar = line().flex_none().h(px(62.)).px(px(self.fit.pad - 6.));
-        if slim && !self.ui.finder {
+        let mut bar = line()
+            .flex_none()
+            .h(px(if v.narrow { 52. } else { 58. }))
+            .px(px(self.fit.pad - 6.));
+        if v.narrow && self.ui.finder {
+            bar = bar
+                .child(self.dropdown(Target::Selector, "", 36., cx))
+                .child(self.search(cx).flex_1());
+        } else if v.narrow {
+            let actions = if v.offer(Target::ResetAll).is_some() {
+                206.
+            } else {
+                112.
+            };
             bar = bar
                 .child(self.dropdown(
                     Target::Selector,
                     v.title,
-                    (self.fit.width - 112.).clamp(60., 210.),
+                    (self.fit.width - actions).clamp(60., 210.),
                     cx,
                 ))
-                .child(div().flex_1())
-                .child(self.icon(Target::Search, Icon::Search, cx));
+                .child(div().flex_1());
         } else {
-            if slim {
-                bar = bar.child(self.dropdown(Target::Selector, "", 36., cx));
-            } else {
-                bar = bar.child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(17.))
-                        .child(v.title),
-                );
-            }
-            let field = &self.ui.search;
-            let input = if v.popup.is_none() {
-                let offer = v.offer(Target::Search).expect("search in active panel");
-                TextField::element(
-                    field,
-                    "settings-search",
-                    labels::SEARCH,
-                    self.p,
-                    self.ui.cue,
-                    cx,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |ui, _, w, cx| {
-                        ui.cue = false;
-                        ui.send(&offer, Input::Focus, w, cx)
-                    }),
-                )
-                .into_any_element()
-            } else {
-                TextField::paint_only(field, self.p, cx).into_any_element()
-            };
-            let blank = field.read(cx).blank();
             bar = bar.child(
                 div()
-                    .relative()
-                    .min_w_0()
                     .flex_1()
-                    .when(!slim, |b| b.max_w(px(210.)))
-                    .child(input)
-                    .when(blank, |b| {
-                        b.child(
-                            div()
-                                .absolute()
-                                .left(px(10.))
-                                .top(px(7.))
-                                .text_size(px(12.))
-                                .text_color(rgb(self.p.quiet))
-                                .child(gpui::Text::new_inaccessible(labels::SEARCH.into())),
-                        )
-                    }),
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(20.))
+                    .child(v.title),
             );
-            if !v.query.is_empty() {
-                bar = bar.child(self.icon(Target::Clear, Icon::Close, cx))
-            }
+        }
+        if v.offer(Target::ResetAll).is_some() {
+            let label = if self.ui.armed {
+                labels::confirm_reset(v.count)
+            } else {
+                labels::RESET_ALL.to_owned()
+            };
+            bar = bar.child(
+                self.button(Target::ResetAll, cx)
+                    .aria_label(label.clone())
+                    .flex_none()
+                    .px(px(6.))
+                    .text_color(rgb(self.p.danger))
+                    .bg(rgb(self.p.hover))
+                    .child(label),
+            );
+        }
+        if v.narrow && !self.ui.finder {
+            bar = bar.child(self.icon(Target::Search, Icon::Search, cx))
         }
         bar.child(self.icon(Target::Close, Icon::Close, cx))
     }
-
     fn rail(&self, w: &Window, cx: &Context<SettingsPanel>) -> Stateful<Div> {
-        let mut rail = div()
+        let rail = div()
             .id("settings-rail")
-            .track_scroll(&self.ui.rail_scroll)
             .flex()
             .flex_col()
             .flex_none()
-            .overflow_y_scroll()
             .w(px(self.fit.rail))
             .h_full()
             .bg(rgb(self.p.paper))
-            .p(px(12.))
-            .gap(px(5.))
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(10.))
-                    .h(px(44.))
-                    .flex()
-                    .items_center()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(labels::SETTINGS),
-            );
+            .p(px(8.))
+            .gap(px(1.))
+            .child(self.search(cx).flex_none().mb(px(6.)));
+        let mut categories = div()
+            .id("settings-categories")
+            .track_scroll(&self.ui.rail_scroll)
+            .overflow_y_scroll()
+            .min_h_0()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(1.));
         for (i, n) in self.view.navigation.iter().enumerate() {
             if self.ui.focus_due && self.view.focus == Target::Page(n.destination) {
-                self.ui.rail_scroll.scroll_to_item(i + 1)
+                self.ui.rail_scroll.scroll_to_item(i)
             }
             let active = self.view.selected == n.destination && self.view.query.trim().is_empty();
-            rail = rail.child(
+            categories = categories.child(
                 self.button(Target::Page(n.destination), cx)
                     .flex_none()
-                    .justify_between()
-                    .px(px(10.))
-                    .h(px(36.))
+                    .px(px(7.))
+                    .h(px(if self.ui.style.touch { 44. } else { 32. }))
                     .aria_selected(active)
                     .when(active, |b| {
                         let shift = self
                             .ui
                             .page
                             .filter(|_| !self.ui.style.reduced_motion)
-                            .map_or(0., |(start, d)| -d * 41. * (1. - progress(start, 190., w)));
+                            .map_or(0., |(start, d)| {
+                                -d * if self.ui.style.touch { 45. } else { 33. }
+                                    * (1. - progress(start, 190., w))
+                            });
                         b.relative()
                             .child(
                                 div()
@@ -232,18 +274,22 @@ impl Frame<'_> {
                                     .left_0()
                                     .right_0()
                                     .top(px(shift))
-                                    .h(px(32.))
+                                    .bottom(px(-shift))
                                     .rounded(px(6.))
                                     .bg(rgb(self.p.selected)),
                             )
                             .text_color(rgb(self.p.accent))
                     })
                     .when(!active, |b| b.hover(|b| b.bg(rgb(self.p.hover))))
-                    .child(n.name)
+                    .child(icon::lead(
+                        category_icon(n.destination, i),
+                        if active { self.p.accent } else { self.p.quiet },
+                    ))
+                    .child(div().flex_1().min_w_0().truncate().child(n.name))
                     .when(n.changed > 0, |b| b.child(n.changed.to_string())),
             );
         }
-        rail
+        rail.child(categories)
     }
 }
 impl Frame<'_> {
@@ -263,37 +309,16 @@ impl Frame<'_> {
             let reduced = self.ui.style.reduced_motion;
             let t = progress(start, if reduced { 80. } else { 170. }, w);
             body = body.opacity(t).when(!reduced, |b| {
-                b.relative().left(px(6. * direction.signum() * (1. - t)))
+                b.relative().top(px(6. * direction.signum() * (1. - t)))
             });
         }
         let mut index = 0;
-        if self.fit.preview(v) {
-            body = body.child(self.preview(w));
+        if let Some(height) = self.fit.preview_height(v) {
+            body = body.child(self.preview(w, height));
             index += 1;
         }
         if let Some(empty) = v.empty {
             body = body.child(div().py(px(20.)).text_color(rgb(self.p.quiet)).child(empty))
-        }
-        if v.offer(Target::ResetAll).is_some() {
-            let label = if self.ui.armed {
-                labels::confirm_reset(v.count)
-            } else {
-                labels::RESET_ALL.to_owned()
-            };
-            if self.ui.focus_due && v.focus == Target::ResetAll {
-                self.ui.scroll.scroll_to_item(index)
-            }
-            body = body.child(
-                line().flex_none().justify_end().child(
-                    self.button(Target::ResetAll, cx)
-                        .aria_label(label.clone())
-                        .px(px(10.))
-                        .text_color(rgb(self.p.danger))
-                        .bg(rgb(self.p.hover))
-                        .child(label),
-                ),
-            );
-            index += 1;
         }
         for s in &v.sections {
             if v.selected == Destination::Changed || !v.query.trim().is_empty() {
@@ -337,6 +362,7 @@ impl Frame<'_> {
             let revision = state.revision;
             main = main.child(
                 line()
+                    .id("settings-status")
                     .flex_none()
                     .px(px(fit.pad))
                     .pb(px(8.))
@@ -388,6 +414,7 @@ impl Frame<'_> {
         .flex()
         .overflow_hidden()
         .occlude()
+        .capture_any_mouse_down(cx.listener(SettingsPanel::down))
         .role(Role::Dialog)
         .aria_label(labels::SETTINGS)
         .when(!fit.narrow(), |d| d.child(self.rail(w, cx)))
@@ -438,6 +465,15 @@ impl Render for SettingsPanel {
         self.panel.set_layout(fit.narrow(), folded);
         let view = self.panel.present();
         if self.focus_due && self.closing.is_none() {
+            if self.cue && !self.on_reload && view.popup.is_none() {
+                self.hint = view
+                    .sections
+                    .iter()
+                    .flat_map(|s| &s.groups)
+                    .flat_map(|g| &g.rows)
+                    .find(|r| item(r, view.focus))
+                    .and_then(|r| r.unavailable.or(r.help));
+            }
             let handle = if self.on_reload {
                 self.reload.clone()
             } else {
@@ -473,6 +509,7 @@ impl Render for SettingsPanel {
             .as_ref()
             .and_then(|list| list.paint(w, self.style));
         let p = self.style.palette;
+        self.watch_handles(w, cx);
         self.focus_due = false;
         div()
             .id("settings-layer")
@@ -485,13 +522,9 @@ impl Render for SettingsPanel {
             .opacity(alpha)
             .text_size(px(13.))
             .text_color(rgb(p.ink))
-            .capture_any_mouse_down(cx.listener(|ui, _, _, cx| {
-                ui.press = None;
-                ui.drag_menu = false;
-                if std::mem::take(&mut ui.cue) {
-                    cx.notify()
-                }
-            }))
+            .capture_any_mouse_down(cx.listener(Self::down))
+            .capture_any_mouse_up(cx.listener(Self::release))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
             .capture_key_down(cx.listener(Self::key))
             .child(
                 div()

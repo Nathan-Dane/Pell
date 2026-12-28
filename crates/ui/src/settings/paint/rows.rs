@@ -1,10 +1,11 @@
 use super::*;
 impl Frame<'_> {
-    fn control(&self, row: &Row, w: &Window, cx: &Context<SettingsPanel>) -> Div {
+    fn control(&self, row: &Row, w: &Window, cx: &Context<SettingsPanel>) -> Stateful<Div> {
         let p = self.p;
         let target = Target::Control(row.id);
         let help = row.unavailable.or(row.help);
         let wrap = div()
+            .id("settings-control")
             .flex_none()
             .when(row.unavailable.is_some(), |d| {
                 d.role(Role::Group)
@@ -68,6 +69,7 @@ impl Frame<'_> {
             }
             Control::Choice(opts) => {
                 let mut group = line()
+                    .id("settings-options")
                     .gap_0()
                     .role(Role::RadioGroup)
                     .aria_label(row.name)
@@ -146,15 +148,15 @@ impl Frame<'_> {
         }
     }
 
-    pub(super) fn row(&self, row: &Row, w: &Window, cx: &Context<SettingsPanel>) -> Div {
+    pub(super) fn row(&self, row: &Row, w: &Window, cx: &Context<SettingsPanel>) -> Stateful<Div> {
         let mut name = line().flex_1().child(div().min_w_0().child(row.name));
         if let Some(help) = row.unavailable.or(row.help) {
             name = name.child(
                 icon::lead(Icon::Info, self.p.quiet)
-                    .id(gpui::SharedString::from(format!(
-                        "settings-info-{}",
-                        row.name
-                    )))
+                    .id("settings-info")
+                    .when(!self.ui.style.touch && !item(row, self.view.focus), |i| {
+                        i.opacity(0.).group_hover("settings-row", |i| i.opacity(1.))
+                    })
                     .on_hover(cx.listener(move |ui, over: &bool, _, cx| {
                         if *over {
                             ui.hint = Some(help)
@@ -179,8 +181,19 @@ impl Frame<'_> {
             name = name.child(self.icon(Target::Reset(row.id), Icon::Reset, cx))
         }
         line()
+            .id(gpui::SharedString::from(format!(
+                "settings-row-{:?}",
+                row.id
+            )))
+            .group("settings-row")
             .flex_none()
-            .min_h(px(58.))
+            .min_h(px(if self.ui.style.touch {
+                56.
+            } else if self.fit.narrow() {
+                42.
+            } else {
+                52.
+            }))
             .py(px(6.))
             .justify_between()
             .border_b_1()
@@ -189,7 +202,7 @@ impl Frame<'_> {
             .child(self.control(row, w, cx))
     }
 
-    pub(super) fn preview(&self, w: &Window) -> Div {
+    pub(super) fn preview(&self, w: &Window, height: f32) -> Stateful<Div> {
         let s = self.ui.state.values;
         let p = self.p;
         let solid = s.transparency.solid(
@@ -262,11 +275,12 @@ impl Frame<'_> {
                 d.child(div().truncate().text_color(rgb(p.quiet)).child(c))
             });
         line()
+            .id("settings-preview")
             .flex_none()
             .role(Role::Group)
             .aria_label(labels::PREVIEW)
             .overflow_hidden()
-            .h(px(90.))
+            .h(px(height))
             .mb(px(10.))
             .text_size(px(11.))
             .rounded(px(10.))

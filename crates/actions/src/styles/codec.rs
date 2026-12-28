@@ -16,8 +16,8 @@ pub(super) fn encode(last: u64, families: &Families) -> Result<String, Error> {
         for (_, value) in family.styles.values() {
             values.insert(value, 0);
         }
-        for choice in family.choices.values() {
-            if let Choice::Edited { value, .. } = choice {
+        for applied in family.choices.values() {
+            if let Choice::Edited { value, .. } = &applied.choice {
                 values.insert(value, 0);
             }
         }
@@ -42,13 +42,16 @@ pub(super) fn encode(last: u64, families: &Families) -> Result<String, Error> {
         for (id, (name, value)) in &family.styles {
             writeln!(out, "s {} {} {name}", id.0, values[value]).expect("string");
         }
-        for (scope, choice) in &family.choices {
+        for (scope, applied) in &family.choices {
             let target = match scope {
                 Scope::All => "all".into(),
                 Scope::Type(key) => format!("t{}", key.0),
-                Scope::File(id) => format!("f{id:032x}"),
+                Scope::File(id) => match &applied.edit_kind {
+                    Some(kind) => format!("f{id:032x}:{}", kind.0),
+                    None => format!("f{id:032x}"),
+                },
             };
-            match choice {
+            match &applied.choice {
                 Choice::Use(r) => {
                     let token = reference(r);
                     if let Reference::Custom(id) = r {
@@ -161,9 +164,17 @@ fn parse(text: &str) -> Option<(u64, Families)> {
                     Choice::Use(parse_ref(source)?)
                 };
                 family.check(&choice).ok()?;
+                let (scope, edit_kind) = match target.split_once(':') {
+                    Some((file, kind)) => (parse_scope(file)?, Some(Key::new(kind).ok()?)),
+                    None => (parse_scope(target)?, None),
+                };
+                if edit_kind.is_some() != (matches!(scope, Scope::File(_)) && choice.edits_custom())
+                {
+                    return None;
+                }
                 if family
                     .choices
-                    .insert(parse_scope(target)?, choice)
+                    .insert(scope, Applied { choice, edit_kind })
                     .is_some()
                 {
                     return None;

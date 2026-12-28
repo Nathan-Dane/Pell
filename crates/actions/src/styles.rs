@@ -159,7 +159,36 @@ pub enum Change {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Family {
     styles: BTreeMap<StyleId, (String, Value)>,
-    choices: BTreeMap<Scope, Choice>,
+    choices: BTreeMap<Scope, Applied>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Applied {
+    choice: Choice,
+    // Only custom file edits need their type to resume inheritance when
+    // another file saves the same change, possibly after a restart.
+    edit_kind: Option<Key>,
+}
+
+impl Choice {
+    fn edits_custom(&self) -> bool {
+        matches!(
+            self,
+            Self::Edited {
+                base: Some(Reference::Custom(_)),
+                ..
+            }
+        )
+    }
+}
+
+impl Applied {
+    fn plain(choice: Choice) -> Self {
+        Self {
+            choice,
+            edit_kind: None,
+        }
+    }
 }
 
 fn validate_name(name: &str) -> Result<(), Error> {
@@ -181,14 +210,19 @@ impl Target {
 
 impl Family {
     fn check(&self, choice: &Choice) -> Result<(), Error> {
-        if let Choice::Use(Reference::Custom(id))
-        | Choice::Edited {
-            base: Some(Reference::Custom(id)),
-            ..
-        } = choice
-            && !self.styles.contains_key(id)
+        let id = match choice {
+            Choice::Use(Reference::Custom(id))
+            | Choice::Edited {
+                base: Some(Reference::Custom(id)),
+                ..
+            } => id,
+            _ => return Ok(()),
+        };
+        let (_, definition) = self.styles.get(id).ok_or(Error::UnknownStyle)?;
+        if let Choice::Edited { value, .. } = choice
+            && value == definition
         {
-            return Err(Error::UnknownStyle);
+            return Err(Error::Invalid);
         }
         Ok(())
     }
@@ -206,20 +240,24 @@ impl Family {
         Ok(())
     }
 
+    fn inherited(&self, kind: &Key) -> Option<(&Scope, &Applied)> {
+        self.choices
+            .get_key_value(&Scope::Type(kind.clone()))
+            .or_else(|| self.choices.get_key_value(&Scope::All))
+    }
+
     fn effective(&self, target: &Target) -> Effective {
-        for scope in [
-            Scope::File(target.file),
-            Scope::Type(target.kind.clone()),
-            Scope::All,
-        ] {
-            if let Some(choice) = self.choices.get(&scope) {
-                return Effective {
-                    scope: Some(scope),
-                    choice: choice.clone(),
-                };
-            }
+        match self
+            .choices
+            .get_key_value(&Scope::File(target.file))
+            .or_else(|| self.inherited(&target.kind))
+        {
+            Some((scope, applied)) => Effective {
+                scope: Some(scope.clone()),
+                choice: applied.choice.clone(),
+            },
+            None => target.fallback(),
         }
-        target.fallback()
     }
 
     fn set_file(&mut self, target: &Target, choice: Choice) -> Result<(), Error> {
@@ -227,7 +265,8 @@ impl Family {
         let file = Scope::File(target.file);
         self.choices.remove(&file);
         if self.effective(target).choice != choice {
-            self.choices.insert(file, choice);
+            let edit_kind = choice.edits_custom().then(|| target.kind.clone());
+            self.choices.insert(file, Applied { choice, edit_kind });
         }
         Ok(())
     }
@@ -276,7 +315,7 @@ impl Family {
                         Scope::All
                     }
                 };
-                self.choices.insert(scope, choice);
+                self.choices.insert(scope, Applied::plain(choice));
             }
             Change::Reset(scope) => {
                 self.choices.remove(&scope);
@@ -291,7 +330,7 @@ impl Family {
                 };
                 let id = self.add(name, value, last)?;
                 self.choices
-                    .insert(scope, Choice::Use(Reference::Custom(id)));
+                    .insert(scope, Applied::plain(Choice::Use(Reference::Custom(id))));
                 return Ok(Some(id));
             }
             Change::Duplicate {
@@ -316,36 +355,44 @@ impl Family {
                     return Err(Error::Invalid);
                 };
                 self.styles.get_mut(&id).ok_or(Error::UnknownStyle)?.1 = value.clone();
-                // Matching variants now follow the saved definition. Preserve
-                // other files' explicit selections since only the current
-                // target supplies a type for resolving inheritance.
-                for choice in self.choices.values_mut() {
+                let saved = Choice::Use(Reference::Custom(id));
+                let mut relinked = Vec::new();
+                for (scope, applied) in &mut self.choices {
                     if let Choice::Edited {
                         base: Some(Reference::Custom(base)),
                         value: edited,
-                    } = choice
+                    } = &applied.choice
                         && *base == id
                         && *edited == value
                     {
-                        *choice = Choice::Use(Reference::Custom(id));
+                        applied.choice = saved.clone();
+                        if let Some(kind) = applied.edit_kind.take() {
+                            relinked.push((scope.clone(), kind));
+                        }
                     }
                 }
-                if effective.scope == Some(file) {
-                    self.set_file(target, Choice::Use(Reference::Custom(id)))?;
+                // Compare only newly relinked files, after both levels of
+                // defaults have been updated. Keep unrelated explicit picks.
+                for (scope, kind) in relinked {
+                    let kind = if scope == file { &target.kind } else { &kind };
+                    if self.inherited(kind).is_some_and(|(_, a)| a.choice == saved) {
+                        self.choices.remove(&scope);
+                    }
                 }
             }
             Change::Delete(id) => {
                 let (_, value) = self.styles.remove(&id).ok_or(Error::UnknownStyle)?;
-                for choice in self.choices.values_mut() {
-                    match choice {
+                for applied in self.choices.values_mut() {
+                    match &mut applied.choice {
                         Choice::Use(Reference::Custom(base)) if *base == id => {
-                            *choice = Choice::Edited {
+                            applied.choice = Choice::Edited {
                                 base: None,
                                 value: value.clone(),
                             };
                         }
                         Choice::Edited { base, .. } if *base == Some(Reference::Custom(id)) => {
-                            *base = None
+                            *base = None;
+                            applied.edit_kind = None;
                         }
                         _ => {}
                     }
@@ -430,7 +477,7 @@ impl Library {
     }
 
     pub fn choice(&self, family: &Key, scope: &Scope) -> Option<&Choice> {
-        self.families.get(family)?.choices.get(scope)
+        Some(&self.families.get(family)?.choices.get(scope)?.choice)
     }
 
     pub fn effective(&self, target: &Target) -> Effective {

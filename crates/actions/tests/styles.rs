@@ -440,3 +440,63 @@ fn updating_from_another_type_relinks_matching_edits_and_restores_inheritance() 
     apply(&mut lib, &other, SetDefault(DefaultScope::Type));
     selected(&load(&dir), &csv, builtin("fresh"));
 }
+
+#[test]
+fn matching_file_edits_resume_inheritance_after_restart_and_update() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut lib = load(&dir);
+    let a = target(1, "csv");
+    let b = target(2, "tsv");
+    let different = target(3, "notes");
+    let explicit = target(4, "csv");
+    let id = saved(&mut lib, &a);
+    let custom = Reference::Custom(id);
+    apply(&mut lib, &explicit, Pick(custom.clone()));
+    apply(&mut lib, &a, SetDefault(DefaultScope::All));
+    apply(&mut lib, &different, Pick(builtin("notes")));
+    apply(&mut lib, &different, SetDefault(DefaultScope::Type));
+    apply(&mut lib, &different, Pick(custom.clone()));
+    for t in [&a, &b, &different] {
+        apply(&mut lib, t, edit(2));
+    }
+
+    let mut lib = load(&dir);
+    apply(&mut lib, &a, Update);
+    apply(&mut lib, &a, Undo);
+    for t in [&a, &b, &different] {
+        assert!(
+            lib.effective(t).choice
+                == Choice::Edited {
+                    base: Some(custom.clone()),
+                    value: value(2),
+                }
+        );
+    }
+    apply(&mut lib, &a, Update);
+    let mut lib = load(&dir);
+    for t in [&a, &b] {
+        assert!(lib.effective(t).scope == Some(Scope::All));
+    }
+    apply(&mut lib, &a, Pick(builtin("fresh")));
+    apply(&mut lib, &a, SetDefault(DefaultScope::All));
+    let lib = load(&dir);
+    selected(&lib, &b, builtin("fresh"));
+    for t in [&different, &explicit] {
+        assert!(lib.effective(t).scope == Some(Scope::File(t.file)));
+        selected(&lib, t, custom.clone());
+    }
+}
+
+#[test]
+fn reject_persisted_custom_edits_identical_to_their_definition() {
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().canonicalize().expect("root");
+    let path = root.join("styles");
+    for scope in ["all", "tcsv", "f00000000000000000000000000000001:csv"] {
+        let text =
+            format!("styles 1 00000000000000000001\nv 1 01\nf table\ns 1 0 Sky\na {scope} c1 0\n");
+        fs::write(&path, &text).expect("fixture");
+        assert!(matches!(Library::load(&root), Err(Error::Invalid)));
+        assert_eq!(fs::read_to_string(&path).expect("unchanged"), text);
+    }
+}

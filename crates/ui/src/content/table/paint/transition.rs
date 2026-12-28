@@ -1,5 +1,8 @@
 //! Ease only appearance. Geometry, text and hit testing use the live table.
-use pell_views::table_style::{CellPaint, Decoration, Paint, Resolved, Rule, Style};
+use pell_views::table_style::{
+    CellPaint, ColumnLines, Decoration, Edge, HeaderLine, Paint, Resolved, RowLines, Rule, Style,
+    TotalLine,
+};
 use std::time::Instant;
 
 #[derive(Default)]
@@ -24,6 +27,7 @@ impl Transition {
         if self.target.as_ref() != Some(style)
             && let Some(old) = self.target.replace(style.clone())
         {
+            let split = old.pieces != style.pieces;
             // Preserve the last displayed composite. A replacement before
             // the first frame contributes nothing and costs no extra layer.
             if self.layers.last().is_none_or(|(_, t)| *t > 0.) {
@@ -38,7 +42,37 @@ impl Transition {
                 }
                 // Bound work even for sustained keyboard auto-repeat.
                 if self.layers.len() > 8 {
-                    self.layers.remove(0);
+                    // Merge the smallest contribution into its neighbour,
+                    // retaining the other fractions even at high refresh rates.
+                    let mut weight = 1.;
+                    let mut least = (0, 1.);
+                    for i in (0..self.layers.len()).rev() {
+                        weight *= 1. - self.layers[i].1;
+                        let contribution = if i == 0 {
+                            weight
+                        } else {
+                            weight * self.layers[i - 1].1
+                        };
+                        if contribution < least.1 {
+                            least = (i, contribution);
+                        }
+                    }
+                    let (i, _) = least;
+                    let (_, next) = self.layers.remove(i);
+                    if i > 0 {
+                        self.layers[i - 1].1 = next;
+                    }
+                }
+            }
+            if split {
+                // A perimeter belongs to its original pieces. Retire it
+                // permanently, even if a later pick restores that geometry.
+                for (source, _) in &mut self.layers {
+                    source.edge = Edge::None;
+                    source.rows = RowLines::None;
+                    source.columns = ColumnLines::None;
+                    source.header_line = HeaderLine::None;
+                    source.total_line = TotalLine::None;
                 }
             }
             self.start = Some(now);
@@ -199,6 +233,43 @@ mod tests {
         let visible = show(Preset::Bars, 44);
         assert_eq!(show(Preset::Heat, 60), visible);
         assert_eq!(transition.layers().len(), 3);
+    }
+
+    #[test]
+    fn old_frames_do_not_return_after_crossing_a_piece_boundary() {
+        let start = Instant::now();
+        for elapsed in [0, 16] {
+            let mut transition = Transition::default();
+            transition.sample(&Preset::Grid.style(), false, start);
+            transition.sample(&Preset::Heat.style(), false, start);
+            let now = start + Duration::from_millis(elapsed);
+            transition.sample(&Preset::Heat.style(), false, now);
+            transition.sample(&Preset::Plain.style(), false, now);
+            for (s, _) in transition.layers() {
+                assert_eq!(s.visible().edge, Edge::None);
+                assert_eq!(s.visible().columns, ColumnLines::None);
+            }
+        }
+    }
+
+    #[test]
+    fn sustained_picks_keep_dominant_layers_and_bound_work() {
+        let mut transition = Transition::default();
+        let start = Instant::now();
+        transition.sample(&Preset::Bold.style(), false, start);
+        for i in 0..9 {
+            let style = if i % 2 == 0 {
+                Preset::Plain
+            } else {
+                Preset::Grid
+            }
+            .style();
+            let now = start + Duration::from_millis(i * 8);
+            transition.sample(&style, false, now);
+            transition.sample(&style, false, now + Duration::from_millis(8));
+        }
+        assert_eq!(transition.layers().len(), 8);
+        assert_eq!(transition.layers()[0].0, Preset::Bold.style());
     }
 
     #[test]

@@ -8,6 +8,63 @@ pub(in crate::settings) fn trigger(view: &Presentation<'_>, t: Target) -> bool {
             .flat_map(|g| &g.rows)
             .any(|row| t == Target::Control(row.id) && view.is_menu(row))
 }
+fn popup_row<'a>(v: &'a Presentation<'_>) -> Option<&'a Row> {
+    v.sections
+        .iter()
+        .flat_map(|s| &s.groups)
+        .flat_map(|g| &g.rows)
+        .copied()
+        .find(|r| v.popup == Some(Target::Control(r.id)))
+}
+
+#[derive(Clone, Copy)]
+struct OptionFace {
+    name: &'static str,
+    icon: Option<Icon>,
+    selected: bool,
+    active: bool,
+    check: bool,
+}
+
+impl OptionFace {
+    fn new(
+        v: &Presentation<'_>,
+        index: usize,
+        (target, name, selected): (Target, &'static str, bool),
+    ) -> Self {
+        // Counts is the dedicated menu. Folded segments and the page picker
+        // keep their usual selection marks.
+        let counts = popup_row(v).is_some_and(|r| matches!(r.control, Control::Menu(_)));
+        Self {
+            name,
+            selected,
+            active: v.focus == target,
+            check: selected && !counts,
+            icon: if let Target::Page(dest) = target {
+                Some(category_icon(dest, index))
+            } else {
+                None
+            },
+        }
+    }
+
+    fn content(self, p: Palette) -> Div {
+        line()
+            .flex_1()
+            .when(self.selected && !self.check, |d| {
+                d.font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.accent))
+            })
+            .when_some(self.icon, |b, i| b.child(icon::lead(i, p.quiet)))
+            .child(
+                div()
+                    .flex_1()
+                    .child(gpui::Text::new_inaccessible(self.name.into())),
+            )
+            .when(self.check, |b| b.child(controls::check(p)))
+    }
+}
+
 fn options(v: &Presentation<'_>) -> Vec<(Target, &'static str, bool)> {
     match v.popup {
         Some(Target::Selector) => v
@@ -21,12 +78,7 @@ fn options(v: &Presentation<'_>) -> Vec<(Target, &'static str, bool)> {
                 )
             })
             .collect(),
-        Some(Target::Control(id)) => v
-            .sections
-            .iter()
-            .flat_map(|s| &s.groups)
-            .flat_map(|g| &g.rows)
-            .find(|r| r.id == id)
+        Some(Target::Control(id)) => popup_row(v)
             .and_then(|r| match &r.control {
                 Control::Menu(opts) | Control::Choice(opts) => Some(
                     opts.iter()
@@ -149,20 +201,12 @@ impl Frame<'_> {
             .occlude()
             .capture_any_mouse_down(cx.listener(SettingsPanel::down))
             .role(Role::ListBox)
-            .aria_label(
-                self.view
-                    .sections
-                    .iter()
-                    .flat_map(|s| &s.groups)
-                    .flat_map(|g| &g.rows)
-                    .find(|r| self.view.popup == Some(Target::Control(r.id)))
-                    .map_or(labels::PAGE, |r| r.name),
-            )
+            .aria_label(popup_row(&self.view).map_or(labels::PAGE, |r| r.name))
             .track_scroll(&self.ui.menu_scroll)
             .opacity(t);
         for (i, (target, name, selected)) in items.into_iter().enumerate() {
-            let active = self.view.focus == target;
-            if active && self.ui.focus_due {
+            let face = OptionFace::new(&self.view, i, (target, name, selected));
+            if face.active && self.ui.focus_due {
                 self.ui.menu_scroll.scroll_to_item(i)
             }
             let choice = self.view.offer(target).expect("enabled menu choice");
@@ -178,22 +222,12 @@ impl Frame<'_> {
                         }),
                     )
                     .aria_selected(selected)
-                    .justify_between()
                     .px(px(8.))
                     .flex_none()
-                    .h(px(if touch { 46. } else { 34. }))
-                    .when(active, |b| b.bg(rgb(self.p.selected)))
+                    .h(px(layout::item_height(touch)))
+                    .when(face.active, |b| b.bg(rgb(self.p.selected)))
                     .hover(|b| b.bg(rgb(self.p.hover)))
-                    .when_some(
-                        if let Target::Page(dest) = target {
-                            Some(category_icon(dest, i))
-                        } else {
-                            None
-                        },
-                        |b, i| b.child(icon::lead(i, self.p.quiet)),
-                    )
-                    .child(div().flex_1().child(name))
-                    .when(selected, |b| b.child(controls::check(self.p))),
+                    .child(face.content(self.p)),
             );
         }
         let offer = self
@@ -220,7 +254,8 @@ impl Frame<'_> {
 pub(in crate::settings) struct RetiredList {
     start: Instant,
     bounds: (f32, f32, f32, f32),
-    items: Vec<(&'static str, bool)>,
+    items: Vec<OptionFace>,
+    scroll: Pixels,
 }
 impl RetiredList {
     pub(in crate::settings) fn capture(
@@ -239,9 +274,11 @@ impl RetiredList {
         Some(Self {
             start: Instant::now(),
             bounds,
+            scroll: ui.menu_scroll.offset().y,
             items: items
                 .into_iter()
-                .map(|(_, label, on)| (label, on))
+                .enumerate()
+                .map(|(i, item)| OptionFace::new(v, i, item))
                 .collect(),
         })
     }
@@ -259,16 +296,23 @@ impl RetiredList {
                 .top(px(y - 44.))
                 .w(px(width))
                 .h(px(height))
-                .p(px(8.))
+                .p(px(pell_design::appearance::MENU_INSET))
+                .flex()
+                .flex_col()
                 .overflow_hidden()
                 .opacity(1. - t)
-                .children(self.items.iter().map(|&(name, on)| {
+                .children(self.items.iter().map(|face| {
                     line()
-                        .justify_between()
+                        .relative()
+                        .top(self.scroll)
+                        .flex_none()
+                        .rounded(px(7.))
+                        .border_2()
+                        .border_color(gpui::transparent_black())
                         .px(px(8.))
-                        .h(px(if style.touch { 46. } else { 34. }))
-                        .child(gpui::Text::new_inaccessible(name.into()))
-                        .when(on, |d| d.child(controls::check(p)))
+                        .h(px(layout::item_height(style.touch)))
+                        .when(face.active, |d| d.bg(rgb(p.selected)))
+                        .child(face.content(p))
                 })),
         )
     }
@@ -277,6 +321,34 @@ impl RetiredList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn counts_selection_has_no_check_in_live_or_retired_faces() {
+        let mut panel = Panel::new(Catalog::new(Settings::default(), Access::Editable));
+        let reading = panel.present().navigation[1].destination;
+        let page = panel
+            .present()
+            .offer(Target::Page(reading))
+            .expect("reading");
+        panel.dispatch(&page, Input::Activate);
+        let v = panel.present();
+        let row = v.sections[0].groups[0]
+            .rows
+            .iter()
+            .find(|r| matches!(r.control, Control::Menu(_)))
+            .expect("counts");
+        let open = v.offer(Target::Control(row.id)).expect("counts dropdown");
+        panel.dispatch(&open, Input::Activate);
+        let v = panel.present();
+        let faces: Vec<_> = options(&v)
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| OptionFace::new(&v, i, item))
+            .collect();
+        assert_eq!(faces.len(), 3);
+        assert_eq!(faces.iter().filter(|face| face.selected).count(), 1);
+        assert!(faces.iter().all(|face| !face.check));
+    }
+
     #[test]
     fn narrow_and_folded_lists_share_jump_and_do_not_commit_on_tab() {
         let mut panel = Panel::new(Catalog::new(Settings::default(), Access::Editable));

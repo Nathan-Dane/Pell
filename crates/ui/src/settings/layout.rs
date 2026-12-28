@@ -1,4 +1,9 @@
 use super::*;
+use pell_design::appearance::MENU_INSET;
+
+pub(super) fn item_height(touch: bool) -> f32 {
+    if touch { 46. } else { 34. }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Layout {
@@ -81,7 +86,7 @@ impl Layout {
             228_f32.min((w - 16.).max(0.))
         };
         let max = (h - 52.).max(0.);
-        let wanted = (count as f32 * if touch { 46. } else { 34. } + 16.)
+        let wanted = (count as f32 * item_height(touch) + 2. * MENU_INSET)
             .min(360.)
             .min(max);
         if sheet {
@@ -158,6 +163,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn three_counts_rows_have_equal_menu_insets() {
+        for (width, touch) in [(740., false), (320., true)] {
+            let fit = Layout::fit(width, 511.);
+            let (_, _, _, height) = fit.menu(None, 3, touch);
+            assert_eq!(height - 3. * item_height(touch), 2. * MENU_INSET);
+        }
+    }
     #[test]
     fn list_flips_and_sheet_stays_below_caption() {
         let fit = Layout::fit(320., 380.);

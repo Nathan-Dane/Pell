@@ -21,6 +21,7 @@ use std::{cell::RefCell, rc::Rc, time::Instant};
 
 mod interaction;
 mod layout;
+mod motion;
 mod paint;
 use layout::Layout;
 
@@ -85,7 +86,7 @@ pub(crate) struct SettingsPanel {
     opened: Instant,
     closing: Option<Instant>,
     dismissed: bool,
-    page: Option<(Instant, f32, Destination)>,
+    page: Option<motion::Motion>,
     pointer: interaction::Pointer,
     watched: usize,
     retired_list: Option<paint::RetiredList>,
@@ -239,7 +240,6 @@ impl SettingsPanel {
             return;
         }
         let before = self.panel.present();
-        let old = before.selected;
         let popup = before.popup;
         let leaving = popup.and_then(|owner| paint::RetiredList::capture(self, &before, owner));
         let narrow = before.narrow;
@@ -288,15 +288,6 @@ impl SettingsPanel {
         if view.popup.is_none() {
             self.list = None;
             self.retired_list = leaving;
-        }
-        if old != view.selected {
-            let index = |dest| {
-                view.navigation
-                    .iter()
-                    .position(|n| n.destination == dest)
-                    .unwrap_or_default() as f32
-            };
-            self.page = Some((Instant::now(), index(view.selected) - index(old), old));
         }
         if search || !view.query.is_empty() {
             self.finder = true

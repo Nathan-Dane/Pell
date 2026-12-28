@@ -236,6 +236,15 @@ impl Tree {
         self.folders.get(&folder).map(|f| &f.listing)
     }
 
+    /// Only folder positions change, never their order relative to one
+    /// another. Rebuild the runs without sorting children or visiting files.
+    pub fn set_folders_first(&mut self, enabled: bool) {
+        for folder in self.folders.values_mut() {
+            folder.listing.folders_first = enabled;
+        }
+        self.arrange_rows();
+    }
+
     /// Every loaded folder, including collapsed ones.
     pub fn listings(&self) -> HashMap<RowKey, Listing> {
         self.folders
@@ -251,7 +260,7 @@ impl Tree {
             listing.len() == 0
                 || self
                     .listing(*folder)
-                    .is_some_and(|current| current.same_observation(listing))
+                    .is_some_and(|current| current.same_order(listing))
         })
     }
 

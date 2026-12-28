@@ -51,6 +51,8 @@ pub(super) struct Listing {
     batches: Vec<(usize, Arc<[Item]>)>,
     len: usize,
     order: Option<Arc<Order>>,
+    grouped: Option<Arc<Order>>,
+    pub folders_first: bool,
     keys: Option<Arc<Keys>>,
 }
 
@@ -58,6 +60,16 @@ struct Order {
     /// Arrival index by position, and its inverse.
     indices: Vec<u32>,
     positions: Vec<u32>,
+}
+
+impl Order {
+    fn new(indices: Vec<u32>) -> Self {
+        let mut positions = vec![0; indices.len()];
+        for (position, &index) in indices.iter().enumerate() {
+            positions[index as usize] = narrow(position);
+        }
+        Self { indices, positions }
+    }
 }
 
 /// Keys of a refreshed listing, where known entries keep their earlier key.
@@ -73,6 +85,8 @@ impl Listing {
             batches: Vec::new(),
             len: 0,
             order: None,
+            grouped: None,
+            folders_first: false,
             keys: None,
         }
     }
@@ -81,10 +95,21 @@ impl Listing {
         self.len
     }
 
-    /// Whether both come from one reading of the folder, at any point of it.
-    /// Arrival indices and keys then agree.
-    pub fn same_observation(&self, other: &Self) -> bool {
+    fn display_order(&self) -> Option<&Order> {
+        if self.folders_first
+            && let Some(grouped) = &self.grouped
+        {
+            return Some(grouped);
+        }
+        self.order.as_deref()
+    }
+
+    /// A match from an earlier batch can still apply in arrival order, but
+    /// cannot replace a sorted or regrouped result from the same observation.
+    pub fn same_order(&self, other: &Self) -> bool {
         self.serial == other.serial
+            && self.folders_first == other.folders_first
+            && self.order.is_some() == other.order.is_some()
     }
 
     pub fn append(&mut self, entries: Vec<ListedEntry>) {
@@ -106,10 +131,15 @@ impl Listing {
             let (a, b) = (items[a as usize], items[b as usize]);
             a.search.cmp(&b.search).then_with(|| a.name().cmp(b.name()))
         });
-        let mut positions = vec![0; indices.len()];
-        for (position, &index) in indices.iter().enumerate() {
-            positions[index as usize] = narrow(position);
-        }
+        // A stable partition of the name order needs no second sort. Only
+        // store another index when at least one folder follows a non-folder.
+        let folder = |&i: &u32| items[i as usize].kind() == EntryKind::Folder;
+        let grouped = (!indices.is_sorted_by_key(|i| !folder(i))).then(|| {
+            let mut grouped = Vec::with_capacity(indices.len());
+            grouped.extend(indices.iter().copied().filter(folder));
+            grouped.extend(indices.iter().copied().filter(|i| !folder(i)));
+            Arc::new(Order::new(grouped))
+        });
         let keys = previous.map(|previous| {
             let mut known: HashMap<&OsStr, (RowKey, EntryKind)> = previous
                 .items()
@@ -135,7 +165,8 @@ impl Listing {
                 .collect();
             Arc::new(Keys { by_index, indices })
         });
-        self.order = Some(Arc::new(Order { indices, positions }));
+        self.grouped = grouped;
+        self.order = Some(Arc::new(Order::new(indices)));
         self.keys = keys;
     }
 
@@ -166,7 +197,7 @@ impl Listing {
 
     /// The arrival index displayed at a position below `len`.
     pub fn index_at(&self, position: usize) -> usize {
-        match &self.order {
+        match self.display_order() {
             Some(order) => order.indices[position] as usize,
             None => position,
         }
@@ -182,7 +213,7 @@ impl Listing {
 
     pub fn position_of(&self, key: RowKey) -> Option<usize> {
         let index = self.index_of(key)?;
-        Some(match &self.order {
+        Some(match self.display_order() {
             Some(order) => order.positions[index] as usize,
             None => index,
         })

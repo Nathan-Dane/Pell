@@ -57,6 +57,7 @@ pub struct Browser {
     opening: Option<u32>,
     choice_error: Option<BrowseError>,
     filter: NameFilter,
+    folders_first: bool,
     opened: HashMap<RowKey, OpenId>,
     queue: VecDeque<Queued>,
     /// Folders open between two batches. They run before anything new starts,
@@ -128,6 +129,7 @@ impl Browser {
             opening: None,
             choice_error: None,
             filter: NameFilter::default(),
+            folders_first: false,
             opened: HashMap::new(),
             queue: VecDeque::new(),
             held: VecDeque::new(),
@@ -266,11 +268,12 @@ impl Browser {
     /// Return to the previous location with its expansion, focus and rows, and
     /// refresh it. This clears the filter.
     pub fn back(&mut self) -> bool {
-        let Some(tree) = self.history.pop() else {
+        let Some(mut tree) = self.history.pop() else {
             return false;
         };
         self.retire_choice();
         self.clear_filter();
+        tree.set_folders_first(self.folders_first);
         if let Some(mut left) = self.tree.replace(tree) {
             left.stop();
             self.garbage.push(Box::new(left));
@@ -293,6 +296,20 @@ impl Browser {
     }
 
     // Listings
+
+    /// Group folders ahead of other entries, retaining name order within each
+    /// group. Off by default. As with set_filter, drain next_work afterwards.
+    pub fn set_folders_first(&mut self, enabled: bool) {
+        if self.folders_first == enabled {
+            return;
+        }
+        self.folders_first = enabled;
+        if let Some(tree) = &mut self.tree {
+            tree.set_folders_first(enabled);
+        }
+        self.filter.cancel();
+        self.filter.invalidate();
+    }
 
     /// List the location and every displayed open folder again, including those
     /// that only a filter holds open. Current rows stay until each new listing
@@ -499,11 +516,13 @@ impl Browser {
                 }
                 true
             }
-            Done::Loaded(reply) => {
+            Done::Loaded(mut reply) => {
                 let Some(tree) = &mut self.tree else {
                     self.garbage.push(Box::new(reply));
                     return false;
                 };
+                // A job may predate the change. Choose its order at delivery.
+                reply.listing.folders_first = self.folders_first;
                 match tree.deliver(reply) {
                     Delivered::Stale(reply) => {
                         self.garbage.push(Box::new(reply));

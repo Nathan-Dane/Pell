@@ -1,0 +1,129 @@
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Layout {
+    pub viewport: (f32, f32),
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub rail: f32,
+    pub pad: f32,
+}
+
+impl Layout {
+    pub fn fit(width: f32, height: f32) -> Self {
+        let (margin, rail, cap) = if width < 600. {
+            (8., 0., 404.)
+        } else if width < 820. {
+            (16., 172., 470.)
+        } else {
+            (28., 210., 470.)
+        };
+        let w = (width - 2. * margin).clamp(0., 780.);
+        let h = (height - 44. - margin).clamp(0., cap);
+        Self {
+            viewport: (width, height),
+            left: (width - w) * 0.5,
+            top: ((height - h) * 0.5).max(44.),
+            width: w,
+            height: h,
+            rail,
+            pad: if rail == 0. { 16. } else { 24. },
+        }
+    }
+    pub fn room(self) -> f32 {
+        (self.width - self.rail - 2. * self.pad).max(0.)
+    }
+    pub fn narrow(self) -> bool {
+        self.rail == 0.
+    }
+    pub fn preview(self, view: &Presentation<'_>) -> bool {
+        self.height >= 360. && view.query.trim().is_empty() && view.selected != Destination::Changed
+    }
+    pub fn menu(
+        self,
+        anchor: Option<gpui::Bounds<Pixels>>,
+        count: usize,
+        touch: bool,
+    ) -> (f32, f32, f32, f32) {
+        let (w, h) = self.viewport;
+        let sheet = touch && w < 520.;
+        let width = if sheet {
+            w
+        } else {
+            228_f32.min((w - 16.).max(0.))
+        };
+        let max = (h - 52.).max(0.);
+        let wanted = (count as f32 * if touch { 46. } else { 34. } + 16.)
+            .min(360.)
+            .min(max);
+        if sheet {
+            return (0., h - wanted, width, wanted);
+        }
+        let (right, top, bottom) = anchor
+            .map(|b| {
+                (
+                    f32::from(b.right()),
+                    f32::from(b.top()),
+                    f32::from(b.bottom()),
+                )
+            })
+            .unwrap_or((self.left + self.width, self.top, self.top + 44.));
+        let x = (right - width).clamp(8., (w - width - 8.).max(8.));
+        let below = (h - 12. - bottom).max(0.);
+        let above = (top - 48.).max(0.);
+        if below >= wanted || below >= above {
+            (x, bottom + 4., width, wanted.min(below))
+        } else {
+            let height = wanted.min(above);
+            (x, top - height - 4., width, height)
+        }
+    }
+}
+
+pub(super) fn measure(w: &Window, label: &'static str) -> f32 {
+    let run = w.text_style().to_run(label.len());
+    w.text_system()
+        .shape_line(label.into(), px(13.), &[run], None)
+        .width
+        .ceil()
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn caption_and_preview_survive_resizing() {
+        for (width, rail) in [
+            (300., 0.),
+            (599., 0.),
+            (600., 172.),
+            (819., 172.),
+            (820., 210.),
+            (1920., 210.),
+        ] {
+            let fit = Layout::fit(width, 900.);
+            assert_eq!(fit.rail, rail);
+            assert!(fit.width <= 780. && fit.left >= 8. && fit.top >= 44.);
+            assert_eq!(fit.height, if rail == 0. { 404. } else { 470. });
+        }
+        let panel = Panel::new(Catalog::new(Settings::default(), Access::Editable));
+        assert!(!Layout::fit(320., 411.).preview(&panel.present()));
+        assert!(Layout::fit(320., 412.).preview(&panel.present()));
+    }
+    #[test]
+    fn list_flips_and_sheet_stays_below_caption() {
+        let fit = Layout::fit(320., 380.);
+        let b = gpui::Bounds::new(
+            gpui::point(px(180.), px(320.)),
+            gpui::size(px(104.), px(30.)),
+        );
+        let (x, y, w, h) = fit.menu(Some(b), 4, false);
+        assert!(x >= 8. && x + w <= 312. && y >= 44. && y + h < 320.);
+        let (x, y, w, h) = fit.menu(Some(b), 12, true);
+        assert_eq!((x, w, y + h), (0., 320., 380.));
+        assert!(y >= 44.);
+    }
+}

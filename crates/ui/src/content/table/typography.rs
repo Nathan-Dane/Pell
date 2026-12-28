@@ -1,13 +1,23 @@
 use super::{Cell, CellKind, Deref, Font, FontWeight, GridState, TablePane};
 use gpui::{ContentMask, LineLayout, Pixels, ShapedLine, TextRun, Window, prelude::*, px};
 use pell_views::table_style::{Font as Family, Places, Role, Scale, Style, Text};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+static LINING: LazyLock<gpui::FontFeatures> =
+    LazyLock::new(|| gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1), ("lnum".into(), 1)])));
 
 pub(super) fn native_font(base: &Font, text: &Text) -> Font {
     let mut font = base.clone();
     font.family = match &text.font {
         Family::Sans => base.family.clone(),
-        Family::Serif => "Georgia".into(),
+        Family::Serif => {
+            font.features = LINING.clone();
+            if cfg!(target_os = "macos") {
+                ".New York".into()
+            } else {
+                "Georgia".into()
+            }
+        }
         Family::Mono => crate::content::line::TextRole::Mono.run(0, 0).font.family,
         Family::Rounded => "Arial Rounded MT Bold".into(),
         Family::Family(name) => name.clone().into(),
@@ -253,4 +263,21 @@ fn narrow_multiline_cells_prioritize_the_turn_inside_the_content_box() {
             }
         }
     }
+}
+
+#[test]
+fn serif_requests_lining_tabular_figures() {
+    let mut text = Style::default().row;
+    text.font = Family::Serif;
+    let font = native_font(&gpui::font("system-ui"), &text);
+    for tag in ["lnum", "tnum"] {
+        assert!(
+            font.features
+                .0
+                .iter()
+                .any(|(name, on)| name == tag && *on == 1)
+        );
+    }
+    #[cfg(target_os = "macos")]
+    assert_eq!(font.family.as_str(), ".New York");
 }

@@ -307,13 +307,9 @@ fn fitted_heading_keeps_its_margin_when_the_grip_is_clipped() {
         frame.view.row_numbers = row_numbers;
         let layout = frame.layout(&columns, Scroll::default());
         let first = layout.column(0).expect("first column");
-        let last = layout.column(1).expect("last column");
-        assert_eq!(
-            paint::separator(&layout, Some(1), false),
-            first.start..last.end
-        );
+        assert_eq!(layout.gutter().end, first.start);
         let start = if row_numbers { 44. } else { first.start };
-        assert_eq!(paint::separator(&layout, Some(1), true), start..last.end);
+        assert_eq!(layout.number_start(), start);
     }
 }
 

@@ -202,6 +202,23 @@ fn same_pane(a: IndexKey, b: IndexKey) -> bool {
 }
 
 impl Widths {
+    fn measure(
+        previous: Option<Self>,
+        grid: &GridState<'_, impl Deref<Target = TablePane>>,
+        font: &Font,
+        frame: &Frame,
+        window: &Window,
+    ) -> Option<Self> {
+        Self::prepare(previous, grid, font, frame, |text, style, size| {
+            let mut run = window.text_style().to_run(text.len());
+            run.font = native_font(font, style);
+            typography::shape(text, px(size), run, style.tracking_em(), window)
+                .width
+                .as_f32()
+        })
+        .ok()
+    }
+
     fn matches(&self, grid: &GridState<'_, impl Deref<Target = TablePane>>, font: &Font) -> bool {
         self.key == grid.index_key() && &self.font == font
     }
@@ -507,20 +524,7 @@ impl Renderer {
             .h(px(area.height))
             .font(font.clone());
         let frame = Frame::new(grid, &area, window.scale_factor());
-        self.widths = Widths::prepare(
-            self.widths.take(),
-            grid,
-            &font,
-            &frame,
-            |text, style, size| {
-                let mut run = window.text_style().to_run(text.len());
-                run.font = native_font(&font, style);
-                typography::shape(text, px(size), run, style.tracking_em(), window)
-                    .width
-                    .as_f32()
-            },
-        )
-        .ok();
+        self.widths = Widths::measure(self.widths.take(), grid, &font, &frame, window);
         let Some((rows, animate)) = self.draw(grid, area, focused, p, frame) else {
             return root;
         };
@@ -567,7 +571,7 @@ impl Renderer {
             grid,
             &layout,
             &frame,
-            focused,
+            Some(focused),
             p,
             &drawing,
             (&motion.glass.layer, widths),

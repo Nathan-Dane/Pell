@@ -6,9 +6,7 @@ mod range;
 mod sort;
 use super::motion::{Drawing, Row};
 use super::{Cells, GridState, Hit, Layout, Palette, TableError, Viewport};
-use gpui::{
-    Div, FontWeight, Role, Stateful, div, linear_color_stop, linear_gradient, prelude::*, px, rgb,
-};
+use gpui::{Div, FontWeight, Role, Stateful, div, prelude::*, px, rgb};
 use pell_views::surface::table::Direction;
 use pell_views::surface::table::Selection as Ranges;
 use pell_views::surface::table::{Cell, CellKind, MAX_CELLS};
@@ -85,11 +83,25 @@ pub(super) fn cell_state(
     (selected, selected && anchor && focused && !parting)
 }
 
+pub(super) fn style_layout(
+    grid: &GridState<'_, impl super::Deref<Target = super::TablePane>>,
+    view: Viewport,
+    layout: &Layout<'_>,
+) -> ts::Layout {
+    ts::Layout {
+        columns: grid.index().columns(),
+        rows: view.records - usize::from(view.header),
+        header: view.header,
+        pins: layout.columns()[0].end,
+        total: grid.visible_total(),
+    }
+}
+
 pub(super) fn rows(
     grid: &GridState<'_, impl super::Deref<Target = super::TablePane>>,
     layout: &Layout<'_>,
     frame: &super::Frame,
-    focused: bool,
+    focused: Option<bool>,
     p: Palette,
     drawing: &Drawing,
     artwork: (&crate::surfaces::Layer, &super::Widths),
@@ -106,19 +118,25 @@ pub(super) fn rows(
         frame,
     );
     let mut art = Art::default();
-    let ranges = grid.selection();
+    // The style stage borrows the live records, never the active selection.
+    let interactive = focused.is_some();
+    let ranges = if interactive {
+        grid.selection()
+    } else {
+        Ranges::default()
+    };
     let selection = Selection {
         ranges: &ranges,
         hover: drawing.hover,
         snug: view.compact || layout.row_height() < 28.,
         header: view.header,
         sort_stale: drawing.sort_stale,
-        cell: super::selected(grid),
-        focused,
+        cell: focused.and_then(|_| super::selected(grid)),
+        focused: focused.unwrap_or(false),
         top: layout.heading().start,
         scale,
         parting: drawing.lift.is_some(),
-        sortable: grid.index().state() == super::TableState::Complete,
+        sortable: interactive && grid.index().state() == super::TableState::Complete,
         sort: grid.order().and_then(|o| o.sort),
     };
     let mut plane = div().absolute().inset_0();
@@ -620,62 +638,13 @@ fn row(
         }
         line = line.child(band);
     }
-    if index.is_some() || view.header {
-        return line;
-    }
-    let last = windows
-        .iter()
-        .rev()
-        .find_map(|data| data.columns.clone().last());
-    let span = separator(layout, last, index.is_none());
-    let rule = |span| rect(span, height - 1.0..height);
-    let color = rgb(p.line).opacity(
-        if index.is_none() || p.theme.borders == pell_design::appearance::BorderPolicy::HighContrast
-        {
-            1.
-        } else {
-            0.55
-        },
-    );
-    if let Some(fade) = layout.fade() {
-        let [fixed, ramp, moving] = rule_spans(span, fade, selection.scale);
-        line = line.child(rule(fixed).bg(color));
-        line = line.child(rule(ramp).bg(linear_gradient(
-            90.,
-            linear_color_stop(color.opacity(0.), 0.),
-            linear_color_stop(color, 1.),
-        )));
-        line.child(rule(moving).bg(color))
-    } else {
-        line.child(rule(span).bg(color))
-    }
-}
-
-pub(super) fn separator(layout: &Layout<'_>, last: Option<usize>, heading: bool) -> Range<f32> {
-    let start = if heading {
-        layout.number_start()
-    } else {
-        layout.gutter().end
-    };
-    start
-        ..last
-            .and_then(|col| layout.column(col))
-            .map_or(start, |span| span.end)
+    // A generated number strip has no style rule. The grid owns its top edge.
+    line
 }
 
 // GPUI rounds positions and widths independently, with half pixels toward zero.
 fn snap(x: f32, scale: f32) -> f32 {
     ((x.abs() * scale - 0.5).ceil() / scale).copysign(x)
-}
-
-fn rule_spans(rule: Range<f32>, fade: Range<f32>, scale: f32) -> [Range<f32>; 3] {
-    let start = snap(fade.start, scale);
-    let end = snap(fade.end, scale);
-    [
-        snap(rule.start, scale)..start,
-        start..end,
-        end..snap(rule.end, scale),
-    ]
 }
 
 // Fade only the visible ink, never the window behind it. Keep one accessible
@@ -779,17 +748,9 @@ fn scrolling_ink_fades_from_the_pin_without_overlapping_clips() {
 }
 
 #[test]
-fn unpinned_rule_and_ink_meet_at_the_same_device_pixel() {
+fn unpinned_ink_starts_at_the_snapped_band_edge() {
     let scale = 1.25;
     let fade = 54.0..68.;
-    let [fixed, ramp, moving] = rule_spans(54.0..400., fade.clone(), scale);
-    assert_eq!(fixed.start, fixed.end);
-    assert_eq!(ramp.start * scale, 67.);
-    let width = ((ramp.end - ramp.start) * scale).round();
-    assert_eq!(width, 18.);
-    assert_eq!(ramp.start * scale + width, moving.start * scale);
-    assert_eq!(moving.start * scale, 85.);
-
     // The band starts at pixel 67 and the cell sits 12 pixels to its left.
     let (solid, opacity) = fade_parts(44.0..144., fade, scale).last().expect("visible");
     assert_eq!(opacity, 1.);

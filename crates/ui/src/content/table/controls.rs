@@ -5,6 +5,7 @@ mod gesture;
 mod history;
 mod interaction;
 mod pointer;
+mod stage;
 mod structure;
 pub(crate) use history::Rebuild;
 use history::{Command, Frame, MoveGuard};
@@ -50,6 +51,7 @@ pub(crate) struct Scene {
     motion: Motion,
     index: pell_views::surface::table::IndexKey,
     renderer: Renderer,
+    stage: Option<Box<stage::Stage>>,
     _preview_mount: std::sync::Arc<()>,
     choices: Choices,
     open: Option<TableTool>,
@@ -62,6 +64,18 @@ pub(crate) struct Scene {
 
 pub(crate) fn grid(sessions: &mut WindowSessions) -> Option<GridState<'_, &mut TablePane>> {
     sessions.active_table_mut()
+}
+
+fn scan_numbers(live: &mut GridState<'_, &mut TablePane>, cx: &mut Context<Host>) {
+    if let Some(scan) = live.start_numeric_scan() {
+        let job = cx.background_spawn(async move { scan.run() });
+        cx.spawn(async move |host, cx| {
+            if job.await.is_ok() {
+                let _ = host.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+    }
 }
 
 fn history(sessions: &WindowSessions) -> Option<[Control; 2]> {
@@ -168,6 +182,7 @@ impl Scene {
             motion: Motion::default(),
             index: grid.index_key(),
             renderer: Renderer::default(),
+            stage: None,
             _preview_mount: grid.mount_preview(),
         })
     }
@@ -372,15 +387,7 @@ impl Host {
         {
             motion.glass.enable(materials, cx);
         }
-        if let Some(scan) = live.start_numeric_scan() {
-            let job = cx.background_spawn(async move { scan.run() });
-            cx.spawn(async move |host, cx| {
-                if job.await.is_ok() {
-                    let _ = host.update(cx, |_, cx| cx.notify());
-                }
-            })
-            .detach();
-        }
+        scan_numbers(&mut live, cx);
         scene.motion.sort_stale = live.sort_stale();
         let table = scene.renderer.render(
             &mut live,

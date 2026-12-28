@@ -44,13 +44,7 @@ impl<'a> Skin<'a> {
         };
         let view = frame.view;
         let style = grid.style();
-        let geometry = ts::Layout {
-            columns: grid.index().columns(),
-            rows: view.records - usize::from(view.header),
-            header: view.header,
-            pins: layout.columns()[0].end,
-            total: grid.visible_total(),
-        };
+        let geometry = super::style_layout(grid, view, layout);
         let resolved = style.resolve(geometry, theme);
         let unit = layout.zoom();
         let radius = resolved.corners().radius(frame.view.compact) * unit;

@@ -49,6 +49,18 @@ pub(super) struct Stop {
     motion: kit::Motion,
 }
 
+fn style_error(error: &'static str) -> Stateful<Div> {
+    div()
+        .id("style-error")
+        .role(Native::Alert)
+        .aria_label(error)
+        .a11y_synthetic_children(|b| {
+            b.parent_node().set_live(gpui::accesskit::Live::Assertive);
+        })
+        .w_full()
+        .child(error)
+}
+
 struct Builder<'a, 'b> {
     host: &'a Host,
     cx: &'a Context<'b, Host>,
@@ -83,29 +95,19 @@ impl Host {
         let state = &self.tabs.styles;
         let narrow = window.viewport_size().width <= px(630.);
         let focus = state.focus.clone().expect("panel focus");
-        let failure = state.error.map(|error| {
-            kit::row()
-                .child(
-                    div()
-                        .id("style-error")
-                        .role(Native::Alert)
-                        .aria_label(error)
-                        .a11y_synthetic_children(|b| {
-                            b.parent_node().set_live(gpui::accesskit::Live::Assertive);
-                        })
-                        .w_full()
-                        .text_color(rgb(p.danger))
-                        .child(error),
-                )
-                .when(l::reload_available(error, state.question.is_some()), |e| {
-                    e.child(b.button(l::RETRY, Kind::Quiet, Action::Reload))
-                })
-        });
         let question = state.question.as_ref();
         let bottom = matches!(
             question,
             Some(Question::Name | Question::Rename(_) | Question::Default)
         );
+        let failure = state.error.filter(|_| !bottom).map(|error| {
+            kit::row()
+                .px(px(12.))
+                .child(style_error(error).text_color(rgb(p.danger)))
+                .when(l::reload_available(error, question.is_some()), |e| {
+                    e.child(b.button(l::RETRY, Kind::Quiet, Action::Reload))
+                })
+        });
         b.passive = question.is_some();
         let top = state.panel.as_deref().map(|panel| b.header(panel, facts));
         b.fixed = false;

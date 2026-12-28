@@ -1,5 +1,5 @@
 use pell_actions::styles::{Change::*, *};
-use std::fs;
+use std::{fmt::Write, fs};
 
 fn key(s: &str) -> Key {
     Key::new(s).expect("token")
@@ -35,12 +35,12 @@ fn selected(lib: &Library, t: &Target, r: Reference) {
     assert!(lib.effective(t).choice == Choice::Use(r));
 }
 fn saved(lib: &mut Library, t: &Target) -> StyleId {
+    apply(lib, t, edit(1));
     apply(
         lib,
         t,
         SaveAs {
             name: "Blå sky".into(),
-            builtin: Some(value(1)),
         },
     )
     .expect("id")
@@ -257,4 +257,121 @@ fn rejected_growth_preserves_disk_and_undo() {
     assert_eq!(fs::read(path).expect("unchanged"), bytes);
     apply(&mut lib, &t, Undo);
     assert_eq!(load(&dir).styles(&t.family).count(), 6);
+}
+
+#[test]
+fn reverting_a_gesture_restores_edited_and_detached_inheritance() {
+    for detached in [false, true] {
+        let dir = tempfile::tempdir().expect("dir");
+        let t = target(1, "csv");
+        let mut lib = load(&dir);
+        if detached {
+            let id = saved(&mut lib, &t);
+            apply(&mut lib, &t, Delete(id));
+        } else {
+            apply(&mut lib, &t, edit(1));
+        }
+        apply(&mut lib, &t, SetDefault(DefaultScope::Type));
+        let mut lib = load(&dir);
+        let run = Some(lib.revision());
+        for n in [2, 1] {
+            apply(
+                &mut lib,
+                &t,
+                Edit {
+                    value: value(n),
+                    builtin: Some(value(0)),
+                    run,
+                },
+            );
+        }
+        assert!(!lib.can_undo());
+        let mut lib = load(&dir);
+        assert!(lib.effective(&t).scope == Some(Scope::Type(t.kind.clone())));
+        let other = target(2, "csv");
+        apply(&mut lib, &other, Pick(builtin("fresh")));
+        apply(&mut lib, &other, SetDefault(DefaultScope::Type));
+        selected(&load(&dir), &t, builtin("fresh"));
+    }
+}
+
+#[test]
+fn save_as_requires_edits_and_duplicate_leaves_selection_alone() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut lib = load(&dir);
+    let t = target(1, "csv");
+    let save = || SaveAs {
+        name: "Copy".into(),
+    };
+    assert!(matches!(
+        lib.change(lib.revision(), &t, save()),
+        Err(Error::Invalid)
+    ));
+    assert!(lib.is_missing() && !lib.can_undo());
+    let id = apply(
+        &mut lib,
+        &t,
+        Duplicate {
+            name: "Copy".into(),
+            source: builtin("plain"),
+            builtin: Some(value(0)),
+        },
+    )
+    .expect("copy");
+    selected(&lib, &t, builtin("plain"));
+    apply(&mut lib, &t, Pick(Reference::Custom(id)));
+    let before = lib.revision();
+    assert!(matches!(
+        lib.change(
+            before,
+            &t,
+            SaveAs {
+                name: "Other".into()
+            }
+        ),
+        Err(Error::Invalid)
+    ));
+    assert!(before == lib.revision());
+    selected(&load(&dir), &t, Reference::Custom(id));
+}
+
+// Seed the checked file directly to avoid thousands of synchronous writes.
+fn crowded(users: usize, slot: usize) -> String {
+    let mut text = format!("styles 1 {:020}\n", slot + 1);
+    for n in 0..=slot {
+        writeln!(text, "v 1 {n:02x}").expect("value");
+    }
+    writeln!(text, "f table\ns 1 {slot} A").expect("style");
+    for n in 0..slot {
+        writeln!(text, "s {} {n} B{n}", n + 2).expect("other style");
+    }
+    for file in 1..=users {
+        writeln!(text, "a f{file:032x} c1").expect("file");
+    }
+    assert!(text.len() <= MAX_BYTES);
+    text
+}
+
+#[test]
+fn every_admitted_direct_user_can_detach_even_at_the_size_limit() {
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().canonicalize().expect("root");
+    let path = root.join("styles");
+    for (users, slot) in [(3300, 0), (3200, 100)] {
+        fs::write(&path, crowded(users, slot)).expect("fixture");
+        let mut lib = load(&dir);
+        let t = target(1, "csv");
+        let id = lib.styles(&t.family).next().expect("first").0;
+        apply(&mut lib, &t, Delete(id));
+        let restored = load(&dir);
+        let detached = Choice::Edited {
+            base: None,
+            value: Value::new(1, &[slot as u8]).expect("value"),
+        };
+        for file in 1..=users {
+            assert!(restored.choice(&t.family, &Scope::File(file as u128)) == Some(&detached));
+        }
+    }
+    fs::write(&path, crowded(3300, 100)).expect("fixture");
+    assert!(matches!(Library::load(&root), Err(Error::TooLarge)));
 }

@@ -33,6 +33,10 @@ pub(super) fn encode(last: u64, families: &Families) -> Result<String, Error> {
         }
         out.push('\n');
     }
+    // A detached record replaces the custom token with a value index.
+    // Reserve any extra digits for every direct user at admission. Deletion
+    // can only remove values, so surviving sorted indices never increase.
+    let mut reserve = 0;
     for (key, family) in families {
         writeln!(out, "f {}", key.0).expect("string");
         for (id, (name, value)) in &family.styles {
@@ -45,16 +49,28 @@ pub(super) fn encode(last: u64, families: &Families) -> Result<String, Error> {
                 Scope::File(id) => format!("f{id:032x}"),
             };
             match choice {
-                Choice::Use(r) => writeln!(out, "a {target} {}", reference(r)),
-                Choice::Edited { base, value } => {
-                    let source = base.as_ref().map(reference).unwrap_or_else(|| "-".into());
-                    writeln!(out, "a {target} {source} {}", values[value])
+                Choice::Use(r) => {
+                    let token = reference(r);
+                    if let Reference::Custom(id) = r {
+                        let slot = values[&family.styles[id].1];
+                        reserve += slot.to_string().len().saturating_sub(token.len());
+                    }
+                    writeln!(out, "a {target} {token}")
+                }
+                Choice::Edited { base: None, value } => {
+                    writeln!(out, "d {target} {}", values[value])
+                }
+                Choice::Edited {
+                    base: Some(base),
+                    value,
+                } => {
+                    writeln!(out, "a {target} {} {}", reference(base), values[value])
                 }
             }
             .expect("string");
         }
     }
-    if out.len() > MAX_BYTES {
+    if out.len() + reserve > MAX_BYTES {
         return Err(Error::TooLarge);
     }
     Ok(out)
@@ -128,19 +144,21 @@ fn parse(text: &str) -> Option<(u64, Families)> {
                 validate_name(name).ok()?;
                 family.styles.insert(id, (name.into(), value(slot)?));
             }
-            "a" => {
+            "a" | "d" => {
                 let family = families.get_mut(current.as_ref()?)?;
                 let (target, source) = fields.split_once(' ')?;
-                let choice = match source.split_once(' ') {
-                    Some((base, slot)) => Choice::Edited {
-                        base: if base == "-" {
-                            None
-                        } else {
-                            Some(parse_ref(base)?)
-                        },
+                let choice = if tag == "d" {
+                    Choice::Edited {
+                        base: None,
+                        value: value(source)?,
+                    }
+                } else if let Some((base, slot)) = source.split_once(' ') {
+                    Choice::Edited {
+                        base: Some(parse_ref(base)?),
                         value: value(slot)?,
-                    },
-                    None => Choice::Use(parse_ref(source)?),
+                    }
+                } else {
+                    Choice::Use(parse_ref(source)?)
                 };
                 family.check(&choice).ok()?;
                 if family

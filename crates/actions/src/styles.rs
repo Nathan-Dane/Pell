@@ -140,10 +140,9 @@ pub enum Change {
     },
     SetDefault(DefaultScope),
     Reset(Scope),
-    /// Name the current appearance. Only built-ins need a supplied value.
+    /// Name an edited appearance at its deciding scope. Use Duplicate for copies.
     SaveAs {
         name: String,
-        builtin: Option<Value>,
     },
     Duplicate {
         name: String,
@@ -223,8 +222,7 @@ impl Family {
         target.fallback()
     }
 
-    fn pick(&mut self, target: &Target, reference: Reference) -> Result<(), Error> {
-        let choice = Choice::Use(reference);
+    fn set_file(&mut self, target: &Target, choice: Choice) -> Result<(), Error> {
         self.check(&choice)?;
         let file = Scope::File(target.file);
         self.choices.remove(&file);
@@ -253,7 +251,7 @@ impl Family {
     ) -> Result<Option<StyleId>, Error> {
         let file = Scope::File(target.file);
         match change {
-            Change::Pick(reference) => self.pick(target, reference)?,
+            Change::Pick(reference) => self.set_file(target, Choice::Use(reference))?,
             Change::Edit { value, builtin, .. } => {
                 let base = match self.effective(target).choice {
                     Choice::Use(r) => Some(r),
@@ -262,9 +260,9 @@ impl Family {
                 if let Some(r) = &base
                     && self.resolve(r.clone(), builtin)? == value
                 {
-                    self.pick(target, r.clone())?;
+                    self.set_file(target, Choice::Use(r.clone()))?;
                 } else {
-                    self.choices.insert(file, Choice::Edited { base, value });
+                    self.set_file(target, Choice::Edited { base, value })?;
                 }
             }
             Change::SetDefault(level) => {
@@ -283,11 +281,13 @@ impl Family {
             Change::Reset(scope) => {
                 self.choices.remove(&scope);
             }
-            Change::SaveAs { name, builtin } => {
-                let effective = self.effective(target);
-                let (scope, value) = match effective.choice {
-                    Choice::Use(r) => (file, self.resolve(r, builtin)?),
-                    Choice::Edited { value, .. } => (effective.scope.ok_or(Error::Invalid)?, value),
+            Change::SaveAs { name } => {
+                let Effective {
+                    scope: Some(scope),
+                    choice: Choice::Edited { value, .. },
+                } = self.effective(target)
+                else {
+                    return Err(Error::Invalid);
                 };
                 let id = self.add(name, value, last)?;
                 self.choices
@@ -318,7 +318,7 @@ impl Family {
                 self.styles.get_mut(&id).ok_or(Error::UnknownStyle)?.1 = value;
                 let scope = effective.scope.ok_or(Error::Invalid)?;
                 if scope == file {
-                    self.pick(target, Reference::Custom(id))?;
+                    self.set_file(target, Choice::Use(Reference::Custom(id)))?;
                 } else {
                     self.choices
                         .insert(scope, Choice::Use(Reference::Custom(id)));

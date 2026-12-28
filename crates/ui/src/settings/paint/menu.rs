@@ -16,7 +16,7 @@ fn options(v: &Presentation<'_>) -> Vec<(Target, &'static str, bool)> {
             .map(|n| {
                 (
                     Target::Page(n.destination),
-                    n.name,
+                    accessibility::compact(n.destination, n.name),
                     n.destination == v.selected,
                 )
             })
@@ -70,8 +70,12 @@ impl Frame<'_> {
             .w_full()
             .justify_between()
             .px(px(if label.is_empty() { 0. } else { 7. }))
-            .bg(rgb(self.p.hover))
-            .when(self.view.offer(t).is_some(), |b| b.aria_expanded(false))
+            .when(t != Target::Selector, |b| b.bg(rgb(self.p.hover)))
+            .when(self.view.offer(t).is_some(), |b| {
+                b.aria_expanded(false).when(t == Target::Selector, |b| {
+                    b.aria_description(self.view.title)
+                })
+            })
             .when_some(
                 self.view
                     .sections
@@ -90,8 +94,9 @@ impl Frame<'_> {
             .flex_none()
             .w(px(width))
             .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(self.edge()))
+            .when(self.high_contrast(), |b| {
+                b.border_1().border_color(rgb(self.p.ink))
+            })
             .child(b)
             .child(
                 gpui::canvas(
@@ -303,5 +308,21 @@ mod tests {
         );
         assert!(panel.present().popup.is_none());
         assert_eq!(panel.dispatch(&focused, Input::Activate), None);
+    }
+
+    #[test]
+    fn selector_compacts_only_the_visible_changed_option() {
+        let mut panel = Panel::new(Catalog::new(Settings::default(), Access::Editable));
+        panel.set_layout(true, false);
+        let selector = panel.present().offer(Target::Selector).expect("selector");
+        panel.dispatch(&selector, Input::Activate);
+        let view = panel.present();
+        let changed = Target::Page(Destination::Changed);
+        let (_, visible, _) = options(&view)
+            .into_iter()
+            .find(|(t, _, _)| *t == changed)
+            .expect("Changed");
+        assert_eq!(visible, labels::CHANGED_SHORT);
+        assert_eq!(view.label(changed), Some(labels::CHANGED));
     }
 }

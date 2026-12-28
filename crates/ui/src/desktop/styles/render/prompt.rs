@@ -20,21 +20,24 @@ impl Builder<'_, '_> {
         TextField::element(field, "style-name", label, self.p, false, self.cx)
             .border_2()
             .when(kit::dark(self.p), |e| e.bg(rgb(kit::well(self.p))))
-            .when(label == l::SEARCH, |e| {
-                e.pl(px(30.)).child(
-                    div()
-                        .absolute()
-                        .left(px(7.))
-                        .top_0()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_color(rgb(self.p.quiet))
-                        .child(icon(Icon::Search, IconSize::Small, self.p.quiet))
-                        .when(field.read(self.cx).blank(), |e| e.child(l::SEARCH)),
-                )
-            })
+            .when(
+                matches!(self.host.tabs.styles.question, Some(Question::Family(_))),
+                |e| {
+                    e.pl(px(30.)).child(
+                        div()
+                            .absolute()
+                            .left(px(7.))
+                            .top_0()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_color(rgb(self.p.quiet))
+                            .child(icon(Icon::Search, IconSize::Small, self.p.quiet))
+                            .when(field.read(self.cx).blank(), |e| e.child(l::SEARCH)),
+                    )
+                },
+            )
             .focus(|s| s.border_color(rgb(self.p.focus)))
             .into_any_element()
     }
@@ -131,29 +134,38 @@ impl Builder<'_, '_> {
                     .h(px(32.))
                     .gap(px(8.))
                     .child(
-                        self.button(l::CANCEL, Kind::Quiet, Action::Cancel)
+                        self.button(Command::Cancel, l::CANCEL, Kind::Quiet, Action::Cancel)
                             .bg(rgb(kit::secondary(p)))
                             .map(|e| kit::outlined(e, p))
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex_1(),
                     )
-                    .child(self.button(answer, Kind::Affirmative, action).flex_1()),
+                    .child(
+                        self.button(Command::Confirm, answer, Kind::Affirmative, action)
+                            .flex_1(),
+                    ),
             )
     }
 
-    fn item(&mut self, label: &'static str, glyph: Icon, action: Action) -> Stateful<Div> {
-        let ink = if label == l::DELETE || label == l::RESET {
+    fn item(
+        &mut self,
+        command: Command,
+        label: &'static str,
+        glyph: Icon,
+        action: Action,
+    ) -> Stateful<Div> {
+        let ink = if matches!(command, Command::Delete | Command::Discard) {
             self.p.danger
         } else {
             self.p.ink
         };
-        self.keyed(Key::Button(label), l::CHOICE, Kind::Quiet, action)
+        self.keyed(Key::Menu(command), l::CHOICE, Kind::Quiet, action)
             .aria_label(label)
             .justify_start()
             .gap(px(8.))
             .text_color(rgb(ink))
             .h(px(32.))
-            .child(if label == l::RENAME {
+            .child(if command == Command::Rename {
                 art::symbol(Symbol::Naming, ink, 16.).into_any_element()
             } else {
                 crate::icon::weighted_icon(glyph, IconSize::Small, 400., ink).into_any_element()
@@ -166,15 +178,18 @@ impl Builder<'_, '_> {
             return menu;
         };
         if let Some(r) = &tile.reference {
-            menu = menu.child(self.item(l::EDIT, Icon::Edit, Action::Edit(r.clone())));
+            menu =
+                menu.child(self.item(Command::Edit, l::EDIT, Icon::Edit, Action::Edit(r.clone())));
             if let Reference::Custom(id) = r {
                 menu = menu.child(self.item(
+                    Command::Rename,
                     l::RENAME,
                     Icon::RenameColumn,
                     Action::Ask(Question::Rename(*id), tile.name.clone()),
                 ));
             }
             menu = menu.child(self.item(
+                Command::Duplicate,
                 l::DUPLICATE,
                 Icon::Copy,
                 Action::Duplicate(r.clone(), tile.name.clone()),
@@ -182,6 +197,7 @@ impl Builder<'_, '_> {
             if let Reference::Custom(id) = r {
                 menu = menu.child(
                     self.item(
+                        Command::Delete,
                         l::DELETE,
                         Icon::TableDelete,
                         Action::Apply(Intent::Delete(*id)),
@@ -191,20 +207,32 @@ impl Builder<'_, '_> {
             }
         } else {
             menu = menu.child(self.item(
+                Command::Edit,
                 l::EDIT,
                 Icon::Edit,
                 Action::Part(self.host.tabs.styles.last_edit.unwrap_or(Part::Table)),
             ));
             if matches!(panel.base, Some(Reference::Custom(_))) {
-                menu = menu.child(self.item(l::SAVE, Icon::Save, Action::Apply(Intent::Update)));
+                menu = menu.child(self.item(
+                    Command::Save,
+                    l::SAVE,
+                    Icon::Save,
+                    Action::Apply(Intent::Update),
+                ));
             }
             menu = menu
                 .child(self.item(
+                    Command::New,
                     l::NEW,
                     Icon::SaveAs,
                     Action::Ask(Question::Name, l::MY_STYLE.into()),
                 ))
-                .child(self.item(l::RESET, Icon::Undo, Action::Apply(Intent::Reset)));
+                .child(self.item(
+                    Command::Discard,
+                    l::RESET,
+                    Icon::Undo,
+                    Action::Apply(Intent::Reset),
+                ));
         }
         menu
     }
@@ -469,6 +497,7 @@ impl Builder<'_, '_> {
                     248.,
                     40.,
                     div().flex().flex_col().child(self.item(
+                        Command::Inherit,
                         label,
                         Icon::Undo,
                         Action::Apply(Intent::Inherit),

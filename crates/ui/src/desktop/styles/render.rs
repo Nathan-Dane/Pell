@@ -7,9 +7,33 @@ use gpui::{AnyElement, FontWeight, KeyDownEvent, Role as Native, Toggled, div, p
 use kit::art::{self, Symbol};
 use pell_views::{presentation::styles::Level, table_style::Toggle};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Command {
+    Retry,
+    Inherit,
+    Done,
+    Previous,
+    Next,
+    Save,
+    New,
+    Default,
+    Cancel,
+    Confirm,
+    Edit,
+    Rename,
+    Duplicate,
+    Delete,
+    Discard,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Key {
-    Button(&'static str),
+    Button(Command),
+    Menu(Command),
+    Title,
+    Discard,
+    Undo,
+    Preview,
     Tile(Option<Reference>, bool),
     Choice(Part, Option<Role>, GroupId, OptionId),
     FontEntry(Option<Role>, Option<Font>),
@@ -119,7 +143,7 @@ impl Host {
                 .px(px(12.))
                 .child(style_error(error).text_color(rgb(p.danger)))
                 .when(l::reload_available(error, question.is_some()), |e| {
-                    e.child(b.button(l::RETRY, Kind::Quiet, Action::Reload))
+                    e.child(b.button(Command::Retry, l::RETRY, Kind::Quiet, Action::Reload))
                 })
         });
         b.passive = question.is_some();
@@ -209,7 +233,7 @@ impl Host {
                     return &stop.key == key;
                 }
                 if state.done_focus {
-                    return stop.key == Key::Button(l::DONE);
+                    return stop.key == Key::Button(Command::Done);
                 }
                 if let Some(role) = state.jump {
                     return stop.key.text_role() == Some(role);
@@ -269,7 +293,7 @@ impl Host {
                 && !state
                     .stops
                     .iter()
-                    .any(|old| old.key == Key::Button(l::RETRY));
+                    .any(|old| old.key == Key::Button(Command::Retry));
             if let Some(row) = reveal_row(
                 previous.and_then(|old| old.row),
                 stop.row,
@@ -441,12 +465,14 @@ impl Builder<'_, '_> {
     fn push(&mut self, element: impl IntoElement) {
         self.rows.push(element.into_any_element());
     }
-    fn button(&mut self, label: &'static str, kind: Kind, action: Action) -> Stateful<Div> {
-        let key = match &action {
-            Action::Ask(Question::Family(role), _) => Key::Family(*role),
-            _ => Key::Button(label),
-        };
-        self.keyed(key, label, kind, action)
+    fn button(
+        &mut self,
+        command: Command,
+        label: &'static str,
+        kind: Kind,
+        action: Action,
+    ) -> Stateful<Div> {
+        self.keyed(Key::Button(command), label, kind, action)
     }
     fn keyed(
         &mut self,
@@ -457,6 +483,7 @@ impl Builder<'_, '_> {
     ) -> Stateful<Div> {
         let state = &self.host.tabs.styles;
         let epoch = state.epoch;
+        let custom = !matches!(key, Key::Button(_));
         let old = state.stops.iter().find(|stop| stop.key == key);
         let focus = old
             .map(|stop| stop.focus.clone())
@@ -497,23 +524,19 @@ impl Builder<'_, '_> {
             } else {
                 face
             };
-            return if label == l::CHOICE || label == l::OPTIONS {
-                face
-            } else {
-                face.child(label)
-            };
+            return if custom { face } else { face.child(label) };
         }
         if kind == Kind::Disabled {
-            return if label == l::CHOICE {
-                face
-            } else {
-                face.child(label)
-            };
+            return if custom { face } else { face.child(label) };
         }
         let previous = if let Key::Choice(part, role, group, _) = &key {
             state.stops.iter().find_map(|stop| match &stop.key {
                 Key::Choice(p, r, g, _) if (p, r, g) == (part, role, group) => {
-                    stop.motion.selected_bounds()
+                    stop.motion.selected_bounds().filter(|from| {
+                        motion
+                            .bounds()
+                            .is_none_or(|old| old.origin.y == from.origin.y)
+                    })
                 }
                 _ => None,
             })
@@ -562,11 +585,7 @@ impl Builder<'_, '_> {
             let face = face
                 .track_focus(&focus)
                 .a11y_synthetic_children(|builder| builder.parent_node().set_disabled());
-            return if label == l::CHOICE || label == l::OPTIONS {
-                face
-            } else {
-                face.child(label)
-            };
+            return if custom { face } else { face.child(label) };
         }
         // The two buttons occlude their parent independently. Route both
         // secondary presses through the ellipsis for placement and focus.
@@ -643,11 +662,7 @@ impl Builder<'_, '_> {
                 }
             },
         ));
-        if label == l::CHOICE || label == l::OPTIONS {
-            face
-        } else {
-            face.child(label)
-        }
+        if custom { face } else { face.child(label) }
     }
     fn header(&mut self, panel: &Panel, facts: Facts) -> Div {
         let p = self.p;
@@ -658,7 +673,7 @@ impl Builder<'_, '_> {
             .child(panel.name.clone());
         let title_name = if let Some(label) = inheritance(panel.scope) {
             self.keyed(
-                Key::Button(l::TITLE),
+                Key::Title,
                 l::CHOICE,
                 Kind::Quiet,
                 Action::Ask(Question::Inheritance, String::new()),
@@ -684,7 +699,7 @@ impl Builder<'_, '_> {
                 .child(div().text_color(rgb(p.quiet)).child(l::EDIT_SUFFIX))
                 .child(
                     self.keyed(
-                        Key::Button(l::RESET),
+                        Key::Discard,
                         l::CHOICE,
                         Kind::Quiet,
                         Action::Apply(Intent::Reset),
@@ -697,7 +712,7 @@ impl Builder<'_, '_> {
         }
         title = title.child(div().flex_1()).child(
             self.keyed(
-                Key::Button(l::UNDO),
+                Key::Undo,
                 l::CHOICE,
                 if panel.can_undo {
                     Kind::Quiet
@@ -779,10 +794,20 @@ impl Builder<'_, '_> {
         if page > 0 || panel.more {
             let mut row = kit::row();
             if page > 0 {
-                row = row.child(self.button(l::PREVIOUS, Kind::Quiet, Action::Page(page - 1)));
+                row = row.child(self.button(
+                    Command::Previous,
+                    l::PREVIOUS,
+                    Kind::Quiet,
+                    Action::Page(page - 1),
+                ));
             }
             if panel.more {
-                row = row.child(self.button(l::NEXT, Kind::Quiet, Action::Page(page + 1)));
+                row = row.child(self.button(
+                    Command::Next,
+                    l::NEXT,
+                    Kind::Quiet,
+                    Action::Page(page + 1),
+                ));
             }
             self.push(row);
         }
@@ -957,17 +982,24 @@ impl Builder<'_, '_> {
         };
         if own {
             row = row.child(
-                secondary(self.button(l::SAVE, Kind::Quiet, Action::Apply(Intent::Update)))
-                    .aria_label(l::UPDATE),
+                secondary(self.button(
+                    Command::Save,
+                    l::SAVE,
+                    Kind::Quiet,
+                    Action::Apply(Intent::Update),
+                ))
+                .aria_label(l::UPDATE),
             );
         }
         row = row
             .child(secondary(self.button(
+                Command::New,
                 if own || narrow { l::NEW_SHORT } else { l::NEW },
                 if edited { Kind::Quiet } else { Kind::Disabled },
                 Action::Ask(Question::Name, l::MY_STYLE.into()),
             )))
             .child(secondary(self.button(
+                Command::Default,
                 l::DEFAULT,
                 if can_default {
                     Kind::Quiet
@@ -977,7 +1009,7 @@ impl Builder<'_, '_> {
                 Action::Ask(Question::Default, String::new()),
             )));
         let done = self
-            .button(l::DONE, Kind::Affirmative, Action::Close)
+            .button(Command::Done, l::DONE, Kind::Affirmative, Action::Close)
             .h(px(32.))
             .font_weight(FontWeight::SEMIBOLD);
         let base = div()

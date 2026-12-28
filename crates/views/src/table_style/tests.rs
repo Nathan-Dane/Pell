@@ -407,6 +407,10 @@ fn pale_separate_rows_share_the_striped_band_only_in_light_windows() {
 #[test]
 fn ambiguous_punctuation_and_unrelated_units_do_not_imply_quantities() {
     let integers = scan(&["2", "3"]).expect("integers");
+    assert_eq!(
+        integers.display("1'234,567,890", Places::Two),
+        "1'234,567,890"
+    );
     assert_eq!(integers.display("1,234,567", Places::Two), "1,234,567.00");
     assert_eq!(integers.display("1,234", Places::Two), "1,234");
     for body in [["2.50", "1,25"], ["1,25", "2.50"]] {

@@ -88,6 +88,12 @@ fn parse(value: &str) -> Option<Amount<'_>> {
     if !fraction.chars().all(digit) {
         return None;
     }
+    let mut separators = integer.chars().filter(|c| !c.is_ascii_digit());
+    if let Some(first) = separators.next()
+        && separators.any(|c| c != first)
+    {
+        return None;
+    }
     let mut groups = integer.split([',', ' ', '\'', '’']);
     let first = groups.next()?;
     if first.is_empty()

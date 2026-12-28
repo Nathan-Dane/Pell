@@ -878,3 +878,16 @@ fn repeated_translations_do_not_define_choice_or_reset_identity() {
         );
     }
 }
+
+#[test]
+fn same_named_installed_and_builtin_faces_require_a_choice() {
+    let entries = font_entries(
+        &Style::default(),
+        Part::Rows,
+        Some(Role::Row),
+        &["Serif".into()],
+        "Serif",
+    );
+    assert_eq!(entries.len(), 2);
+    assert!(submitted_font(&entries, "Serif").is_none());
+}

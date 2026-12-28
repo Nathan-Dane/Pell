@@ -501,12 +501,7 @@ impl Builder<'_, '_> {
         if part == Part::Pinned && facts.pins == 0 && facts.columns > 1 {
             let on = self.host.tabs.styles.preview;
             let switch = self
-                .keyed(
-                    Key::Button(l::PREVIEW),
-                    l::CHOICE,
-                    Kind::Quiet,
-                    Action::Preview(!on),
-                )
+                .keyed(Key::Preview, l::CHOICE, Kind::Quiet, Action::Preview(!on))
                 .aria_label(l::PREVIEW)
                 .aria_toggled(toggled(on))
                 .px(px(4.))

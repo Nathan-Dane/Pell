@@ -550,11 +550,11 @@ pub fn submitted_font(entries: &[FontEntry], query: &str) -> Option<Style> {
     if query.is_empty() {
         return None;
     }
-    entries
-        .iter()
-        .find(|e| e.name.to_lowercase() == query)
-        .or_else(|| (entries.len() == 1).then(|| &entries[0]))
-        .map(|e| e.style.clone())
+    let mut exact = entries.iter().filter(|e| e.name.to_lowercase() == query);
+    let entry = exact
+        .next()
+        .or_else(|| (entries.len() == 1).then(|| &entries[0]))?;
+    exact.next().is_none().then(|| entry.style.clone())
 }
 
 pub fn font(s: &mut Style, role: Option<Role>, font: Font) {

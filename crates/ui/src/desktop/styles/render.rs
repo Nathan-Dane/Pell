@@ -1,4 +1,6 @@
 use super::*;
+mod layers;
+mod prompt;
 use crate::{ButtonKind as Kind, controls::panel as kit};
 use gpui::{AnyElement, FontWeight, KeyDownEvent, Role as Native, Toggled, div, px, rgb};
 use kit::art::{self, Symbol};
@@ -10,6 +12,7 @@ enum Key {
     Tile(Option<Reference>, bool),
     Choice(Part, Option<Role>, &'static str, usize),
     Family(Option<Role>),
+    Reset(Part, &'static str),
     Field,
 }
 
@@ -35,6 +38,8 @@ struct Builder<'a, 'b> {
     p: Palette,
     rows: Vec<AnyElement>,
     stops: Vec<Stop>,
+    passive: bool,
+    touch: bool,
     fixed: bool,
     reduced: bool,
 }
@@ -53,6 +58,8 @@ impl Host {
             p,
             rows: Vec::new(),
             stops: Vec::new(),
+            passive: false,
+            touch: pell_platform::primary_pointer(window) == pell_platform::PrimaryPointer::Coarse,
             fixed: true,
             reduced: cx.reduce_motion() || pell_platform::reduced_motion(),
         };
@@ -75,40 +82,47 @@ impl Host {
                 )
                 .child(b.button(l::RETRY, Kind::Quiet, Action::Reload))
         });
-        let mut top = None;
-        let mut footer = None;
+        let question = state.question.as_ref();
+        let bottom = matches!(
+            question,
+            Some(Question::Name | Question::Rename(_) | Question::Default)
+        );
+        b.passive = question.is_some();
+        let top = state.panel.as_deref().map(|panel| b.header(panel, facts));
+        b.fixed = false;
         if let Some(panel) = state.panel.as_deref() {
-            if let Some(ask) = &state.question {
-                b.fixed = false;
-                b.question(panel, ask);
-            } else {
-                top = Some(b.header(panel, facts));
-                b.fixed = false;
-                match state.part {
-                    Part::Styles => b.tiles(panel),
-                    part => b.layers(panel, part, facts),
-                }
+            match state.part {
+                Part::Styles => b.tiles(panel),
+                part => b.layers(panel, part, facts),
             }
         } else if state.busy {
             b.push(div().child(l::LOADING));
         }
-        if state.question.is_none() {
-            b.fixed = true;
-            footer = Some(b.footer(state.panel.as_deref(), narrow));
+        b.fixed = true;
+        let mut footer = (!bottom).then(|| b.footer(state.panel.as_deref(), narrow));
+        b.passive = false;
+        let mut popup = None;
+        if let (Some(panel), Some(q)) = (state.panel.as_deref(), question) {
+            if bottom {
+                footer = Some(b.question(panel, q));
+            } else {
+                popup = Some(b.popup(panel, q, window));
+            }
         }
+        let alpha = if bottom { 0.36 } else { 1. };
         let body = kit::surface(p)
             .size_full()
             .rounded(px(16.))
             .overflow_hidden()
             .p_0()
             .gap_0()
-            .bg(rgb(p.card))
+            .bg(rgb(kit::ground(p)))
             .id("style-panel")
             .occlude()
             .track_focus(&focus)
             .role(Native::Group)
             .aria_label(l::TITLE)
-            .children(top)
+            .children(top.map(|el| el.opacity(alpha)))
             .children(failure)
             .when(state.busy && state.panel.is_some(), |e| {
                 e.child(
@@ -128,22 +142,56 @@ impl Host {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .gap(px(8.))
+                    .gap(px(16.))
+                    .opacity(alpha)
                     .p(px(8.))
                     .overflow_y_scroll()
                     .track_scroll(&state.scroll)
                     .children(b.rows),
             )
-            .children(footer);
+            .when(bottom, |e| {
+                e.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_any_mouse_down(cx.listener(|host, _, window, cx| {
+                            cx.stop_propagation();
+                            host.style_action(Action::Cancel, window, cx);
+                        })),
+                )
+            })
+            .children(footer.map(|el| el.relative().occlude()))
+            .children(popup);
         let stops = b.stops;
         let ready = state.panel.is_some();
-        if ready && (state.initial || state.jump.is_some()) {
-            let target=stops.iter().find(|stop| {
-                if let Some(role)=state.jump{return stop.key.text_role()==Some(role);}
-                if state.part==Part::Styles {
-                    return matches!(&stop.key,Key::Tile(reference,false) if state.panel.as_ref().is_some_and(|panel|panel.tiles.iter().any(|tile|tile.selected && &tile.reference==reference)));
+        if ready
+            && (state.initial || state.jump.is_some() || state.done_focus || state.copied.is_some())
+        {
+            let target = stops.iter().find(|stop| {
+                if state.done_focus {
+                    return stop.key == Key::Button(l::DONE);
                 }
-                Part::ALL.iter().any(|(part,label)|*part==state.part && stop.key==Key::Button(label))
+                if let Some(role) = state.jump {
+                    return stop.key.text_role() == Some(role);
+                }
+                if state.part == Part::Styles {
+                    if let Key::Tile(reference, false) = &stop.key {
+                        return state.panel.as_ref().is_some_and(|panel| {
+                            panel.tiles.iter().any(|tile| {
+                                let wanted = state
+                                    .copied
+                                    .as_ref()
+                                    .map_or(tile.selected, |name| name == &tile.name);
+                                wanted && &tile.reference == reference
+                            })
+                        });
+                    }
+                    return false;
+                }
+                Part::ALL
+                    .iter()
+                    .any(|(part, label)| *part == state.part && stop.key == Key::Button(label))
             });
             if let Some(stop) = target {
                 window.focus(&stop.focus, cx);
@@ -183,6 +231,8 @@ impl Host {
             .visit(focused.and_then(|stop| stop.key.text_role()));
         if ready {
             self.tabs.styles.initial = false;
+            self.tabs.styles.done_focus = false;
+            self.tabs.styles.copied = None;
             self.tabs.styles.jump = None;
         }
         self.tabs.styles.stops = stops;
@@ -270,7 +320,11 @@ impl Host {
                 window.focus(&stop.focus, cx);
                 s.text.visit(stop.key.text_role());
                 if let Some(row) = stop.row {
-                    s.scroll.scroll_to_item(row);
+                    if s.question.is_some() {
+                        s.popup_scroll.scroll_to_item(row);
+                    } else {
+                        s.scroll.scroll_to_item(row);
+                    }
                 }
                 window.prevent_default();
                 cx.stop_propagation();
@@ -311,6 +365,23 @@ impl Builder<'_, '_> {
             .unwrap_or_else(|| self.cx.focus_handle().tab_stop(true));
         let motion = old.map(|stop| stop.motion.clone()).unwrap_or_default();
         let face = kit::action(self.host, self.cx, self.p, &focus, label, kind);
+        let face = face.when(kind == Kind::Disabled, |e| {
+            e.text_color(rgb(self.p.ink)).opacity(
+                if self.p.theme.borders == pell_design::appearance::BorderPolicy::HighContrast {
+                    0.6
+                } else {
+                    0.42
+                },
+            )
+        });
+        if self.passive {
+            let face = super::super::passive_face(face);
+            return if label == l::CHOICE || label == l::OPTIONS {
+                face
+            } else {
+                face.child(label)
+            };
+        }
         if kind == Kind::Disabled {
             return if label == l::CHOICE {
                 face
@@ -336,6 +407,7 @@ impl Builder<'_, '_> {
             previous,
             self.reduced,
         );
+        let anchor = motion.clone();
         self.stops.push(Stop {
             key,
             focus: focus.clone(),
@@ -364,46 +436,31 @@ impl Builder<'_, '_> {
                 face.child(label)
             };
         }
-        let face =
-            face.track_focus(&focus)
-                .on_click(self.cx.listener(move |host, _, window, cx| {
-                    if host.tabs.styles.epoch == epoch {
-                        host.style_action(action.clone(), window, cx);
+        let face = face.track_focus(&focus).on_click(self.cx.listener(
+            move |host, event: &gpui::ClickEvent, window, cx| {
+                if host.tabs.styles.epoch == epoch {
+                    if matches!(action, Action::Ask(..)) {
+                        host.tabs.styles.anchor = anchor.bounds();
                     }
-                }));
+                    if event.click_count() == 2
+                        && let Action::Apply(Intent::Pick(r)) = &action
+                    {
+                        host.style_action(Action::Edit(r.clone()), window, cx);
+                        return;
+                    }
+                    host.style_action(action.clone(), window, cx);
+                }
+            },
+        ));
         if label == l::CHOICE || label == l::OPTIONS {
             face
         } else {
             face.child(label)
         }
     }
-    fn command(&mut self, label: &'static str, action: Action) {
-        let kind = if label == l::DONE || label == l::APPLY {
-            Kind::Affirmative
-        } else if label == l::DELETE {
-            Kind::Destructive
-        } else {
-            Kind::Quiet
-        };
-        let button = self.button(label, kind, action);
-        self.push(button.flex_none());
-    }
-    fn heading(&mut self, name: impl Into<String>) {
-        let name = name.into();
-        self.push(
-            div()
-                .id(("style-label", self.rows.len()))
-                .role(Native::Heading)
-                .aria_label(name.clone())
-                .flex_none()
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(name),
-        );
-    }
     fn header(&mut self, panel: &Panel, facts: Facts) -> Div {
         let p = self.p;
-        let mut title = div().flex().items_center().h(px(44.)).px(px(4.)).child(
+        let mut title = div().flex().items_center().h(px(44.)).pl(px(4.)).child(
             div()
                 .truncate()
                 .min_w_0()
@@ -479,8 +536,22 @@ impl Builder<'_, '_> {
                 .text_size(px(12.))
                 .line_height(px(14.))
                 .text_color(rgb(ink))
-                .when(active, |e| e.bg(rgb(p.hover)))
+                .when(active, |e| e.bg(rgb(p.hover)).hover(|s| s.bg(rgb(p.hover))))
                 .when(missing && !active, |e| e.opacity(0.5))
+                .when(
+                    panel.edited && styles::changed(&panel.style, &panel.original, part),
+                    |e| {
+                        e.child(
+                            div()
+                                .absolute()
+                                .top(px(4.))
+                                .right(px(4.))
+                                .size(px(5.))
+                                .rounded(px(3.))
+                                .bg(rgb(p.accent)),
+                        )
+                    },
+                )
                 .child(art::map(part, ink))
                 .child(label),
             );
@@ -509,21 +580,29 @@ impl Builder<'_, '_> {
         let mut start = 0;
         while start < panel.tiles.len() {
             let group = panel.tiles[start].group;
-            self.heading(group);
+            let mut well = div()
+                .flex()
+                .flex_col()
+                .p(px(4.))
+                .gap(px(2.))
+                .rounded(px(12.))
+                .bg(rgb(if kit::dark(self.p) {
+                    0x3b4658
+                } else {
+                    0xf0f3f9
+                }));
             let count = panel.tiles[start..]
                 .iter()
                 .take_while(|t| t.group == group)
                 .count();
             for (row_index, tiles) in panel.tiles[start..start + count].chunks(3).enumerate() {
-                let mut row = div().flex().gap(px(4.)).flex_none();
+                let mut row = div().flex().gap(px(2.)).flex_none().h(px(85.));
                 for (column, tile) in tiles.iter().enumerate() {
                     let index = start + row_index * 3 + column;
-                    let pick = tile
-                        .reference
-                        .clone()
-                        .map_or(Action::Part(Part::Table), |r| {
-                            Action::Apply(Intent::Pick(r))
-                        });
+                    let pick = tile.reference.clone().map_or(
+                        Action::Part(self.host.tabs.styles.last_edit.unwrap_or(Part::Table)),
+                        |r| Action::Apply(Intent::Pick(r)),
+                    );
                     let face = self
                         .keyed(
                             Key::Tile(tile.reference.clone(), false),
@@ -536,16 +615,37 @@ impl Builder<'_, '_> {
                             pick,
                         )
                         .flex_col()
+                        .gap(px(3.))
+                        .h(px(85.))
+                        .border_0()
+                        .font_weight(FontWeight::NORMAL)
+                        .when(tile.selected, |e| {
+                            e.bg(rgb(kit::raised(self.p)))
+                                .text_color(rgb(self.p.accent))
+                                .hover(|s| s.bg(rgb(kit::raised(self.p))))
+                        })
                         .w_full()
                         .min_w_0()
                         .px(px(2.))
                         .aria_label(tile.name.clone())
                         .aria_toggled(toggled(tile.selected))
-                        .child(kit::preview::table(&tile.style, self.p))
+                        .child(
+                            div()
+                                .rounded(px(6.))
+                                .bg(rgb(if kit::dark(self.p) {
+                                    0x303a49
+                                } else {
+                                    0xe6ebf3
+                                }))
+                                .w_full()
+                                .h(px(60.))
+                                .child(kit::preview::table(&tile.style, self.p)),
+                        )
                         .child(
                             div()
                                 .w_full()
                                 .truncate()
+                                .text_center()
                                 .text_size(px(12.))
                                 .line_height(px(16.))
                                 .child(tile.name.clone()),
@@ -554,21 +654,43 @@ impl Builder<'_, '_> {
                         .keyed(
                             Key::Tile(tile.reference.clone(), true),
                             l::OPTIONS,
-                            Kind::Normal,
+                            Kind::Quiet,
                             Action::Ask(Question::Options(index), String::new()),
                         )
                         .aria_label(l::options(&tile.name))
                         .absolute()
-                        .right_0()
-                        .top_0()
+                        .right(px(4.)).top(px(4.)).size(px(24.)).min_h_0().min_w_0().px_0().bg(rgb(kit::ground(self.p)))
                         .child("…")
-                        .when(!tile.selected, |e| {
+                        .when(!(self.touch&&tile.selected||matches!(self.host.tabs.styles.question,Some(Question::Options(n)) if n==index)), |e| {
                             e.opacity(0.)
                                 .group_hover("style-tile", |s| s.opacity(1.))
                                 .focus(|s| s.opacity(1.))
                         });
+                    let epoch = self.host.tabs.styles.epoch;
+                    let anchor = self.stops.last().map(|s| s.motion.clone());
                     row = row.child(
                         div()
+                            .when(!self.passive, |e| {
+                                e.on_mouse_down(
+                                    gpui::MouseButton::Right,
+                                    self.cx.listener(move |host, _, window, cx| {
+                                        if host.tabs.styles.epoch == epoch && !host.tabs.styles.busy
+                                        {
+                                            host.tabs.styles.anchor =
+                                                anchor.as_ref().and_then(kit::Motion::bounds);
+                                            host.style_action(
+                                                Action::Ask(
+                                                    Question::Options(index),
+                                                    String::new(),
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }
+                                    }),
+                                )
+                            })
                             .group("style-tile")
                             .relative()
                             .flex_1()
@@ -580,106 +702,26 @@ impl Builder<'_, '_> {
                 for _ in tiles.len()..3 {
                     row = row.child(div().flex_1());
                 }
-                self.push(row);
+                well = well.child(row);
             }
+            self.push(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .pl(px(4.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(group),
+                    )
+                    .child(well),
+            );
             start += count;
-        }
-    }
-    fn switch(&mut self, label: &'static str, on: bool, action: Action) {
-        let face = self
-            .button(label, if on { Kind::Selected } else { Kind::Quiet }, action)
-            .aria_toggled(toggled(on));
-        self.push(face.flex_none());
-    }
-    fn layers(&mut self, panel: &Panel, part: Part, facts: Facts) {
-        match part {
-            Part::Table => {
-                let mut row = kit::choice(self.p).child(l::SPACE);
-                for (value, label) in [(false, l::NORMAL), (true, l::COMPACT)] {
-                    row = row.child(
-                        self.button(
-                            label,
-                            if value == facts.compact {
-                                Kind::Selected
-                            } else {
-                                Kind::Quiet
-                            },
-                            Action::Compact(value),
-                        )
-                        .aria_toggled(toggled(value == facts.compact)),
-                    );
-                }
-                self.push(row);
-            }
-            Part::Header if !facts.header => self.push(div().child(l::NO_HEADER)),
-            Part::Pinned if facts.pins == 0 && facts.columns > 1 => self.switch(
-                l::PREVIEW,
-                self.host.tabs.styles.preview,
-                Action::Preview(!self.host.tabs.styles.preview),
-            ),
-            Part::Pinned if facts.pins == 0 => self.push(div().child(l::NO_PINS)),
-            Part::Total => {
-                self.switch(l::TOTAL_ROW, facts.total, Action::Total(!facts.total));
-                if !facts.total {
-                    self.push(div().child(l::NO_TOTAL));
-                }
-            }
-            _ => {}
-        }
-        for group in styles::groups(&panel.style, part) {
-            let mut row = kit::choice(self.p);
-            let label = group.label;
-            for (index, option) in group.options.into_iter().enumerate() {
-                let selected = option.selected;
-                let kind = if !option.enabled {
-                    Kind::Disabled
-                } else if selected {
-                    Kind::Selected
-                } else {
-                    Kind::Quiet
-                };
-                let name = l::choice(group.role, label, &option.label);
-                let mut text = option.label;
-                if group.step.is_some() && text == l::LESS {
-                    text = "−".into();
-                }
-                if group.step.is_some() && text == l::MORE {
-                    text = "+".into();
-                }
-                let step = group
-                    .step
-                    .filter(|step| !matches!(step, Step::Size(_)) || matches!(index, 0 | 2));
-                let action = Action::Adjust(Box::new(option.style), step, group.role);
-                let face = self
-                    .keyed(
-                        Key::Choice(part, group.role, label, index),
-                        l::CHOICE,
-                        kind,
-                        action,
-                    )
-                    .aria_label(name)
-                    .aria_toggled(toggled(selected))
-                    .child(text);
-                row = row.child(face);
-            }
-            if label == l::FONT {
-                row = row.child(
-                    self.button(
-                        l::CUSTOM_FONT,
-                        Kind::Quiet,
-                        Action::Ask(Question::Family(group.role), String::new()),
-                    )
-                    .aria_label(l::choice(group.role, label, l::CUSTOM_FONT)),
-                );
-            }
-            let block = div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(div().text_size(px(12.)).line_height(px(16.)).child(label))
-                .child(row);
-            self.push(block);
         }
     }
     fn footer(&mut self, panel: Option<&Panel>, narrow: bool) -> Div {
@@ -705,12 +747,22 @@ impl Builder<'_, '_> {
         }
         row = row
             .child(secondary(self.button(
-                if own { l::NEW_SHORT } else { l::NEW },
+                if self.host.tabs.styles.feedback == Some(l::SAVED) {
+                    l::SAVED
+                } else if own {
+                    l::NEW_SHORT
+                } else {
+                    l::NEW
+                },
                 if edited { Kind::Quiet } else { Kind::Disabled },
                 Action::Ask(Question::Name, l::MY_STYLE.into()),
             )))
             .child(secondary(self.button(
-                l::DEFAULT,
+                if self.host.tabs.styles.feedback == Some(l::SET) {
+                    l::SET
+                } else {
+                    l::DEFAULT
+                },
                 if can_default {
                     Kind::Quiet
                 } else {
@@ -728,85 +780,14 @@ impl Builder<'_, '_> {
             .flex_none()
             .p(px(8.))
             .gap(px(8.))
-            .bg(rgb(p.paper));
+            .rounded_bl(px(16.))
+            .rounded_br(px(16.))
+            .bg(rgb(kit::well(p)));
         if narrow {
             base.child(row.child(done.flex_1().min_w_0().px_0()))
         } else {
             base.child(row).child(done.w_full())
         }
-    }
-    fn question(&mut self, panel: &Panel, q: &Question) {
-        match q {
-            Question::Default => {
-                self.heading(l::DEFAULT_FOR);
-                self.command(panel.target.kind(), Action::Apply(Intent::Type));
-                self.command(l::ALL, Action::Apply(Intent::All));
-            }
-            Question::Options(index) => {
-                let Some(tile) = panel.tiles.get(*index) else {
-                    return;
-                };
-                self.heading(tile.name.clone());
-                self.push(
-                    div()
-                        .flex_none()
-                        .child(kit::preview::table(&tile.style, self.p)),
-                );
-                if let Some(r) = &tile.reference {
-                    self.command(l::EDIT, Action::Edit(r.clone()));
-                    if let Reference::Custom(id) = r {
-                        self.command(
-                            l::RENAME,
-                            Action::Ask(Question::Rename(*id), tile.name.clone()),
-                        );
-                    }
-                    self.command(
-                        l::DUPLICATE,
-                        Action::Ask(Question::Duplicate(r.clone()), l::duplicate(&tile.name)),
-                    );
-                    if let Reference::Custom(id) = r {
-                        self.command(l::DELETE, Action::Apply(Intent::Delete(*id)));
-                    }
-                } else {
-                    self.command(l::EDIT, Action::Part(Part::Table));
-                    self.command(l::RESET, Action::Apply(Intent::Reset));
-                    if panel.scope != Level::Plain {
-                        self.command(l::INHERIT, Action::Apply(Intent::Inherit));
-                    }
-                }
-            }
-            _ => {
-                let family = matches!(q, Question::Family(_));
-                self.heading(match q {
-                    Question::Rename(_) => l::RENAME,
-                    Question::Duplicate(_) => l::DUPLICATE,
-                    Question::Family(_) => l::CUSTOM_FONT,
-                    _ => l::NEW,
-                });
-                if let Some(field) = &self.host.tabs.styles.field {
-                    if self.host.tabs.styles.busy {
-                        self.push(TextField::paint_only(field, self.p, self.cx));
-                    } else {
-                        self.stops.push(Stop {
-                            key: Key::Field,
-                            focus: field.read(self.cx).focus().clone(),
-                            row: Some(self.rows.len()),
-                            motion: Default::default(),
-                        });
-                        self.push(TextField::element(
-                            field,
-                            "style-name",
-                            if family { l::CUSTOM_FONT } else { l::NAME },
-                            self.p,
-                            self.host.tab_navigation,
-                            self.cx,
-                        ));
-                    }
-                }
-                self.command(l::APPLY, Action::Submit);
-            }
-        }
-        self.command(l::CANCEL, Action::Cancel);
     }
 }
 fn toggled(value: bool) -> Toggled {

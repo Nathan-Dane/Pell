@@ -513,3 +513,57 @@ fn detached_steps_to_plain_group_and_resume_inheritance() {
         }
     }
 }
+
+#[test]
+fn numbered_duplicates_leave_the_file_and_advance_across_pages() {
+    let dir = Scratch::new();
+    let target = dir.file("demo.csv", b',');
+    let mut book = dir.open();
+    let grid = apply(&mut book, &target, pick("grid"));
+    for n in 2..=PAGE + 2 {
+        let (name, page) = book.duplicate_name(&target, if n == 2 { "Plain" } else { "Plain 2" });
+        assert_eq!(name, format!("Plain {n}"));
+        let current = apply(
+            &mut book,
+            &target,
+            Intent::Duplicate(Reference::BuiltIn(key("plain")), name.clone()),
+        );
+        assert_eq!(current.style, grid.style);
+        assert!(
+            book.panel(target.clone(), page)
+                .expect("copy page")
+                .tiles
+                .iter()
+                .any(|t| t.name == name && !t.selected)
+        );
+    }
+    assert_eq!(show(&dir.open(), &target).style, grid.style);
+}
+
+#[test]
+fn set_resets_keep_independent_text_and_hidden_dependencies() {
+    let original = Preset::Plain.style();
+    let mut s = original.clone();
+    s.number.size = Some(s.row.size);
+    s.row.italic = true;
+    s.apply(Change::FillShade(Shade::Clear));
+    assert!(changed(&s, &original, Part::Rows));
+    let s = reset_set(&s, &original, Part::Rows, labels::NUMBERS).expect("override");
+    assert_eq!(s.number, original.number);
+    assert!(s.row.italic);
+    assert_eq!(s.fill, Fill::Alternate);
+    let s = reset_set(&s, &original, Part::Rows, labels::FILL_SHADE.0).expect("shade");
+    assert_eq!(s.fill, Fill::Alternate);
+    assert_eq!(s.fill_shade, original.fill_shade);
+    assert!(reset_set(&s, &original, Part::Header, labels::TEXT).is_none());
+}
+#[test]
+fn automatic_places_step_from_detected_precision_and_return_to_auto() {
+    let s = Preset::Plain.style();
+    assert!(decimal_step(&s, 4, 1).is_none());
+    assert!(decimal_step(&s, 0, -1).is_none());
+    let two = decimal_step(&s, 1, 1).expect("two");
+    assert_eq!(two.places, Places::Two);
+    assert_eq!(decimal_step(&two, 4, -1).expect("one").places, Places::One);
+    assert_eq!(decimal_step(&two, 4, 0).expect("auto"), s);
+}

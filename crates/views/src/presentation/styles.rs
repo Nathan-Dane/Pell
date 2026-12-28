@@ -128,6 +128,7 @@ pub struct Book(Library, Option<Target>);
 pub struct Panel {
     pub target: Target,
     pub revision: Revision,
+    pub original: Style,
     pub style: Style,
     pub name: String,
     pub edited: bool,
@@ -226,6 +227,32 @@ impl Book {
             }
         }
     }
+    pub fn duplicate_name(&self, target: &Target, source: &str) -> (String, usize) {
+        let names: std::collections::HashSet<_> = self
+            .0
+            .styles(&target.0.family)
+            .map(|(_, n, _)| n.to_lowercase())
+            .collect();
+        let base = source
+            .rsplit_once(' ')
+            .filter(|(_, end)| !end.is_empty() && end.bytes().all(|c| c.is_ascii_digit()))
+            .map_or(source, |(name, _)| name);
+        for n in 2.. {
+            let suffix = format!(" {n}");
+            let candidate = format!(
+                "{}{}",
+                base.chars()
+                    .take(24 - suffix.len())
+                    .collect::<String>()
+                    .trim_end(),
+                suffix
+            );
+            if !names.contains(&candidate.to_lowercase()) {
+                return (candidate, names.len() / PAGE);
+            }
+        }
+        unreachable!()
+    }
     pub fn panel(&self, target: Target, page: usize) -> Result<Panel, Error> {
         let current = self.0.effective(&target.0);
         let scope = match current.scope {
@@ -287,7 +314,8 @@ impl Book {
         Ok(Panel {
             target,
             revision: self.0.revision(),
-            style: edited.clone().unwrap_or(original),
+            style: edited.clone().unwrap_or_else(|| original.clone()),
+            original,
             name,
             edited: edited.is_some(),
             base,

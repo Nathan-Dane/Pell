@@ -30,8 +30,29 @@ pub(crate) fn row() -> Div {
         .flex_none()
         .min_h(px(32.))
 }
+pub(crate) fn dark(p: Palette) -> bool {
+    p.theme.scheme == pell_design::appearance::ColorScheme::Dark
+}
+pub(crate) fn raised(p: Palette) -> u32 {
+    if dark(p) { 0x5b6d88 } else { 0xffffff }
+}
+pub(crate) fn ground(p: Palette) -> u32 {
+    if dark(p) { 0x323b4a } else { 0xfbfcff }
+}
+pub(crate) fn well(p: Palette) -> u32 {
+    if dark(p) { 0x424d61 } else { 0xebeff6 }
+}
 pub(crate) fn choice(p: Palette) -> Div {
-    row().rounded(px(8.)).bg(rgb(p.paper)).p(px(4.))
+    div()
+        .flex()
+        .min_w_0()
+        .rounded(px(8.))
+        .bg(rgb(well(p)))
+        .p(px(2.))
+        .when(
+            p.theme.borders == pell_design::appearance::BorderPolicy::HighContrast,
+            |e| e.border_1().border_color(rgb(p.quiet)),
+        )
 }
 pub(crate) fn action(
     host: &Host,
@@ -53,6 +74,7 @@ pub(crate) fn action(
 type Rect = Bounds<Pixels>;
 #[derive(Default, Clone, Copy)]
 struct Frame {
+    bounds: Option<Rect>,
     selected: Option<Rect>,
     slide: Option<(Instant, Rect)>,
     focus: Option<Instant>,
@@ -68,6 +90,9 @@ fn progress(start: Instant, ms: f32) -> f32 {
 }
 
 impl Motion {
+    pub(crate) fn bounds(&self) -> Option<Rect> {
+        self.0.get().bounds
+    }
     pub(crate) fn selected_bounds(&self) -> Option<Rect> {
         self.0.get().selected
     }
@@ -88,6 +113,7 @@ impl Motion {
                     |_, _, _| (),
                     move |bounds, _, window, _| {
                         let mut frame = state.get();
+                        frame.bounds = Some(bounds);
                         if selected && frame.selected.is_none() && !reduced {
                             frame.slide = previous.map(|from| (Instant::now(), from));
                         }
@@ -111,13 +137,7 @@ impl Motion {
                                     frame.slide = None;
                                 }
                             }
-                            window.paint_quad(
-                                fill(
-                                    rect.inset(px(2.)),
-                                    surfaces::color(p.theme.control(ButtonKind::Selected).fill),
-                                )
-                                .corner_radii(px(6.)),
-                            );
+                            window.paint_quad(fill(rect, rgb(raised(p))).corner_radii(px(6.)));
                         }
                         if focus.is_focused(window) && !reduced {
                             let t = progress(*frame.focus.get_or_insert_with(Instant::now), 440.);

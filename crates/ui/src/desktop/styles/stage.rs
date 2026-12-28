@@ -130,7 +130,9 @@ impl Host {
                     window,
                     cx,
                 );
-                root = root.child(header);
+                root = root
+                    .child(header)
+                    .child(self.style_tools_backdrop(p, window, cx).opacity(fade));
             }
             root = root.child(div().absolute().inset_0().occlude());
         }

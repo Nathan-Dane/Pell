@@ -1,0 +1,396 @@
+use super::*;
+use crate::icon::{Icon, IconSize, icon};
+use pell_views::table_style::Ink;
+
+impl Builder<'_, '_> {
+    fn field(&mut self, label: &'static str) -> AnyElement {
+        let state = &self.host.tabs.styles;
+        let field = state.field.as_ref().expect("active style field");
+        if state.busy {
+            return TextField::paint_only(field, self.p, self.cx).into_any_element();
+        }
+        self.stops.push(Stop {
+            key: Key::Field,
+            focus: field.read(self.cx).focus().clone(),
+            row: None,
+            motion: Default::default(),
+        });
+        TextField::element(
+            field,
+            "style-name",
+            label,
+            self.p,
+            self.host.tab_navigation,
+            self.cx,
+        )
+        .into_any_element()
+    }
+    pub(super) fn question(&mut self, panel: &Panel, q: &Question) -> Div {
+        let p = self.p;
+        let state = &self.host.tabs.styles;
+        let (heading, answer, action, control) = match q {
+            Question::Default => {
+                let mut row = kit::choice(p).h(px(32.));
+                for (i, name) in [l::files(panel.target.kind()), l::ALL.to_owned()]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let selected = state.all == (i == 1);
+                    row = row.child(
+                        self.keyed(
+                            Key::Choice(Part::Styles, None, l::DEFAULT_FOR, i),
+                            l::CHOICE,
+                            if selected {
+                                Kind::Selected
+                            } else {
+                                Kind::Quiet
+                            },
+                            Action::Scope(i == 1),
+                        )
+                        .aria_label(name.clone())
+                        .aria_toggled(toggled(selected))
+                        .flex_1()
+                        .min_h_0()
+                        .h_full()
+                        .child(name),
+                    );
+                }
+                (
+                    l::DEFAULT_FOR,
+                    l::DEFAULT,
+                    Action::Apply(if state.all { Intent::All } else { Intent::Type }),
+                    row.into_any_element(),
+                )
+            }
+            Question::Name => (l::NEW, l::SAVE_STYLE, Action::Submit, self.field(l::NAME)),
+            Question::Rename(_) => (l::RENAME, l::RENAME, Action::Submit, self.field(l::NAME)),
+            _ => unreachable!(),
+        };
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .h(px(128.))
+            .p(px(8.))
+            .gap(px(8.))
+            .rounded_bl(px(16.))
+            .rounded_br(px(16.))
+            .bg(rgb(kit::well(p)))
+            .child(
+                div()
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
+                    .pl(px(4.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(heading),
+            )
+            .child(control)
+            .child(
+                div()
+                    .flex()
+                    .h(px(32.))
+                    .gap(px(8.))
+                    .child(
+                        self.button(l::CANCEL, Kind::Normal, Action::Cancel)
+                            .flex_1(),
+                    )
+                    .child(self.button(answer, Kind::Affirmative, action).flex_1()),
+            )
+    }
+
+    fn item(&mut self, label: &'static str, glyph: Icon, action: Action) -> Stateful<Div> {
+        let ink = if label == l::DELETE {
+            self.p.danger
+        } else {
+            self.p.ink
+        };
+        self.keyed(Key::Button(label), l::CHOICE, Kind::Quiet, action)
+            .aria_label(label)
+            .justify_start()
+            .gap(px(8.))
+            .text_color(rgb(ink))
+            .h(px(32.))
+            .child(icon(glyph, IconSize::Small, ink))
+            .child(label)
+    }
+    fn menu(&mut self, panel: &Panel, i: usize) -> Div {
+        let mut menu = div().flex().flex_col();
+        let Some(tile) = panel.tiles.get(i) else {
+            return menu;
+        };
+        if let Some(r) = &tile.reference {
+            menu = menu.child(self.item(l::EDIT, Icon::Edit, Action::Edit(r.clone())));
+            if let Reference::Custom(id) = r {
+                menu = menu.child(self.item(
+                    l::RENAME,
+                    Icon::RenameColumn,
+                    Action::Ask(Question::Rename(*id), tile.name.clone()),
+                ));
+            }
+            menu = menu.child(self.item(
+                l::DUPLICATE,
+                Icon::Copy,
+                Action::Duplicate(r.clone(), tile.name.clone()),
+            ));
+            if let Reference::Custom(id) = r {
+                menu = menu.child(
+                    self.item(
+                        l::DELETE,
+                        Icon::TableDelete,
+                        Action::Apply(Intent::Delete(*id)),
+                    )
+                    .mt(px(8.)),
+                );
+            }
+        } else {
+            menu = menu.child(self.item(
+                l::EDIT,
+                Icon::Edit,
+                Action::Part(self.host.tabs.styles.last_edit.unwrap_or(Part::Table)),
+            ));
+            if matches!(panel.base, Some(Reference::Custom(_))) {
+                menu = menu.child(self.item(l::SAVE, Icon::Save, Action::Apply(Intent::Update)));
+            }
+            menu = menu
+                .child(self.item(
+                    l::NEW,
+                    Icon::SaveAs,
+                    Action::Ask(Question::Name, l::MY_STYLE.into()),
+                ))
+                .child(self.item(l::RESET, Icon::Undo, Action::Apply(Intent::Reset)));
+        }
+        menu
+    }
+    fn colors(&mut self, panel: &Panel, role: Role) -> Div {
+        let part = self.host.tabs.styles.part;
+        let group = styles::groups(&panel.style, part)
+            .into_iter()
+            .find(|g| g.label == l::INK.0 && g.role == Some(role))
+            .expect("ink");
+        let mut list = div().flex().flex_col();
+        for row in group.options.chunks(4).enumerate() {
+            let mut line = div().flex().h(px(32.));
+            for (j, o) in row.1.iter().enumerate() {
+                let i = row.0 * 4 + j;
+                let mark = if let Some(&v) = Ink::ALL.get(i) {
+                    layers::ink_dot(self.p, v).into_any_element()
+                } else {
+                    art::picture(l::LINK, 0, self.p.quiet, self.p.card).into_any_element()
+                };
+                let selected =
+                    o.selected && (i >= 8 || !group.options.get(8).is_some_and(|o| o.selected));
+                line = line.child(
+                    self.keyed(
+                        Key::Choice(part, Some(role), l::INK.0, i),
+                        l::CHOICE,
+                        Kind::Quiet,
+                        Action::Adjust(Box::new(o.style.clone()), None, Some(role)),
+                    )
+                    .aria_label(l::choice(Some(role), l::INK.0, &o.label))
+                    .aria_toggled(toggled(selected))
+                    .when(selected, |e| e.border_color(rgb(self.p.accent)))
+                    .px_0()
+                    .size(px(32.))
+                    .child(mark),
+                );
+            }
+            list = list.child(line);
+        }
+        list
+    }
+    fn font_list(&mut self, panel: &Panel, role: Option<Role>) -> Div {
+        let state = &self.host.tabs.styles;
+        let groups = styles::groups(&panel.style, state.part);
+        let mut col = div().flex().flex_col().gap(px(4.)).min_h_0();
+        if let Some(g) = groups
+            .iter()
+            .find(|g| g.label == l::WEIGHT.0 && g.role == role)
+        {
+            let mut weights = kit::choice(self.p).h(px(32.)).flex_none();
+            for (i, opt) in g.options.iter().take(4).enumerate() {
+                weights = weights.child(
+                    self.keyed(
+                        Key::Choice(state.part, role, l::WEIGHT.0, i),
+                        l::CHOICE,
+                        if opt.selected {
+                            Kind::Selected
+                        } else {
+                            Kind::Quiet
+                        },
+                        Action::Adjust(Box::new(opt.style.clone()), None, role),
+                    )
+                    .aria_label(opt.label.clone())
+                    .min_h_0()
+                    .px_0()
+                    .flex_1()
+                    .font_weight(FontWeight([300., 400., 650., 800.][i]))
+                    .text_size(px(12.))
+                    .child(opt.label.clone()),
+                );
+            }
+            col = col.child(weights);
+        }
+        col = col.child(self.field(l::CUSTOM_FONT));
+        let query = state
+            .field
+            .as_ref()
+            .expect("font search")
+            .read(self.cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let mut list = div()
+            .id("style-families")
+            .overflow_y_scroll()
+            .track_scroll(&state.popup_scroll)
+            .min_h_0()
+            .max_h(px(192.))
+            .flex()
+            .flex_col();
+        let mut entries = Vec::new();
+        if let Some(g) = groups.iter().find(|g| g.label == l::FONT && g.role == role) {
+            for o in &g.options {
+                let link = o.label == l::LINK;
+                let font = if link {
+                    None
+                } else {
+                    role.map(|r| styles::resolved(&o.style, r).font)
+                        .or_else(|| o.style.common_font().cloned())
+                };
+                if query.is_empty() || o.label.to_lowercase().contains(&query) {
+                    entries.push((o.label.clone(), font, o.style.clone()));
+                }
+            }
+        }
+        for name in state
+            .fonts
+            .iter()
+            .filter(|n| !n.starts_with('.') && n.to_lowercase().contains(&query))
+            .take(80)
+        {
+            let mut style = panel.style.clone();
+            let font = Font::Family(name.clone());
+            styles::font(&mut style, role, font.clone());
+            entries.push((name.clone(), Some(font), style));
+        }
+        for (i, (name, font, style)) in entries.into_iter().enumerate() {
+            let sample = font
+                .as_ref()
+                .map(|font| layers::sample(font, None).into_any_element())
+                .unwrap_or_else(|| {
+                    art::picture(l::LINK, 0, self.p.quiet, self.p.card).into_any_element()
+                });
+            let item = self
+                .keyed(
+                    Key::Choice(state.part, role, l::CUSTOM_FONT, i),
+                    l::CHOICE,
+                    Kind::Quiet,
+                    Action::Adjust(Box::new(style), None, role),
+                )
+                .aria_label(name)
+                .justify_start()
+                .h(px(32.))
+                .flex_none()
+                .child(sample);
+            if let Some(stop) = self.stops.last_mut() {
+                stop.row = Some(i);
+            }
+            list = list.child(item);
+        }
+        col.child(list)
+    }
+    pub(super) fn popup(&mut self, panel: &Panel, q: &Question, window: &Window) -> Div {
+        let state = &self.host.tabs.styles;
+        let (width, height, content) = match q {
+            Question::Family(role) => (
+                280.,
+                if role.is_some() { 272. } else { 236. },
+                self.font_list(panel, *role),
+            ),
+            Question::Colours(role) => (
+                136.,
+                if matches!(role, Role::Header | Role::Row) {
+                    72.
+                } else {
+                    104.
+                },
+                self.colors(panel, *role),
+            ),
+            Question::Options(index) => (
+                172.,
+                if panel
+                    .tiles
+                    .get(*index)
+                    .is_some_and(|tile| matches!(tile.reference, Some(Reference::BuiltIn(_))))
+                {
+                    72.
+                } else {
+                    144.
+                },
+                self.menu(panel, *index),
+            ),
+            _ => unreachable!(),
+        };
+        let viewport = window.viewport_size();
+        let narrow = viewport.width <= px(630.);
+        let w = if narrow {
+            viewport.width - px(16.)
+        } else {
+            px(352.)
+        };
+        let h = if narrow {
+            viewport.height * 0.54
+        } else {
+            viewport.height - px(28.)
+        };
+        let width = px(width).min(w - px(8.));
+        let height = px(height).min(h - px(8.));
+        let origin = gpui::point(
+            viewport.width - w - px(if narrow { 8. } else { 14. }),
+            viewport.height - h - px(if narrow { 8. } else { 14. }),
+        );
+        let (x, y) = state.anchor.map_or((px(8.), px(108.)), |bounds| {
+            let at = bounds.origin - origin;
+            let x = if matches!(q, Question::Colours(_)) {
+                at.x + bounds.size.width - width
+            } else {
+                at.x
+            };
+            let below = at.y + bounds.size.height + px(4.);
+            (
+                x,
+                if below + height <= h {
+                    below
+                } else {
+                    at.y - height - px(4.)
+                },
+            )
+        });
+        let card = kit::surface(self.p)
+            .absolute()
+            .occlude()
+            .bg(rgb(kit::ground(self.p)))
+            .p(px(4.))
+            .rounded(px(12.))
+            .w(width)
+            .max_h(height)
+            .left(x.min(w - width - px(4.)).max(px(4.)))
+            .top(y.min(h - height - px(4.)).max(px(4.)))
+            .child(content);
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_any_mouse_down(self.cx.listener(|host, _, window, cx| {
+                        cx.stop_propagation();
+                        host.style_action(Action::Cancel, window, cx);
+                    })),
+            )
+            .child(card)
+    }
+}

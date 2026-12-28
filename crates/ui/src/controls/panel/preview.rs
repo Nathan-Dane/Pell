@@ -139,7 +139,7 @@ pub(crate) fn table(style: &Style, p: Palette) -> impl IntoElement + use<> {
         },
     )
     .w_full()
-    .h(px(56.))
+    .h(px(60.))
 }
 
 fn color(p: Paint) -> gpui::Rgba {

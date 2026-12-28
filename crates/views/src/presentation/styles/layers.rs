@@ -407,3 +407,102 @@ fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
         group.role = Some(role);
     }
 }
+
+pub fn resolved(s: &Style, role: Role) -> Text {
+    match role {
+        Role::Header => s.head.clone(),
+        Role::Row => s.row.clone(),
+        Role::Number => s.number.resolve(&s.row),
+        Role::Pinned => s.pinned.resolve(&s.head),
+        Role::Total => s.total.resolve(&s.head),
+    }
+}
+
+/// Reset exactly one set, preserving unrelated overrides, including hidden ones.
+pub fn reset_set(s: &Style, base: &Style, part: Part, label: &str) -> Option<Style> {
+    let mut next = s.clone();
+    macro_rules! copy { ($($field:ident),+) => {{$(next.$field=base.$field.clone();)+}} }
+    match part {
+        Part::Styles => return None,
+        Part::Table if label == l::FONT => {
+            if s.common_font().is_none() {
+                return None;
+            }
+            next.head.font = base.head.font.clone();
+            next.row.font = base.row.font.clone();
+            next.number.font = base.number.font.clone();
+            next.total.font = base.total.font.clone();
+            next.pinned.font = base.pinned.font.clone();
+        }
+        Part::Table if label == l::SURFACE.0 => copy!(surface),
+        Part::Table if label == l::PIECES.0 => copy!(pieces),
+        Part::Table if label == l::CORNERS.0 => copy!(corners),
+        Part::Header if label == l::HEAD_FILL.0 => copy!(header),
+        Part::Header if label == l::HEAD_LINE.0 => copy!(header_line),
+        Part::Header if label == l::TEXT => copy!(head),
+        Part::Rows if label == l::FILL.0 => copy!(fill),
+        Part::Rows if label == l::FILL_SHADE.0 => copy!(fill_shade),
+        Part::Rows if label == l::TEXT => copy!(row),
+        Part::Rows if label == l::NUMBERS => copy!(number, numbers, places),
+        Part::Lines if label == l::ROWS_LINE.0 => copy!(rows),
+        Part::Lines if label == l::COLS_LINE.0 => copy!(columns),
+        Part::Lines if label == l::PATTERN.0 => copy!(pattern),
+        Part::Lines if label == l::LINE_SHADE.0 => copy!(line_shade),
+        Part::Lines if label == l::EDGE.0 || label == l::STROKE.0 => copy!(edge, stroke),
+        Part::Pinned if label == l::ACCENT.0 => copy!(pinned_fill),
+        Part::Pinned if label == l::TEXT => copy!(pinned),
+        Part::Total if label == l::ACCENT.0 => copy!(total_fill),
+        Part::Total if label == l::TOTAL_LINE.0 => copy!(total_line),
+        Part::Total if label == l::TEXT => copy!(total),
+        _ => return None,
+    }
+    (next != *s).then_some(next)
+}
+
+pub fn changed(s: &Style, b: &Style, part: Part) -> bool {
+    match part {
+        Part::Styles => false,
+        Part::Table => {
+            s.surface != b.surface
+                || s.pieces != b.pieces
+                || s.corners != b.corners
+                || reset_set(s, b, part, l::FONT).is_some()
+        }
+        Part::Header => s.header != b.header || s.header_line != b.header_line || s.head != b.head,
+        Part::Rows => {
+            s.fill != b.fill
+                || s.fill_shade != b.fill_shade
+                || s.row != b.row
+                || s.number != b.number
+                || s.places != b.places
+                || s.numbers != b.numbers
+        }
+        Part::Lines => {
+            s.rows != b.rows
+                || s.columns != b.columns
+                || s.pattern != b.pattern
+                || s.line_shade != b.line_shade
+                || s.edge != b.edge
+                || s.stroke != b.stroke
+        }
+        Part::Pinned => s.pinned_fill != b.pinned_fill || s.pinned != b.pinned,
+        Part::Total => {
+            s.total_fill != b.total_fill || s.total_line != b.total_line || s.total != b.total
+        }
+    }
+}
+
+pub fn decimal_step(s: &Style, detected: u8, direction: i8) -> Option<Style> {
+    let n = match s.places {
+        Places::Auto => detected.min(4),
+        p => p as u8 - 1,
+    };
+    let mut next = s.clone();
+    next.places = match direction {
+        0 => Places::Auto,
+        -1 if n > 0 => Places::ALL[n as usize],
+        1 if n < 4 => Places::ALL[n as usize + 2],
+        _ => return None,
+    };
+    (next != *s).then_some(next)
+}

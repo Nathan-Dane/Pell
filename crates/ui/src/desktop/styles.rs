@@ -37,6 +37,14 @@ pub(super) struct State {
     entry: Option<FocusHandle>,
     jump: Option<Role>,
     initial: bool,
+    done_focus: bool,
+    copied: Option<String>,
+    feedback: Option<&'static str>,
+    all: bool,
+    hover: Option<(&'static str, usize)>,
+    anchor: Option<gpui::Bounds<gpui::Pixels>>,
+    fonts: Vec<String>,
+    popup_scroll: ScrollHandle,
     last_edit: Option<Part>,
     part: Part,
     page: usize,
@@ -55,7 +63,7 @@ pub(super) struct State {
 enum Question {
     Options(usize),
     Name,
-    Duplicate(Reference),
+    Colours(Role),
     Rename(StyleId),
     Family(Option<Role>),
     Default,
@@ -74,7 +82,8 @@ enum Action {
     Edit(Reference),
     Adjust(Box<Style>, Option<Step>, Option<Role>),
     Compact(bool),
-    Total(bool),
+    Scope(bool),
+    Duplicate(Reference, String),
     Preview(bool),
 }
 #[derive(Clone, Copy)]
@@ -84,6 +93,7 @@ struct Facts {
     compact: bool,
     pins: usize,
     columns: usize,
+    decimals: Option<u8>,
 }
 
 fn local_root() -> Result<PathBuf, Error> {
@@ -108,7 +118,8 @@ impl State {
         self.stops.clear();
         self.epoch += 1;
         self.run = None;
-        self.scroll = ScrollHandle::default();
+        self.hover = None;
+        self.popup_scroll = ScrollHandle::default();
     }
     fn focus_panel(&mut self, window: &mut Window, cx: &mut Context<Host>) {
         let focus = self.focus.get_or_insert_with(|| cx.focus_handle());
@@ -141,6 +152,10 @@ impl Host {
         if let Some(book) = &mut state.book {
             book.end_session();
         }
+        state.scroll = ScrollHandle::default();
+        state.feedback = None;
+        state.copied = None;
+        state.done_focus = false;
         state.open = false;
         state.error = None;
         state.preview = false;
@@ -202,6 +217,12 @@ impl Host {
             compact: grid.compact(),
             pins: grid.requested_pins(),
             columns: grid.index().columns(),
+            decimals: if state.open && state.part == Part::Rows {
+                grid.numeric_scales()
+                    .and_then(|scales| scales.iter().flatten().map(|scale| scale.places()).max())
+            } else {
+                None
+            },
         };
         if state.preview && (!live || facts.pins > 0 || facts.columns <= 1) {
             state.preview = false;
@@ -281,6 +302,17 @@ impl Host {
         let session = state.session;
         let owner = state.owner.clone();
         let target = panel.target.clone();
+        let feedback = match &intent {
+            Intent::Type | Intent::All => Some(l::SET),
+            Intent::Save(_) | Intent::Update | Intent::Rename(..) => Some(l::SAVED),
+            _ => None,
+        };
+        let duplicate = if let Intent::Duplicate(_, name) = &intent {
+            Some((name.clone(), state.page))
+        } else {
+            None
+        };
+        state.feedback = None;
         let task = cx.background_spawn(async move {
             let result = book.apply(&panel, intent);
             (book, result)
@@ -302,12 +334,23 @@ impl Host {
                 match result {
                     Ok(()) => {
                         state.panel = None;
-                        if current && state.epoch == epoch && state.question.is_some() {
+                        if current && state.epoch == epoch && !state.closing {
                             let inside =
-                                state.stops.iter().any(|stop| stop.focus.is_focused(window));
-                            state.dismiss(window, cx);
+                                state.stops.iter().any(|stop| stop.focus.is_focused(window))
+                                    || state.focus.as_ref().is_some_and(|f| f.is_focused(window));
+                            state.feedback = feedback;
+                            if state.question.is_some() {
+                                state.dismiss(window, cx);
+                                if live && inside {
+                                    state.focus_panel(window, cx);
+                                }
+                            }
                             if live && inside {
-                                state.focus_panel(window, cx);
+                                state.done_focus = feedback.is_some();
+                                if let Some((name, page)) = duplicate {
+                                    state.page = page;
+                                    state.copied = Some(name);
+                                }
                             }
                         }
                     }
@@ -335,7 +378,17 @@ impl Host {
     ) {
         let state = &mut self.tabs.styles;
         state.dismiss(window, cx);
-        if matches!(ask, Question::Default | Question::Options(_)) {
+        state.all = state
+            .panel
+            .as_ref()
+            .is_some_and(|p| p.scope == styles::Level::All);
+        if matches!(ask, Question::Family(_)) && state.fonts.is_empty() {
+            state.fonts = window.text_system().all_font_names();
+        }
+        if matches!(
+            ask,
+            Question::Default | Question::Options(_) | Question::Colours(_)
+        ) {
             state.focus_panel(window, cx);
         } else {
             let Ok(mut model) = Field::new(value, 128) else {
@@ -420,7 +473,8 @@ impl Host {
     }
 
     fn style_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if self.table_blocked()
+        if self.tabs.styles.closing
+            || self.table_blocked()
             || self.style_target() != self.tabs.styles.owner
             || self.tabs.styles.owner.is_none()
         {
@@ -469,6 +523,7 @@ impl Host {
                 state.focus_panel(window, cx);
             }
             Action::Part(part) => {
+                state.scroll = ScrollHandle::default();
                 state.part = part;
                 if part != Part::Styles {
                     state.last_edit = Some(part);
@@ -488,10 +543,14 @@ impl Host {
                 }
             }
             Action::Compact(on) => self.style_spacing(on, false, window, cx),
-            Action::Total(on) => {
-                if let Some(mut grid) = self.sessions.active_table_mut() {
-                    grid.set_total(on);
-                }
+            Action::Scope(all) => state.all = all,
+            Action::Duplicate(reference, source) => {
+                let (Some(book), Some(panel)) = (&state.book, &state.panel) else {
+                    return;
+                };
+                let (name, page) = book.duplicate_name(&panel.target, &source);
+                state.page = page;
+                self.write_style(Intent::Duplicate(reference, name), window, cx);
             }
             Action::Ask(ask, value) => self.ask_style(ask, &value, window, cx),
             Action::Submit => {
@@ -503,7 +562,7 @@ impl Host {
                 let intent = match state.question.clone() {
                     Some(Question::Name) => Intent::Save(value),
                     Some(Question::Rename(id)) => Intent::Rename(id, value),
-                    Some(Question::Duplicate(r)) => Intent::Duplicate(r, value),
+
                     Some(Question::Family(role)) => {
                         let Some(panel) = &state.panel else { return };
                         let mut style = panel.style.clone();
@@ -523,6 +582,8 @@ impl Host {
             }
             Action::Apply(intent) => self.write_style(intent, window, cx),
             Action::Edit(r) => {
+                state.scroll = ScrollHandle::default();
+                state.initial = true;
                 state.part = state.last_edit.unwrap_or(Part::Table);
                 state.dismiss(window, cx);
                 state.focus_panel(window, cx);
@@ -532,6 +593,11 @@ impl Host {
                 let Some(panel) = &state.panel else { return };
                 state.text.visit(role);
                 if *style == panel.style {
+                    if state.question.is_some() {
+                        state.dismiss(window, cx);
+                        state.focus_panel(window, cx);
+                        cx.notify();
+                    }
                     return;
                 }
                 let run = step.map(|step| {

@@ -70,19 +70,32 @@ pub const MY_STYLE: &str = "My style";
 pub const CHOICE: &str = "Choice";
 pub const PARTS: &str = "Styles and parts";
 pub const SURFACE: (&str, &[&str]) = ("Surface", &["None", "Pale", "Raised"]);
-pub const PIECES: (&str, &[&str]) = ("Pieces", &["Whole", "Header", "Rows", "Cells"]);
+pub const PIECES: (&str, &[&str]) = (
+    "Pieces",
+    &[
+        "In one piece",
+        "Separate header",
+        "Separate rows",
+        "Separate cells",
+    ],
+);
 pub const CORNERS: (&str, &[&str]) = ("Corners", &["Square", "Soft", "Round", "Large"]);
 pub const HEAD_FILL: (&str, &[&str]) = ("Header fill", &["None", "Light", "Medium", "Dark"]);
-pub const HEAD_LINE: (&str, &[&str]) =
-    ("Line below", &["None", "Thin", "Thick", "Double", "Split"]);
-pub const FILL: (&str, &[&str]) = ("Row fill", &["None", "Alternate", "All", "Columns"]);
+pub const HEAD_LINE: (&str, &[&str]) = (
+    "Line below",
+    &["None", "Thin", "Thick", "Double", "One for each column"],
+);
+pub const FILL: (&str, &[&str]) = (
+    "Row fill",
+    &["None", "Every other row", "All rows", "Every other column"],
+);
 pub const FILL_SHADE: (&str, &[&str]) = ("Row shade", &["Light", "Medium"]);
 pub const ROWS_LINE: (&str, &[&str]) = ("Between rows", &["None", "Every row", "Every fifth row"]);
 pub const COLS_LINE: (&str, &[&str]) =
     ("Between columns", &["None", "After pinned", "Every column"]);
 pub const PATTERN: (&str, &[&str]) = ("Line style", &["Solid", "Dashed", "Dotted"]);
 pub const LINE_SHADE: (&str, &[&str]) = ("Line shade", &["Light", "Dark"]);
-pub const EDGE: (&str, &[&str]) = ("Outline", &["None", "Top", "Top and bottom", "Frame"]);
+pub const EDGE: (&str, &[&str]) = ("Outline", &["None", "Top", "Top and bottom", "All around"]);
 pub const STROKE: (&str, &[&str]) = ("Outline weight", &["Thin", "Thick", "Double"]);
 pub const ACCENT: (&str, &[&str]) = ("Fill", &["None", "Lighter", "As the header"]);
 pub const TOTAL_LINE: (&str, &[&str]) = ("Line above", &["None", "Thin", "Double"]);
@@ -131,3 +144,19 @@ pub fn error(error: &pell_actions::styles::Error) -> &'static str {
 }
 pub const EDIT_SUFFIX: &str = ", edited";
 pub const NEW_SHORT: &str = "Save as new";
+
+pub const SAVED: &str = "Saved";
+pub const SET: &str = "Default set";
+pub const SAVE_STYLE: &str = "Save style";
+pub const SHADE: &str = "Shade";
+pub const MIXED: &str = "Mixed";
+pub const FEWER: &str = "Fewer decimals";
+pub const MORE_PLACES: &str = "More decimals";
+pub const AS_WRITTEN: &str = "Decimals as written";
+pub const NO_NUMBERS: &str = "None in this table";
+pub fn files(kind: &str) -> String {
+    format!("{kind} files")
+}
+pub fn reset_set(label: &str) -> String {
+    format!("Reset {}", label.to_lowercase())
+}

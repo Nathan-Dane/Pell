@@ -22,12 +22,35 @@ use std::{
 mod render;
 mod stage;
 
+#[derive(Default, PartialEq)]
+enum Publication {
+    #[default]
+    Idle,
+    Writing,
+    CloseRequested,
+}
+
+impl Publication {
+    fn defer_close(&mut self) -> bool {
+        if *self == Self::Idle {
+            return false;
+        }
+        *self = Self::CloseRequested;
+        true
+    }
+
+    fn finish(&mut self, success: bool) -> bool {
+        std::mem::take(self) == Self::CloseRequested && success
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     book: Option<Book>,
     panel: Option<Arc<Panel>>,
     owner: Option<(OpenId, Target)>,
     busy: bool,
+    publication: Publication,
     picks: Option<styles::PendingPicks>,
     error: Option<&'static str>,
     failures: styles::PendingFailures,
@@ -149,6 +172,10 @@ impl State {
 }
 
 impl Host {
+    pub(crate) fn defer_style_close(&mut self) -> bool {
+        self.tabs.styles.publication.defer_close()
+    }
+
     fn style_target(&mut self) -> Option<(OpenId, Target)> {
         let open = self.table_surface()?.open;
         let delimiter = self
@@ -351,6 +378,7 @@ impl Host {
         state.busy = true;
         state.error = None;
         state.epoch += 1;
+        state.publication = Publication::Writing;
         let epoch = state.epoch;
         let session = state.session;
         let owner = state.owner.clone();
@@ -407,6 +435,7 @@ impl Host {
                 state.book = Some(book);
                 state.busy = false;
                 state.picks = None;
+                let close = state.publication.finish(result.is_ok());
                 // Reproject from the last successful revision even on failure.
                 state.panel = None;
                 match result {
@@ -458,6 +487,9 @@ impl Host {
                 // including a press begun while its write was pending.
                 state.epoch += 1;
                 cx.notify();
+                if close {
+                    host.request_close(window, cx);
+                }
             });
         })
         .detach();
@@ -787,6 +819,22 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn close_waits_for_the_last_write_and_stays_cancelled_after_failure() {
+        let mut publication = Publication::Idle;
+        assert!(!publication.defer_close());
+        publication = Publication::Writing;
+        assert!(publication.defer_close());
+        assert!(publication.defer_close());
+        assert!(!publication.finish(false));
+        publication = Publication::Writing;
+        assert!(!publication.finish(true));
+        publication = Publication::Writing;
+        assert!(publication.defer_close());
+        assert!(publication.finish(true));
+        assert!(!publication.defer_close());
+    }
+
     #[test]
     fn opening_remembers_the_part_but_drops_preview() {
         for (part, _) in Part::ALL {

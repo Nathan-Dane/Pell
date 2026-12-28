@@ -81,3 +81,9 @@ pub const SETTINGS: &str = "Settings";
 pub fn confirm_reset(count: usize) -> String {
     format!("Reset {count}?")
 }
+
+pub const SETTINGS_SHORTCUT: (&str, &str) = if cfg!(target_os = "macos") {
+    ("⌘,", "Meta+,")
+} else {
+    ("Ctrl+,", "Control+,")
+};

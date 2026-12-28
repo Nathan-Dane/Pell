@@ -4,8 +4,8 @@
 existing file. The gallery is a separate app for trying controls with sample
 data. Its examples do not describe what is stored on your computer.
 
-Use the **Settings** cog at the top right or press `⌘,` on macOS or `Ctrl+,`
-on Windows and Linux. You can open Settings even with no tabs. Search for
+Choose **More** (… at the top right) → **Settings**, even with no tabs.
+You can also press `⌘,` on macOS or `Ctrl+,` on Windows and Linux. Search for
 a setting, choose a value or confirm **Reset all** to reset the settings
 available on this system. Escape steps back through open choices and closes
 Settings. You can also click outside the panel to close it.

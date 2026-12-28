@@ -416,6 +416,8 @@ impl Host {
         {
             if self.table_gallery {
                 window.focus(&self.grid_focus, cx);
+            } else if let Some(first) = self.command_focus() {
+                window.focus(first, cx);
             } else if self.window_empty() {
                 self.focus_screen(window, cx);
             } else if self.showing_workspace()
@@ -857,9 +859,8 @@ impl Host {
             self.clear_style_grid();
         }
         let Some((body, p, controls)) = self.screen_content(p, window, cx) else {
-            // No document, so nothing for a header, sidebar or menu to act on.
             let body = self.empty_window(p, window, cx);
-            return (self.settings_button(body, p, window, cx), p);
+            return (self.empty_more(body, p, window, cx), p);
         };
         // Decisions keep the header, and with it the title.
         let body = if self.files.is_some() {
@@ -876,7 +877,6 @@ impl Host {
                         .map(|plus| place(plus).left(chrome.new_left())),
                 )
         };
-        let body = self.settings_button(body, p, window, cx);
         let body = self.sidebar_layer(body, p, window, cx);
         if self.tabs.menu.is_some() {
             self.follow_commands(window, cx);

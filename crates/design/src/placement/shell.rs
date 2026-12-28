@@ -466,32 +466,6 @@ mod tests {
     }
 
     #[test]
-    fn narrow_caption_keeps_the_active_tab_and_two_drag_gaps_after_folding() {
-        for trailing in [178., 178.25, 181.] {
-            let layout = document_header(HeaderInput {
-                client: 430.,
-                pane: whole(430.),
-                leading: 4.,
-                trailing,
-                file: true,
-                view: true,
-                tabs: &[180.; 12],
-                active: 5,
-                overflow: 43.,
-            });
-            assert!(layout.file.is_none() && layout.plus.is_none());
-            assert!(layout.view.is_some());
-            assert!(!layout.overflow.expect("open tabs").counted);
-            assert!(
-                matches!(layout.tabs, Fit::Visible {tabs, active_width, overflow:true}
-                if tabs == (5..6) && active_width >= MIN_ACTIVE_TAB)
-            );
-            assert!(layout.strip.start - layout.files.end >= MIN_DRAG_GAP);
-            assert!(layout.trailing.start - layout.strip.end >= MIN_DRAG_GAP);
-        }
-    }
-
-    #[test]
     fn styles_folds_view_only_after_exhausting_the_drag_gaps() {
         let fit = |client, tabs: &[f32], view| {
             document_header_with_styles(
@@ -499,7 +473,7 @@ mod tests {
                     client,
                     pane: whole(client),
                     leading: 4.,
-                    trailing: 178.,
+                    trailing: 141.,
                     file: true,
                     view,
                     tabs,
@@ -510,7 +484,7 @@ mod tests {
             )
         };
         let tabs = [212.; 12];
-        for (client, visible) in [(430., false), (453.75, false), (454., true), (1080., true)] {
+        for (client, visible) in [(416.75, false), (417., true), (430., true), (1080., true)] {
             let layout = fit(client, &tabs, true);
             let brush = layout.brush.expect("Styles stays beside More");
             assert_eq!(brush.end + GAP, layout.more.start);

@@ -65,7 +65,6 @@ pub(super) enum Target {
     File(FileScope, &'static str),
     FileMenu(FileScope, FileMenu, &'static str),
     Desktop(u64, usize),
-    Settings(u64),
     Sidebar(u64, usize),
     /// The Files button, bound to the form of the sidebar it would change.
     Files(u64),
@@ -93,7 +92,6 @@ impl Target {
             return false;
         }
         match self {
-            Self::Settings(epoch) => host.tabs.epoch() == epoch && host.settings_allowed(),
             Self::File(scope, _) | Self::FileMenu(scope, _, _) => host.file_scope() == scope,
             Self::Desktop(epoch, _) => host.desktop_current(epoch),
             Self::Sidebar(epoch, slot) => host.sidebar_slot_current(epoch, slot),

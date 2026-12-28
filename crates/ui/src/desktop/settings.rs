@@ -1,11 +1,10 @@
 //! Window ownership of desktop preferences, independent of the dialog lifetime.
 use crate::{
-    ButtonKind, Host, Palette, Screen, button, content, controls, frame, icon, island, modal,
+    Host, Palette, Screen, content, frame,
     settings::{Appearance, Event, SettingsPanel, Snapshot},
 };
 use gpui::{
     AppContext, Context, Div, Entity, FocusHandle, KeyDownEvent, Stateful, Window, div, prelude::*,
-    px,
 };
 use pell_views::preferences::{
     Access, Settings, SystemContrast, labels,
@@ -191,8 +190,10 @@ impl Host {
     pub(super) fn settings_allowed(&self) -> bool {
         self.files.is_some()
             && !self.style_open()
-            && !self.menu_open()
-            && self.tabs.menu.is_none()
+            && !self.settings_open()
+            && !self.sidebar_menu_open()
+            && ((self.panel.is_none() && self.tabs.menu.is_none())
+                || self.command_focus().is_some())
             && self.dialog.is_none()
             && !self.file_in_flight()
             && self.file_lifecycle.decision().is_none()
@@ -203,11 +204,15 @@ impl Host {
             && !self.sidebar_picking()
     }
 
-    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.settings_allowed() || !window.is_window_active() {
             return;
         }
-        let previous = window.focused(cx);
+        let previous = if self.command_focus().is_some() {
+            self.leave_settings_menu(window, cx)
+        } else {
+            window.focused(cx)
+        };
         self.press = None;
         self.modal_press = None;
         self.cancel_key_hints(cx);
@@ -298,65 +303,6 @@ impl Host {
                 self.open_settings(window, cx);
             }
         }
-    }
-
-    pub(super) fn settings_button(
-        &mut self,
-        root: Stateful<Div>,
-        p: Palette,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        if self.files.is_none() || self.dialog.is_some() || self.file_lifecycle.review().is_some() {
-            return root;
-        }
-        let chrome = self.chrome(window);
-        let width = window.viewport_size().width;
-        let left = self.islands.reserve_settings(chrome, width, self.caption);
-        let active = self.settings_allowed();
-        let kind = if active {
-            ButtonKind::Quiet
-        } else {
-            ButtonKind::Disabled
-        };
-        let id = ("open-settings", 0);
-        let label = labels::SETTINGS;
-        let face =
-            button(false, cx, p, id, label, kind).aria_keyshortcuts(if cfg!(target_os = "macos") {
-                "Meta+,"
-            } else {
-                "Control+,"
-            });
-        let mut face = icon::decorate(icon::Icon::Settings, face, p, label, active)
-            .min_w(chrome.button)
-            .w(chrome.button);
-        if active {
-            let focus = self.button_focus(id, cx).clone();
-            let epoch = self.tabs.epoch();
-            let host = cx.weak_entity();
-            face = controls::keyboard_cue(face, self.tab_navigation, p, kind, &focus)
-                .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
-                    let _ = host.update(cx, |host, cx| {
-                        if host.tabs.epoch() == epoch {
-                            host.open_settings(window, cx)
-                        }
-                    });
-                });
-            face = self.guarded_toggle(
-                face,
-                modal::Target::Settings(epoch),
-                &focus,
-                cx,
-                |host, _, window, cx| host.open_settings(window, cx),
-            );
-        }
-        root.child(
-            island(p)
-                .absolute()
-                .top(px(frame::TOP))
-                .left(left)
-                .child(face),
-        )
     }
 
     /// The focused dialog is the only mounted command surface. Keep reader

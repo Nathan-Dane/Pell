@@ -133,12 +133,20 @@ impl Host {
             buttons.extend(COMMANDS.map(|command| {
                 let focus = self.empty_focus(command, cx);
                 let id = control_id(command);
-                let kind = ButtonKind::Normal;
+                let covered = self.tabs.menu.is_some();
+                let kind = if covered {
+                    ButtonKind::Disabled
+                } else {
+                    ButtonKind::Normal
+                };
                 let face = button(self.tab_navigation, cx, p, id, command.label(), kind)
                     .aria_keyshortcuts(command.accessible_shortcuts())
                     .w(px(BUTTON_WIDTH))
                     .child(lead(command.tool().icon(), p.ink))
                     .child(gpui::Text::new_inaccessible(command.label().into()));
+                if covered {
+                    return face;
+                }
                 // The epoch retires a press or held key from the closed document.
                 self.guarded_action(
                     face,
@@ -156,7 +164,10 @@ impl Host {
                 cx.listener(move |host, event: &gpui::KeyDownEvent, window, cx| {
                     // Use the drawn phase. A timer may have fired before the button
                     // has appeared, or the document may already have arrived.
-                    if !host.desktop_current(epoch) || !host.window_empty() {
+                    if !host.desktop_current(epoch)
+                        || !host.window_empty()
+                        || host.tabs.menu.is_some()
+                    {
                         return;
                     }
                     if let Some(generation) = cancel

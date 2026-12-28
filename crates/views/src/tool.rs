@@ -49,6 +49,7 @@ tools! {
     Files => file::FILES, Sidebar;
     Start => file::START, Plus;
     More => file::MORE, More;
+    Settings => en::preferences::SETTINGS, Settings;
     CloseTab => file::CLOSE_TAB, Close;
     // A file's commands.
     New => file::NEW, NewNote;

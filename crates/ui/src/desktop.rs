@@ -534,10 +534,19 @@ impl Trigger {
 
 /// Map portable offers to the desktop routes shared by both menus.
 fn actions(screen: &Screen, pending: Pending, open: OpenId) -> Vec<(Home, Tool, Action)> {
-    offers(screen, pending, open)
+    let mut list: Vec<_> = offers(screen, pending, open)
         .into_iter()
         .map(|(home, tool, command)| (home, tool, Action::from(command)))
-        .collect()
+        .collect();
+    if pending == Pending::Nothing {
+        list.push((Home::More, Tool::Settings, Action::Settings));
+    }
+    list
+}
+
+/// The empty window has no document to supply commands or destinations.
+fn empty_commands(page: Page) -> Option<Vec<(Tool, Action)>> {
+    (page == Page::More).then(|| vec![(Tool::Settings, Action::Settings)])
 }
 
 /// Actions whose control folded away, then those that live in More.
@@ -655,6 +664,7 @@ enum Action {
         pell_views::presentation::table_tools::TableTool,
     ),
     Page(Page),
+    Settings,
     Command(FileCommand),
     Switch(OpenId),
     Details,
@@ -771,7 +781,113 @@ impl Host {
             self.cancel_panel(window, cx);
         }
     }
+
+    pub(super) fn command_focus(&self) -> Option<&FocusHandle> {
+        self.tabs
+            .menu
+            .as_ref()
+            .filter(|menu| matches!(menu.page, Page::More | Page::Actions))
+            .and_then(|menu| menu.rows.first())
+            .map(|row| &row.focus)
+    }
+
+    /// Retire the menu without briefly restoring document input. The menu
+    /// row will be gone when Settings closes, but More is still available.
+    pub(super) fn leave_settings_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<FocusHandle> {
+        self.hide_desktop_menu(window, cx);
+        self.panel = None;
+        self.file_lifecycle.dismiss();
+        self.buttons.get(&("desktop", MORE)).cloned()
+    }
+
+    fn desktop_action(
+        &self,
+        face: Stateful<Div>,
+        slot: usize,
+        focus: &FocusHandle,
+        action: Action,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let epoch = self.tabs.epoch;
+        let face = if matches!(action, Action::Settings | Action::Page(Page::More)) {
+            let host = cx.weak_entity();
+            let accessible = action.clone();
+            face.on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+                let _ = host.update(cx, |host, cx| {
+                    if host.desktop_current(epoch) {
+                        host.modal_press = None;
+                        host.activate_desktop(accessible.clone(), window, cx);
+                    }
+                });
+            })
+        } else {
+            face
+        };
+        self.guarded_action(
+            face,
+            modal::Target::Desktop(epoch, slot),
+            focus,
+            cx,
+            move |host, w, cx| host.activate_desktop(action.clone(), w, cx),
+        )
+    }
+
+    pub(super) fn empty_more(
+        &mut self,
+        root: Stateful<Div>,
+        p: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.tabs.header = None;
+        if self.files.is_none() || self.opening.is_some() || self.dialog.is_some() {
+            return root;
+        }
+        let chrome = self.chrome(window);
+        self.islands.view = true;
+        let active = self.tabs.menu.is_none() && self.settings_allowed();
+        let kind = if active {
+            ButtonKind::Quiet
+        } else {
+            ButtonKind::Disabled
+        };
+        let id = ("desktop", MORE);
+        let face = button(self.tab_navigation, cx, p, id, Tool::More.label(), kind)
+            .min_w(chrome.button)
+            .w(chrome.button)
+            .px_0()
+            .child(icon(Tool::More.icon(), IconSize::Medium, p.ink));
+        let face = if active {
+            let focus = self.button_focus(id, cx).clone();
+            self.desktop_action(face, MORE, &focus, Action::Page(Page::More), cx)
+        } else {
+            face
+        };
+        let root = root.child(
+            super::island(p)
+                .absolute()
+                .top(px(frame::TOP))
+                .right(chrome.trailing)
+                .child(face),
+        );
+        if self.tabs.menu.is_some() {
+            self.desktop_menu(root, p, window, cx)
+        } else {
+            root
+        }
+    }
+
     fn activate_desktop(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, Action::Settings) {
+            if self.command_focus().is_some() {
+                self.open_settings(window, cx);
+            }
+            return;
+        }
         if !matches!(action, Action::Command(_)) && self.commit_table_input(window, cx) {
             return;
         }
@@ -832,7 +948,9 @@ impl Host {
 impl Host {
     /// The commands More or All actions should offer now.
     fn command_rows(&self, page: Page) -> Option<Vec<(Tool, Action)>> {
-        let screen = self.sessions.active()?;
+        let Some(screen) = self.sessions.active() else {
+            return empty_commands(page);
+        };
         let pending = if self.file_in_flight() {
             Pending::Save
         } else if self.sessions.opening() {
@@ -921,8 +1039,11 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Every page acts on the active document.
-        if self.file_locked() || self.dialog.is_some() || self.sessions.active().is_none() {
+        if self.file_locked()
+            || self.dialog.is_some()
+            || self.style_open()
+            || (self.window_empty() && (page != Page::More || !self.settings_allowed()))
+        {
             return;
         }
         self.end_input(window, cx);
@@ -937,7 +1058,7 @@ impl Host {
             } else {
                 FileMenu::leading(self.chrome(window).show_identity)
             };
-            self.begin_panel(menu, window, cx);
+            self.begin_navigation(menu, window, cx);
         }
         let mut rows = Vec::new();
         let mut row = |entry, action| {
@@ -1086,7 +1207,9 @@ impl Host {
         // still reaches the refusal that explains why.
         let offered = matches!(menu.page, Page::More | Page::Actions);
         if let Some(close) = close_request(event, offered) {
-            if close {
+            if close && self.window_empty() {
+                self.cancel_panel(window, cx);
+            } else if close {
                 self.close_from_menu(window, cx);
             }
             window.prevent_default();
@@ -1159,6 +1282,7 @@ impl Host {
         let trigger = match menu.trigger {
             Trigger::Overflow => self.overflow_left(chrome),
             Trigger::Plus => self.plus_left(chrome),
+            Trigger::More if self.window_empty() => chrome.empty_more_left(client.width),
             Trigger::More => self.more_left(chrome),
         };
         let left = px(header_layout::menu_left(
@@ -1215,8 +1339,13 @@ impl Host {
                         i
                     };
                     let label: gpui::SharedString = entry.label().to_owned().into();
-                    let command = match action {
-                        Action::Command(cmd) => Some(*cmd),
+                    let shortcut = match action {
+                        Action::Settings => {
+                            Some(pell_views::preferences::labels::SETTINGS_SHORTCUT)
+                        }
+                        Action::Command(cmd) => {
+                            Some((cmd.shortcut_labels()[0], cmd.accessible_shortcuts()))
+                        }
                         _ => None,
                     };
                     let row = button(
@@ -1236,9 +1365,7 @@ impl Host {
                     .justify_start()
                     .flex_none()
                     .w_full()
-                    .when_some(command, |el, cmd| {
-                        el.aria_keyshortcuts(cmd.accessible_shortcuts())
-                    })
+                    .when_some(shortcut, |el, (_, keys)| el.aria_keyshortcuts(keys))
                     .child(lead(entry.icon(), p.ink))
                     .child(
                         div()
@@ -1247,25 +1374,16 @@ impl Host {
                             .min_w_0()
                             .child(gpui::Text::new_inaccessible(label)),
                     )
-                    .when_some(command, |el, cmd| {
+                    .when_some(shortcut, |el, (label, _)| {
                         el.child(
                             div()
                                 .flex_none()
                                 .text_size(px(12.))
                                 .text_color(gpui::rgb(p.quiet))
-                                .child(gpui::Text::new_inaccessible(
-                                    cmd.shortcut_labels()[0].into(),
-                                )),
+                                .child(gpui::Text::new_inaccessible(label.into())),
                         )
                     });
-                    let action = action.clone();
-                    self.guarded_action(
-                        row,
-                        modal::Target::Desktop(epoch, slot),
-                        focus,
-                        cx,
-                        move |h, w, cx| h.activate_desktop(action.clone(), w, cx),
-                    )
+                    self.desktop_action(row, slot, focus, action.clone(), cx)
                 },
             )
             .collect();
@@ -1483,13 +1601,7 @@ impl Host {
                 Action::Switch(tab) => self.tabs.focus[tab].clone(),
                 _ => self.button_focus(("desktop", id), cx).clone(),
             };
-            self.guarded_action(
-                el,
-                modal::Target::Desktop(epoch, id),
-                &focus,
-                cx,
-                move |h, w, cx| h.activate_desktop(action.clone(), w, cx),
-            )
+            self.desktop_action(el, id, &focus, action, cx)
         };
         let destination = destination.and_then(|item| {
             let tool = item.tool?;
@@ -2380,20 +2492,10 @@ mod tests {
             for view in [true, false] {
                 let mut input = header_input(client, 0, 43.);
                 input.view = view;
-                if client == 430. {
-                    // Compact Settings island and its gap beside native controls.
-                    input.trailing += 37.;
-                }
                 let header = header_layout::document_header_with_styles(input, view);
                 assert!(matches!(header.tabs, Fit::Visible { .. }));
                 if view {
-                    assert_eq!(
-                        stand_in(&header, Held::View),
-                        (client == 430.).then_some(MORE)
-                    );
-                    if client == 430. {
-                        assert!(!search_takes(&header, Held::View));
-                    }
+                    assert_eq!(stand_in(&header, Held::View), None);
                 }
                 let order = trailing_controls(
                     &header,
@@ -2405,7 +2507,7 @@ mod tests {
                 .collect::<Vec<_>>();
                 let expected = match (client > 430., view) {
                     (true, true) => vec!["file", "view", "brush", "more"],
-                    (false, true) => vec!["brush", "more"],
+                    (false, true) => vec!["view", "brush", "more"],
                     (true, false) => vec!["file", "more"],
                     (false, false) => vec!["more"],
                 };
@@ -2467,6 +2569,38 @@ mod tests {
     }
 
     #[test]
+    fn settings_is_a_single_named_command_in_more_even_without_a_document() {
+        let screen = untitled();
+        let empty = empty_commands(Page::More).expect("empty menu");
+        assert_eq!(empty.len(), 1);
+        assert!(empty_commands(Page::Actions).is_none());
+        assert!(empty_commands(Page::Start).is_none());
+        for rows in [
+            empty,
+            more_actions(&screen, Pending::Nothing, true, true),
+            more_actions(&screen, Pending::Nothing, false, false),
+        ] {
+            let entries = rows
+                .iter()
+                .filter(|(_, action)| matches!(action, Action::Settings))
+                .collect::<Vec<_>>();
+            assert_eq!(entries.len(), 1);
+            let tool = entries[0].0;
+            assert_eq!(tool.label(), pell_views::preferences::labels::SETTINGS);
+            assert_eq!(tool.icon(), Icon::Settings);
+        }
+        let (label, keys) = pell_views::preferences::labels::SETTINGS_SHORTCUT;
+        assert_eq!(
+            (label, keys),
+            if cfg!(target_os = "macos") {
+                ("⌘,", "Meta+,")
+            } else {
+                ("Ctrl+,", "Control+,")
+            }
+        );
+    }
+
+    #[test]
     fn more_takes_over_folded_controls_and_always_leads_to_every_action() {
         let screen = untitled();
         let more = |screen: &Screen, plus, file| {
@@ -2474,7 +2608,11 @@ mod tests {
         };
         assert_eq!(
             more(&screen, true, true),
-            [text::DOCUMENT_OVERVIEW, text::ALL_ACTIONS]
+            [
+                text::DOCUMENT_OVERVIEW,
+                Tool::Settings.label(),
+                text::ALL_ACTIONS
+            ]
         );
         assert_eq!(
             more(&screen, true, false),
@@ -2483,6 +2621,7 @@ mod tests {
                 text::DETAILS,
                 text::CLOSE_TAB,
                 text::DOCUMENT_OVERVIEW,
+                Tool::Settings.label(),
                 text::ALL_ACTIONS,
             ]
         );
@@ -2508,10 +2647,19 @@ mod tests {
         let screen = untitled();
         for (pending, hidden) in [
             (Pending::Nothing, &[][..]),
-            (Pending::Opens, &[text::SAVE, text::CLOSE_TAB][..]),
+            (
+                Pending::Opens,
+                &[text::SAVE, text::CLOSE_TAB, Tool::Settings.label()][..],
+            ),
             (
                 Pending::Save,
-                &[text::NEW, text::OPEN, text::SAVE, text::CLOSE_TAB][..],
+                &[
+                    text::NEW,
+                    text::OPEN,
+                    text::SAVE,
+                    text::CLOSE_TAB,
+                    Tool::Settings.label(),
+                ][..],
             ),
         ] {
             let without = |mut list: Vec<&'static str>| {

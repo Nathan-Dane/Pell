@@ -99,7 +99,12 @@ profile_home=$(mktemp -d)
 HOME=$(cd "$profile_home" && pwd -P) target/debug/pell-desktop
 ```
 
-Open Settings from the cog and with ⌘, or Ctrl+, on other systems. Try a
+Choose **More** → **Settings** with the pointer and keyboard. Check the cog
+beside the menu entry and the shortcut announced by a screen reader. Escape
+should return focus to **More**. With no tabs, check that **More** offers
+only **Settings**, Escape cancels the menu and the file picker blocks both
+entry routes. Try `⌘,` on macOS or `Ctrl+,` elsewhere from the editor and
+check that focus returns to the editor after dismissal. Try a
 narrow window, an empty window and an edited note with marked text. Drag the
 top 44 pixels, traverse with Tab, search with an input method and check that
 the note receives no input. Request a system file open during Settings.
@@ -445,10 +450,9 @@ button. Choose Undo from **More**. The note should show.
 
 On Windows with a 138 px caption overlay, open several tabs and edit a CSV
 with a long name. Focus **View Source** and narrow the window to 430 logical
-pixels. Check that focus moves to **More**, the active tab keeps its title,
-unsaved mark and close button, and the paintbrush and Settings cog remain
-visible. Drag on each side of the tab strip. Use **More** to switch to Source
-and back. Widen the window and check that the view button returns.
+pixels. Check that the active tab keeps its title, unsaved mark and close
+button, and that **View Source**, the paintbrush and **More** remain visible.
+Drag on each side of the tab strip. Use **More** to switch to Source and back.
 
 Edit a note that has a file, cover it and press Ctrl+S or ⌘S. The file should be
 saved with Files still open, and focus should not move. Repeat with **Save** in the

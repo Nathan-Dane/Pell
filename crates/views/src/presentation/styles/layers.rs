@@ -349,7 +349,12 @@ fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
     size.step = Some(Step::Size(role));
     field!(case, l::CASE, Case::ALL);
     field!(ink, l::INK, Ink::ALL);
-    field!(align, l::ALIGN, Align::ALL);
+    // Row text and numbers supply the alignment that "Column" follows.
+    let alignments = match role {
+        Role::Row | Role::Number => &[Align::Left, Align::Center, Align::Right][..],
+        _ => Align::ALL,
+    };
+    field!(align, l::ALIGN, alignments);
     for group in &mut list[start..] {
         group.role = Some(role);
     }

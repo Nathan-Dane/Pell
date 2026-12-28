@@ -17,6 +17,16 @@ pub(super) enum Key {
 }
 
 impl Key {
+    fn radius(&self) -> f32 {
+        match self {
+            Self::Choice(_, _, label, _) if *label != l::CUSTOM_FONT && *label != l::INK.0 => {
+                kit::INNER
+            }
+            Self::Tile(_, true) => kit::CONTROL - kit::GROUP_PAD,
+            _ => kit::CONTROL,
+        }
+    }
+
     fn options_key(&self) -> Option<Self> {
         match self {
             Self::Tile(reference, _) => Some(Self::Tile(reference.clone(), true)),
@@ -37,6 +47,18 @@ pub(super) struct Stop {
     pub(super) focus: FocusHandle,
     row: Option<usize>,
     motion: kit::Motion,
+}
+
+fn style_error(error: &'static str) -> Stateful<Div> {
+    div()
+        .id("style-error")
+        .role(Native::Alert)
+        .aria_label(error)
+        .a11y_synthetic_children(|b| {
+            b.parent_node().set_live(gpui::accesskit::Live::Assertive);
+        })
+        .w_full()
+        .child(error)
 }
 
 struct Builder<'a, 'b> {
@@ -73,29 +95,19 @@ impl Host {
         let state = &self.tabs.styles;
         let narrow = window.viewport_size().width <= px(630.);
         let focus = state.focus.clone().expect("panel focus");
-        let failure = state.error.map(|error| {
-            kit::row()
-                .child(
-                    div()
-                        .id("style-error")
-                        .role(Native::Alert)
-                        .aria_label(error)
-                        .a11y_synthetic_children(|b| {
-                            b.parent_node().set_live(gpui::accesskit::Live::Assertive);
-                        })
-                        .w_full()
-                        .text_color(rgb(p.danger))
-                        .child(error),
-                )
-                .when(l::reload_available(error, state.question.is_some()), |e| {
-                    e.child(b.button(l::RETRY, Kind::Quiet, Action::Reload))
-                })
-        });
         let question = state.question.as_ref();
         let bottom = matches!(
             question,
             Some(Question::Name | Question::Rename(_) | Question::Default)
         );
+        let failure = state.error.filter(|_| !bottom).map(|error| {
+            kit::row()
+                .px(px(12.))
+                .child(style_error(error).text_color(rgb(p.danger)))
+                .when(l::reload_available(error, question.is_some()), |e| {
+                    e.child(b.button(l::RETRY, Kind::Quiet, Action::Reload))
+                })
+        });
         b.passive = question.is_some();
         let top = state.panel.as_deref().map(|panel| b.header(panel, facts));
         b.fixed = false;
@@ -104,8 +116,6 @@ impl Host {
                 Part::Styles => b.tiles(panel, window),
                 part => b.layers(panel, part, facts),
             }
-        } else if state.busy {
-            b.push(div().child(l::LOADING));
         }
         b.fixed = true;
         let mut footer = (!bottom).then(|| b.footer(state.panel.as_deref(), narrow));
@@ -133,15 +143,8 @@ impl Host {
             .aria_label(l::TITLE)
             .children(top)
             .children(failure)
-            .when(state.busy && state.panel.is_some(), |e| {
-                e.child(
-                    div()
-                        .id("style-saving")
-                        .role(Native::Status)
-                        .aria_label(l::BUSY)
-                        .text_size(px(12.))
-                        .child(l::BUSY),
-                )
+            .when(state.busy, |e| {
+                e.a11y_synthetic_children(|b| b.parent_node().set_busy())
             })
             .capture_any_mouse_up(cx.listener(|host, _, _, _| host.tabs.styles.repeat = None))
             .on_mouse_up_out(
@@ -449,7 +452,9 @@ impl Builder<'_, '_> {
             _ if kind == Kind::Selected => Some(kit::raised(self.p)),
             _ => None,
         };
-        let face = kit::action(self.host, self.cx, self.p, &focus, label, kind, tint);
+        let radius = key.radius();
+        let face =
+            kit::action(self.host, self.cx, self.p, &focus, label, kind, tint).rounded(px(radius));
         let face = face
             .when(kind == Kind::Selected, |e| {
                 e.font_weight(FontWeight::NORMAL)
@@ -497,11 +502,18 @@ impl Builder<'_, '_> {
         } else {
             None
         };
-        let face = motion.decorate(face, self.p, kind == Kind::Selected, previous, self.reduced);
+        let face = motion.decorate(
+            face,
+            self.p,
+            kind == Kind::Selected,
+            radius,
+            previous,
+            self.reduced,
+        );
         let face = face.when(kind == Kind::Selected && self.host.tab_navigation, |e| {
             e.child(crate::surfaces::focus_cue(
                 &focus,
-                8.,
+                radius,
                 self.p.theme.focus_ring().stroke,
             ))
         });
@@ -529,7 +541,6 @@ impl Builder<'_, '_> {
         {
             let face = face
                 .track_focus(&focus)
-                .aria_description(l::BUSY)
                 .a11y_synthetic_children(|builder| builder.parent_node().set_disabled());
             return if label == l::CHOICE || label == l::OPTIONS {
                 face
@@ -767,7 +778,7 @@ impl Builder<'_, '_> {
                 .take_while(|t| t.group == group)
                 .count();
             for (row_index, tiles) in panel.tiles[start..start + count].chunks(3).enumerate() {
-                let mut row = div().flex().gap(px(2.)).flex_none().h(px(85.));
+                let mut row = div().flex().gap(px(kit::INSET)).flex_none().h(px(85.));
                 for (column, tile) in tiles.iter().enumerate() {
                     let index = start + row_index * 3 + column;
                     let pick = tile.reference.clone().map_or(
@@ -786,13 +797,11 @@ impl Builder<'_, '_> {
                             pick,
                         )
                         .flex_col()
-                        .gap(px(3.))
+                        .justify_start()
+                        .gap(px(4.))
                         .h(px(85.))
                         .font_weight(FontWeight::NORMAL)
-                        .when(tile.selected, |e| {
-                            e.bg(rgb(kit::raised(self.p)))
-                                .text_color(rgb(kit::chosen(self.p)))
-                        })
+                        .when(tile.selected, |e| e.text_color(rgb(kit::chosen(self.p))))
                         .w_full()
                         .min_w_0()
                         .px_0()
@@ -800,12 +809,8 @@ impl Builder<'_, '_> {
                         .aria_toggled(toggled(tile.selected))
                         .child(
                             div()
-                                .rounded(px(6.))
-                                .bg(rgb(if kit::dark(self.p) {
-                                    0x232a35
-                                } else {
-                                    0xe6ebf3
-                                }))
+                                .rounded(px(kit::INNER))
+                                .bg(rgb(kit::preview_ground(self.p)))
                                 .w_full()
                                 .h(px(60.))
                                 .child(kit::preview::table(&tile.style, self.p)),
@@ -851,8 +856,8 @@ impl Builder<'_, '_> {
                         )
                         .aria_label(l::options(&tile.name))
                         .absolute()
-                        .right(px(4.))
-                        .top(px(4.))
+                        .right(px(kit::GROUP_PAD))
+                        .top(px(kit::GROUP_PAD))
                         .size(px(24.))
                         .min_h_0()
                         .min_w_0()
@@ -882,11 +887,15 @@ impl Builder<'_, '_> {
                     .when(kit::contrast(self.p), |e| {
                         e.child(kit::strip_outline(self.p, first, last))
                     })
-                    .px(px(4.))
-                    .pt(px(if first { 4. } else { 2. }))
-                    .when(first, |e| e.rounded_tl(px(12.)).rounded_tr(px(12.)))
+                    .px(px(kit::GROUP_PAD))
+                    .pt(px(if first { kit::GROUP_PAD } else { kit::INSET }))
+                    .when(first, |e| {
+                        e.rounded_tl(px(kit::GROUP)).rounded_tr(px(kit::GROUP))
+                    })
                     .when(last, |e| {
-                        e.rounded_bl(px(12.)).rounded_br(px(12.)).pb(px(4.))
+                        e.rounded_bl(px(kit::GROUP))
+                            .rounded_br(px(kit::GROUP))
+                            .pb(px(kit::GROUP_PAD))
                     })
                     .child(row);
                 let mut block = div().flex_none().flex().flex_col();
@@ -938,12 +947,8 @@ impl Builder<'_, '_> {
                 Action::Ask(Question::Name, l::MY_STYLE.into()),
             )))
             .child(secondary(self.button(
-                if self.host.tabs.styles.feedback == Some(l::SET) {
-                    l::SET
-                } else {
-                    l::DEFAULT
-                },
-                if can_default && self.host.tabs.styles.feedback != Some(l::SET) {
+                l::DEFAULT,
+                if can_default {
                     Kind::Quiet
                 } else {
                     Kind::Disabled
@@ -1006,6 +1011,19 @@ fn reveal_row(previous: Option<usize>, current: Option<usize>, alert_added: bool
 mod tests {
     use super::{reveal_row, update_tile_hover, viewport_shrank};
     use gpui::{px, size};
+
+    #[test]
+    fn nested_faces_share_their_parent_corner_centers() {
+        use super::{Key, Part, kit, l};
+        let tile = Key::Tile(None, false).radius();
+        assert_eq!(kit::GROUP, kit::GROUP_PAD + tile);
+        assert_eq!(tile, crate::controls::BUTTON_BORDER + kit::INNER);
+        assert_eq!(tile, kit::GROUP_PAD + Key::Tile(None, true).radius());
+        for label in [l::DEFAULT_FOR, l::STYLE, l::SPACE, l::WEIGHT.0] {
+            let face = Key::Choice(Part::Table, None, label, 0).radius();
+            assert_eq!(kit::CONTROL, kit::INSET + face);
+        }
+    }
 
     #[test]
     fn both_tile_buttons_target_the_same_options_anchor() {

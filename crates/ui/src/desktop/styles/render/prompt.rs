@@ -43,7 +43,13 @@ impl Builder<'_, '_> {
         let state = &self.host.tabs.styles;
         let (heading, answer, action, control) = match q {
             Question::Default => {
-                let mut row = kit::choice(p).h(px(32.)).px_0();
+                let mut row = kit::choice(p)
+                    .bg(rgb(if kit::dark(p) {
+                        kit::preview_ground(p)
+                    } else {
+                        kit::secondary(p)
+                    }))
+                    .h(px(32.));
                 for (i, name) in [l::files(panel.target.kind()), l::ALL.to_owned()]
                     .into_iter()
                     .enumerate()
@@ -103,7 +109,15 @@ impl Builder<'_, '_> {
                     .items_center()
                     .pl(px(4.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(heading),
+                    // Keep the correction next to its field and clear of
+                    // the dimmed panel without shifting the action buttons.
+                    .child(match state.error {
+                        Some(error) => style_error(error)
+                            .text_color(rgb(p.ink))
+                            .line_height(px(16.))
+                            .into_any_element(),
+                        None => div().child(heading).into_any_element(),
+                    }),
             )
             .child(control)
             .child(
@@ -497,8 +511,8 @@ impl Builder<'_, '_> {
             .absolute()
             .occlude()
             .bg(rgb(kit::ground(self.p)))
-            .p(px(4.))
-            .rounded(px(12.))
+            .p(px(kit::GROUP_PAD))
+            .rounded(px(kit::GROUP))
             .w(width)
             .max_h(height)
             .left(x.min(w - width - px(4.)).max(px(4.)))

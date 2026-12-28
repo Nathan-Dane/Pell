@@ -1658,18 +1658,19 @@ impl Host {
         } else {
             root
         };
-        let root = root.child(
-            layer
-                .island(p)
-                .when(covered, |el| el.occlude())
-                .absolute()
-                .top(px(frame::TOP))
-                .left(files_left)
-                .child(files),
-        )
-        .child(strip)
-        .child(trailing)
-        .when(!passive, |root| root.child(self.move_status()));
+        let root = root
+            .child(
+                layer
+                    .island(p)
+                    .when(covered, |el| el.occlude())
+                    .absolute()
+                    .top(px(frame::TOP))
+                    .left(files_left)
+                    .child(files),
+            )
+            .child(strip)
+            .child(trailing)
+            .when(!passive, |root| root.child(self.move_status()));
         self.style_layer(root, p, !passive && !covered, window, cx)
     }
 }

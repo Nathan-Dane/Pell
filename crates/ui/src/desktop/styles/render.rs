@@ -36,7 +36,7 @@ impl Host {
             .max(px(1.));
         if !state.open {
             let entry = b.button(l::STYLES, Kind::Normal, Action::Open);
-            return kit::surface(p)
+            let entry = kit::surface(p)
                 .absolute()
                 .top(px(56.))
                 .right(px(8.))
@@ -47,6 +47,8 @@ impl Host {
                     e.child(div().text_size(px(12.)).child(error))
                 })
                 .into_any_element();
+            self.tabs.styles.stops = b.stops;
+            return entry;
         }
         let focus = state.focus.clone().expect("panel focus");
         if let Some(error) = state.error {
@@ -81,6 +83,16 @@ impl Host {
             .track_focus(&focus)
             .role(Native::Group)
             .aria_label(l::TITLE)
+            .when(state.busy && state.panel.is_some(), |e| {
+                e.child(
+                    div()
+                        .id("style-saving")
+                        .role(Native::Status)
+                        .aria_label(l::BUSY)
+                        .text_size(px(12.))
+                        .child(l::BUSY),
+                )
+            })
             .on_key_down(cx.listener(Host::style_key))
             .child(
                 div()
@@ -106,7 +118,7 @@ impl Host {
             .field
             .as_ref()
             .is_some_and(|f| f.read(cx).focus().is_focused(window));
-        if field && key.key != "tab" {
+        if field && (key.key != "tab" || s.field.as_ref().is_some_and(|f| f.read(cx).composing())) {
             return;
         }
         let primary = if cfg!(target_os = "macos") {
@@ -200,6 +212,27 @@ impl Builder<'_, '_> {
             .map(|(f, _)| f.clone())
             .unwrap_or_else(|| self.cx.focus_handle().tab_stop(true));
         self.stops.push((focus.clone(), self.rows.len()));
+        if state.busy
+            && matches!(
+                action,
+                Action::Apply(_)
+                    | Action::Submit
+                    | Action::Adjust(..)
+                    | Action::Edit(_)
+                    | Action::Ask(..)
+                    | Action::Page(_)
+            )
+        {
+            let face = face
+                .track_focus(&focus)
+                .aria_description(l::BUSY)
+                .a11y_synthetic_children(|builder| builder.parent_node().set_disabled());
+            return if label == l::CHOICE || label == l::OPTIONS {
+                face
+            } else {
+                face.child(label)
+            };
+        }
         let face =
             face.track_focus(&focus)
                 .on_click(self.cx.listener(move |host, _, window, cx| {
@@ -262,6 +295,19 @@ impl Builder<'_, '_> {
                         .child(title),
                 )
                 .child(undo),
+        );
+        let scope = match panel.scope {
+            Level::File => l::FILE,
+            Level::Type => panel.target.kind(),
+            Level::All => l::ALL,
+            Level::Plain => l::INHERITED,
+        };
+        self.push(
+            div()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(rgb(self.p.quiet))
+                .child(scope),
         );
         if panel.edited {
             self.command(l::RESET, Action::Apply(Intent::Reset));
@@ -382,6 +428,11 @@ impl Builder<'_, '_> {
         self.push(face.flex_none());
     }
     fn layers(&mut self, panel: &Panel, part: Part, facts: Facts) {
+        self.push(
+            div()
+                .flex_none()
+                .child(kit::preview::table(&panel.style, self.p)),
+        );
         match part {
             Part::Table => {
                 let mut row = kit::choice(self.p).child(l::SPACE);

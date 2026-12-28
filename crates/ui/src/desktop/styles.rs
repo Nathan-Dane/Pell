@@ -218,6 +218,7 @@ impl Host {
                     }
                     Err(_) => state.error = Some(l::FAIL),
                 }
+                state.epoch += 1;
                 cx.notify();
             });
         })
@@ -264,6 +265,9 @@ impl Host {
                         state.run = None;
                     }
                 }
+                // Retire controls painted against the previous definition,
+                // including a press begun while its write was pending.
+                state.epoch += 1;
                 cx.notify();
             });
         })
@@ -343,6 +347,7 @@ impl Host {
             }
             Action::Reload => {
                 state.dismiss(window, cx);
+                state.focus_panel(window, cx);
                 self.load_styles(cx);
             }
             Action::Page(page) => {

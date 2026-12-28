@@ -425,6 +425,9 @@ impl Host {
                 );
             } else if let Some(dialog) = &self.dialog {
                 window.focus(&dialog.cancel, cx);
+            } else if self.style_open() {
+                // The Styles stage owns focus while the document controls are unmounted.
+                return;
             } else if let Some(focus) = window
                 .focused(cx)
                 .and_then(|focused| self.header_fallback(&focused, window))
@@ -731,6 +734,12 @@ impl Host {
         }
         if self.review.is_some() {
             return (self.gallery_review(p, window, cx), p);
+        }
+        if self.files.is_some() {
+            if let Some(stage) = self.style_stage(p, window, cx) {
+                return (stage, p);
+            }
+            self.clear_style_grid();
         }
         let Some((body, p, controls)) = self.screen_content(p, window, cx) else {
             // No document, so nothing for a header, sidebar or menu to act on.

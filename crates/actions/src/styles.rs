@@ -315,13 +315,23 @@ impl Family {
                 else {
                     return Err(Error::Invalid);
                 };
-                self.styles.get_mut(&id).ok_or(Error::UnknownStyle)?.1 = value;
-                let scope = effective.scope.ok_or(Error::Invalid)?;
-                if scope == file {
+                self.styles.get_mut(&id).ok_or(Error::UnknownStyle)?.1 = value.clone();
+                // Matching variants now follow the saved definition. Preserve
+                // other files' explicit selections since only the current
+                // target supplies a type for resolving inheritance.
+                for choice in self.choices.values_mut() {
+                    if let Choice::Edited {
+                        base: Some(Reference::Custom(base)),
+                        value: edited,
+                    } = choice
+                        && *base == id
+                        && *edited == value
+                    {
+                        *choice = Choice::Use(Reference::Custom(id));
+                    }
+                }
+                if effective.scope == Some(file) {
                     self.set_file(target, Choice::Use(Reference::Custom(id)))?;
-                } else {
-                    self.choices
-                        .insert(scope, Choice::Use(Reference::Custom(id)));
                 }
             }
             Change::Delete(id) => {

@@ -375,3 +375,68 @@ fn every_admitted_direct_user_can_detach_even_at_the_size_limit() {
     fs::write(&path, crowded(3300, 100)).expect("fixture");
     assert!(matches!(Library::load(&root), Err(Error::TooLarge)));
 }
+
+#[test]
+fn updating_from_another_type_relinks_matching_edits_and_restores_inheritance() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut lib = load(&dir);
+    let csv = target(1, "csv");
+    let notes = target(2, "notes");
+    let direct = target(3, "other");
+    let distinct = target(4, "csv");
+    let all = target(5, "tsv");
+    let id = saved(&mut lib, &csv);
+    let custom = Reference::Custom(id);
+    apply(&mut lib, &direct, Pick(builtin("other-default")));
+    apply(&mut lib, &direct, SetDefault(DefaultScope::Type));
+    for t in [&notes, &direct, &all] {
+        apply(&mut lib, t, Pick(custom.clone()));
+        apply(&mut lib, t, edit(2));
+    }
+    apply(&mut lib, &csv, edit(2));
+    apply(&mut lib, &csv, SetDefault(DefaultScope::Type));
+    apply(&mut lib, &distinct, edit(7));
+    apply(&mut lib, &all, SetDefault(DefaultScope::All));
+    apply(&mut lib, &notes, Update);
+    let mut lib = load(&dir);
+    for t in [&csv, &notes, &direct, &all] {
+        selected(&lib, t, custom.clone());
+    }
+    assert!(lib.effective(&notes).scope == Some(Scope::All));
+    assert!(lib.effective(&csv).scope == Some(Scope::Type(csv.kind.clone())));
+    assert!(
+        lib.effective(&distinct).choice
+            == Choice::Edited {
+                base: Some(custom.clone()),
+                value: value(7)
+            }
+    );
+    let run = Some(lib.revision());
+    assert!(matches!(
+        lib.change(
+            lib.revision(),
+            &csv,
+            SaveAs {
+                name: "Copy".into()
+            }
+        ),
+        Err(Error::Invalid)
+    ));
+    for n in [3, 2] {
+        apply(
+            &mut lib,
+            &csv,
+            Edit {
+                value: value(n),
+                builtin: None,
+                run,
+            },
+        );
+    }
+    assert!(!lib.can_undo());
+    assert!(lib.choice(&csv.family, &Scope::File(csv.file)).is_none());
+    let other = target(6, "csv");
+    apply(&mut lib, &other, Pick(builtin("fresh")));
+    apply(&mut lib, &other, SetDefault(DefaultScope::Type));
+    selected(&load(&dir), &csv, builtin("fresh"));
+}

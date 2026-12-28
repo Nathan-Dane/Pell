@@ -1,0 +1,293 @@
+//! Portable table panel. Only worker jobs own disk access. A presented choice
+//! binds both the opaque file identity and the revision it was offered for.
+pub use crate::en::styles as labels;
+use crate::table_style::{Preset, Style};
+use pell_actions::styles::{Change, Choice, DefaultScope, Key, Library, Scope, Value};
+pub use pell_actions::styles::{Error, Reference, Revision, StyleId};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+mod layers;
+pub use layers::*;
+#[cfg(test)]
+mod tests;
+
+fn key(name: &str) -> Key {
+    Key::new(name).expect("static style identifier")
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Target(pell_actions::styles::Target);
+impl Target {
+    pub fn file(path: &Path, delimiter: u8) -> Option<Self> {
+        if !path.is_absolute() {
+            return None;
+        }
+        let kind = if delimiter == b'\t' { "tsv" } else { "csv" };
+        let mut hash = Sha256::new();
+        hash.update(b"pell/table/v1\0");
+        hash.update(kind.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            hash.update(path.as_os_str().as_bytes());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            for word in path.as_os_str().encode_wide() {
+                hash.update(word.to_le_bytes());
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        hash.update(path.to_str()?.as_bytes());
+        let file = u128::from_be_bytes(hash.finalize()[..16].try_into().expect("128 bits"));
+        Some(Self(pell_actions::styles::Target {
+            family: key("tables"),
+            kind: key(kind),
+            file,
+            fallback: key("plain"),
+        }))
+    }
+    pub fn kind(&self) -> &'static str {
+        if self.0.kind.as_str() == "csv" {
+            labels::CSV
+        } else {
+            labels::TSV
+        }
+    }
+}
+
+const PRESETS: [(&str, Preset); 15] = {
+    use Preset::*;
+    [
+        ("plain", Plain),
+        ("quiet", Quiet),
+        ("card", Card),
+        ("academic", Academic),
+        ("index", Index),
+        ("grid", Grid),
+        ("squares", Squares),
+        ("editorial", Editorial),
+        ("ledger", Ledger),
+        ("striped", Striped),
+        ("strips", Strips),
+        ("columns", Columns),
+        ("bold", Bold),
+        ("bars", Bars),
+        ("heat", Heat),
+    ]
+};
+
+fn preset(k: &Key) -> Result<Preset, Error> {
+    PRESETS
+        .iter()
+        .find(|(name, _)| *name == k.as_str())
+        .map(|(_, p)| *p)
+        .ok_or(Error::UnknownStyle)
+}
+fn decode(value: &Value) -> Result<Style, Error> {
+    if value.version() != 1 {
+        return Err(Error::Invalid);
+    }
+    Style::decode(value.bytes()).map_err(|_| Error::Invalid)
+}
+fn encode(style: &Style) -> Result<Value, Error> {
+    Value::new(1, &style.encode().map_err(|_| Error::Invalid)?)
+}
+fn builtin(reference: &Reference) -> Result<Option<Value>, Error> {
+    match reference {
+        Reference::BuiltIn(k) => Ok(Some(encode(&preset(k)?.style())?)),
+        Reference::Custom(_) => Ok(None),
+    }
+}
+
+pub struct Book(Library);
+pub struct Panel {
+    pub target: Target,
+    pub revision: Revision,
+    pub style: Style,
+    pub name: String,
+    pub edited: bool,
+    pub base: Option<Reference>,
+    pub can_undo: bool,
+    pub scope: Level,
+    pub tiles: Vec<Tile>,
+    pub more: bool,
+}
+pub struct Tile {
+    pub group: &'static str,
+    pub reference: Option<Reference>,
+    pub name: String,
+    pub style: Style,
+    pub selected: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    File,
+    Type,
+    All,
+    Plain,
+}
+#[derive(Clone)]
+pub enum Intent {
+    Pick(Reference),
+    Edit(Box<Style>, Option<Revision>),
+    Reset,
+    Inherit,
+    Save(String),
+    Duplicate(Reference, String),
+    Rename(StyleId, String),
+    Update,
+    Delete(StyleId),
+    Type,
+    All,
+    Undo,
+}
+
+pub const PAGE: usize = 12;
+impl Book {
+    pub fn load(root: &Path) -> Result<Self, Error> {
+        Library::load_private(root).map(Self)
+    }
+    fn resolve(&self, target: &Target, r: &Reference) -> Result<(String, Style), Error> {
+        match r {
+            Reference::BuiltIn(k) => {
+                let p = preset(k)?;
+                Ok((p.name().into(), p.style()))
+            }
+            Reference::Custom(id) => {
+                let (name, value) = self
+                    .0
+                    .style(&target.0.family, *id)
+                    .ok_or(Error::UnknownStyle)?;
+                Ok((name.into(), decode(value)?))
+            }
+        }
+    }
+    pub fn panel(&self, target: Target, page: usize) -> Result<Panel, Error> {
+        let current = self.0.effective(&target.0);
+        let scope = match current.scope {
+            None => Level::Plain,
+            Some(Scope::All) => Level::All,
+            Some(Scope::Type(_)) => Level::Type,
+            Some(Scope::File(_)) => Level::File,
+        };
+        let (base, edited) = match current.choice {
+            Choice::Use(r) => (Some(r), None),
+            Choice::Edited { base, value } => (base, Some(decode(&value)?)),
+        };
+        let (name, original) = match &base {
+            Some(r) => self.resolve(&target, r)?,
+            None => (labels::CUSTOM.into(), Preset::Plain.style()),
+        };
+        let mut tiles = Vec::new();
+        if let Some(style) = &edited {
+            tiles.push(Tile {
+                group: labels::YOURS,
+                reference: None,
+                name: labels::EDITED.into(),
+                style: style.clone(),
+                selected: true,
+            });
+        }
+        let mut add = |group, r| {
+            let (name, style) = self.resolve(&target, &r)?;
+            tiles.push(Tile {
+                group,
+                selected: edited.is_none() && base.as_ref() == Some(&r),
+                reference: Some(r),
+                name,
+                style,
+            });
+            Ok::<_, Error>(())
+        };
+        let mut saved = self
+            .0
+            .styles(&target.0.family)
+            .skip(page.saturating_mul(PAGE));
+        for (id, _, _) in saved.by_ref().take(PAGE) {
+            add(labels::YOURS, Reference::Custom(id))?;
+        }
+        let more = saved.next().is_some();
+        for (i, (name, _)) in PRESETS.iter().enumerate() {
+            add(
+                match i {
+                    0..3 => labels::SIMPLE,
+                    3..9 => labels::LINES,
+                    _ => labels::FILLED,
+                },
+                Reference::BuiltIn(key(name)),
+            )?;
+        }
+        Ok(Panel {
+            target,
+            revision: self.0.revision(),
+            style: edited.clone().unwrap_or(original),
+            name,
+            edited: edited.is_some(),
+            base,
+            can_undo: self.0.can_undo(),
+            scope,
+            tiles,
+            more,
+        })
+    }
+    pub fn apply(&mut self, panel: &Panel, intent: Intent) -> Result<(), Error> {
+        if panel.revision != self.0.revision() {
+            return Err(Error::Stale);
+        }
+        let t = &panel.target.0;
+        let name = |s: String| {
+            let trimmed = s.trim();
+            if trimmed.chars().count() > 24 || trimmed.is_empty() {
+                return Err(Error::Invalid);
+            }
+            if PRESETS
+                .iter()
+                .any(|(_, p)| p.name().eq_ignore_ascii_case(trimmed))
+            {
+                return Err(Error::NameTaken);
+            }
+            Ok(trimmed.to_owned())
+        };
+        let scope = || match panel.scope {
+            Level::File => Scope::File(t.file),
+            Level::Type => Scope::Type(t.kind.clone()),
+            Level::All => Scope::All,
+            Level::Plain => Scope::File(t.file),
+        };
+        let change = match intent {
+            Intent::Pick(r) => {
+                self.resolve(&panel.target, &r)?;
+                if !panel.edited && panel.base.as_ref() == Some(&r) && panel.scope != Level::File {
+                    return Ok(());
+                }
+                Change::Pick(r)
+            }
+            Intent::Edit(style, _) if *style == panel.style => return Ok(()),
+            Intent::Edit(style, run) => Change::Edit {
+                value: encode(&style)?,
+                builtin: panel.base.as_ref().map(builtin).transpose()?.flatten(),
+                run,
+            },
+            Intent::Reset => panel
+                .base
+                .clone()
+                .map_or_else(|| Change::Reset(scope()), Change::Pick),
+            Intent::Inherit => Change::Reset(scope()),
+            Intent::Save(s) => Change::SaveAs { name: name(s)? },
+            Intent::Duplicate(source, s) => Change::Duplicate {
+                name: name(s)?,
+                builtin: builtin(&source)?,
+                source,
+            },
+            Intent::Rename(id, s) => Change::Rename(id, name(s)?),
+            Intent::Update => Change::Update,
+            Intent::Delete(id) => Change::Delete(id),
+            Intent::Type => Change::SetDefault(DefaultScope::Type),
+            Intent::All => Change::SetDefault(DefaultScope::All),
+            Intent::Undo => Change::Undo,
+        };
+        self.0.change(panel.revision, t, change).map(|_| ())
+    }
+}

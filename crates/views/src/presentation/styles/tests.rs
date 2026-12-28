@@ -1,0 +1,202 @@
+use super::*;
+use crate::table_style::*;
+use std::{
+    fs,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Self {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pell-styles-{}-{n}", std::process::id()));
+        fs::create_dir(&dir).expect("new disposable root");
+        Self(dir.canonicalize().expect("absolute path"))
+    }
+    fn root(&self) -> PathBuf {
+        self.0.join("private")
+    }
+    fn file(&self, name: &str, delimiter: u8) -> Target {
+        Target::file(&self.0.join(name), delimiter).expect("absolute")
+    }
+    fn open(&self) -> Book {
+        Book::load(&self.root()).expect("read")
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).expect("cleanup");
+    }
+}
+fn show(book: &Book, target: &Target) -> Panel {
+    book.panel(target.clone(), 0).expect("panel")
+}
+fn apply(book: &mut Book, target: &Target, intent: Intent) -> Panel {
+    book.apply(&show(book, target), intent).expect("publish");
+    show(book, target)
+}
+fn pick(name: &str) -> Intent {
+    Intent::Pick(Reference::BuiltIn(key(name)))
+}
+
+#[test]
+fn file_type_all_and_restart() {
+    let dir = Scratch::new();
+    let a = dir.file("private name.csv", b',');
+    let b = dir.file("b.csv", b',');
+    let t = dir.file("c.tsv", b'\t');
+    let mut book = dir.open();
+    let initial = show(&book, &a);
+    assert_eq!(initial.tiles.len(), 15);
+    assert_eq!(initial.style, Preset::Plain.style());
+    assert_eq!(
+        book.apply(&initial, Intent::Save("No changes".into())),
+        Err(Error::Invalid)
+    );
+    assert!(!dir.root().exists());
+    apply(&mut book, &a, pick("grid"));
+    apply(&mut book, &a, Intent::All);
+    apply(&mut book, &a, pick("striped"));
+    apply(&mut book, &a, Intent::Type);
+    apply(&mut book, &a, pick("card"));
+    let mut book = dir.open();
+    assert_eq!(show(&book, &a).style, Preset::Card.style());
+    assert_eq!(show(&book, &b).style, Preset::Striped.style());
+    assert_eq!(show(&book, &t).style, Preset::Grid.style());
+    assert!(apply(&mut book, &a, pick("striped")).scope == Level::Type);
+    apply(&mut book, &t, pick("heat"));
+    apply(&mut book, &t, Intent::Type);
+    apply(&mut book, &a, pick("bars"));
+    apply(&mut book, &a, Intent::All);
+    assert!(show(&book, &a).scope == Level::All);
+    assert_eq!(show(&book, &b).style, Preset::Bars.style());
+    assert_eq!(show(&book, &t).style, Preset::Heat.style());
+    assert!(
+        !fs::read_to_string(dir.root().join("styles"))
+            .expect("library")
+            .contains("private name")
+    );
+}
+
+#[test]
+fn edited_steps_and_shared_appearances() {
+    let dir = Scratch::new();
+    let a = dir.file("a.csv", b',');
+    let b = dir.file("b.csv", b',');
+    let mut book = dir.open();
+    let initial = show(&book, &a);
+    let mut style = initial.style.clone();
+    for size in [14, 15, 16] {
+        style.row.size = size;
+        assert!(
+            apply(
+                &mut book,
+                &a,
+                Intent::Edit(Box::new(style.clone()), Some(initial.revision))
+            )
+            .edited
+        );
+    }
+    assert_eq!(apply(&mut book, &a, Intent::Undo).style, initial.style);
+    apply(&mut book, &a, Intent::Edit(Box::new(style.clone()), None));
+    assert!(!apply(&mut book, &a, Intent::Edit(Box::new(initial.style), None)).edited);
+    apply(&mut book, &a, Intent::Edit(Box::new(style.clone()), None));
+    let saved = apply(&mut book, &a, Intent::Save("Måne".into()));
+    let Some(Reference::Custom(id)) = saved.base else {
+        panic!("custom")
+    };
+    apply(&mut book, &b, Intent::Pick(Reference::Custom(id)));
+    apply(&mut book, &a, Intent::Rename(id, "Night".into()));
+    assert_eq!(show(&book, &b).name, "Night");
+    style.total.ink = Some(Ink::Green);
+    apply(&mut book, &a, Intent::Edit(Box::new(style.clone()), None));
+    apply(&mut book, &a, Intent::Update);
+    assert_eq!(show(&book, &b).style, style);
+    let copy = apply(
+        &mut book,
+        &a,
+        Intent::Duplicate(Reference::Custom(id), "Copy".into()),
+    );
+    assert_eq!(copy.tiles.len(), 17);
+    apply(&mut book, &a, Intent::Delete(id));
+    let book = dir.open();
+    for target in [a, b] {
+        let panel = show(&book, &target);
+        assert!(panel.edited && panel.base.is_none());
+        assert_eq!(panel.style, style);
+    }
+}
+
+#[test]
+fn stale_and_unavailable_never_replace() {
+    let dir = Scratch::new();
+    let a = dir.file("a.csv", b',');
+    let mut book = dir.open();
+    let mut stale = dir.open();
+    let first = show(&book, &a);
+    apply(&mut book, &a, pick("card"));
+    assert_eq!(book.apply(&first, pick("grid")), Err(Error::Stale));
+    assert!(stale.apply(&show(&stale, &a), pick("grid")).is_err());
+    assert_eq!(show(&dir.open(), &a).style, Preset::Card.style());
+    fs::write(dir.root().join("styles"), "damaged").expect("damage");
+    assert!(Book::load(&dir.root()).is_err());
+    assert_eq!(
+        fs::read(dir.root().join("styles")).expect("read"),
+        b"damaged"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn identity_is_non_lossy_and_linked_root_is_rejected() {
+    use std::{
+        ffi::OsStr,
+        os::unix::{ffi::OsStrExt, fs::symlink},
+    };
+    let dir = Scratch::new();
+    let target = |byte, delimiter| Target::file(&dir.0.join(OsStr::from_bytes(&[byte])), delimiter);
+    assert!(target(0xff, b',') != target(0xfe, b','));
+    assert!(target(0xff, b',') != target(0xff, b'\t'));
+    assert!(target(0xff, b',') == target(0xff, b','));
+    symlink(&dir.0, dir.root()).expect("link");
+    assert!(Book::load(&dir.root()).is_err());
+}
+
+#[test]
+fn layer_choices_keep_links_and_recover_dependencies() {
+    let mut s = Preset::Plain.style();
+    for p in Preset::ALL {
+        for (part, _) in Part::ALL {
+            for group in groups(&p.style(), part) {
+                for choice in group.options {
+                    assert_eq!(
+                        decode(&encode(&choice.style).expect("encode")).expect("decode"),
+                        choice.style
+                    );
+                }
+            }
+        }
+    }
+    let change = |s: &Style, part, label, option: &str| {
+        groups(s, part)
+            .into_iter()
+            .find(|g| g.label == label)
+            .expect("group")
+            .options
+            .into_iter()
+            .find(|o| o.label == option)
+            .expect("choice")
+            .style
+    };
+    s = change(&s, Part::Lines, labels::PATTERN.0, "Dotted");
+    assert_eq!(s.visible().pattern, Some(Pattern::Dotted));
+    s = change(&s, Part::Pinned, labels::INK.0, "Green");
+    assert_eq!(s.pinned.ink, Some(Ink::Green));
+    s = change(&s, Part::Pinned, labels::INK.0, labels::LINK);
+    s.head.ink = Ink::Gold;
+    assert_eq!(s.pinned.resolve(&s.head).ink, Ink::Gold);
+}

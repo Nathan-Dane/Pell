@@ -1,0 +1,428 @@
+//! The tab host owns one checked library. A worker exclusively owns it during
+//! reads and publication. Results are projected again for the mounted file.
+use super::{Host, Palette};
+use crate::field::{Event, TextField};
+use gpui::{Context, Div, Entity, FocusHandle, ScrollHandle, Stateful, Window, prelude::*};
+use pell_views::{
+    operations::OpenId,
+    presentation::{
+        field::Field,
+        styles::{
+            self, Book, Error, Intent, Panel, Part, Reference, Revision, Step, StyleId, Target,
+            labels as l,
+        },
+    },
+    table_style::{Font, Role, Style},
+};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+mod render;
+
+#[derive(Default)]
+pub(super) struct State {
+    book: Option<Book>,
+    panel: Option<Arc<Panel>>,
+    owner: Option<(OpenId, Target)>,
+    busy: bool,
+    error: Option<&'static str>,
+    open: bool,
+    part: Part,
+    page: usize,
+    preview: bool,
+    question: Option<Question>,
+    field: Option<Entity<TextField>>,
+    scroll: ScrollHandle,
+    focus: Option<FocusHandle>,
+    stops: Vec<(FocusHandle, usize)>,
+    epoch: usize,
+    run: Option<(Step, Instant, Revision)>,
+    text: Option<Role>,
+}
+#[derive(Clone)]
+enum Question {
+    Options(usize),
+    Name,
+    Duplicate(Reference),
+    Rename(StyleId),
+    Family(Option<Role>),
+    Default,
+}
+#[derive(Clone)]
+enum Action {
+    Open,
+    Close,
+    Cancel,
+    Reload,
+    Part(Part),
+    Page(usize),
+    Ask(Question, String),
+    Submit,
+    Apply(Intent),
+    Edit(Reference),
+    Adjust(Box<Style>, Option<Step>, Option<Role>),
+    Compact(bool),
+    Total(bool),
+    Preview(bool),
+}
+#[derive(Clone, Copy)]
+struct Facts {
+    header: bool,
+    total: bool,
+    compact: bool,
+    pins: usize,
+    columns: usize,
+}
+
+fn local_root() -> Result<PathBuf, Error> {
+    #[cfg(windows)]
+    let path = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("Pell Styles"));
+    #[cfg(target_os = "macos")]
+    let path = std::env::home_dir().map(|p| p.join("Library/Application Support/Pell Styles"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let path = std::env::home_dir().map(|p| p.join(".pell-styles"));
+    path.filter(|p| p.is_absolute())
+        .ok_or(Error::Unavailable(std::io::ErrorKind::NotFound))
+}
+
+impl State {
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Host>) {
+        if let Some(field) = self.field.take() {
+            field.update(cx, |field, cx| field.retire(window, cx));
+        }
+        self.question = None;
+        self.stops.clear();
+        self.epoch += 1;
+        self.run = None;
+        self.scroll = ScrollHandle::default();
+    }
+    fn focus_panel(&mut self, window: &mut Window, cx: &mut Context<Host>) {
+        let focus = self.focus.get_or_insert_with(|| cx.focus_handle());
+        window.focus(focus, cx);
+    }
+}
+
+impl Host {
+    fn style_target(&mut self) -> Option<(OpenId, Target)> {
+        let open = self.table_surface()?.open;
+        let delimiter = self
+            .sessions
+            .active_table_mut()?
+            .index_key()
+            .dialect
+            .delimiter;
+        let path = self.sessions.active()?.path()?;
+        Some((open, Target::file(&path, delimiter)?))
+    }
+
+    pub(super) fn retire_styles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.tabs.styles;
+        if state.preview
+            && let Some(mut grid) = self.sessions.active_table_mut()
+        {
+            grid.set_pinned_preview(false);
+        }
+        state.dismiss(window, cx);
+        state.open = false;
+        state.preview = false;
+        state.owner = None;
+        state.panel = None;
+        state.page = 0;
+        state.part = Part::Styles;
+        state.text = None;
+    }
+
+    // Only this boundary writes grid presentation. Neither document history
+    // nor table index identity is used as a saved appearance key.
+    pub(super) fn style_layer(
+        &mut self,
+        root: Stateful<Div>,
+        p: Palette,
+        live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let target = self.style_target();
+        if self.tabs.styles.owner != target {
+            self.retire_styles(window, cx);
+            self.tabs.styles.owner = target.clone();
+        }
+        let Some((_, target)) = target else {
+            return root;
+        };
+        if self.tabs.styles.book.is_none()
+            && !self.tabs.styles.busy
+            && self.tabs.styles.error.is_none()
+        {
+            self.load_styles(cx);
+        }
+        let state = &mut self.tabs.styles;
+        if let Some(book) = &state.book
+            && state.panel.is_none()
+        {
+            match book.panel(target, state.page) {
+                Ok(panel) => state.panel = Some(Arc::new(panel)),
+                Err(_) => state.error = Some(l::FAIL),
+            }
+        }
+        let Some(mut grid) = self.sessions.active_table_mut() else {
+            return root;
+        };
+        if let Some(panel) = &state.panel
+            && grid.style() != &panel.style
+        {
+            grid.set_style(panel.style.clone());
+            cx.notify();
+        }
+        let facts = Facts {
+            header: grid.header(),
+            total: grid.total(),
+            compact: grid.compact(),
+            pins: grid.requested_pins(),
+            columns: grid.index().columns(),
+        };
+        if state.preview && (!live || facts.pins > 0 || facts.columns <= 1) {
+            state.preview = false;
+            grid.set_pinned_preview(false);
+            cx.notify();
+        }
+        if !live || self.table_blocked() {
+            return root;
+        }
+        root.child(self.render_styles(p, facts, window, cx))
+    }
+
+    fn load_styles(&mut self, cx: &mut Context<Self>) {
+        let state = &mut self.tabs.styles;
+        if state.busy {
+            return;
+        }
+        state.busy = true;
+        state.error = None;
+        state.epoch += 1;
+        let task =
+            cx.background_spawn(async move { local_root().and_then(|root| Book::load(&root)) });
+        cx.spawn(async move |host, cx| {
+            let result = task.await;
+            let _ = host.update(cx, |host, cx| {
+                let state = &mut host.tabs.styles;
+                state.busy = false;
+                match result {
+                    Ok(book) => {
+                        state.book = Some(book);
+                        state.panel = None;
+                    }
+                    Err(_) => state.error = Some(l::FAIL),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn write_style(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.tabs.styles;
+        if state.busy {
+            return;
+        }
+        let Some(panel) = state.panel.clone() else {
+            return;
+        };
+        let Some(mut book) = state.book.take() else {
+            return;
+        };
+        state.busy = true;
+        state.error = None;
+        state.epoch += 1;
+        let epoch = state.epoch;
+        let owner = state.owner.clone();
+        let task = cx.background_spawn(async move {
+            let result = book.apply(&panel, intent);
+            (book, result)
+        });
+        cx.spawn_in(window, async move |host, cx| {
+            let (book, result) = task.await;
+            let _ = host.update_in(cx, |host, window, cx| {
+                let state = &mut host.tabs.styles;
+                state.book = Some(book);
+                state.busy = false;
+                match result {
+                    Ok(()) => {
+                        state.panel = None;
+                        if state.epoch == epoch && state.owner == owner && state.question.is_some()
+                        {
+                            state.dismiss(window, cx);
+                            state.focus_panel(window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        state.error = Some(l::error(&error));
+                        state.run = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ask_style(
+        &mut self,
+        ask: Question,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = &mut self.tabs.styles;
+        state.dismiss(window, cx);
+        if matches!(ask, Question::Default | Question::Options(_)) {
+            state.focus_panel(window, cx);
+        } else {
+            let Ok(mut model) = Field::new(value, 128) else {
+                return;
+            };
+            let _ = model.select(&model.target(), 0, value.len());
+            let field = cx.new(|cx| TextField::new(model, window, cx));
+            cx.subscribe_in(&field, window, |host, emitter, event, window, cx| {
+                if host.tabs.styles.field.as_ref() != Some(emitter) {
+                    return;
+                }
+                let action = match event {
+                    Event::Submit(_) => Action::Submit,
+                    Event::Escape => Action::Cancel,
+                    Event::Change(_) => {
+                        cx.notify();
+                        return;
+                    }
+                };
+                host.style_action(action, window, cx);
+            })
+            .detach();
+            let focus = field.read(cx).focus().clone();
+            window.focus(&focus, cx);
+            state.field = Some(field);
+        }
+        state.question = Some(ask);
+    }
+
+    fn style_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_blocked()
+            || self.style_target() != self.tabs.styles.owner
+            || self.tabs.styles.owner.is_none()
+        {
+            return;
+        }
+        if matches!(action, Action::Open) {
+            if self.commit_table_input(window, cx) {
+                return;
+            }
+            self.leave_table(window, cx);
+        }
+        let state = &mut self.tabs.styles;
+        if !matches!(action, Action::Adjust(_, Some(_), _)) {
+            state.run = None;
+        }
+        match action {
+            Action::Open => {
+                state.epoch += 1;
+                state.open = true;
+                state.preview = false;
+                state.focus_panel(window, cx);
+            }
+            Action::Close => {
+                self.retire_styles(window, cx);
+                self.focus_screen(window, cx);
+            }
+            Action::Cancel => {
+                state.dismiss(window, cx);
+                state.focus_panel(window, cx);
+            }
+            Action::Reload => {
+                state.dismiss(window, cx);
+                self.load_styles(cx);
+            }
+            Action::Page(page) => {
+                state.page = page;
+                state.panel = None;
+                state.dismiss(window, cx);
+                state.focus_panel(window, cx);
+            }
+            Action::Part(part) => {
+                state.part = part;
+                state.text = None;
+                state.preview = false;
+                state.dismiss(window, cx);
+                state.focus_panel(window, cx);
+                if let Some(mut grid) = self.sessions.active_table_mut() {
+                    grid.set_pinned_preview(false);
+                }
+            }
+            Action::Preview(on) => {
+                state.preview = on && state.part == Part::Pinned;
+                if let Some(mut grid) = self.sessions.active_table_mut() {
+                    grid.set_pinned_preview(state.preview);
+                }
+            }
+            Action::Compact(on) => {
+                if let Some(mut grid) = self.sessions.active_table_mut() {
+                    grid.set_compact(on);
+                }
+            }
+            Action::Total(on) => {
+                if let Some(mut grid) = self.sessions.active_table_mut() {
+                    grid.set_total(on);
+                }
+            }
+            Action::Ask(ask, value) => self.ask_style(ask, &value, window, cx),
+            Action::Submit => {
+                let Some(value) = state.field.as_ref().and_then(|f| f.read(cx).submittable())
+                else {
+                    return;
+                };
+                let value = value.trim().to_owned();
+                let intent = match state.question.clone() {
+                    Some(Question::Name) => Intent::Save(value),
+                    Some(Question::Rename(id)) => Intent::Rename(id, value),
+                    Some(Question::Duplicate(r)) => Intent::Duplicate(r, value),
+                    Some(Question::Family(role)) => {
+                        let Some(panel) = &state.panel else { return };
+                        let mut style = panel.style.clone();
+                        styles::font(&mut style, role, Font::Family(value));
+                        Intent::Edit(Box::new(style), None)
+                    }
+                    _ => return,
+                };
+                self.write_style(intent, window, cx);
+            }
+            Action::Apply(intent) => self.write_style(intent, window, cx),
+            Action::Edit(r) => {
+                state.part = Part::Table;
+                state.dismiss(window, cx);
+                state.focus_panel(window, cx);
+                self.write_style(Intent::Pick(r), window, cx);
+            }
+            Action::Adjust(style, step, role) => {
+                let Some(panel) = &state.panel else { return };
+                if role.is_some() {
+                    state.text = role;
+                }
+                let run = step.map(|step| {
+                    let token = state
+                        .run
+                        .filter(|(last, time, _)| {
+                            *last == step && time.elapsed() < Duration::from_millis(800)
+                        })
+                        .map_or(panel.revision, |(_, _, token)| token);
+                    state.run = Some((step, Instant::now(), token));
+                    token
+                });
+                self.write_style(Intent::Edit(style, run), window, cx);
+            }
+        }
+        cx.notify();
+    }
+}

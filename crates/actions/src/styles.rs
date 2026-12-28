@@ -415,6 +415,7 @@ impl Family {
 type Families = BTreeMap<Key, Family>;
 
 pub struct Library {
+    private: bool,
     path: PathBuf,
     disk: Option<save::Version>,
     revision: Revision,
@@ -426,20 +427,37 @@ pub struct Library {
 }
 
 impl Library {
+    /// Validate the host's local directory on load and before each write.
+    /// A first visit does not create even the directory.
+    pub fn load_private(root: &Path) -> Result<Self, Error> {
+        let exists = pell_storage::styles::directory(root, false)
+            .map_err(|e| Error::Unavailable(e.kind()))?;
+        Self::read(root, true, exists)
+    }
+
     /// Reserve styles and styles.lock under an existing absolute, private,
     /// local directory with reliable locks. Only absence selects defaults.
     pub fn load(root: &Path) -> Result<Self, Error> {
+        Self::read(root, false, true)
+    }
+
+    fn read(root: &Path, private: bool, exists: bool) -> Result<Self, Error> {
         let path = root.join("styles");
-        let disk = match save::probe_within(&path, MAX_BYTES) {
-            Ok(version) => Some(version),
-            Err(e) if e.kind() == ErrorKind::NotFound && root.is_dir() => None,
-            Err(e) => return Err(Error::Unavailable(e.kind())),
+        let disk = if !exists {
+            None
+        } else {
+            match save::probe_within(&path, MAX_BYTES) {
+                Ok(version) => Some(version),
+                Err(e) if e.kind() == ErrorKind::NotFound && root.is_dir() => None,
+                Err(e) => return Err(Error::Unavailable(e.kind())),
+            }
         };
         let (last, families) = match &disk {
             Some(version) => codec::decode(version.text())?,
             None => (0, Families::new()),
         };
         Ok(Self {
+            private,
             path,
             disk,
             revision: Revision(crate::OpenId::new()),
@@ -518,6 +536,18 @@ impl Library {
             (next, created)
         };
         let text = codec::encode(last, &next)?;
+        if self.private {
+            let root = self.path.parent().ok_or(Error::Invalid)?;
+            if !pell_storage::styles::directory(root, self.disk.is_none() && !next.is_empty())
+                .map_err(|e| Error::Unavailable(e.kind()))?
+            {
+                return if self.disk.is_none() {
+                    Ok(None)
+                } else {
+                    Err(Error::Stale)
+                };
+            }
+        }
         let written = match &self.disk {
             Some(version) => save::replace_settings(&self.path, version, &text),
             None if next.is_empty() => {

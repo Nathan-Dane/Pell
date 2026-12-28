@@ -43,6 +43,7 @@ mod details;
 mod outline;
 mod overview;
 mod reorder;
+mod styles;
 pub(super) mod tab_list;
 
 /// Window state that belongs to one tab. The mounted tab's copy lives in `Host`.
@@ -72,6 +73,7 @@ impl NativeState {
 
 #[derive(Default)]
 pub(super) struct Tabs {
+    styles: styles::State,
     pub(super) byte_metrics: crate::content::ByteMetrics,
     /// Native state of every inactive tab. `WindowSessions` alone owns their order.
     parked: HashMap<OpenId, NativeState>,
@@ -225,6 +227,9 @@ impl Host {
             return;
         }
         reason.before_switch(&mut self.sessions, id);
+        if self.sessions.active_id() != Some(id) {
+            self.retire_styles(window, cx);
+        }
         // Retire input against the outgoing document before it is parked.
         self.end_input(window, cx);
         let previous = self.sessions.active_id();
@@ -1366,7 +1371,7 @@ impl Host {
         root: Stateful<Div>,
         p: Palette,
         controls: HeaderControls,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let chrome = self.chrome(window);
@@ -1653,7 +1658,7 @@ impl Host {
         } else {
             root
         };
-        root.child(
+        let root = root.child(
             layer
                 .island(p)
                 .when(covered, |el| el.occlude())
@@ -1664,7 +1669,8 @@ impl Host {
         )
         .child(strip)
         .child(trailing)
-        .when(!passive, |root| root.child(self.move_status()))
+        .when(!passive, |root| root.child(self.move_status()));
+        self.style_layer(root, p, !passive && !covered, window, cx)
     }
 }
 

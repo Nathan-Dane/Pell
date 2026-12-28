@@ -13,6 +13,7 @@ use pell_design::appearance::{
 use pell_views::presentation::{Control, State};
 
 pub(super) use pell_design::appearance::ControlRole as ButtonKind;
+pub(crate) mod panel;
 
 pub(super) const BUTTON_BORDER: f32 = 2.;
 pub(super) const BUTTON_PADDING: f32 = 9.;

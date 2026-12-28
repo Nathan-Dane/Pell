@@ -1,0 +1,356 @@
+use super::labels as l;
+use crate::table_style::*;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Part {
+    #[default]
+    Styles,
+    Table,
+    Header,
+    Rows,
+    Lines,
+    Pinned,
+    Total,
+}
+impl Part {
+    pub const ALL: [(Self, &'static str); 7] = [
+        (Self::Styles, l::STYLES),
+        (Self::Table, l::TABLE),
+        (Self::Header, l::HEADER),
+        (Self::Rows, l::ROWS),
+        (Self::Lines, l::LINES),
+        (Self::Pinned, l::PINNED),
+        (Self::Total, l::TOTAL),
+    ];
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Size(Role),
+    Places,
+}
+
+pub struct OptionView {
+    pub label: String,
+    pub selected: bool,
+    pub style: Style,
+}
+pub struct Group {
+    pub label: &'static str,
+    pub options: Vec<OptionView>,
+    pub step: Option<Step>,
+    pub role: Option<Role>,
+}
+type Labels = (&'static str, &'static [&'static str]);
+fn choices<T: Clone + PartialEq>(
+    s: &Style,
+    labels: Labels,
+    values: &[T],
+    current: Option<&T>,
+    set: impl Fn(&mut Style, T),
+) -> Group {
+    let options = values
+        .iter()
+        .zip(labels.1)
+        .map(|(value, label)| {
+            let mut style = s.clone();
+            set(&mut style, value.clone());
+            OptionView {
+                label: (*label).into(),
+                selected: Some(value) == current,
+                style,
+            }
+        })
+        .collect();
+    Group {
+        label: labels.0,
+        options,
+        step: None,
+        role: None,
+    }
+}
+const FONTS: [Font; 4] = [Font::Sans, Font::Serif, Font::Mono, Font::Rounded];
+
+/// Hidden dependencies remain selectable. Style::apply restores their prerequisites.
+pub fn groups(s: &Style, part: Part) -> Vec<Group> {
+    let v = s.visible();
+    let mut list = Vec::new();
+    match part {
+        Part::Styles => {}
+        Part::Table => {
+            list.push(choices(s, l::FONTS, &FONTS, s.common_font(), |s, f| {
+                s.apply(Change::Font(f))
+            }));
+            list.push(choices(
+                s,
+                l::SURFACE,
+                Surface::ALL,
+                Some(&s.surface),
+                |s, x| s.surface = x,
+            ));
+            list.push(choices(
+                s,
+                l::PIECES,
+                Pieces::ALL,
+                Some(&s.pieces),
+                |s, x| s.apply(Change::Pieces(x)),
+            ));
+            list.push(choices(
+                s,
+                l::CORNERS,
+                Corners::ALL,
+                v.corners.as_ref(),
+                |s, x| s.apply(Change::Corners(x)),
+            ));
+        }
+        Part::Header => {
+            list.push(choices(
+                s,
+                l::HEAD_FILL,
+                Header::ALL,
+                Some(&s.header),
+                |s, x| s.header = x,
+            ));
+            text(&mut list, s, Role::Header);
+            list.push(choices(
+                s,
+                l::HEAD_LINE,
+                HeaderLine::ALL,
+                Some(&v.header_line),
+                |s, x| s.apply(Change::HeaderLine(x)),
+            ));
+        }
+        Part::Rows => {
+            list.push(choices(s, l::FILL, Fill::ALL, Some(&s.fill), |s, x| {
+                s.apply(Change::Fill(x))
+            }));
+            list.push(choices(
+                s,
+                l::FILL_SHADE,
+                Shade::ALL,
+                v.fill_shade.as_ref(),
+                |s, x| s.apply(Change::FillShade(x)),
+            ));
+            text(&mut list, s, Role::Row);
+            text(&mut list, s, Role::Number);
+            list.push(choices(
+                s,
+                l::MARKS,
+                Numbers::ALL,
+                Some(&s.numbers),
+                |s, x| s.numbers = x,
+            ));
+            let mut decimals = choices(s, l::PLACES, Places::ALL, Some(&s.places), |s, x| {
+                s.places = x
+            });
+            decimals.step = Some(Step::Places);
+            list.push(decimals);
+        }
+        Part::Lines => {
+            list.push(choices(
+                s,
+                l::ROWS_LINE,
+                RowLines::ALL,
+                Some(&v.rows),
+                |s, x| s.apply(Change::Rows(x)),
+            ));
+            list.push(choices(
+                s,
+                l::COLS_LINE,
+                ColumnLines::ALL,
+                Some(&v.columns),
+                |s, x| s.apply(Change::Columns(x)),
+            ));
+            list.push(choices(
+                s,
+                l::PATTERN,
+                Pattern::ALL,
+                v.pattern.as_ref(),
+                |s, x| s.apply(Change::Pattern(x)),
+            ));
+            list.push(choices(
+                s,
+                l::LINE_SHADE,
+                Shade::ALL,
+                v.line_shade.as_ref(),
+                |s, x| s.apply(Change::LineShade(x)),
+            ));
+            list.push(choices(s, l::EDGE, Edge::ALL, Some(&v.edge), |s, x| {
+                s.apply(Change::Edge(x))
+            }));
+            list.push(choices(
+                s,
+                l::STROKE,
+                Stroke::ALL,
+                v.stroke.as_ref(),
+                |s, x| s.apply(Change::Stroke(x)),
+            ));
+        }
+        Part::Pinned => {
+            list.push(choices(
+                s,
+                l::ACCENT,
+                Accent::ALL,
+                Some(&s.pinned_fill),
+                |s, x| s.pinned_fill = x,
+            ));
+            text(&mut list, s, Role::Pinned);
+        }
+        Part::Total => {
+            list.push(choices(
+                s,
+                l::ACCENT,
+                Accent::ALL,
+                Some(&s.total_fill),
+                |s, x| s.total_fill = x,
+            ));
+            text(&mut list, s, Role::Total);
+            list.push(choices(
+                s,
+                l::TOTAL_LINE,
+                TotalLine::ALL,
+                Some(&v.total_line),
+                |s, x| s.apply(Change::TotalLine(x)),
+            ));
+        }
+    }
+    list
+}
+
+fn linked(s: &mut Style, role: Role) -> Option<&mut Overrides> {
+    match role {
+        Role::Pinned => Some(&mut s.pinned),
+        Role::Total => Some(&mut s.total),
+        Role::Number => Some(&mut s.number),
+        _ => None,
+    }
+}
+fn direct(s: &mut Style, role: Role) -> &mut Text {
+    match role {
+        Role::Header => &mut s.head,
+        Role::Row => &mut s.row,
+        _ => unreachable!(),
+    }
+}
+
+pub fn toggle(s: &mut Style, role: Role, switch: Toggle) {
+    match role {
+        Role::Number => s.number.toggle(&s.row, switch),
+        Role::Pinned => s.pinned.toggle(&s.head, switch),
+        Role::Total => s.total.toggle(&s.head, switch),
+        _ => direct(s, role).toggle(switch),
+    }
+}
+pub fn font(s: &mut Style, role: Option<Role>, font: Font) {
+    match role {
+        None => s.apply(Change::Font(font)),
+        Some(r) => {
+            if let Some(o) = linked(s, r) {
+                o.font = Some(font)
+            } else {
+                direct(s, r).font = font
+            }
+        }
+    }
+}
+fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
+    let (t, own) = match role {
+        Role::Header => (s.head.clone(), None),
+        Role::Row => (s.row.clone(), None),
+        Role::Number => (s.number.resolve(&s.row), Some(&s.number)),
+        Role::Pinned => (s.pinned.resolve(&s.head), Some(&s.pinned)),
+        Role::Total => (s.total.resolve(&s.head), Some(&s.total)),
+    };
+    let start = list.len();
+    if let Some(o) = own {
+        let mut style = s.clone();
+        *linked(&mut style, role).expect("linked role") = Overrides::default();
+        list.push(Group {
+            label: if role == Role::Number {
+                l::NUMBERS
+            } else {
+                l::TEXT
+            },
+            options: vec![OptionView {
+                label: if role == Role::Number {
+                    l::LINK_ROW
+                } else {
+                    l::LINK_HEAD
+                }
+                .into(),
+                selected: o == &Overrides::default(),
+                style,
+            }],
+            step: None,
+            role: Some(role),
+        });
+    }
+    // A linked field follows later parent changes independently of the others.
+    macro_rules! field {
+        ($name:ident,$labels:expr,$values:expr) => {{
+            let mut group = choices(s, $labels, $values, Some(&t.$name), |s, x| {
+                if let Some(o) = linked(s, role) {
+                    o.$name = Some(x)
+                } else {
+                    direct(s, role).$name = x
+                }
+            });
+            if let Some(o) = own {
+                let mut style = s.clone();
+                linked(&mut style, role).expect("linked role").$name = None;
+                group.options.push(OptionView {
+                    label: l::LINK.into(),
+                    selected: o.$name.is_none(),
+                    style,
+                });
+            }
+            list.push(group);
+        }};
+    }
+    field!(font, l::FONTS, &FONTS);
+    field!(weight, l::WEIGHT, Weight::ALL);
+    let mut switches = Vec::new();
+    for (switch, label, selected) in [
+        (Toggle::Bold, l::BOLD, t.weight.value() >= 600),
+        (Toggle::Italic, l::ITALIC, t.italic),
+        (Toggle::Underline, l::UNDERLINE, t.underline),
+    ] {
+        let mut style = s.clone();
+        toggle(&mut style, role, switch);
+        switches.push(OptionView {
+            label: label.into(),
+            selected,
+            style,
+        });
+    }
+    if let Some(o) = own {
+        let mut style = s.clone();
+        linked(&mut style, role).expect("linked role").link_style();
+        switches.push(OptionView {
+            label: l::LINK.into(),
+            selected: o.weight.is_none() && o.italic.is_none() && o.underline.is_none(),
+            style,
+        });
+    }
+    list.push(Group {
+        label: l::STYLE,
+        options: switches,
+        step: None,
+        role: Some(role),
+    });
+    let sizes = [
+        t.size.saturating_sub(1).max(10),
+        t.size,
+        (t.size + 1).min(18),
+    ];
+    field!(size, (l::SIZE, &[l::LESS, "", l::MORE]), &sizes);
+    let size = list.last_mut().expect("size choices");
+    size.options[1].label = t.size.to_string();
+    size.step = Some(Step::Size(role));
+    field!(case, l::CASE, Case::ALL);
+    field!(ink, l::INK, Ink::ALL);
+    field!(align, l::ALIGN, Align::ALL);
+    for group in &mut list[start..] {
+        group.role = Some(role);
+    }
+}

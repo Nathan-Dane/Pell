@@ -16,6 +16,7 @@ mod lines;
 pub mod shell;
 pub mod sidebar;
 mod status;
+pub mod styles;
 pub mod table_tools;
 mod viewport;
 pub use super::en::UNAVAILABLE;

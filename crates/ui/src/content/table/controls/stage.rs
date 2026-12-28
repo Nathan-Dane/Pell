@@ -11,7 +11,7 @@ use gpui::{
 };
 use pell_design::table::{Columns, PREVIEW_CLEARANCE, Viewport};
 use pell_views::table_style::{Role, Style};
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 type Live<'a, 'b> = GridState<'a, &'b mut TablePane>;
 
@@ -23,6 +23,7 @@ pub(super) struct Stage {
     drag: Option<f32>,
     mouse: Option<Target>,
     touch: Option<Target>,
+    touch_in_grid: Rc<Cell<bool>>,
     widths: Option<Widths>,
     scroll: Scroll,
     painted: Option<Rc<Painted>>,
@@ -68,6 +69,7 @@ impl Stage {
             drag: None,
             mouse: None,
             touch: None,
+            touch_in_grid: Rc::default(),
             widths: None,
             scroll: current(live),
             painted: None,
@@ -273,7 +275,7 @@ fn translation(
     let y = first - layout.heading().start;
     if room < 40. * layout.zoom()
         || first < 0.
-        || bottom + y > height
+        || bottom + y + PREVIEW_CLEARANCE > height
         || sizes.iter().enumerate().any(|(i, size)| {
             layout
                 .column(i)
@@ -485,6 +487,49 @@ fn activation(pressed: Option<Target>, released: Option<Target>) -> Option<Role>
     }
 }
 
+// A tap is dispatched as two separate mouse events. Capture both before
+// the panel can handle them, even if the contact began over empty grid space.
+fn crosses_grid(touch: bool, started_inside: bool, ends_inside: bool) -> bool {
+    touch && started_inside && !ends_inside
+}
+
+fn guard_taps(start: Rc<Cell<bool>>, bounds: gpui::Bounds<Pixels>) -> gpui::Canvas<()> {
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            let contact = start.clone();
+            window.on_mouse_event(move |event: &gpui::TouchDragEvent, phase, _, _| {
+                if phase.capture() && event.phase == gpui::TouchPhase::Started {
+                    contact.set(bounds.contains(&event.start_position));
+                }
+            });
+            let down = start.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase.capture()
+                    && crosses_grid(
+                        window.last_input_was_touch(),
+                        down.get(),
+                        bounds.contains(&event.position),
+                    )
+                {
+                    cx.stop_propagation();
+                }
+            });
+            window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                if phase.capture()
+                    && crosses_grid(
+                        window.last_input_was_touch(),
+                        start.get(),
+                        bounds.contains(&event.position),
+                    )
+                {
+                    cx.stop_propagation();
+                }
+            });
+        },
+    )
+}
+
 impl Painted {
     fn matches(&self, live: &GridState<'_, impl std::ops::Deref<Target = TablePane>>) -> bool {
         self.key == live.surface_key()
@@ -600,6 +645,7 @@ impl Host {
         let stage = scene
             .stage
             .get_or_insert_with(|| Box::new(Stage::new(renderer, &live, top)));
+        let root = root.child(guard_taps(stage.touch_in_grid.clone(), bounds));
         let Some((content, painted)) = stage.draw(&live, renderer, p, bounds, window, sheet) else {
             return root;
         };
@@ -997,6 +1043,57 @@ mod tests {
                 200. - 133. * progress
             );
         }
+    }
+
+    #[test]
+    fn fitted_sheet_keeps_the_last_row_clear_or_allows_scrolling() {
+        let mut view = viewport(430.);
+        view.height = 580.;
+        let sizes = [64.; 2];
+        let automatic = pell_design::table::Automatic::new(&sizes, Some(4)).unwrap();
+        let pane = Bounds {
+            left: 0.,
+            top: 0.,
+            right: 430.,
+            bottom: 500.,
+        };
+        let layout = automatic.layout(view, Scroll::default(), pane, 2.);
+        assert_eq!(layout.row_height(), 48.);
+        assert!(translation(&layout, &sizes, 430., 279., HEADER_TOP, 2.).is_some());
+        assert!(translation(&layout, &sizes, 430., 259., HEADER_TOP, 2.).is_none());
+        view.height = 259.;
+        let (columns, offset, vertical) = place(
+            &mut view,
+            &sizes,
+            layout.zoom(),
+            Some(200.),
+            &[],
+            None,
+            Some(1.),
+        )
+        .unwrap();
+        assert!(vertical);
+        let end = columns.preview_layout(
+            view,
+            Scroll {
+                record: usize::MAX,
+                ..Scroll::default()
+            },
+        );
+        assert_eq!(end.row(3).unwrap().end + offset.y.as_f32(), 239.);
+    }
+
+    #[test]
+    fn moving_sheet_cannot_receive_a_tap_started_in_the_grid() {
+        let grid =
+            |height| gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(px(430.), px(height)));
+        let at = point(px(80.), px(320.));
+        let began = grid(400.).contains(&at);
+        let ended = grid(296.).contains(&at);
+        assert!(crosses_grid(true, began, ended));
+        assert!(!crosses_grid(false, began, ended));
+        assert!(!crosses_grid(true, began, began));
+        assert!(!crosses_grid(true, ended, ended));
     }
 
     #[test]

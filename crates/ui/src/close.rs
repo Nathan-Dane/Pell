@@ -186,6 +186,9 @@ impl Host {
         if self.commit_table_input(window, cx) {
             return;
         }
+        if self.defer_style_close() {
+            return;
+        }
         self.sessions.yield_focus();
         if self.file_in_flight() {
             self.hold_file_work(cx);

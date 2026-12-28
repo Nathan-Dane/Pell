@@ -159,6 +159,7 @@ fn builtin(reference: &Reference) -> Result<Option<Value>, Error> {
 }
 
 pub struct Book(Library, Option<Target>);
+#[derive(Clone)]
 pub struct Panel {
     pub target: Target,
     pub revision: Revision,
@@ -173,6 +174,7 @@ pub struct Panel {
     pub tiles: Vec<Tile>,
     pub more: bool,
 }
+#[derive(Clone)]
 pub struct Tile {
     pub group: &'static str,
     pub reference: Option<Reference>,
@@ -201,6 +203,79 @@ pub enum Intent {
     Type,
     All,
     Undo,
+}
+
+/// One slot shared by the panel and its detached publication task on the
+/// application thread. Dropping the panel does not cancel an accepted pick.
+#[derive(Clone, Default)]
+pub struct PendingPicks(std::rc::Rc<std::cell::Cell<Option<Reference>>>);
+
+impl PendingPicks {
+    pub fn replace(&self, reference: Reference) {
+        self.0.set(Some(reference));
+    }
+
+    pub fn take(&self) -> Option<Reference> {
+        self.0.take()
+    }
+}
+
+impl Tile {
+    fn edited(style: &Style) -> Self {
+        Self {
+            group: labels::YOURS,
+            reference: None,
+            name: labels::EDITED.into(),
+            style: style.clone(),
+            selected: true,
+        }
+    }
+}
+
+impl Panel {
+    /// Project only values already available in the panel. The checked write
+    /// keeps the original panel and remains authoritative for scope and undo.
+    pub fn preview_change(&mut self, intent: &Intent) {
+        match intent {
+            Intent::Pick(reference) => {
+                let Some(tile) = self
+                    .tiles
+                    .iter()
+                    .find(|t| t.reference.as_ref() == Some(reference))
+                else {
+                    return;
+                };
+                self.style = tile.style.clone();
+                self.original = self.style.clone();
+                self.name = tile.name.clone();
+                self.base = Some(reference.clone());
+                self.edited = false;
+            }
+            Intent::Edit(style, _) => {
+                self.style = (**style).clone();
+                self.edited = self.style != self.original;
+            }
+            Intent::Reset => {
+                self.style = self.original.clone();
+                self.edited = false;
+            }
+            _ => return,
+        }
+        self.tiles.retain(|t| t.reference.is_some());
+        if self.edited {
+            self.tiles.insert(0, Tile::edited(&self.style));
+        } else if self.base.is_none() {
+            self.base = Some(Reference::BuiltIn(self.target.0.fallback.clone()));
+            self.name = Preset::Plain.name().into();
+        }
+        for tile in &mut self.tiles {
+            tile.selected = if self.edited {
+                tile.reference.is_none()
+            } else {
+                tile.reference == self.base
+            };
+        }
+    }
 }
 
 pub const PAGE: usize = 12;
@@ -322,13 +397,7 @@ impl Book {
         };
         let mut tiles = Vec::new();
         if let Some(style) = &edited {
-            tiles.push(Tile {
-                group: labels::YOURS,
-                reference: None,
-                name: labels::EDITED.into(),
-                style: style.clone(),
-                selected: true,
-            });
+            tiles.push(Tile::edited(style));
         }
         let mut add = |group, r| {
             let (name, style) = self.resolve(&target, &r)?;

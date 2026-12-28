@@ -22,12 +22,36 @@ use std::{
 mod render;
 mod stage;
 
+#[derive(Default, PartialEq)]
+enum Publication {
+    #[default]
+    Idle,
+    Writing,
+    CloseRequested,
+}
+
+impl Publication {
+    fn defer_close(&mut self) -> bool {
+        if *self == Self::Idle {
+            return false;
+        }
+        *self = Self::CloseRequested;
+        true
+    }
+
+    fn finish(&mut self, success: bool) -> bool {
+        std::mem::take(self) == Self::CloseRequested && success
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     book: Option<Book>,
     panel: Option<Arc<Panel>>,
     owner: Option<(OpenId, Target)>,
     busy: bool,
+    publication: Publication,
+    picks: Option<styles::PendingPicks>,
     error: Option<&'static str>,
     failures: styles::PendingFailures,
     open: bool,
@@ -148,6 +172,10 @@ impl State {
 }
 
 impl Host {
+    pub(crate) fn defer_style_close(&mut self) -> bool {
+        self.tabs.styles.publication.defer_close()
+    }
+
     fn style_target(&mut self) -> Option<(OpenId, Target)> {
         let open = self.table_surface()?.open;
         let delimiter = self
@@ -305,12 +333,37 @@ impl Host {
 
     fn write_style(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
         let state = &mut self.tabs.styles;
-        if state.busy {
-            return;
-        }
         let Some(panel) = state.panel.clone() else {
             return;
         };
+        if state.busy && !(state.picks.is_some() && matches!(intent, Intent::Pick(_))) {
+            return;
+        }
+        if let Intent::Pick(reference) = &intent
+            && (state.busy || panel.scope != styles::Level::File)
+            && !panel.edited
+            && panel.base.as_ref() == Some(reference)
+        {
+            return;
+        }
+        if matches!(intent, Intent::Pick(_) | Intent::Edit(..) | Intent::Reset) {
+            let mut preview = panel.clone();
+            Arc::make_mut(&mut preview).preview_change(&intent);
+            if let Some(mut grid) = self.sessions.active_table_mut() {
+                grid.set_style(preview.style.clone());
+            }
+            state.panel = Some(preview);
+        }
+        if state.busy {
+            // Keep only the latest choice while the previous write finishes.
+            if let (Some(picks), Intent::Pick(reference)) = (&state.picks, intent) {
+                picks.replace(reference);
+            }
+            return;
+        }
+        // The detached task owns the pending choice even if the window closes.
+        let picks = matches!(intent, Intent::Pick(_)).then(styles::PendingPicks::default);
+        state.picks = picks.clone();
         let Some(mut book) = state.book.take() else {
             return;
         };
@@ -325,10 +378,12 @@ impl Host {
         state.busy = true;
         state.error = None;
         state.epoch += 1;
+        state.publication = Publication::Writing;
         let epoch = state.epoch;
         let session = state.session;
         let owner = state.owner.clone();
         let target = panel.target.clone();
+        let page = state.page;
         let setting_default = matches!(intent, Intent::Type | Intent::All);
         let saved = matches!(
             intent,
@@ -352,7 +407,21 @@ impl Host {
             (book, result, duplicate)
         });
         cx.spawn_in(window, async move |host, cx| {
-            let (mut book, result, duplicate) = task.await;
+            let (mut book, mut result, duplicate) = task.await;
+            while result.is_ok() {
+                let Some(reference) = picks.as_ref().and_then(styles::PendingPicks::take) else {
+                    break;
+                };
+                let file = target.clone();
+                (book, result) = cx
+                    .background_spawn(async move {
+                        let result = book
+                            .panel(file, page)
+                            .and_then(|panel| book.apply(&panel, Intent::Pick(reference)));
+                        (book, result)
+                    })
+                    .await;
+            }
             let _ = host.update_in(cx, |host, window, cx| {
                 let mounted = host.style_target() == owner;
                 let live = window.is_window_active() && !host.table_blocked();
@@ -365,9 +434,12 @@ impl Host {
                 }
                 state.book = Some(book);
                 state.busy = false;
+                state.picks = None;
+                let close = state.publication.finish(result.is_ok());
+                // Reproject from the last successful revision even on failure.
+                state.panel = None;
                 match result {
                     Ok(()) => {
-                        state.panel = None;
                         if current
                             && saved
                             && let Some((_, target)) = &owner
@@ -415,6 +487,9 @@ impl Host {
                 // including a press begun while its write was pending.
                 state.epoch += 1;
                 cx.notify();
+                if close {
+                    host.request_close(window, cx);
+                }
             });
         })
         .detach();
@@ -634,7 +709,7 @@ impl Host {
             Action::Part(part) => {
                 state.scroll = ScrollHandle::default();
                 state.part = part;
-                if part == Part::Styles {
+                if part == Part::Styles && !state.busy {
                     state.panel = None;
                 }
                 if part != Part::Styles {
@@ -744,6 +819,22 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn close_waits_for_the_last_write_and_stays_cancelled_after_failure() {
+        let mut publication = Publication::Idle;
+        assert!(!publication.defer_close());
+        publication = Publication::Writing;
+        assert!(publication.defer_close());
+        assert!(publication.defer_close());
+        assert!(!publication.finish(false));
+        publication = Publication::Writing;
+        assert!(!publication.finish(true));
+        publication = Publication::Writing;
+        assert!(publication.defer_close());
+        assert!(publication.finish(true));
+        assert!(!publication.defer_close());
+    }
+
     #[test]
     fn opening_remembers_the_part_but_drops_preview() {
         for (part, _) in Part::ALL {

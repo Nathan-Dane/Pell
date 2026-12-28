@@ -57,6 +57,8 @@ impl Panel {
             .aria_label(self.label)
             .a11y_synthetic_children(|b| b.parent_node().set_modal())
             .occlude()
+            // A press on blank paper interrupts a held button too.
+            .capture_any_mouse_down(cx.listener(|host, _, _, _| host.modal_press = None))
             .rounded(px(layout.radius))
             .w(px(layout.width))
             .h(px(layout.height))

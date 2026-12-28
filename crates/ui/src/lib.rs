@@ -706,9 +706,14 @@ impl Render for Host {
             )
         };
         let root = if let Some(backdrop) = backdrop {
-            // Put the decision above the caption paint. The full-client
-            // overlay is nonblocking outside its own controls.
-            frame(backdrop).child(content)
+            if self.showing_gallery_panel() {
+                // The panel occludes the client. Keep the native drag regions
+                // and window button shields above it, clear of navigation.
+                frame(backdrop.child(content))
+            } else {
+                // Decisions are nonblocking outside their own controls.
+                frame(backdrop).child(content)
+            }
         } else {
             frame(content)
         };

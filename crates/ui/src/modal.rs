@@ -528,3 +528,19 @@ fn launch_controls_require_a_fresh_press_in_the_drawn_epoch() {
     proceed.key_down(&mut pending, &event, true);
     assert!(proceed.accepts(&mut pending, &release, true));
 }
+
+#[test]
+fn modal_backdrop_requires_its_own_press_in_the_current_panel() {
+    let backdrop = Target::Gallery(2, Key::PanelBackdrop);
+    let click = ClickEvent::Mouse(Default::default());
+    for start in [
+        Target::Gallery(1, Key::PanelBackdrop),
+        Target::Gallery(2, Key::PanelBack),
+        Target::Gallery(2, Key::PanelMenu),
+    ] {
+        assert!(!backdrop.accepts(&mut Some(start.pointer()), &click, true));
+    }
+    let mut pending = Some(backdrop.pointer());
+    assert!(backdrop.accepts(&mut pending, &click, true));
+    assert!(!backdrop.accepts(&mut pending, &click, true));
+}

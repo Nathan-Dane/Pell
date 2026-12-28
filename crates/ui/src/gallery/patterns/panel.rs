@@ -9,7 +9,8 @@ use crate::{
     modal::{Escape, Target, panel::Panel},
 };
 use gpui::{
-    Context, Div, KeyDownEvent, Pixels, ScrollHandle, Stateful, Window, div, prelude::*, px,
+    Context, Div, KeyDownEvent, Pixels, ScrollHandle, Stateful, Window, accesskit::Action, div,
+    prelude::*, px,
 };
 use pell_design::placement::ModalPanel;
 use pell_platform::Caption;
@@ -38,7 +39,15 @@ impl Navigation {
         }
     }
 
-    fn escape(self) -> Option<Self> {
+    fn menu_action(self) -> Option<(Action, Self)> {
+        match self {
+            Self::Sidebar => None,
+            Self::Compact => Some((Action::Expand, Self::Expanded)),
+            Self::Expanded => Some((Action::Collapse, Self::Compact)),
+        }
+    }
+
+    fn dismiss(self) -> Option<Self> {
         (self == Self::Expanded).then_some(Self::Compact)
     }
 }
@@ -97,14 +106,23 @@ impl Host {
         let focus = &gallery.handles[&key];
         let kind = ButtonKind::Normal;
         let host = cx.weak_entity();
+        let accessible = move |_: Option<&gpui::accesskit::ActionData>,
+                               window: &mut Window,
+                               cx: &mut gpui::App| {
+            let _ = host.update(cx, |host, cx| {
+                if target.current(host) {
+                    host.tab_navigation = true;
+                    action(host, window, cx);
+                }
+            });
+        };
+        let menu = gallery.panel.filter(|_| key == Key::PanelMenu);
         let face = button(false, cx, p, (label, gallery.serial), label, kind)
-            .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
-                let _ = host.update(cx, |host, cx| {
-                    if target.current(host) {
-                        action(host, window, cx);
-                    }
-                });
-            })
+            .when_some(
+                menu.and_then(Navigation::menu_action),
+                |face, (intent, _)| face.on_a11y_action(intent, accessible.clone()),
+            )
+            .on_a11y_action(Action::Click, accessible)
             .child(label);
         let face = keyboard_cue(face, self.tab_navigation, p, kind, focus);
         self.pattern_action(face, target, focus, cx, action)
@@ -159,16 +177,9 @@ impl Host {
             self.chrome(window),
         );
         let mut navigation = div().flex().flex_col().gap_2().pt(clearance);
-        if nav == Navigation::Sidebar {
-            navigation = navigation.child(TITLE);
-        } else {
+        if let Some((_, next)) = nav.menu_action() {
             let expanded = nav == Navigation::Expanded;
             let menu = self.sample_button(p, Key::PanelMenu, TITLE, cx, move |host, window, cx| {
-                let next = if expanded {
-                    Navigation::Compact
-                } else {
-                    Navigation::Expanded
-                };
                 host.set_gallery_panel(Some(next), window, cx);
             });
             navigation = navigation.child(menu.aria_expanded(expanded).child(text_icon(
@@ -179,6 +190,8 @@ impl Host {
                 },
                 IconSize::Medium,
             )));
+        } else {
+            navigation = navigation.child(TITLE);
         }
         if nav != Navigation::Compact {
             navigation = navigation.child(self.sample_button(
@@ -204,8 +217,11 @@ impl Host {
             serial,
             backdrop: Target::Gallery(serial, Key::PanelBackdrop),
         }
-        .render(navigation, main, self, cx, |host, window, cx| {
-            host.set_gallery_panel(None, window, cx)
+        .render(navigation, main, self, cx, move |host, window, cx| {
+            // A touch scroll can finish on the scrim without a mouse press.
+            if window.is_window_active() && !window.last_input_was_touch() {
+                host.set_gallery_panel(nav.dismiss(), window, cx);
+            }
         })
         // Bubble so a focused control can consume Escape first.
         .on_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
@@ -216,7 +232,7 @@ impl Host {
                     && host.patterns.as_ref().is_some_and(|g| g.serial == serial)
                 {
                     host.tab_navigation = true;
-                    host.set_gallery_panel(nav.escape(), window, cx);
+                    host.set_gallery_panel(nav.dismiss(), window, cx);
                 }
             } else if scroll_body(&scroll, &event.keystroke) {
                 window.prevent_default();
@@ -234,10 +250,22 @@ fn modal_resize_and_escape_retire_the_menu_before_the_dialog() {
     assert!(Navigation::Sidebar.fit(narrow).focus() == Key::PanelMenu);
     assert_eq!(Navigation::Expanded.fit(narrow), Navigation::Expanded);
     assert_eq!(Navigation::Expanded.fit(wide), Navigation::Sidebar);
-    let next = Navigation::Expanded.escape().expect("close menu");
+    let next = Navigation::Expanded.dismiss().expect("close menu");
     assert!(next.focus() == Key::PanelMenu);
-    assert_eq!(next.escape(), None);
-    assert_eq!(Navigation::Sidebar.escape(), None);
+    assert_eq!(next.dismiss(), None);
+    assert_eq!(Navigation::Sidebar.dismiss(), None);
+}
+
+#[test]
+fn modal_accessible_menu_actions_follow_the_visible_control_and_focus() {
+    assert_eq!(Navigation::Sidebar.menu_action(), None);
+    let (open, expanded) = Navigation::Compact.menu_action().expect("menu");
+    assert_eq!(open, Action::Expand);
+    assert!(expanded.focus() == Key::PanelBack);
+    let (close, compact) = expanded.menu_action().expect("open menu");
+    assert_eq!(close, Action::Collapse);
+    assert_eq!(Some(compact), expanded.dismiss());
+    assert!(compact.focus() == Key::PanelMenu);
 }
 
 #[test]
@@ -252,4 +280,14 @@ fn modal_compact_menu_entire_hit_target_clears_the_drag_band() {
     let top = px(24.) + padding;
     let bottom = top + px(pell_design::CONTROL_HEIGHT);
     assert_eq!((top, bottom), (px(51.), px(83.)));
+
+    let mac = Caption::TrafficLights;
+    let chrome = Chrome::layout(mac, px(430.));
+    let padding = navigation_padding(layout, px(390.), mac, chrome);
+    assert_eq!(px(24.) + padding, controls_scroll_insets(mac, chrome).0);
+    let system = Caption::System;
+    assert_eq!(
+        navigation_padding(layout, px(390.), system, Chrome::layout(system, px(430.))),
+        px(0.)
+    );
 }

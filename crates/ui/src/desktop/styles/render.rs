@@ -142,7 +142,7 @@ impl Host {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .gap(px(16.))
+                    .gap(px(if state.part == Part::Styles { 0. } else { 16. }))
                     .opacity(alpha)
                     .p(px(8.))
                     .overflow_y_scroll()
@@ -495,7 +495,6 @@ impl Builder<'_, '_> {
             .aria_description(label)
             .min_w_0()
             .px_0()
-            .border_0()
             .child(name)
             .into_any_element()
         } else {
@@ -620,17 +619,11 @@ impl Builder<'_, '_> {
         let mut start = 0;
         while start < panel.tiles.len() {
             let group = panel.tiles[start].group;
-            let mut well = div()
-                .flex()
-                .flex_col()
-                .p(px(4.))
-                .gap(px(2.))
-                .rounded(px(12.))
-                .bg(rgb(if kit::dark(self.p) {
-                    0x3b4658
-                } else {
-                    0xf0f3f9
-                }));
+            let ground = if kit::dark(self.p) {
+                0x3b4658
+            } else {
+                0xf0f3f9
+            };
             let count = panel.tiles[start..]
                 .iter()
                 .take_while(|t| t.group == group)
@@ -657,7 +650,6 @@ impl Builder<'_, '_> {
                         .flex_col()
                         .gap(px(3.))
                         .h(px(85.))
-                        .border_0()
                         .font_weight(FontWeight::NORMAL)
                         .when(tile.selected, |e| {
                             e.bg(rgb(kit::raised(self.p)))
@@ -665,7 +657,7 @@ impl Builder<'_, '_> {
                         })
                         .w_full()
                         .min_w_0()
-                        .px(px(2.))
+                        .px_0()
                         .aria_label(tile.name.clone())
                         .aria_toggled(toggled(tile.selected))
                         .child(
@@ -749,25 +741,38 @@ impl Builder<'_, '_> {
                 for _ in tiles.len()..3 {
                     row = row.child(div().flex_1());
                 }
-                well = well.child(row);
-            }
-            self.push(
-                div()
-                    .flex_none()
+                // Keep one continuous well but scroll by physical row. A
+                // user's saved group can be taller than the entire viewport.
+                let first = row_index == 0;
+                let last = (row_index + 1) * 3 >= count;
+                let strip = div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .pl(px(4.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(group),
-                    )
-                    .child(well),
-            );
+                    .bg(rgb(ground))
+                    .px(px(4.))
+                    .pt(px(if first { 4. } else { 2. }))
+                    .when(first, |e| e.rounded_tl(px(12.)).rounded_tr(px(12.)))
+                    .when(last, |e| {
+                        e.rounded_bl(px(12.)).rounded_br(px(12.)).pb(px(4.))
+                    })
+                    .child(row);
+                let mut block = div().flex_none().flex().flex_col();
+                if first {
+                    block = block
+                        .when(!self.rows.is_empty(), |e| e.mt(px(16.)))
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .h(px(24.))
+                                .flex()
+                                .items_center()
+                                .pl(px(4.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(group),
+                        );
+                }
+                self.push(block.child(strip));
+            }
             start += count;
         }
     }

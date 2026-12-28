@@ -427,7 +427,6 @@ impl Host {
                 window.focus(&dialog.cancel, cx);
             } else if self.style_open() {
                 // The Styles stage owns focus while the document controls are unmounted.
-                return;
             } else if let Some(focus) = window
                 .focused(cx)
                 .and_then(|focused| self.header_fallback(&focused, window))

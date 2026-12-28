@@ -34,6 +34,7 @@ fn item(row: &Row, target: Target) -> bool {
 }
 mod accessibility;
 mod menu;
+mod preview;
 mod rows;
 pub(super) use menu::{RetiredList, jump, trigger};
 fn progress(start: Instant, ms: f32, w: &Window) -> f32 {
@@ -45,11 +46,15 @@ fn progress(start: Instant, ms: f32, w: &Window) -> f32 {
 }
 
 impl Frame<'_> {
-    fn edge(&self) -> u32 {
-        if self.p.theme.borders == BorderPolicy::HighContrast {
-            self.p.ink
+    fn high_contrast(&self) -> bool {
+        self.p.theme.borders == BorderPolicy::HighContrast
+    }
+    fn search_face<E: Styled>(&self, field: E) -> E {
+        let field = field.pl(px(29.)).bg(rgb(self.p.hover));
+        if self.high_contrast() {
+            field
         } else {
-            self.p.line
+            field.shadow(Vec::new())
         }
     }
     fn button(&self, t: Target, cx: &Context<SettingsPanel>) -> Stateful<Div> {
@@ -143,14 +148,14 @@ impl Frame<'_> {
         let field = &self.ui.search;
         let input = if v.popup.is_none() {
             let offer = v.offer(Target::Search).expect("search in active panel");
-            TextField::element(
+            self.search_face(TextField::element(
                 field,
                 "settings-search",
                 labels::SEARCH,
                 self.p,
                 self.ui.cue,
                 cx,
-            )
+            ))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |ui, _, w, cx| {
@@ -160,7 +165,8 @@ impl Frame<'_> {
             )
             .into_any_element()
         } else {
-            TextField::paint_only(field, self.p, cx).into_any_element()
+            self.search_face(TextField::paint_only(field, self.p, cx))
+                .into_any_element()
         };
         let blank = field.read(cx).blank();
         bar = bar.child(
@@ -169,11 +175,17 @@ impl Frame<'_> {
                 .min_w_0()
                 .flex_1()
                 .child(input)
+                .child(
+                    icon::lead(Icon::Search, self.p.quiet)
+                        .absolute()
+                        .left(px(8.))
+                        .top(px((pell_design::CONTROL_HEIGHT - icon::LEAD) / 2.)),
+                )
                 .when(blank, |b| {
                     b.child(
                         div()
                             .absolute()
-                            .left(px(10.))
+                            .left(px(31.))
                             .top(px(7.))
                             .text_size(px(12.))
                             .text_color(rgb(self.p.quiet))
@@ -192,7 +204,12 @@ impl Frame<'_> {
         let mut bar = line()
             .flex_none()
             .h(px(if v.narrow { 52. } else { 58. }))
-            .px(px(self.fit.pad - 6.));
+            .pl(px(if v.narrow {
+                self.fit.pad - 9.
+            } else {
+                self.fit.pad
+            }))
+            .pr(px(12.));
         if v.narrow && self.ui.finder {
             bar = bar
                 .child(self.dropdown(Target::Selector, "", 36., cx))
@@ -214,11 +231,16 @@ impl Frame<'_> {
         } else {
             bar = bar.child(
                 div()
+                    .id("settings-page-heading")
+                    .role(Role::Heading)
+                    .aria_label(v.title)
                     .flex_1()
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(20.))
-                    .child(v.title),
+                    .text_size(px(22.))
+                    .child(gpui::Text::new_inaccessible(
+                        accessibility::compact(v.selected, v.title).into(),
+                    )),
             );
         }
         if v.offer(Target::ResetAll).is_some() {
@@ -249,8 +271,14 @@ impl Frame<'_> {
             .flex_col()
             .flex_none()
             .w(px(self.fit.rail))
-            .h_full()
-            .bg(rgb(self.p.paper))
+            .ml(px(self.fit.inset()))
+            .my(px(self.fit.inset()))
+            .rounded(px(12.))
+            .bg(rgb(self.p.card))
+            .shadow_sm()
+            .when(self.high_contrast(), |b| {
+                b.border_1().border_color(rgb(self.p.ink))
+            })
             .p(px(8.))
             .gap(px(1.))
             .child(self.search(cx).flex_none().mb(px(6.)));
@@ -263,55 +291,66 @@ impl Frame<'_> {
             .flex()
             .flex_col()
             .gap(px(1.));
+        let mut pinned = None;
         for (i, n) in self.view.navigation.iter().enumerate() {
-            if self.ui.focus_due && self.view.focus == Target::Page(n.destination) {
+            let changed = n.destination == Destination::Changed;
+            if !changed && self.ui.focus_due && self.view.focus == Target::Page(n.destination) {
                 self.ui.rail_scroll.scroll_to_item(i)
             }
             let active = self.view.selected == n.destination && self.view.query.trim().is_empty();
-            categories = categories.child(
-                self.button(Target::Page(n.destination), cx)
-                    .flex_none()
-                    .px(px(7.))
-                    .h(px(if self.ui.style.touch { 44. } else { 32. }))
-                    .aria_selected(active)
-                    .when(active, |b| {
-                        let shift = self
-                            .ui
-                            .page
-                            .filter(|_| !self.ui.style.reduced_motion)
-                            .map_or(0., |(start, d)| {
-                                -d * if self.ui.style.touch { 45. } else { 33. }
-                                    * (1. - progress(start, 190., w))
-                            });
-                        b.relative()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .right_0()
-                                    .top(px(shift))
-                                    .bottom(px(-shift))
-                                    .rounded(px(6.))
-                                    .bg(rgb(self.p.selected)),
-                            )
-                            .text_color(rgb(self.p.accent))
-                    })
-                    .when(!active, |b| b.hover(|b| b.bg(rgb(self.p.hover))))
-                    .child(icon::lead(
-                        category_icon(n.destination, i),
-                        if active { self.p.accent } else { self.p.quiet },
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(accessibility::compact(n.destination, n.name)),
-                    )
-                    .when(n.changed > 0, |b| b.child(n.changed.to_string())),
-            );
+            let button = self
+                .button(Target::Page(n.destination), cx)
+                .flex_none()
+                .px(px(7.))
+                .h(px(if self.ui.style.touch { 44. } else { 32. }))
+                .aria_selected(active)
+                .when(active, |b| {
+                    let shift = self
+                        .ui
+                        .page
+                        .filter(|(_, _, old)| {
+                            !self.ui.style.reduced_motion
+                                && !changed
+                                && *old != Destination::Changed
+                        })
+                        .map_or(0., |(start, d, _)| {
+                            -d * if self.ui.style.touch { 45. } else { 33. }
+                                * (1. - progress(start, 190., w))
+                        });
+                    b.relative()
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(shift))
+                                .bottom(px(-shift))
+                                .rounded(px(6.))
+                                .bg(rgb(self.p.selected))
+                                .shadow_sm(),
+                        )
+                        .text_color(rgb(self.p.accent))
+                })
+                .when(!active, |b| b.hover(|b| b.bg(rgb(self.p.hover))))
+                .child(icon::lead(
+                    category_icon(n.destination, i),
+                    if active { self.p.accent } else { self.p.quiet },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(accessibility::compact(n.destination, n.name)),
+                )
+                .when(n.changed > 0, |b| b.child(n.changed.to_string()));
+            if changed {
+                pinned = Some(button);
+            } else {
+                categories = categories.child(button);
+            }
         }
-        rail.child(categories)
+        rail.child(categories).children(pinned)
     }
 }
 impl Frame<'_> {
@@ -327,7 +366,7 @@ impl Frame<'_> {
             .track_scroll(&self.ui.scroll)
             .px(px(self.fit.pad))
             .pb(px(14.));
-        if let Some((start, direction)) = self.ui.page {
+        if let Some((start, direction, _)) = self.ui.page {
             let reduced = self.ui.style.reduced_motion;
             let t = progress(start, if reduced { 80. } else { 170. }, w);
             body = body.opacity(t).when(!reduced, |b| {
@@ -421,44 +460,26 @@ impl Frame<'_> {
         } else {
             4. * (1. - alpha)
         };
-        surfaces::paint(
-            div().id("settings-card"),
-            surfaces::recipe(p, SurfaceRole::Dialog),
-        )
-        .absolute()
-        .left(px(fit.left + inset))
-        .top(px(fit.top - 44. + inset))
-        .w(px((fit.width - 2. * inset).max(0.)))
-        .h(px((fit.height - 2. * inset).max(0.)))
-        .flex()
-        .overflow_hidden()
-        .occlude()
-        .capture_any_mouse_down(cx.listener(SettingsPanel::down))
-        .role(Role::Dialog)
-        .aria_label(labels::SETTINGS)
-        // The popup is a sibling, so hide the entire painted card beneath it.
-        .when(self.view.popup.is_some(), |card| {
-            card.a11y_synthetic_children(|b| b.parent_node().set_hidden())
-        })
-        .when(!fit.narrow(), |d| d.child(self.rail(w, cx)))
-        .child(main)
-        .when_some(
-            self.ui.hint.filter(|_| self.view.popup.is_none()),
-            |d, help| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(fit.rail + 8.))
-                        .right(px(8.))
-                        .bottom(px(8.))
-                        .p(px(10.))
-                        .rounded(px(8.))
-                        .bg(rgb(p.ink))
-                        .text_color(rgb(p.card))
-                        .child(help),
-                )
-            },
-        )
+        let mut face = surfaces::recipe(p, SurfaceRole::Dialog);
+        face.geometry.radius = 20.;
+        surfaces::paint(div().id("settings-card"), face)
+            .absolute()
+            .left(px(fit.left + inset))
+            .top(px(fit.top - 44. + inset))
+            .w(px((fit.width - 2. * inset).max(0.)))
+            .h(px((fit.height - 2. * inset).max(0.)))
+            .flex()
+            .overflow_hidden()
+            .occlude()
+            .capture_any_mouse_down(cx.listener(SettingsPanel::down))
+            .role(Role::Dialog)
+            .aria_label(labels::SETTINGS)
+            // The popup is a sibling, so hide the entire painted card beneath it.
+            .when(self.view.popup.is_some(), |card| {
+                card.a11y_synthetic_children(|b| b.parent_node().set_hidden())
+            })
+            .when(!fit.narrow(), |d| d.child(self.rail(w, cx)))
+            .child(main)
     }
 }
 
@@ -494,7 +515,7 @@ impl Render for SettingsPanel {
                     .flat_map(|s| &s.groups)
                     .flat_map(|g| &g.rows)
                     .find(|r| item(r, view.focus))
-                    .and_then(|r| r.unavailable.or(r.help));
+                    .and_then(|r| r.unavailable.or(r.help).map(|_| r.id));
             }
             let handle = if self.on_reload {
                 self.reload.clone()
@@ -560,6 +581,16 @@ impl Render for SettingsPanel {
                             ui.dismiss(w, cx)
                         }),
                     ),
+            )
+            // Only paint over the caption. The modal hitbox starts below it.
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(-44.))
+                    .h(px(44.))
+                    .bg(surfaces::color(p.theme.decision_scrim())),
             )
             .child(card)
             .children(fading)

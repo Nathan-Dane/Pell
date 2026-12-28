@@ -80,12 +80,12 @@ pub(crate) struct SettingsPanel {
     scroll: ScrollHandle,
     menu_scroll: ScrollHandle,
     layout: Option<Layout>,
-    hint: Option<&'static str>,
+    hint: Option<RowId>,
     anchors: Rc<RefCell<Vec<Anchor>>>,
     opened: Instant,
     closing: Option<Instant>,
     dismissed: bool,
-    page: Option<(Instant, f32)>,
+    page: Option<(Instant, f32, Destination)>,
     pointer: interaction::Pointer,
     watched: usize,
     retired_list: Option<paint::RetiredList>,
@@ -296,7 +296,7 @@ impl SettingsPanel {
                     .position(|n| n.destination == dest)
                     .unwrap_or_default() as f32
             };
-            self.page = Some((Instant::now(), index(view.selected) - index(old)));
+            self.page = Some((Instant::now(), index(view.selected) - index(old), old));
         }
         if search || !view.query.is_empty() {
             self.finder = true

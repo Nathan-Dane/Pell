@@ -20,6 +20,7 @@ pub const SEARCH: &str = "Search settings";
 pub const CLEAR: &str = "Clear search";
 pub const CLOSE: &str = "Close Settings";
 pub const PAGE: &str = "Settings page";
+pub const CHANGED_SHORT: &str = "Changed";
 pub const CHANGED: &str = "Changed settings";
 pub const RESULTS: &str = "Search results";
 pub const NO_RESULTS: &str = "No matching settings.";
@@ -51,10 +52,25 @@ pub const OFF: &str = "Off";
 pub const ON: &str = "On";
 pub const PREVIEW: &str = "Preview";
 pub const PREVIEW_TEXT: &str = "The sun rose over the hills.";
-pub const PREVIEW_FOLDER: &str = "Notes";
-pub const PREVIEW_FILE: &str = "Ideas.txt";
-pub const PREVIEW_WORDS: &str = "6 words";
-pub const PREVIEW_COUNTS: &str = "6 words · 28 characters";
+pub const PREVIEW_ENTRIES: [&str; 5] = ["Atlas.txt", "Drafts", "Hills.md", "Maps", "Routes.csv"];
+
+pub fn preview_paragraph() -> String {
+    format!(
+        "{PREVIEW_TEXT} From the ridge we could see the last patches of mist lift from the river. We followed the old path down to the bridge and stopped to draw the bend in the road on our map."
+    )
+}
+
+pub fn preview_counts(text: &str, characters: bool) -> String {
+    let words = super::status::words(text.split_whitespace().count());
+    if characters {
+        format!(
+            "{words} · {}",
+            super::status::characters(text.chars().count())
+        )
+    } else {
+        words
+    }
+}
 pub const READ_FAILED: &str = "Couldn’t read settings. Using defaults.";
 pub const SAVE_FAILED: &str = "Couldn’t save settings. Your changes weren’t applied.";
 pub const STALE: &str = "Settings changed elsewhere. Reload before trying again.";

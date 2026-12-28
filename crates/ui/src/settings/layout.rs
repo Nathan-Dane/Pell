@@ -37,11 +37,26 @@ impl Layout {
             width: w,
             height: h,
             rail,
-            pad: if rail == 0. { 16. } else { 24. },
+            pad: if width < 600. {
+                18.
+            } else if width < 820. {
+                22.
+            } else {
+                34.
+            },
+        }
+    }
+    pub fn inset(self) -> f32 {
+        if self.narrow() {
+            0.
+        } else if self.viewport.0 < 820. {
+            8.
+        } else {
+            10.
         }
     }
     pub fn room(self) -> f32 {
-        (self.width - self.rail - 2. * self.pad).max(0.)
+        (self.width - self.inset() - self.rail - 2. * self.pad).max(0.)
     }
     pub fn narrow(self) -> bool {
         self.rail == 0.
@@ -134,6 +149,15 @@ mod tests {
             Some(172.)
         );
     }
+    #[test]
+    fn rail_and_content_share_the_card_width() {
+        for (width, inset, room) in [(320., 0., 268.), (740., 8., 484.), (1200., 10., 492.)] {
+            let fit = Layout::fit(width, 511.);
+            assert_eq!(fit.inset(), inset);
+            assert_eq!(fit.room(), room);
+        }
+    }
+
     #[test]
     fn list_flips_and_sheet_stays_below_caption() {
         let fit = Layout::fit(320., 380.);

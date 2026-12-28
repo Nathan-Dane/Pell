@@ -67,10 +67,11 @@ impl Frame<'_> {
                     .when(self.view.popup.is_none(), |g| {
                         g.role(Role::RadioGroup).aria_label(row.name)
                     })
-                    .bg(rgb(p.paper))
+                    .bg(rgb(p.hover))
                     .rounded(px(9.))
-                    .border_1()
-                    .border_color(rgb(self.edge()))
+                    .when(self.high_contrast(), |b| {
+                        b.border_1().border_color(rgb(p.ink))
+                    })
                     .p(px(2.));
                 let travel = self
                     .ui
@@ -120,6 +121,7 @@ impl Frame<'_> {
                             c.selected,
                         )
                         .when_some(help, |b, h| b.aria_description(h))
+                        .min_h(px(if self.ui.style.touch { 40. } else { 26. }))
                         .px(px(10.))
                         .when(c.selected, |b| {
                             b.relative()
@@ -130,14 +132,19 @@ impl Frame<'_> {
                                         .top_0()
                                         .bottom_0()
                                         .w_full()
-                                        .rounded(px(6.))
-                                        .bg(rgb(p.selected)),
+                                        .rounded(px(7.))
+                                        .bg(rgb(if self.high_contrast() {
+                                            p.selected
+                                        } else {
+                                            p.card
+                                        }))
+                                        .shadow_sm(),
                                 )
                                 .text_color(rgb(p.accent))
                         })
                         .when(
                             !c.selected && c.select.is_some() && self.view.popup.is_none(),
-                            |b| b.hover(|b| b.bg(rgb(p.hover))),
+                            |b| b.hover(|b| b.bg(rgb(p.pressed))),
                         )
                         .child(c.label),
                     );
@@ -150,23 +157,6 @@ impl Frame<'_> {
 
     pub(super) fn row(&self, row: &Row, w: &Window, cx: &Context<SettingsPanel>) -> Stateful<Div> {
         let mut name = line().flex_1().child(div().min_w_0().child(row.name));
-        if let Some(help) = row.unavailable.or(row.help) {
-            name = name.child(
-                icon::lead(Icon::Info, self.p.quiet)
-                    .id("settings-info")
-                    .when(!self.ui.style.touch && !item(row, self.view.focus), |i| {
-                        i.opacity(0.).group_hover("settings-row", |i| i.opacity(1.))
-                    })
-                    .on_hover(cx.listener(move |ui, over: &bool, _, cx| {
-                        if *over {
-                            ui.hint = Some(help)
-                        } else if ui.hint == Some(help) {
-                            ui.hint = None
-                        }
-                        cx.notify()
-                    })),
-            );
-        }
         let reduced = self.ui.style.reduced_motion;
         let turn = self
             .ui
@@ -180,6 +170,28 @@ impl Frame<'_> {
         } else if row.reset.is_some() {
             name = name.child(self.icon(Target::Reset(row.id), Icon::Reset, cx))
         }
+        if let Some(help) = row.unavailable.or(row.help) {
+            let id = row.id;
+            name = name.child(
+                icon::lead(Icon::Info, self.p.quiet)
+                    .id("settings-info")
+                    .relative()
+                    .when(self.ui.hint == Some(id) && self.view.popup.is_none(), |i| {
+                        i.child(hint(self.p, help, self.fit.width))
+                    })
+                    .when(!self.ui.style.touch && !item(row, self.view.focus), |i| {
+                        i.opacity(0.).group_hover("settings-row", |i| i.opacity(1.))
+                    })
+                    .on_hover(cx.listener(move |ui, over: &bool, _, cx| {
+                        if *over {
+                            ui.hint = Some(id)
+                        } else if ui.hint == Some(id) {
+                            ui.hint = None
+                        }
+                        cx.notify()
+                    })),
+            );
+        }
         line()
             .id(gpui::SharedString::from(format!(
                 "settings-row-{:?}",
@@ -187,109 +199,34 @@ impl Frame<'_> {
             )))
             .group("settings-row")
             .flex_none()
-            .min_h(px(if self.ui.style.touch {
-                56.
-            } else if self.fit.narrow() {
-                42.
-            } else {
-                52.
-            }))
-            .py(px(6.))
+            .min_h(px(if self.ui.style.touch { 56. } else { 44. }))
+            .py(px(3.))
             .justify_between()
-            .border_b_1()
-            .border_color(rgb(self.edge()))
             .child(name)
             .child(self.control(row, w, cx))
     }
+}
 
-    pub(super) fn preview(&self, w: &Window, height: f32) -> Stateful<Div> {
-        let s = self.ui.state.values;
-        let p = self.p;
-        let solid = s.transparency.solid(
-            self.ui.style.reduced_transparency || !cfg!(target_os = "macos"),
-            self.ui.style.increased_contrast
-                || s.contrast == pell_views::preferences::ContrastChoice::AlwaysOn,
-        );
-        let t = self
-            .ui
-            .previous
-            .filter(|(_, old)| {
-                old.folders_first != s.folders_first && !self.ui.style.reduced_motion
-            })
-            .map_or(1., |(start, _)| progress(start, 240., w));
-        let y = if s.folders_first { 1. - t } else { t };
-        let files = div()
-            .relative()
-            .flex_none()
-            .w(px(if self.fit.room() < 320. { 82. } else { 106. }))
-            .h_full()
-            .bg(rgb(if solid { p.paper } else { p.selected }))
-            .child(
-                line()
-                    .absolute()
-                    .left(px(6.))
-                    .top(px(12. + 24. * y))
-                    .child(icon::lead(Icon::Folder, p.accent))
-                    .child(labels::PREVIEW_FOLDER),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(8.))
-                    .top(px(36. - 24. * y))
-                    .child(labels::PREVIEW_FILE),
-            );
-        use pell_views::preferences::{LineSpacing, StatusCounts};
-        let leading = match s.line_spacing {
-            LineSpacing::Compact => 3.,
-            LineSpacing::Standard => 6.,
-            LineSpacing::Relaxed => 9.,
-        };
-        let counts = match s.status_counts {
-            StatusCounts::Hidden => None,
-            StatusCounts::Words => Some(labels::PREVIEW_WORDS),
-            StatusCounts::WordsAndCharacters => Some(labels::PREVIEW_COUNTS),
-        };
-        let paper = div()
-            .flex_1()
-            .min_w_0()
-            .px(px(12.))
-            .flex()
-            .flex_col()
-            .gap(px(leading))
-            .child(
-                div()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(labels::PREVIEW_TEXT),
-            )
-            .child(div().rounded_full().h(px(3.)).bg(rgb(p.line)))
-            .child(
-                div()
-                    .rounded_full()
-                    .w(gpui::relative(0.7))
-                    .h(px(3.))
-                    .bg(rgb(p.line)),
-            )
-            .when_some(counts, |d, c| {
-                d.child(div().truncate().text_color(rgb(p.quiet)).child(c))
-            });
-        line()
-            .id("settings-preview")
-            .flex_none()
-            .role(Role::Group)
-            .aria_label(labels::PREVIEW)
-            .overflow_hidden()
-            .h(px(height))
-            .mb(px(10.))
-            .text_size(px(11.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgb(self.edge()))
-            .bg(rgb(p.card))
-            .child(files)
-            .child(paper)
-    }
+// Defer outside the scroller's clip, but keep the anchor local to the icon
+// so it follows reflow and GPUI can flip the gap above a low row.
+fn hint(p: Palette, help: &'static str, width: f32) -> Div {
+    let side = px(icon::LEAD);
+    let bounds = gpui::Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(side, side));
+    let face = surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Menu))
+        .w(px(width.min(270.)))
+        .p(px(10.))
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .text_color(rgb(p.ink))
+        .child(gpui::Text::new_inaccessible(help.into()));
+    div().absolute().inset_0().child(gpui::deferred(
+        gpui::anchored()
+            .position_mode(gpui::AnchoredPositionMode::Local)
+            .attach(bounds, gpui::Anchor::BottomLeft)
+            .offset(gpui::point(px(0.), px(6.)))
+            .snap_to_window_with_margin(px(8.))
+            .child(face),
+    ))
 }
 
 // A departing reset has no input or accessibility action. Rotate its open

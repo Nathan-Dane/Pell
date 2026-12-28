@@ -1,18 +1,13 @@
 use super::*;
 use gpui::accesskit::{Live, Node};
 
-/// Keep the full offer label for speech. Only omit a redundant, localized
-/// trailing Settings noun when the translation actually uses that form.
+/// Compact navigation copy leaves the full spoken offer and search title intact.
 pub(super) fn compact(destination: Destination, name: &'static str) -> &'static str {
-    if destination == Destination::Changed
-        && name == labels::CHANGED
-        && let Some((short, noun)) = name.rsplit_once(' ')
-        && !short.is_empty()
-        && noun.eq_ignore_ascii_case(labels::SETTINGS)
-    {
-        return short;
+    if destination == Destination::Changed && name == labels::CHANGED {
+        labels::CHANGED_SHORT
+    } else {
+        name
     }
-    name
 }
 
 fn disable(node: &mut Node) {
@@ -77,6 +72,7 @@ pub(super) fn status(message: &'static str) -> Stateful<Div> {
         .id("settings-status")
         .role(Role::Status)
         .aria_label(message)
+        .aria_value(message)
         .a11y_synthetic_children(|b| b.parent_node().set_live(Live::Polite))
         .child(div().flex_1().min_w_0().child(message))
 }
@@ -216,7 +212,7 @@ mod tests {
         let changed = v.navigation.last().expect("Changed");
         assert_eq!(changed.changed, 3);
         let short = compact(changed.destination, changed.name);
-        assert!(!short.is_empty() && short.len() < changed.name.len());
+        assert_eq!(short, labels::CHANGED_SHORT);
         assert_eq!(
             v.label(Target::Page(changed.destination)),
             Some(labels::CHANGED)
@@ -255,6 +251,7 @@ mod tests {
             let n = node(status(message));
             assert_eq!(n.role(), Role::Status);
             assert_eq!(n.label(), Some(message));
+            assert_eq!(n.value(), Some(message));
         }
     }
 }

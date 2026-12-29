@@ -1,8 +1,14 @@
-use super::{Presenter, Screen, WindowSessions};
-use crate::surface::Display;
+use super::{
+    Presenter, Screen, WindowSessions,
+    find::{Delivery, Work},
+};
+use crate::{
+    presentation::find::{Case, Find},
+    surface::{ContentKey, Display},
+};
 use pell_actions::{
     Edit, EditOutcome, OpenId, Rejection, Snapshot,
-    command::{DocumentPort, DocumentText},
+    command::{DocumentPort, DocumentText, FindPort, SearchResult},
 };
 
 /// State held outside Views. Sample it for the named document on each request.
@@ -20,7 +26,11 @@ struct Port<'a> {
 }
 
 impl WindowSessions {
-    pub fn document_port(&mut self, open: OpenId, input: HostInput) -> impl DocumentPort + '_ {
+    pub fn document_port(
+        &mut self,
+        open: OpenId,
+        input: HostInput,
+    ) -> impl FindPort<Case = Case, Work = Work<Find>> + '_ {
         Port {
             window: self,
             open,
@@ -44,6 +54,36 @@ impl Port<'_> {
             Screen::Example(p) => Ok(p),
             Screen::Inspection(_) => Err(Rejection::Unavailable),
         }
+    }
+}
+
+impl FindPort for Port<'_> {
+    type Case = Case;
+    type Work = Work<Find>;
+
+    fn find_search(
+        &self,
+        expected: Snapshot,
+        query: &str,
+        case: Case,
+    ) -> Result<Self::Work, Rejection> {
+        self.window
+            .find_search(self.open, ContentKey::Session(expected), query, case)
+    }
+
+    fn deliver_find(&self, delivery: Delivery<Find>) -> Result<SearchResult, Rejection> {
+        let reply = self.window.deliver_find(delivery)?;
+        let ContentKey::Session(snapshot) = reply.content() else {
+            return Err(Rejection::Unavailable);
+        };
+        if self.snapshot() != Some(snapshot) {
+            return Err(Rejection::Stale);
+        }
+        Ok(SearchResult {
+            snapshot,
+            hidden_rows: reply.hidden_rows(),
+            hits: reply.into_hits(),
+        })
     }
 }
 

@@ -1,10 +1,15 @@
 //! In-process document and Files commands. No listener or external access is enabled.
 pub mod files;
+pub mod find;
+
+use std::sync::Arc;
 
 use pell_actions::{
     DOCUMENT_READ, DOCUMENT_REDO, DOCUMENT_REPLACE, DOCUMENT_UNDO, Edit, EditOutcome, OpenId,
     Rejection, Snapshot,
-    command::{Access, Definition, DocumentPort, DocumentText, FILES_LIST, OPEN_LISTED},
+    command::{
+        Access, Definition, DocumentPort, DocumentText, FILES_LIST, FIND_SEARCH, OPEN_LISTED,
+    },
 };
 
 pub fn commands() -> &'static [Definition] {
@@ -13,6 +18,7 @@ pub fn commands() -> &'static [Definition] {
         DOCUMENT_REPLACE,
         DOCUMENT_UNDO,
         DOCUMENT_REDO,
+        FIND_SEARCH,
         FILES_LIST,
         OPEN_LISTED,
     ]
@@ -29,6 +35,7 @@ pub struct Grant {
     open: OpenId,
     session: Snapshot,
     access: Option<Access>,
+    identity: Arc<()>,
 }
 
 impl Grant {
@@ -40,6 +47,7 @@ impl Grant {
             open: port.open(),
             session: port.snapshot()?,
             access: Some(access),
+            identity: Arc::new(()),
         })
     }
 
@@ -49,13 +57,13 @@ impl Grant {
 }
 
 /// Bind a fresh host port for the duration of a request.
-pub struct Client<'a> {
+pub struct Client<'a, P: DocumentPort + ?Sized = dyn DocumentPort + 'a> {
     grant: &'a Grant,
-    port: &'a mut dyn DocumentPort,
+    port: &'a mut P,
 }
 
-impl<'a> Client<'a> {
-    pub fn new(grant: &'a Grant, port: &'a mut dyn DocumentPort) -> Self {
+impl<'a, P: DocumentPort + ?Sized> Client<'a, P> {
+    pub fn new(grant: &'a Grant, port: &'a mut P) -> Self {
         Self { grant, port }
     }
 
@@ -410,6 +418,7 @@ mod tests {
                 "document.replace",
                 "document.undo",
                 "document.redo",
+                "find.search",
                 "files.list",
                 "files.open_listed"
             ]

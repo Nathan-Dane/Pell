@@ -485,7 +485,12 @@ must still refer to the pane, selection and composition that created it.
    [Window sessions](../crates/views/src/window/find.rs) capture a named tab
    and recheck its surface and table index on delivery. A separate reveal
    checks the content and coordinates without activating the tab.
-   Check these routes with `cargo test --locked -p pell-views --lib window::find`
+   For `find.search`, trace the [Read grant](../crates/mcp/src/find.rs)
+   through the [document port](../crates/views/src/window/edit.rs) to
+   `find_search` and `deliver_find`. Keep the worker reply opaque until
+   delivery. Run `cargo test --locked -p pell-mcp --test find` for revocation,
+   tab replacement, unchanged selections and filtered tables.
+   Check the native routes with `cargo test --locked -p pell-views --lib window::find`
    and `cargo test --locked -p pell-views --lib surface::table::find`.
    Check the engine with `cargo test --locked -p pell-navigation --test find`
    and `cargo test --locked -p pell-navigation --lib find::fold`. Check the

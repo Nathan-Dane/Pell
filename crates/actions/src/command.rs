@@ -34,6 +34,49 @@ pub trait DocumentPort {
     fn edit(&mut self, expected: Snapshot, edit: Edit<'_>) -> Result<EditOutcome, Rejection>;
 }
 
+pub const FIND_SEARCH: Definition = Definition {
+    id: "find.search",
+    access: &[Access::Read],
+    purpose: "Find literal text in Source or the displayed table cells.",
+};
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Hits {
+    /// UTF-8 byte ranges in the original text.
+    Text(Vec<std::ops::Range<usize>>),
+    /// File record and column, in display order.
+    Cells(Vec<(usize, usize)>),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct SearchResult {
+    pub snapshot: Snapshot,
+    pub hits: Hits,
+    pub hidden_rows: usize,
+}
+
+/// The worker cannot inspect the window or approve its own results.
+pub trait FindWork: Send + 'static {
+    type Delivery: Send + 'static;
+    fn run(self, cancelled: impl FnMut() -> bool) -> Result<Option<Self::Delivery>, Rejection>;
+}
+
+pub trait FindPort: DocumentPort {
+    type Case;
+    type Work: FindWork;
+
+    fn find_search(
+        &self,
+        expected: Snapshot,
+        query: &str,
+        case: Self::Case,
+    ) -> Result<Self::Work, Rejection>;
+    fn deliver_find(
+        &self,
+        delivery: <Self::Work as FindWork>::Delivery,
+    ) -> Result<SearchResult, Rejection>;
+}
+
 pub const FILES_LIST: Definition = Definition {
     id: "files.list",
     access: &[Access::Open],

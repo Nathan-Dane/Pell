@@ -27,11 +27,7 @@ pub enum Hit {
     Cell(usize, usize),
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub enum Hits {
-    Text(Vec<Range<usize>>),
-    Cells(Vec<(usize, usize)>),
-}
+pub use pell_actions::command::Hits;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Position {
@@ -312,6 +308,10 @@ impl FindReply {
 
     pub fn hits(&self) -> &Hits {
         &self.hits
+    }
+
+    pub(crate) fn into_hits(self) -> Hits {
+        self.hits
     }
 
     pub fn hidden_rows(&self) -> usize {

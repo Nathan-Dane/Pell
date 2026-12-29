@@ -32,6 +32,14 @@ impl<E> Work<E> {
     }
 }
 
+impl pell_actions::command::FindWork for Work<Find> {
+    type Delivery = Delivery<Find>;
+
+    fn run(self, cancelled: impl FnMut() -> bool) -> Result<Option<Self::Delivery>, Rejection> {
+        Work::run(self, cancelled)
+    }
+}
+
 impl Screen {
     fn find_surface(&self, open: OpenId, expected: ContentKey) -> Result<SurfaceKey, Rejection> {
         let surface = match self {

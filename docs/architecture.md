@@ -140,6 +140,22 @@ insertion or inside replaced text, affinity chooses the side. If endpoints
 meet or cross, keep one caret at the mapped head. A changed initiating edit ends at the new
 range's end. An identical replacement leaves both selections alone.
 
+### Read-only Find
+
+The [Find client](../crates/mcp/src/find.rs) checks document Read access
+before capturing `find.search` and again before returning hits to the same
+grant. Edit includes Read. Only documents with a session snapshot can use
+this route. The host runs the cancellable scan off the input thread. A
+cancelled scan returns no partial results.
+
+[Window sessions](../crates/views/src/window/find.rs) check the named tab,
+content and displayed view on delivery. A filter change can retire a scan
+even when the document revision is unchanged. Results carry the snapshot
+and either Source byte ranges or file record and column pairs in display
+order. Search leaves the active tab, selection and history unchanged.
+Reveal stays outside MCP because the window cannot check unfinished native
+cell input and gestures.
+
 ## In-process Files grant
 
 The [Files client](../crates/mcp/src/files.rs) needs a separate Open grant

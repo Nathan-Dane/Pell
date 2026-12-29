@@ -226,8 +226,12 @@ fn build_host(
                 .detach();
         }
         cx.observe_window_activation(window, |host, window, cx| {
+            if !window.is_window_active() {
+                host.cancel_listed_focus();
+            }
             host.restore_focus(window, cx);
             if window.is_window_active() && !host.table_gallery {
+                host.returned_to_files(window, cx);
                 if host.opening.as_ref().is_some_and(empty::Opening::ready) {
                     window.focus(&host.focus, cx);
                 }

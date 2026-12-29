@@ -291,7 +291,9 @@ pub(super) fn failure(kind: FileKind, error: FileError) -> &'static str {
         FileError::UnsupportedTarget => text::CANNOT_REPLACE,
         FileError::OwnMoved => text::OWN_FILE,
         FileError::OpenElsewhere => text::OTHER_TAB,
+        FileError::Unverified if kind == FileKind::Open => text::OPEN_UNVERIFIED,
         FileError::Unverified => text::TABS_UNCHECKED,
+        FileError::Gone | FileError::EarlierVersion => error.message(),
         FileError::Busy if kind == FileKind::Open => text::FILES_BUSY,
         FileError::Busy
         | FileError::Unavailable
@@ -1088,6 +1090,37 @@ impl Host {
         }
     }
 
+    pub(super) fn open_tree_file(
+        &mut self,
+        entry: &pell_views::presentation::sidebar::Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let files = self.files?;
+        if self.sessions.writer().is_some() {
+            self.hold_file_work(cx);
+            return None;
+        }
+        if !self.sessions.opening() {
+            self.file_notice.start_job(&self.file_lifecycle);
+        }
+        let work = match self.sessions.start_listed_open(entry, true) {
+            Ok(work) => work,
+            Err(error) => {
+                let name = self.sessions.browser().resolve_file(entry)?.label();
+                self.file_notice.failed(
+                    CloseRequest::native_label(name.file_name()?),
+                    failure(FileKind::Open, error),
+                );
+                return None;
+            }
+        };
+        let id = work.generation();
+        self.file_hold = false;
+        self.run_open(work, files, window, cx);
+        Some(id)
+    }
+
     fn run_open(
         &mut self,
         work: OpenWork,
@@ -1097,11 +1130,16 @@ impl Host {
     ) {
         let reply = cx.background_spawn(async move { work.execute(files) });
         cx.spawn_in(window, async move |host, cx| {
-            let reply = reply.await;
+            let mut reply = Some(reply.await);
             let _ = host.update_in(cx, |host, window, cx| {
-                host.open_result(reply, files, window, cx);
-                host.refresh_tab_list(window, cx);
+                if let Some(reply) = reply.take() {
+                    host.open_result(reply, files, window, cx);
+                    host.refresh_tab_list(window, cx);
+                }
             });
+            if let Some(reply) = reply {
+                cx.background_spawn(async move { drop(reply) }).detach();
+            }
         })
         .detach();
     }
@@ -1138,6 +1176,12 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         cx.notify();
+        let listed = if matches!(result, OpenResult::Retry(_)) {
+            None
+        } else {
+            self.run_browser(window, cx);
+            self.listed_delivery(generation, window, cx)
+        };
         match result {
             OpenResult::Retry(work) => self.run_open(work, files, window, cx),
             OpenResult::Ignore => {}
@@ -1156,14 +1200,14 @@ impl Host {
             OpenResult::Opened(opened, focus) => {
                 // The first document has nothing to interrupt, even while a
                 // picker is open.
-                if self.window_empty() || (focus && self.open_can_focus(window, cx)) {
+                if self.window_empty() || (focus && self.open_can_focus(listed, window, cx)) {
                     self.add_document(opened, Mount::Automatic, window, cx);
                 } else {
                     self.add_background_document(opened);
                 }
             }
             OpenResult::Activate(id, focus) => {
-                if focus && self.open_can_focus(window, cx) {
+                if focus && self.open_can_focus(listed, window, cx) {
                     self.mount_tab(id, Mount::Automatic, window, cx);
                 }
             }
@@ -1172,13 +1216,15 @@ impl Host {
 
     /// The source is unchanged. Native modality, preedit and work in the
     /// sidebar still keep focus.
-    fn open_can_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+    fn open_can_focus(&self, listed: Option<bool>, window: &Window, cx: &gpui::App) -> bool {
         let composing = matches!(self.sessions.active(), Some(Screen::Example(p))
             if p.source_capture().is_some_and(|input| input.is_marked()));
         !composing
             && !self.table_holds_focus()
-            && !self.modal_open()
-            && !self.sidebar_focused(window, cx)
+            && match listed {
+                Some(eligible) => eligible && !self.menu_open(),
+                None => !self.modal_open() && !self.sidebar_focused(window, cx),
+            }
             && self.dialog.is_none()
             && !self.file_in_flight()
             && self.file_lifecycle.review().is_none()
@@ -1257,6 +1303,13 @@ impl Host {
     }
 
     fn file_result(&mut self, delivery: FileDelivery, window: &mut Window, cx: &mut Context<Self>) {
+        let save_as = matches!(
+            self.file_lifecycle.phase(),
+            FilePhase::Working {
+                kind: FileKind::SaveAs,
+                ..
+            }
+        );
         let Some((owner, result)) = self
             .sessions
             .deliver_write(&mut self.file_lifecycle, delivery)
@@ -1264,6 +1317,10 @@ impl Host {
             return;
         };
         cx.notify();
+        if save_as && matches!(result, FileCompletion::Saved) {
+            self.sessions.browser_mut().refresh();
+            self.run_browser(window, cx);
+        }
         if Some(owner) != self.sessions.active_id() {
             self.settle_parked_save(owner, result);
             return;

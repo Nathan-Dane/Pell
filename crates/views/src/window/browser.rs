@@ -347,7 +347,7 @@ impl Browser {
         }
     }
 
-    pub(crate) fn release_pin(&mut self, pin: pell_actions::browse::PinnedFile) {
+    pub(crate) fn release(&mut self, pin: impl Send + 'static) {
         self.garbage.push(Box::new(pin));
     }
 

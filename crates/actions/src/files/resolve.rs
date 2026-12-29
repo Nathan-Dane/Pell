@@ -218,8 +218,7 @@ impl OpenTarget {
         for (id, tab) in tabs {
             if let Some(other) = &tab.version {
                 let same = loaded
-                    .version()
-                    .and_then(|v| v.same_held(other.version()?))
+                    .same_held(other)
                     .map_err(|_| ResolveError::Unverified)?;
                 if same {
                     claim(&mut found, *id)?;

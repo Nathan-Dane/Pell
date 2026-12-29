@@ -771,7 +771,7 @@ fn checked_writes_only_materialize_the_draft_for_review() {
             &[(other, PathBuf::from("other").into())],
         );
     assert!(
-        matches!(activation.result, Completed::Read(_, Ok(ReadOutcome::Activate(id))) if id == other)
+        matches!(activation.result, Completed::Read(_, Ok(ReadOutcome::Activate(id, _))) if id == other)
     );
     assert!(matches!(
         flow.deliver_document(conflict, &mut p),
@@ -853,7 +853,7 @@ fn resolve_open(
 }
 
 enum ReadOutcome {
-    Activate(OpenId),
+    Activate(OpenId, Option<Opened>),
     Opened(Opened),
 }
 
@@ -867,7 +867,7 @@ fn read(
     if loaded.is_none()
         && let Some(id) = owner
     {
-        return Ok(ReadOutcome::Activate(id));
+        return Ok(ReadOutcome::Activate(id, None));
     }
     let item = match loaded {
         Some(item) => item,
@@ -883,7 +883,7 @@ fn read(
         Opened::ReadOnly(_) => owner,
     };
     Ok(match owner {
-        Some(id) => ReadOutcome::Activate(id),
+        Some(id) => ReadOutcome::Activate(id, Some(item)),
         None => ReadOutcome::Opened(item),
     })
 }
@@ -1121,7 +1121,7 @@ impl FileDelivery {
         Some(match self.result {
             Completed::Read(source, result) if source.matches(current) => {
                 result.map(|outcome| match outcome {
-                    ReadOutcome::Activate(id) => DeliveryOutcome::Activate(id),
+                    ReadOutcome::Activate(id, _) => DeliveryOutcome::Activate(id),
                     ReadOutcome::Opened(item) => DeliveryOutcome::Finished(FileOutcome::Read(item)),
                 })
             }

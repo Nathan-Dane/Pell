@@ -31,6 +31,7 @@ pub struct ListedFile {
     root: Root,
     relative: PathBuf,
     parent: Arc<Handle>,
+    parent_identity: native::Identity,
     file: Arc<Handle>,
     identity: native::Identity,
 }
@@ -47,6 +48,7 @@ impl ListedFile {
             path: root.path.join(relative),
             relative: relative.into(),
             root,
+            parent_identity: native::identity(&parent)?,
             parent: Arc::new(folder_handle(parent)?),
             file: Arc::new(Handle::strict(file)?),
             identity,
@@ -62,6 +64,9 @@ impl ListedFile {
 
     /// Save's destination rule, resolving only the other tab's path.
     pub fn same_destination(&self, bound: &Path) -> io::Result<bool> {
+        if bound == self.path {
+            return Ok(true);
+        }
         same_destination_held(bound, Some(&self.file), &self.path, || {
             Ok(self.parent.as_ref())
         })
@@ -92,7 +97,16 @@ impl ListedFile {
         };
         let name = relative.file_name().ok_or_else(super::not_child_names)?;
         match native::open_file(&parent, name) {
-            Ok((file, _)) => self.matches_handle(&Handle::strict(file)?),
+            Ok((file, _)) => {
+                if self.matches_handle(&Handle::strict(file)?)? {
+                    return Ok(true);
+                }
+                // Literal path claims are decided by Actions before this lookup.
+                if bound == self.path {
+                    return Ok(false);
+                }
+                self.replaced_entry(parent, name)
+            }
             Err(e)
                 if e.kind() == io::ErrorKind::NotFound
                     || (e.kind() == io::ErrorKind::Unsupported
@@ -103,6 +117,46 @@ impl ListedFile {
             }
             Err(e) => Err(e),
         }
+    }
+
+    // A replacement may have been opened while our reply waited. Only
+    // consider a spelling collision in the very same held directory.
+    fn replaced_entry(&self, parent: native::Folder, name: &std::ffi::OsStr) -> io::Result<bool> {
+        let leaf = self
+            .relative
+            .file_name()
+            .ok_or_else(super::not_child_names)?;
+        if name.to_string_lossy().to_uppercase() != leaf.to_string_lossy().to_uppercase() {
+            return Ok(false);
+        }
+        if native::identity(&parent)? != self.parent_identity {
+            return Ok(false);
+        }
+        if name == leaf {
+            return Ok(true);
+        }
+        // Two distinct names can coexist on a case-sensitive volume. Resolve
+        // this rare collision from directory entries, without opening the
+        // pin's label. Fail closed if a bounded pass cannot distinguish them.
+        let mut names = native::read(parent, PathBuf::new())?;
+        let mut listed = false;
+        let mut bound = false;
+        for _ in 0..super::BATCH_LIMIT {
+            let Some(entry) = names.next() else {
+                return if listed && !bound {
+                    Ok(true)
+                } else {
+                    Err(io::ErrorKind::WouldBlock.into())
+                };
+            };
+            let entry = entry?;
+            listed |= entry.name == leaf;
+            bound |= entry.name == name;
+            if listed && bound {
+                return Ok(false);
+            }
+        }
+        Err(io::ErrorKind::WouldBlock.into())
     }
 
     /// The root's location joined with the original names, for display only. It

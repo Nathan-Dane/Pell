@@ -43,13 +43,13 @@ fn picker(w: &mut WindowSessions, path: &Path) -> OpenReply {
 }
 
 fn settle(w: &mut WindowSessions, mut reply: OpenReply) -> OpenResult {
-    for _ in 0..=1 {
+    for _ in 0..=8 {
         match w.finish_open(reply) {
             OpenResult::Retry(work) => reply = work.execute(files()),
             result => return result,
         }
     }
-    panic!("targets stayed fixed after the first retry")
+    panic!("ownership failed to settle within eight retries")
 }
 
 fn install(w: &mut WindowSessions, reply: OpenReply) -> OpenId {
@@ -299,5 +299,68 @@ fn a_path_exchange_between_lookup_and_load_reuses_the_held_file() -> io::Result<
     };
     assert_eq!(p.draft().expect("draft").text(), draft);
     assert_eq!(fs::read(x)?, b"original");
+    Ok(())
+}
+
+#[test]
+fn activation_retry_preserves_original_evidence_for_a_second_retry() -> io::Result<()> {
+    let dir = fixture("second-retry")?;
+    let x = dir.join("x.txt");
+    let y = dir.join("y.txt");
+    fs::write(&x, "original")?;
+    let mut w = WindowSessions::empty();
+    let late = picker(&mut w, &x);
+    fs::rename(&x, &y)?;
+    let reply = picker(&mut w, &y);
+    let original = install(&mut w, reply);
+    let first = edit(&mut w, SourceCommand::Newline);
+    let OpenResult::Retry(work) = w.finish_open(late) else {
+        panic!("Y changed targets")
+    };
+    let activation = work.execute(files());
+    assert!(activation.succeeded());
+    fs::write(&x, "replacement")?;
+    let reply = picker(&mut w, &x);
+    let other = install(&mut w, reply);
+    let second = edit(&mut w, SourceCommand::Newline);
+    assert!(matches!(
+        settle(&mut w, activation),
+        OpenResult::Failed(_, FileError::Ambiguous)
+    ));
+    assert_eq!(w.count(), 2);
+    for (id, expected) in [(original, first), (other, second)] {
+        let Some((_, Screen::Example(p))) = w.items().find(|(key, _)| *key == id) else {
+            panic!("lost editor")
+        };
+        assert_eq!(p.draft().expect("draft").text(), expected);
+    }
+    assert_eq!(fs::read(x)?, b"replacement");
+    assert_eq!(fs::read(y)?, b"original");
+    Ok(())
+}
+
+#[test]
+fn pending_listed_reply_cannot_duplicate_a_replacement_under_an_alias() -> io::Result<()> {
+    let dir = fixture("late-alias")?;
+    let path = dir.join("note.txt");
+    let alias = dir.join("NOTE.txt");
+    fs::write(&path, "original")?;
+    let mut w = WindowSessions::empty();
+    let target = displayed(&mut w, &dir, "note.txt");
+    let late = listed(&mut w, &target);
+    assert!(late.succeeded());
+    let insensitive = alias.try_exists()?;
+    fs::rename(&path, dir.join("old.txt"))?;
+    fs::write(&path, "replacement")?;
+    let reply = picker(&mut w, if insensitive { &alias } else { &path });
+    let owner = install(&mut w, reply);
+    let draft = edit(&mut w, SourceCommand::Newline);
+    assert!(matches!(settle(&mut w,late),OpenResult::Activate(tab,_) if tab==owner));
+    assert_eq!(w.count(), 1);
+    let Some(Screen::Example(p)) = w.active_mut() else {
+        panic!("editor")
+    };
+    assert_eq!(p.draft().expect("draft").text(), draft);
+    assert_eq!(fs::read(path)?, b"replacement");
     Ok(())
 }

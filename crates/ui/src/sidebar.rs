@@ -2,7 +2,7 @@
 //! minimum width and otherwise opens as a sheet over the document. Either can
 //! fill the window's width, which covers the document as a sheet does. This owns
 //! its visibility, focus and controls. The window's browser owns the folder it
-//! shows, and nothing here opens a file or changes a document.
+//! shows. File activation goes through the window's checked open path.
 use super::{
     ButtonKind, ControlId, Host, Palette, button,
     controls::{self, BUTTON_BORDER},
@@ -136,6 +136,13 @@ enum Mode {
 /// Whether Files is showing. A dock that folds away in a narrow window returns
 /// with the space. Leaving a sheet closes Files, so nothing returns.
 pub(super) struct Sidebar {
+    // Keep an invalidated request until delivery so it can never fall back
+    // to the ordinary focus rule after the tree loses focus.
+    listed: Option<(
+        u64,
+        Option<(u64, pell_views::presentation::sidebar::Target)>,
+    )>,
+    file_key: Option<(u64, pell_views::presentation::sidebar::Target, bool)>,
     open: bool,
     sheet: bool,
     fits: bool,
@@ -161,6 +168,8 @@ pub(super) struct Sidebar {
 impl Default for Sidebar {
     fn default() -> Self {
         Self {
+            listed: None,
+            file_key: None,
             open: false,
             sheet: false,
             fits: false,
@@ -585,12 +594,52 @@ impl Host {
         }
     }
 
+    pub(super) fn cancel_listed_focus(&mut self) {
+        self.sidebar.file_key = None;
+        if let Some((_, claim)) = &mut self.sidebar.listed {
+            *claim = None;
+        }
+    }
+
+    pub(super) fn returned_to_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar.visible() {
+            self.sessions.browser_mut().refresh_if_idle();
+            self.run_browser(window, cx);
+        }
+    }
+
+    pub(super) fn listed_delivery(
+        &mut self,
+        generation: u64,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<bool> {
+        let (id, claim) = self.sidebar.listed?;
+        if id != generation {
+            return None;
+        }
+        self.sidebar.listed = None;
+        Some(claim.is_some_and(|(epoch, entry)| {
+            self.sidebar_current(epoch)
+                && self.sidebar.visible()
+                && !self.sidebar.picking
+                && self.sidebar.drag.is_none()
+                && !cx.has_active_drag()
+                && window.is_window_active()
+                && self
+                    .tree_focus()
+                    .is_some_and(|tree| tree.is_focused(window))
+                && self.focused_file() == Some(entry)
+        }))
+    }
+
     fn sidebar_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.escape_sidebar_drag(event, window, cx) {
             return;
         }
         // Controls see this key later and can start their own press.
         files::retire_press(&mut self.modal_press, event);
+        files::retire_press(&mut self.sidebar.file_key, event);
         if self.search_composing(window, cx) {
             // The window must not move focus either. Other keys still reach
             // the platform, which may turn them into text.
@@ -962,7 +1011,10 @@ impl Host {
         let splitter = self.sidebar_splitter(&place, p, window, cx);
         let popup = self.popup_layer(p, window, cx);
         let root = if mode == Mode::Dock {
-            let keys = |el: Stateful<Div>| el.capture_key_down(cx.listener(Self::sidebar_key));
+            let keys = |el: Stateful<Div>| {
+                el.capture_key_down(cx.listener(Self::sidebar_key))
+                    .capture_key_up(cx.listener(Self::tree_key_up))
+            };
             root.child(keys(panel))
                 .children(self.sidebar_edge(splitter.map(keys)))
                 .children(popup.map(keys))
@@ -970,6 +1022,7 @@ impl Host {
             // The document behind takes no keys, so the root hears every one.
             // Escape closes a sheet from the header too.
             root.capture_key_down(cx.listener(Self::sidebar_key))
+                .capture_key_up(cx.listener(Self::tree_key_up))
                 .child(panel)
                 .children(notices)
                 .children(self.sidebar_edge(splitter))

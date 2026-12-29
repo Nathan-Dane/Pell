@@ -202,6 +202,8 @@ impl Host {
             .detach();
         let focus = search.read(cx).focus().clone();
         let tree = cx.focus_handle().tab_stop(true);
+        cx.on_blur(&tree, window, |host, _, _| host.cancel_listed_focus())
+            .detach();
         let focused = cx.on_focus(&tree, window, |host, window, cx| {
             host.hold_row(None, window);
             cx.notify();
@@ -259,6 +261,7 @@ impl Host {
         let Event::Change(value) = event else {
             return;
         };
+        self.cancel_listed_focus();
         let view = self.sidebar.view.as_ref();
         let in_tree = view.is_some_and(|view| view.tree.is_focused(window));
         // A new location already emptied its own filter and chose its place.
@@ -319,7 +322,7 @@ impl Host {
     }
 
     /// Run every job the browser allows now. Each reply makes room for more.
-    fn run_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(work) = self.sessions.browser_mut().next_work() {
             let job = cx.background_spawn(async move { work.run() });
             cx.spawn_in(window, async move |host, cx| {
@@ -351,6 +354,11 @@ impl Host {
             }
             self.follow_filter(window, cx);
             self.hold_row(row, window);
+            if let Some((_, Some((_, entry)))) = self.sidebar.listed
+                && self.focused_file() != Some(entry)
+            {
+                self.cancel_listed_focus();
+            }
             cx.notify();
         }
         self.run_browser(window, cx);
@@ -374,6 +382,7 @@ impl Host {
         if std::mem::replace(&mut self.sidebar.picking, true) {
             return;
         }
+        self.cancel_listed_focus();
         self.sidebar.choice_failure = None;
         let choice = self.sessions.browser_mut().begin_choice();
         let picker = pell_platform::pick_folder(cx);
@@ -460,6 +469,7 @@ impl Host {
     // Rows
 
     fn toggle_folder(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_listed_focus();
         let browser = self.sessions.browser_mut();
         if browser.focus(entry) {
             browser.toggle(entry);
@@ -468,11 +478,62 @@ impl Host {
     }
 
     fn move_in_tree(&mut self, step: Move, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_listed_focus();
         if let Some(row) = self.sessions.browser_mut().move_focus(step) {
             self.scroll_tree(row);
         }
         self.tab_navigation = true;
         self.browsed(window, cx);
+    }
+
+    pub(super) fn focused_file(&self) -> Option<Entry> {
+        let browser = self.sessions.browser();
+        let row = browser.row(browser.focused_row()?)?;
+        (row.kind == EntryKind::File).then_some(row.target)
+    }
+
+    fn activate_file(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = self.tree_focus() else {
+            return;
+        };
+        if !window.is_window_active()
+            || self.sessions.browser().resolve_file(&entry).is_none()
+            || self.commit_table_input(window, cx)
+            || !self.sessions.browser_mut().focus(&entry)
+        {
+            return;
+        }
+        self.cancel_listed_focus();
+        window.focus(&tree, cx);
+        if let Some(id) = self.open_tree_file(&entry, window, cx) {
+            self.sidebar.listed = Some((id, Some((self.sidebar.epoch, entry))));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn tree_key_up(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if !matches!(key, "enter" | "space") {
+            return;
+        }
+        let Some((epoch, entry, enter)) = self.sidebar.file_key.take() else {
+            return;
+        };
+        if enter == (key == "enter")
+            && self.sidebar_current(epoch)
+            && self
+                .tree_focus()
+                .is_some_and(|tree| tree.is_focused(window))
+            && self.focused_file() == Some(entry)
+        {
+            self.activate_file(entry, window, cx);
+        }
+        cx.stop_propagation();
     }
 
     /// The focused row, if it is a folder.
@@ -533,10 +594,12 @@ impl Host {
             self.move_in_tree(step, window, cx);
         } else if matches!(key.key.as_str(), "enter" | "space") {
             // A held key opens or closes the folder once.
-            if !event.is_held
-                && let Some(entry) = self.focused_folder()
-            {
-                self.toggle_folder(&entry, window, cx);
+            if !event.is_held {
+                if let Some(entry) = self.focused_folder() {
+                    self.toggle_folder(&entry, window, cx);
+                } else if let Some(entry) = self.focused_file() {
+                    self.sidebar.file_key = Some((self.sidebar.epoch, entry, key.key == "enter"));
+                }
             }
         } else {
             return false;
@@ -858,7 +921,7 @@ impl Host {
         };
         let label = row.label.to_owned();
         let quiet = p.theme.control(ButtonKind::Quiet);
-        let reacts = live && folder;
+        let reacts = live && (folder || row.kind == EntryKind::File);
         let epoch = self.sidebar.epoch;
         let entry = row.target;
 
@@ -922,12 +985,16 @@ impl Host {
                 .active(move |style| style.bg(surfaces::color(pressed)));
             let press = modal::Target::Folder(epoch, entry.key());
             self.guarded_row(target, press, cx, move |host, window, cx| {
-                host.toggle_folder(&entry, window, cx);
+                if folder {
+                    host.toggle_folder(&entry, window, cx);
+                } else {
+                    host.activate_file(entry, window, cx);
+                }
             })
         } else {
             target
         };
-        let options = reacts.then(|| {
+        let options = (live && folder).then(|| {
             let shown = focused && self.tab_navigation || self.sidebar.shows_options(&entry);
             let hover = quiet.hover;
             let button = within(div().id("folder-options"), place.context, origin)
@@ -981,6 +1048,7 @@ impl Host {
             accesskit::Action::Focus,
             cx,
             move |host, window, cx| {
+                host.cancel_listed_focus();
                 if host.sessions.browser_mut().focus(&entry)
                     && let Some(tree) = host.tree_focus()
                 {
@@ -990,6 +1058,16 @@ impl Host {
                 }
             },
         );
+        if row.kind == EntryKind::File {
+            return self.row_action(
+                face,
+                accesskit::Action::Click,
+                cx,
+                move |host, window, cx| {
+                    host.activate_file(entry, window, cx);
+                },
+            );
+        }
         if !folder {
             return face;
         }

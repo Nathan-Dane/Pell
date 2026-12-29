@@ -1376,3 +1376,76 @@ fn only_a_current_row_of_this_window_opens_its_own_file() -> std::io::Result<()>
     assert!(browser.resolve_file(&folder).is_none());
     Ok(())
 }
+
+#[test]
+fn returning_does_not_restart_or_queue_behind_an_active_listing() {
+    let (disk, mut browser) = engadin();
+    settle(&mut browser);
+    disk.put(&[], &[("late.txt", FILE)]);
+    browser.refresh_if_idle();
+    let running = browser.next_work().expect("refresh");
+    for _ in 0..4 {
+        browser.refresh_if_idle();
+    }
+    assert!(browser.next_work().is_none());
+    browser.deliver(running.run());
+    assert_eq!(labels(&browser), ["late.txt"]);
+    let jobs = run_together(&mut browser);
+    for job in jobs {
+        assert!(!browser.deliver(job));
+    }
+}
+
+#[test]
+fn background_file_opens_preserve_a_persons_pending_focus_claim() -> std::io::Result<()> {
+    use pell_views::{
+        operations::{FileError, OpenResult},
+        presentation::{Presenter, files::Files},
+        surface::{Builtin, PLAIN_TEXT},
+        window::{Screen, WindowSessions},
+    };
+    static FORMATS: &[Builtin] = &[Builtin::Plain(&PLAIN_TEXT)];
+    let files = Files::native(FORMATS);
+    let real = Real::new("foreground")?;
+    for name in ["chosen.txt", "background.txt"] {
+        std::fs::write(real.0.join(name), name)?;
+    }
+    let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    let initial = w.active_id();
+    *w.browser_mut() = real.browse();
+    let chosen = target(w.browser(), "chosen.txt");
+    let other = target(w.browser(), "background.txt");
+    let foreign = target(&real.browse(), "chosen.txt");
+    assert!(matches!(
+        w.start_listed_open(&foreign, true),
+        Err(FileError::Stale)
+    ));
+    let work = w.start_listed_open(&chosen, true).expect("foreground");
+    let generation = work.generation();
+    let pending = work.execute(files);
+    assert_eq!(pending.generation(), generation);
+    let reply = w
+        .start_listed_open(&other, false)
+        .expect("background")
+        .execute(files);
+    let OpenResult::Opened(item, false) = w.finish_open(reply) else {
+        panic!("background opening")
+    };
+    let id = w.add_background(item.into());
+    let reply = w
+        .start_listed_open(&other, false)
+        .expect("background repeat")
+        .execute(files);
+    assert!(matches!(w.finish_open(reply),OpenResult::Activate(tab,false) if tab==id));
+    assert_eq!(w.active_id(), initial);
+    let OpenResult::Retry(work) = w.finish_open(pending) else {
+        panic!("ownership retry")
+    };
+    assert!(matches!(
+        w.finish_open(work.execute(files)),
+        OpenResult::Opened(_, true)
+    ));
+    assert!(w.items().all(|(_, screen)| !screen.dirty()));
+    settle(w.browser_mut());
+    Ok(())
+}

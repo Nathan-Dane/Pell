@@ -58,6 +58,14 @@ impl DiskVersion {
             Evidence::Fixture(text, _) => text,
         }
     }
+    fn same_held(&self, other: &Self) -> io::Result<bool> {
+        #[cfg(feature = "test-support")]
+        if let (Some(a), Some(b)) = (self.generation(), other.generation()) {
+            return Ok(a == b);
+        }
+        self.version()?.same_held(other.version()?)
+    }
+
     pub fn same_capture(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }

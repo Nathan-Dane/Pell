@@ -611,17 +611,23 @@ mod tests {
         Ok(())
     }
 
-    /// Find the open session for a listed file, or open the file at its path. The
-    /// desktop does not open files from Files yet, so this covers ownership only.
     fn open_listed(w: &mut WindowSessions, folder: &Path, name: &str) -> OpenId {
-        let pinned = pin(folder, name);
-        match owner(w, &pinned) {
-            HeldOwner::One(id) => id,
-            HeldOwner::Unmatched => match open_path(w, pinned.label()) {
-                OpenResult::Opened(opened, _) => w.add(opened.into()),
-                _ => panic!("a file that is not open yet"),
-            },
-            other => panic!("uncertain owner: {other:?}"),
+        let browser = w.browser_mut();
+        let choice = browser.begin_choice();
+        assert!(browser.finish_choice(choice, Some(folder.to_owned())));
+        while let Some(work) = browser.next_work() {
+            browser.deliver(work.run());
+        }
+        let target = browser
+            .rows(0..browser.count())
+            .find(|row| row.label == name)
+            .expect("displayed file")
+            .target;
+        let work = w.start_listed_open(&target, true).expect("listed open");
+        match w.finish_open(work.execute(files())) {
+            OpenResult::Opened(opened, true) => w.add(opened.into()),
+            OpenResult::Activate(id, true) => id,
+            _ => panic!("foreground listed open"),
         }
     }
 

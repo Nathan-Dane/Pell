@@ -233,6 +233,9 @@ impl Host {
         // Retire input against the outgoing document before it is parked.
         self.end_input(window, cx);
         let previous = self.sessions.active_id();
+        if previous == Some(id) {
+            self.sessions.window_returned();
+        }
         // Choosing the visible tab leaves a blank first note replaceable.
         let pristine = self.tabs.pristine && previous == Some(id);
         let mut review = None;

@@ -59,7 +59,7 @@ impl ListedRequest {
         if let Some(id) =
             OpenTarget::listed_owner(pin, targets).map_err(crate::operations::owner_error)?
         {
-            return Ok(ReadOutcome::Activate(id));
+            return Ok(ReadOutcome::Activate(id, loaded));
         }
         let item = match loaded {
             Some(item) => item,
@@ -309,7 +309,7 @@ impl WindowSessions {
                 && current
                 && self.browser().resolve_file(&listed.target).is_some();
             if let Some(pin) = listed.pin {
-                self.browser_mut().release_pin(pin);
+                self.browser_mut().release(pin);
             }
             if current
                 && grant.is_some()
@@ -326,6 +326,7 @@ impl WindowSessions {
         if recheck {
             let loaded = match outcome {
                 Ok(ReadOutcome::Opened(item)) => Some(item),
+                Ok(ReadOutcome::Activate(_, loaded)) => loaded,
                 _ => None,
             };
             return OpenResult::Retry(OpenWork {
@@ -350,7 +351,12 @@ impl WindowSessions {
                 };
         match outcome {
             Ok(ReadOutcome::Opened(opened)) => OpenResult::Opened(opened, focus),
-            Ok(ReadOutcome::Activate(target)) => OpenResult::Activate(target, focus),
+            Ok(ReadOutcome::Activate(target, loaded)) => {
+                if let Some(item) = loaded {
+                    self.browser_mut().release(item);
+                }
+                OpenResult::Activate(target, focus)
+            }
             Err(error) => OpenResult::Failed(request.path, error),
         }
     }

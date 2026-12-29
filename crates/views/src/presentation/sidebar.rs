@@ -2,6 +2,10 @@
 //! [`Browser`](crate::window::browser::Browser) owns the state behind them.
 use crate::{file_type::FileType, icon::Icon};
 use pell_actions::OpenId;
+pub use pell_actions::browse::organize::{
+    Destination, Impact, Operation, Origin, Outcome, PlanId, Preview, Reason, Review, Right,
+    validate_name,
+};
 pub use pell_actions::browse::{BrowseError, EntryKind, ListedFile};
 
 /// One entry in this window's tree. It survives sorting, collapsing and a
@@ -115,4 +119,14 @@ pub enum Move {
     Into,
     /// Collapse an open folder, or move to its parent.
     Out,
+}
+
+/// Presentation only. Never use a highlight as operation evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveState {
+    Listed(Target),
+    Collapsed(Target),
+    Filtered,
+    Outside,
+    Missing,
 }

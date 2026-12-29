@@ -1,8 +1,8 @@
 use super::*;
 
 const BLACK: Color = Color { rgb: 0, alpha: 1. };
-/// The filter that Design gives the floating islands.
-const ISLAND: f32 = 10.;
+/// All local faces share the same kernel.
+const RADIUS: f32 = 24.;
 const CLEAR: Color = Color { rgb: 0, alpha: 0. };
 const EFFECT: Backdrop = Backdrop {
     blur: 6.,
@@ -90,10 +90,10 @@ fn saturation_then_rgb_limits_then_translucent_tint() {
 fn easing_keeps_paper_fixed_and_never_passes_a_limit() {
     let limits = Limits {
         low: [0; 3],
-        high: [68, 78, 118],
-        gain: 1.5,
+        high: [96; 3],
+        gain: 2.,
     };
-    let paper = [22., 28., 39.];
+    let paper = [23.; 3];
     assert_eq!(limits.ease(paper, paper), paper);
     let mut last = limits.ease([-255.; 3], paper);
     assert!(last.iter().all(|v| *v >= 0.));
@@ -118,28 +118,28 @@ fn ordinary_ink_densities_reach_different_faces_through_the_whole_filter() {
             ColorScheme::Light,
             SurfaceRole::Island,
             [
-                0xfafbfd, 0xf4f6f8, 0xeff0f3, 0xeaebee, 0xe6e7e9, 0xe2e2e4, 0xe0e0e0,
+                0xffffff, 0xf9f9f9, 0xf3f3f3, 0xededed, 0xe9e9e9, 0xe5e5e5, 0xe4e4e4,
             ],
         ),
         (
             ColorScheme::Dark,
             SurfaceRole::Island,
             [
-                0x2d3440, 0x343a46, 0x39404d, 0x3d4553, 0x3e4757, 0x3f485d, 0x3f4860,
+                0x242424, 0x2a2a2a, 0x303030, 0x353535, 0x373737, 0x393939, 0x393939,
             ],
         ),
         (
             ColorScheme::Light,
             SurfaceRole::SpaceSheet,
             [
-                0xf5f8fc, 0xf2f5f9, 0xeff2f6, 0xecf0f4, 0xeaedf1, 0xe8ebee, 0xe7eaec,
+                0xefefef, 0xebebeb, 0xe7e7e7, 0xe4e4e4, 0xe3e3e3, 0xe2e2e2, 0xe2e2e2,
             ],
         ),
         (
             ColorScheme::Dark,
             SurfaceRole::SpaceSheet,
             [
-                0x282e39, 0x2a313b, 0x2c333d, 0x2e353f, 0x303641, 0x323842, 0x343943,
+                0x1e1e1e, 0x232323, 0x272727, 0x2a2a2a, 0x2c2c2c, 0x2d2d2d, 0x2d2d2d,
             ],
         ),
     ] {
@@ -155,7 +155,7 @@ fn ordinary_ink_densities_reach_different_faces_through_the_whole_filter() {
             let view = area.dilate(200.);
             let mut grid = Grid::new(area, view, p.paper, effect.blur).expect("island");
             grid.rect(view, Color { rgb: p.ink, alpha }).expect("ink");
-            grid.touched = true;
+            grid.touched.fill(true);
             let limits = Limits {
                 low: local.min_rgb,
                 high: local.max_rgb,
@@ -200,30 +200,27 @@ fn a_full_sidebar_is_sampled_more_coarsely_within_the_same_limits() {
         (5104., 1384., false),
     ] {
         let area = rect(8., 48., width, height);
-        let grid = Grid::new(area, area, 0, 20.);
+        let grid = Grid::new(area, area, 0, RADIUS);
         assert_eq!(grid.is_some(), fits, "{width} {height}");
         let Some(grid) = grid else { continue };
         assert!(grid.pixels.len() <= 48_000);
-        assert!(grid.x.step <= 10. && grid.y.step <= 10.);
+        assert!(grid.step <= 10.);
         // The tile and its guard texels fit the atlas.
-        assert!(grid.x.count <= 510 && grid.y.count <= 510);
+        assert!(grid.tiles[0].x.count <= 510 && grid.tiles[0].y.count <= 510);
     }
     let island = rect(0., 0., 600., 40.);
-    let grid = Grid::new(island, island, 0, ISLAND).expect("island");
-    assert!(
-        grid.x.step <= ISLAND / 3.,
-        "small surfaces keep full detail"
-    );
+    let grid = Grid::new(island, island, 0, RADIUS).expect("island");
+    assert!(grid.step <= RADIUS / 3., "small surfaces keep full detail");
 }
 
 #[test]
 fn text_behind_the_traffic_lights_reaches_the_island_beside_them() {
     let viewport = rect(0., 0., 400., 200.);
-    let mut grid = Grid::new(rect(92., 8., 80., 40.), viewport, 0xffffff, 16.8).expect("island");
+    let mut grid = Grid::new(rect(92., 8., 80., 40.), viewport, 0xffffff, RADIUS).expect("island");
     let corner = rect(70., 20., 18., 28.);
     assert!(grid.cost(corner) > 0);
     grid.rect(corner, BLACK).expect("halo");
-    assert!(grid.touched);
+    assert!(grid.touched.contains(&true));
 }
 
 /// Fixed metrics and solid glyphs, so admission does not depend on a font.
@@ -311,64 +308,77 @@ pub(in crate::surfaces) fn dense_row(seed: usize, runs: usize) -> LineLayout {
     row
 }
 
-#[test]
-fn a_full_sidebar_and_the_other_islands_share_one_frame_of_dense_text() {
+// All faces sample the same source on both cold and warm frames. Outer
+// islands beyond the paragraph's halo must remain clear.
+fn check_group<'a>(
+    blur: &mut Blur,
+    view: Bounds<Pixels>,
+    surfaces: &[(Bounds<f32>, bool)],
+    source: impl IntoIterator<Item = Primitive<'a>>,
+) {
+    blur.begin_frame();
+    let areas: Vec<_> = surfaces
+        .iter()
+        .map(|(area, _)| area.map(gpui::px))
+        .collect();
+    let filtered = blur
+        .filter(&areas, view, 2., 0xffffff, RADIUS, source)
+        .expect("group within frame budget");
+    assert_eq!(blur.passes, 1);
+    let effect = Backdrop {
+        blur: RADIUS,
+        saturation: 1.3,
+    };
     let limits = Limits {
         low: [0; 3],
         high: [255; 3],
         gain: 1.,
     };
+    for (i, (area, ink)) in surfaces.iter().enumerate() {
+        match filtered.face(i, CLEAR, effect, limits) {
+            Output::Image {
+                width,
+                height,
+                bgra,
+            } if *ink => {
+                assert_eq!(bgra.len(), (width * height * 4) as usize);
+                assert!(
+                    bgra.as_chunks::<4>().0.iter().any(|pixel| pixel[1] < 255),
+                    "{area:?}"
+                );
+            }
+            Output::Clear if !ink => {}
+            _ => panic!("unexpected filter output at {area:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_full_sidebar_and_the_other_islands_share_one_frame_of_dense_text() {
     for (width, height) in [(1920., 1080.), (1920., 1200.), (2560., 1440.)] {
         for runs in [1, 3] {
             let rows: Vec<_> = (0..(height / 24.) as usize + 1)
                 .map(|seed| dense_row(seed, runs))
                 .collect();
-            let window = rect(0., 0., width, height).map(gpui::px);
-            let view = window;
-            // The header paints Files, the tabs and the trailing island first.
+            let view = rect(0., 0., width, height).map(gpui::px);
             let surfaces = [
-                (rect(96., 8., 40., 40.), ISLAND),
-                (rect(width / 2. - 400., 8., 800., 40.), ISLAND),
-                (rect(width - 90., 8., 80., 40.), ISLAND),
-                (rect(8., 52., width - 16., height - 60.), 20.),
+                (rect(96., 8., 40., 40.), false),
+                (rect(width / 2. - 400., 8., 800., 40.), true),
+                (rect(width - 90., 8., 80., 40.), false),
+                (rect(8., 52., width - 16., height - 60.), true),
             ];
             let mut blur = Blur::new(Arc::new(Blocks::default()));
-            // The first frame rasterizes every mask and the second reuses them.
             for _ in 0..2 {
-                blur.begin_frame();
-                for (i, (area, sigma)) in surfaces.iter().enumerate() {
-                    let ink = Color { rgb: 0, alpha: 1. };
-                    let source = rows
-                        .iter()
-                        .enumerate()
-                        .map(|(row, layout)| Primitive::Line {
-                            origin: point(gpui::px(width / 2. - 400.), gpui::px(row as f32 * 24.)),
-                            height: gpui::px(24.),
-                            layout,
-                            ink,
-                        });
-                    let effect = Backdrop {
-                        blur: *sigma,
-                        saturation: 1.,
-                    };
-                    let output = blur.render(
-                        area.map(gpui::px),
-                        view,
-                        2.,
-                        0xffffff,
-                        CLEAR,
-                        effect,
-                        limits,
-                        source,
-                    );
-                    assert!(
-                        !matches!(output, Output::Opaque),
-                        "surface {i} at {width} x {height} with {runs} runs"
-                    );
-                    if i % 2 == 1 {
-                        assert!(matches!(output, Output::Image { .. }));
-                    }
-                }
+                let source = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(row, layout)| Primitive::Line {
+                        origin: point(gpui::px(width / 2. - 400.), gpui::px(row as f32 * 24.)),
+                        height: gpui::px(24.),
+                        layout,
+                        ink: BLACK,
+                    });
+                check_group(&mut blur, view, &surfaces, source);
             }
         }
     }
@@ -438,7 +448,7 @@ fn prose_shows_as_soft_shapes_under_an_island_in_both_themes() {
             .local_surface(SurfaceRole::Island)
             .expect("standard contrast");
         let effect = local.recipe.backdrop.expect("local filter");
-        assert_eq!(effect.blur, ISLAND);
+        assert_eq!(effect.blur, RADIUS);
         let area = rect(0., 0., 400., 40.);
         // Lines of 7 px high text every 24 px, about as dark as real glyphs,
         // that end halfway across the island.
@@ -477,7 +487,7 @@ fn prose_shows_as_soft_shapes_under_an_island_in_both_themes() {
             (width as usize, green)
         };
         let (width, prose) = face(0., 200.);
-        let row = &prose[3 * width..4 * width];
+        let row = &prose[2 * width..3 * width];
         let blank = row[width - 1];
         let shift = (row[width / 8] - blank).abs();
         assert!(shift >= 10, "{scheme:?} prose moves the face by {shift}");
@@ -501,11 +511,6 @@ fn prose_shows_as_soft_shapes_under_an_island_in_both_themes() {
 
 #[test]
 fn long_paragraphs_and_mixed_scripts_keep_every_surface_filtered() {
-    let limits = Limits {
-        low: [0; 3],
-        high: [255; 3],
-        gain: 1.,
-    };
     // An unwrapped paragraph far wider than the window.
     let long = |glyphs: usize| {
         let mut row = dense_row(0, 1);
@@ -519,27 +524,21 @@ fn long_paragraphs_and_mixed_scripts_keep_every_surface_filtered() {
         row.runs[0].glyphs = all;
         row
     };
-    for (name, row) in [
-        ("paragraph", long(4000)),
-        ("very long paragraph", long(15_000)),
-        ("emoji and scripts", dense_row(0, 25)),
-    ] {
+    for row in [long(4000), long(15_000), dense_row(0, 25)] {
         for files in [
             None,
-            Some((rect(14., 66., 420., 864.), ISLAND)),
-            Some((rect(14., 66., 1484., 864.), 20.)),
+            Some(rect(14., 66., 420., 864.)),
+            Some(rect(14., 66., 1484., 864.)),
         ] {
-            let (width, height) = (1512., 944.);
-            let view = rect(0., 0., width, height).map(gpui::px);
+            let view = rect(0., 0., 1512., 944.).map(gpui::px);
             let mut surfaces = vec![
-                (rect(100., 12., 40., 40.), ISLAND),
-                (rect(576., 12., 355., 40.), ISLAND),
-                (rect(700., 890., 74., 40.), ISLAND),
+                (rect(100., 12., 40., 40.), true),
+                (rect(576., 12., 355., 40.), true),
+                (rect(700., 890., 74., 40.), true),
             ];
-            surfaces.extend(files);
+            surfaces.extend(files.map(|area| (area, true)));
             let mut blur = Blur::new(Arc::new(Blocks::default()));
-            blur.begin_frame();
-            for (i, (area, sigma)) in surfaces.iter().enumerate() {
+            for _ in 0..2 {
                 // Every other row is blank, like the space between paragraphs.
                 let source = (0..20).map(|i| Primitive::Line {
                     origin: point(gpui::px(100.), gpui::px(i as f32 * 48.)),
@@ -547,25 +546,73 @@ fn long_paragraphs_and_mixed_scripts_keep_every_surface_filtered() {
                     layout: &row,
                     ink: BLACK,
                 });
-                let effect = Backdrop {
-                    blur: *sigma,
-                    saturation: 1.,
-                };
-                let output = blur.render(
-                    area.map(gpui::px),
-                    view,
-                    2.,
-                    0xffffff,
-                    CLEAR,
-                    effect,
-                    limits,
-                    source,
-                );
-                assert!(
-                    matches!(output, Output::Image { .. }),
-                    "{name} under surface {i}, Files {files:?}"
-                );
+                check_group(&mut blur, view, &surfaces, source);
             }
         }
+    }
+}
+
+#[test]
+fn sparse_storage_and_both_filter_axes_ignore_empty_gaps_and_overlap() {
+    let a = rect(16., 16., 80., 40.);
+    let b = rect(7016., 7016., 80., 40.);
+    let view = rect(0., 0., 8000., 8000.);
+    let single = Grid::new(a, view, 0, 24.).expect("single");
+    let mut grid = Grid::union(&[a, b, a], view, 0, 24.).expect("sparse");
+    assert_eq!(grid.input.len, 2 * single.input.len);
+    assert_eq!(grid.cost(rect(500., 500., 6000., 6000.)), 0);
+    let pad = (grid.weights.len() / 2) as i32;
+    assert_eq!(
+        Plane::new(&grid.tiles, 0, pad).len,
+        2 * Plane::new(&single.tiles, 0, pad).len
+    );
+    grid.rect(view, BLACK).expect("sparse paint");
+    let filtered = grid.filter();
+    assert_eq!(filtered.plane.len, 2 * Plane::new(&single.tiles, 0, 0).len);
+    assert_eq!(filtered.active, [true, true, true]);
+}
+
+#[test]
+fn fractional_overlapping_faces_match_independent_window_aligned_samples() {
+    let view = rect(-100., -100., 600., 500.);
+    let areas = [
+        rect(-23.25, 8., 200., 47.),
+        rect(50., 23.75, 89., 92.),
+        rect(34., -10., 160., 80.),
+    ];
+    let filter = |areas: &[Bounds<f32>]| {
+        let mut grid = Grid::union(areas, view, 0xffffff, 24.).expect("grid");
+        grid.rect(rect(38., 12., 32., 80.), BLACK).expect("ink");
+        grid.rect(
+            rect(10., -23., 64., 77.),
+            Color {
+                rgb: 0x00ff00,
+                alpha: 0.6,
+            },
+        )
+        .expect("selection");
+        grid.filter()
+    };
+    let pixels = |filtered: &Filtered, index| {
+        let Output::Image { bgra, .. } = filtered.face(
+            index,
+            CLEAR,
+            Backdrop {
+                blur: 24.,
+                saturation: 1.3,
+            },
+            Limits {
+                low: [0; 3],
+                high: [255; 3],
+                gain: 1.,
+            },
+        ) else {
+            panic!("ink")
+        };
+        bgra
+    };
+    let shared = filter(&areas);
+    for (i, area) in areas.into_iter().enumerate() {
+        assert!(pixels(&shared, i) == pixels(&filter(&[area]), 0));
     }
 }

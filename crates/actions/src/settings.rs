@@ -11,8 +11,8 @@
 //! the final check and the rename, so this is not an atomic compare-and-swap
 //! against other writers.
 pub use pell_settings::{
-    ContrastChoice, LineSpacing, RewriteRefusal, Settings, SettingsError, StatusCounts,
-    SystemContrast, ThemeChoice, TransparencyChoice,
+    AccentChoice, ContrastChoice, LineSpacing, RewriteRefusal, Settings, SettingsError,
+    StatusCounts, SystemContrast, ThemeChoice, TransparencyChoice,
 };
 use pell_settings::{MAX_BYTES, SettingsDocument};
 use pell_storage::save;

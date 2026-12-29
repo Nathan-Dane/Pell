@@ -454,7 +454,8 @@ impl Frame<'_> {
             .children(self.status())
             .child(self.body(w));
         shell
-            .card(
+            .card_over(
+                self.live.ui.layer.clone(),
                 labels::SETTINGS,
                 self.scene.view.popup.is_some(),
                 (!self.scene.fit.narrow()).then(|| self.rail(shell)),

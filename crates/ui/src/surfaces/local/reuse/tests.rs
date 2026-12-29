@@ -1,3 +1,4 @@
+use super::super::{Batch, Blur, Cache};
 use super::*;
 use crate::surfaces::blur::tests::{Blocks, dense_row};
 use gpui::{point, px, size};
@@ -78,9 +79,7 @@ impl Page {
 
 struct Window {
     text: Arc<Blocks>,
-    blur: Blur,
-    images: Images,
-    reuse: Reuse,
+    cache: Cache,
 }
 
 /// Comparable faces, and how many font runs the filter considered for them.
@@ -90,34 +89,32 @@ impl Window {
     fn new() -> Self {
         let text = Arc::<Blocks>::default();
         Self {
-            blur: Blur::new(text.clone()),
+            cache: Cache {
+                blur: Blur::new(text.clone()),
+                images: Images::default(),
+                reuse: Default::default(),
+            },
             text,
-            images: Images::default(),
-            reuse: Reuse::default(),
         }
     }
 
     fn frame(&mut self, page: &Page, requests: &[Request]) -> Frame {
         let source = page.source();
         let before = self.text.runs.load(Ordering::Relaxed);
-        self.blur.begin_frame();
-        self.images.used = 0;
-        self.reuse.begin(&source);
-        let faces = requests
-            .iter()
-            .map(|request| {
-                match self
-                    .reuse
-                    .face(&mut self.blur, &mut self.images, &source, *request)
-                {
-                    Face::Opaque => None,
-                    Face::Clear => Some(Vec::new()),
-                    Face::Image { image, .. } => image.as_bytes(0).map(<[u8]>::to_vec),
-                }
+        self.cache.blur.begin_frame();
+        self.cache.images.used = 0;
+        let mut batch = Batch::default();
+        let indices: Vec<_> = requests.iter().map(|r| batch.register(Some(*r))).collect();
+        let faces = indices
+            .into_iter()
+            .map(|index| match batch.face(&mut self.cache, &source, index?) {
+                Face::Opaque => None,
+                Face::Clear => Some(Vec::new()),
+                Face::Image { image, .. } => image.as_bytes(0).map(<[u8]>::to_vec),
             })
             .collect();
-        self.reuse.end();
-        self.images.tiles.truncate(self.images.used);
+        batch.close(&mut self.cache);
+        self.cache.images.tiles.truncate(self.cache.images.used);
         (faces, self.text.runs.load(Ordering::Relaxed) - before)
     }
 }
@@ -133,11 +130,14 @@ impl Pair {
     /// Check equal faces and return them with the work that reuse still did.
     fn frame(&mut self, page: &Page, requests: &[Request]) -> Frame {
         let live = self.0.frame(page, requests);
-        self.1.reuse = Reuse::default();
+        self.1.cache.reuse = Default::default();
         let (faces, _) = self.1.frame(page, requests);
         assert!(live.0 == faces, "reuse changed a face");
-        assert_eq!(self.0.images.used, self.1.images.used);
-        assert_eq!(self.0.images.tiles.len(), self.1.images.tiles.len());
+        assert_eq!(self.0.cache.images.used, self.1.cache.images.used);
+        assert_eq!(
+            self.0.cache.images.tiles.len(),
+            self.1.cache.images.tiles.len()
+        );
         live
     }
 }
@@ -148,13 +148,13 @@ fn an_unchanged_frame_repeats_every_tile_without_filtering() {
     let mut pair = Pair::new();
     let (first, work) = pair.frame(&page, &surfaces());
     assert!(work > 0 && first.iter().all(|face| face.is_some()));
-    let tiles = pair.0.images.tiles.clone();
+    let tiles = pair.0.cache.images.tiles.clone();
     for _ in 0..3 {
         // Each frame records its own source, as the editor does.
         let (again, work) = pair.frame(&page, &surfaces());
         assert_eq!(work, 0);
         assert!(again == first);
-        let same = tiles.iter().zip(&pair.0.images.tiles);
+        let same = tiles.iter().zip(&pair.0.cache.images.tiles);
         assert!(same.into_iter().all(|(a, b)| Arc::ptr_eq(a, b)));
     }
 }
@@ -250,20 +250,27 @@ fn surfaces_can_come_go_and_change_order() {
     let mut pair = Pair::new();
     pair.frame(&page, &all);
     pair.frame(&page, &all[..2]);
-    assert_eq!(pair.0.reuse.faces.len(), 2, "a closed sheet keeps no face");
+    assert_eq!(
+        pair.0.cache.reuse[0].faces.len(),
+        2,
+        "a closed sheet keeps no face"
+    );
     assert!(pair.frame(&page, &all).1 > 0);
     pair.frame(&page, &[all[2], all[0], all[1]]);
     pair.frame(&page, &[]);
-    assert!(pair.0.reuse.faces.is_empty());
+    assert!(pair.0.cache.reuse[0].faces.is_empty());
     assert!(pair.frame(&page, &all).1 > 0);
 }
 
 #[test]
 fn reused_faces_still_count_towards_the_work_of_a_frame() {
     let page = Page::new();
-    // Large sheets fit a frame until their filter work reaches its limit.
+    // Distinct paper colors need separate filters and share a frame budget.
     let sheets: Vec<_> = (0..4)
-        .map(|i| request(area(8. + i as f32, 52., 1900., 1020.)))
+        .map(|i| Request {
+            paper: 0xffffff - i,
+            ..request(area(8. + i as f32, 52., 1900., 1020.))
+        })
         .collect();
     let mut pair = Pair::new();
     let (faces, _) = pair.frame(&page, &sheets);
@@ -276,7 +283,7 @@ fn reused_faces_still_count_towards_the_work_of_a_frame() {
         assert!(faces[fit - 1].is_some() && faces[fit].is_none());
         // An opaque face is tried again, together with its neighbors.
         assert!(work > 0);
-        assert!(pair.0.reuse.source.is_none());
+        assert!(pair.0.cache.reuse[0].source.is_none());
     }
     pair.frame(&page, &sheets[..fit]);
     assert_eq!(pair.frame(&page, &sheets[..fit]).1, 0);
@@ -289,7 +296,10 @@ fn reused_faces_still_count_towards_the_work_of_a_frame() {
     pair.frame(&page, &islands);
     assert_eq!(pair.frame(&page, &islands).1, 0);
     islands.push(request(area(700., 8., 40., 40.)));
-    assert!(pair.frame(&page, &islands).0[8].is_none());
+    let (faces, work) = pair.frame(&page, &islands);
+    assert!(faces[..8].iter().all(Option::is_some));
+    assert!(faces[8].is_none());
+    assert!(work > 0 && pair.0.cache.reuse[0].is_empty());
 }
 
 #[test]

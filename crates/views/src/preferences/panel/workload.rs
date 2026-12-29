@@ -2,14 +2,15 @@ use super::*;
 
 #[test]
 fn repeated_search_projections_prepare_each_row_once_per_installation() {
-    for count in [6, 100] {
+    const REAL_ROWS: usize = 7;
+    for count in [REAL_ROWS, 100] {
         let mut catalog = Catalog::project(Settings::default(), Access::Editable, false, true);
         // Keep real choices, switches and bindings in the workload. Pad with
         // uniquely identified passive rows to exercise the full search scan.
         let group = &mut catalog.pages[0].groups[0];
         static IDS: std::sync::LazyLock<Vec<String>> =
-            std::sync::LazyLock::new(|| (6..100).map(|i| format!("sample-{i}")).collect());
-        for id in IDS.iter().take(count - 6) {
+            std::sync::LazyLock::new(|| (REAL_ROWS..100).map(|i| format!("sample-{i}")).collect());
+        for id in IDS.iter().take(count - REAL_ROWS) {
             let mut row = group.rows[0].clone();
             row.id = RowId(id);
             row.control = Control::Description {
@@ -39,7 +40,7 @@ fn repeated_search_projections_prepare_each_row_once_per_installation() {
             false,
             true,
         ));
-        assert_eq!(PREPARATIONS.get(), count + 6);
-        assert_eq!(panel.present().count, 3);
+        assert_eq!(PREPARATIONS.get(), count + REAL_ROWS);
+        assert_eq!(panel.present().count, 4);
     }
 }

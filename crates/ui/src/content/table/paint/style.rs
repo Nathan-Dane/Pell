@@ -820,7 +820,18 @@ mod tests {
                         let render = |layers: &[(ts::Style, f32)]| {
                             let mut skin = Skin::new(grid, &metrics, &fonts, p, layout, frame);
                             skin.transition(layers);
-                            pixels(&skin, selection)
+                            let sample = pixels(&skin, selection);
+                            // At zero-based pick 13 the Heat wash still covers
+                            // the margin, even though Bars is the live target.
+                            if step == 16 && reference.len() == 14 {
+                                let cell = skin.cell(Some(2), 1, "12", selection);
+                                assert!(
+                                    matches!(cell.decoration, Some(Decoration::Heat(p)) if p.alpha > 0.)
+                                );
+                                // Fourth sample, background at margin and center.
+                                assert_eq!(sample[12], sample[14]);
+                            }
+                            sample
                         };
                         for (i, (a, b)) in render(motion.layers())
                             .into_iter()

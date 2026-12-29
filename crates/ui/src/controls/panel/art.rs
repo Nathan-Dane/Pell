@@ -215,6 +215,10 @@ pub(crate) fn map(part: Part, ink: u32, contrast: bool) -> impl IntoElement {
 
 use gpui::{Pixels, Point, Window};
 use pell_views::presentation::styles::GroupId;
+// Minimum opacity for marks whose shape identifies a choice. Secondary
+// context lines and tonal samples may be fainter.
+const CHOICE_INK: f32 = 0.85;
+
 struct Pen<'a> {
     window: &'a mut Window,
     origin: Point<Pixels>,
@@ -251,7 +255,7 @@ impl Pen<'_> {
             self.rect([x, y, w, 2.], 1., a);
         }
     }
-    fn picture(&mut self, id: GroupId, i: usize, face: u32) {
+    fn picture(&mut self, id: GroupId, i: usize) {
         let origin = self.origin;
         let at = |x, y| origin + point(px(x), px(y));
         if id == GroupId::Link {
@@ -299,7 +303,7 @@ impl Pen<'_> {
                         2.,
                     ],
                     1.,
-                    0.7,
+                    CHOICE_INK,
                 );
             }
         } else if id == GroupId::Align {
@@ -319,18 +323,18 @@ impl Pen<'_> {
             }
         } else if id == GroupId::Pieces {
             match i {
-                0 => self.rect([2., 2., 22., 16.], 3., 0.45),
+                0 => self.rect([2., 2., 22., 16.], 3., CHOICE_INK),
                 1 => {
-                    self.rect([2., 1.5, 22., 4.5], 2., 0.85);
-                    self.rect([2., 8.5, 22., 10.], 2.5, 0.4);
+                    self.rect([2., 1.5, 22., 4.5], 2., 1.);
+                    self.rect([2., 8.5, 22., 10.], 2.5, CHOICE_INK);
                 }
                 _ => {
                     for y in [1.5, 7.7, 13.9] {
                         if i == 2 {
-                            self.rect([2., y, 22., 4.4], 2., 0.5);
+                            self.rect([2., y, 22., 4.4], 2., CHOICE_INK);
                         } else {
                             for x in [2., 9.7, 17.4] {
-                                self.rect([x, y, 6.2, 4.6], 1.6, 0.5);
+                                self.rect([x, y, 6.2, 4.6], 1.6, CHOICE_INK);
                             }
                         }
                     }
@@ -357,7 +361,7 @@ impl Pen<'_> {
         } else if id == GroupId::Marks {
             if i == 1 {
                 for (y, w) in [(2., 21.), (8., 10.), (14., 16.)] {
-                    self.rect([2., y, w, 4.], 1.5, 0.5);
+                    self.rect([2., y, w, 4.], 1.5, CHOICE_INK);
                 }
             } else {
                 for (j, a) in [0.18, 0.7, 0.45, 0.25, 0.85, 0.5].into_iter().enumerate() {
@@ -418,23 +422,22 @@ impl Pen<'_> {
                 p.line_to(at(17.7, 5.3));
             });
         } else if id == GroupId::Surface {
-            self.rect([1., 0., 24., 20.], 5., 0.26);
+            // The centre always exposes the actual moving segment underneath.
+            self.ring([1., 0., 24., 20.], 5., 1.5);
             if i == 2 {
-                self.rect([4., 4., 18., 13.], 3., 0.15);
+                self.ring([5., 4., 16., 12.], 3., 1.5);
             }
-            self.ink = face;
-            self.rect([5., 4., 16., 12.], 3., if i == 1 { 0.6 } else { 1. });
         } else if id == GroupId::Fill {
             match i {
                 1 => {
                     for y in [2., 8., 14.] {
-                        self.rect([2., y, 22., 4.], 1., 0.5);
+                        self.rect([2., y, 22., 4.], 1., CHOICE_INK);
                     }
                 }
-                2 => self.rect([2., 2., 22., 16.], 3., 0.4),
+                2 => self.rect([2., 2., 22., 16.], 3., CHOICE_INK),
                 _ => {
                     for x in [2., 10., 18.] {
-                        self.rect([x, 2., 6., 16.], 1., 0.5);
+                        self.rect([x, 2., 6., 16.], 1., CHOICE_INK);
                     }
                 }
             }
@@ -474,14 +477,10 @@ impl Pen<'_> {
     }
 }
 // Four miniature body rows cannot show the fifth boundary literally.
-pub(crate) fn row_art(
-    rows: pell_views::table_style::RowLines,
-    ink: u32,
-    face: u32,
-) -> impl IntoElement {
+pub(crate) fn row_art(rows: pell_views::table_style::RowLines, ink: u32) -> impl IntoElement {
     use pell_views::table_style::RowLines;
     drawing(ink, move |pen| match rows {
-        RowLines::None => pen.picture(GroupId::RowsLine, 0, face),
+        RowLines::None => pen.picture(GroupId::RowsLine, 0),
         RowLines::All => {
             for y in [2., 7., 12., 17.] {
                 pen.rect([2., y, 22., 1.], 0., 1.);
@@ -501,8 +500,8 @@ pub(crate) fn row_art(
         }
     })
 }
-pub(crate) fn picture(id: GroupId, i: usize, ink: u32, face: u32) -> impl IntoElement {
-    drawing(ink, move |pen| pen.picture(id, i, face))
+pub(crate) fn picture(id: GroupId, i: usize, ink: u32) -> impl IntoElement {
+    drawing(ink, move |pen| pen.picture(id, i))
 }
 fn drawing(ink: u32, draw: impl FnOnce(&mut Pen<'_>) + 'static) -> impl IntoElement {
     canvas(
@@ -531,6 +530,23 @@ fn tab_map_emphasis_is_distinguishable_after_compositing() {
             };
             let ratio = contrast_ratio(mark.over(bg), bg);
             assert!(ratio >= 3., "map {ink:x} on {bg:x} gives {ratio}");
+        }
+    }
+}
+
+#[test]
+fn choice_shapes_keep_contrast_on_both_sides_of_a_slide() {
+    use super::{chosen, contrast_ratio, picture_ink, raised, test_palettes, well};
+    use pell_views::table_style::Paint;
+
+    for p in test_palettes() {
+        for rgb in [chosen(p), picture_ink(p)] {
+            for bg in [raised(p), well(p)] {
+                // Match the byte conversion in Pen::rect.
+                let alpha = (255. * CHOICE_INK) as u8 as f32 / 255.;
+                let ratio = contrast_ratio(Paint { rgb, alpha }.over(bg), bg);
+                assert!(ratio >= 3., "choice {rgb:x} on {bg:x} gives {ratio}");
+            }
         }
     }
 }

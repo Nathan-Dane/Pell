@@ -1,6 +1,6 @@
 use pell_settings::{
-    ContrastChoice, DraftRecovery, LineSpacing, RewriteRefusal, Settings, SettingsDocument,
-    StatusCounts, ThemeChoice, TransparencyChoice,
+    AccentChoice, ContrastChoice, DraftRecovery, LineSpacing, RewriteRefusal, Settings,
+    SettingsDocument, StatusCounts, ThemeChoice, TransparencyChoice,
 };
 
 #[test]
@@ -40,9 +40,40 @@ fn defaults_are_sparse_and_every_choice_round_trips() {
 }
 
 #[test]
+fn accent_tags_are_sparse_and_older_profiles_inherit_lagoon() {
+    let old = "version = 1\ntheme = \"dark\"\n";
+    let profile = SettingsDocument::parse(old.as_bytes()).expect("existing v1");
+    assert_eq!(profile.settings().accent, AccentChoice::Lagoon);
+    for (accent, tag) in [
+        (AccentChoice::Lagoon, "lagoon"),
+        (AccentChoice::Ember, "ember"),
+        (AccentChoice::Rose, "rose"),
+        (AccentChoice::Fern, "fern"),
+        (AccentChoice::Nether, "nether"),
+    ] {
+        let text = format!("{old}accent = \"{tag}\"\n");
+        let read = SettingsDocument::parse(text.as_bytes()).expect("accent");
+        let expected = Settings {
+            accent,
+            ..profile.settings()
+        };
+        assert_eq!(read.settings(), expected);
+        let encoded = if accent == AccentChoice::Lagoon {
+            old
+        } else {
+            &text
+        };
+        assert_eq!(read.rewrite(expected).as_deref(), Ok(encoded));
+        assert_eq!(read.rewrite(profile.settings()).as_deref(), Ok(old));
+    }
+}
+
+#[test]
 fn unexpected_types_or_values_protect_the_whole_file() {
     for (key, value) in [
         ("theme", "1"),
+        ("accent", "true"),
+        ("accent", "'Lagoon'"),
         ("transparency", "'clear'"),
         ("line_spacing", "false"),
         ("status_counts", "'characters'"),
@@ -71,6 +102,7 @@ fn system_requests_can_only_increase_opacity() {
 fn version_one_keys_defaults_order_and_tags_are_pinned_independently() {
     let defaults = Settings {
         theme: ThemeChoice::FollowSystem,
+        accent: AccentChoice::Lagoon,
         contrast: ContrastChoice::FollowSystem,
         transparency: TransparencyChoice::FollowSystem,
         line_spacing: LineSpacing::Standard,
@@ -89,6 +121,7 @@ fn version_one_keys_defaults_order_and_tags_are_pinned_independently() {
         (
             Settings {
                 theme: ThemeChoice::Dark,
+                accent: AccentChoice::Ember,
                 contrast: ContrastChoice::AlwaysOn,
                 transparency: TransparencyChoice::AlwaysSolid,
                 line_spacing: LineSpacing::Compact,
@@ -96,7 +129,7 @@ fn version_one_keys_defaults_order_and_tags_are_pinned_independently() {
                 folders_first: true,
                 draft_recovery: DraftRecovery::Off,
             },
-            "version = 1\ntheme = \"dark\"\ncontrast = \"always-on\"\ntransparency = \"always-solid\"\nline_spacing = \"compact\"\nstatus_counts = \"words\"\nfolders_first = true\ndraft_recovery = false\n",
+            "version = 1\ntheme = \"dark\"\naccent = \"ember\"\ncontrast = \"always-on\"\ntransparency = \"always-solid\"\nline_spacing = \"compact\"\nstatus_counts = \"words\"\nfolders_first = true\ndraft_recovery = false\n",
         ),
         (
             Settings {

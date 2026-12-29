@@ -236,7 +236,7 @@ impl Host {
             self.file_notices(p, pane.width(), chrome.depth, None, window, |bottom| {
                 obstruction = obstruction.max(bottom);
             });
-        // Only this direct, full-opacity editor path has complete paint coverage.
+        // Both live and passive source canvases record their own full-opacity paint.
         // GPUI keeps inherited opacity private, so admit only this known ancestry.
         // The Files sheet and every menu sit above the same path. Other renderers
         // keep opaque shells.
@@ -247,7 +247,7 @@ impl Host {
         );
         if table.is_none()
             && lines.is_none()
-            && above.keeps_ink()
+            && (above.keeps_ink() || self.dialog.is_some())
             && p.theme.local_surface(SurfaceRole::Island).is_some()
             && let Some(materials) = &self.materials
         {
@@ -309,6 +309,7 @@ impl Host {
                         presenter.source_input().expect("current source"),
                         insets,
                         caption,
+                        layer,
                     )
                     .into_any_element()
             };
@@ -429,7 +430,7 @@ impl Above {
         }
     }
 
-    /// Whether the text view still paints everything beneath its shells. A menu
+    /// Whether the live text view still paints everything beneath its shells. A menu
     /// has its own opaque card in front and adds nothing to that source, so the
     /// shells behind it stay as they were. A decision paints another copy of the
     /// document, and shells stay opaque beside a file notice.

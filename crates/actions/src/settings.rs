@@ -32,7 +32,7 @@ pub struct StoredSettings {
 }
 
 impl StoredSettings {
-    /// The effective preferences. Unknown values read as their defaults.
+    /// The effective preferences. Unknown draft recovery values mean Off.
     pub fn settings(&self) -> Settings {
         self.document.settings()
     }
@@ -48,8 +48,8 @@ impl StoredSettings {
     }
 }
 
-/// Why the settings file could not be read. Use the defaults, and never write
-/// over the file, because nothing here proves it is safe to replace.
+/// Why the settings file could not be read. A failed read pauses draft writes
+/// and gives no permission to replace the settings file.
 #[derive(Debug)]
 pub enum ReadError {
     /// The file could not be read as a settings candidate. This includes an
@@ -124,6 +124,15 @@ pub fn read(path: &Path) -> Result<StoredSettings, ReadError> {
         document,
         disk: Some(disk),
     })
+}
+
+/// Adapt a fresh checked read for the draft keeper. A missing file already
+/// reads successfully. Wrap even a path lookup failure with kind `NotFound`
+/// because the keeper would otherwise treat it as the build default.
+pub fn draft_recovery(
+    read: Result<StoredSettings, ReadError>,
+) -> io::Result<crate::draft::Setting> {
+    Ok(read.map_err(io::Error::other)?.settings().draft_recovery)
 }
 
 /// Save `settings` over the file exactly as `expected` read it.

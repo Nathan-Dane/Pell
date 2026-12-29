@@ -1,7 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use pell_actions::draft::{Keeper, Protection, SecureRequest, Secured, Setting};
-use pell_actions::{Edit, OpenId, Rejection, Session};
+use pell_actions::{Edit, OpenId, Rejection, Session, settings};
 use pell_storage::draft::store::Store;
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -187,6 +187,68 @@ fn first_edit_of_a_paused_restored_copy_notices_an_external_enable() -> io::Resu
         store.recover(source)?.prefix.expect("original").text,
         "\u{feff}line\r\n"
     );
+    Ok(())
+}
+
+#[test]
+fn only_successful_missing_or_unset_settings_inherit_the_build_default() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.toml");
+    let read = || settings::draft_recovery(settings::read(&path));
+    assert_eq!(read()?, Setting::Default);
+    for (text, expected) in [
+        ("version=1\n", Setting::Default),
+        ("version=1\ndraft_recovery=true\n", Setting::On),
+        ("version=1\ndraft_recovery=false\n", Setting::Off),
+        ("version=1\ndraft_recovery='future'\n", Setting::Off),
+    ] {
+        fs::write(&path, text)?;
+        assert_eq!(read()?, expected);
+        assert_eq!(fs::read_to_string(&path)?, text);
+    }
+    let unavailable = settings::ReadError::Unavailable(ErrorKind::NotFound.into());
+    let error = settings::draft_recovery(Err(unavailable)).expect_err("failed path lookup");
+    assert_ne!(error.kind(), ErrorKind::NotFound);
+    Ok(())
+}
+
+#[test]
+fn failed_settings_reads_pause_writes_until_an_external_repair() -> io::Result<()> {
+    for bytes in [b"version=".as_slice(), b"\xff"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("drafts");
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, bytes)?;
+        let error = settings::draft_recovery(settings::read(&path)).expect_err("bad settings");
+        assert_ne!(error.kind(), ErrorKind::NotFound);
+        let file = path.clone();
+        let keeper = Keeper::start(
+            root.clone(),
+            move || settings::draft_recovery(settings::read(&file)),
+            || {},
+        )?;
+        let mut session = note(&keeper, "pending");
+        eventually(|| {
+            session
+                .refresh_protection()
+                .filter(|p| p.paused && p.owed && !p.pending)
+        });
+        assert!(!root.exists());
+        assert_eq!(fs::read(&path)?, bytes);
+
+        fs::write(&path, "version=1\ndraft_recovery=true\n")?;
+        keeper.check_setting();
+        let protected = current(&mut session);
+        fs::write(&path, "version=1\ndraft_recovery=false\n")?;
+        replace(&mut session, 0..7, "private");
+        eventually(|| {
+            session
+                .refresh_protection()
+                .filter(|p| p.paused && !p.pending)
+        });
+        drop(session);
+        reopen(&root, protected, "pending");
+    }
     Ok(())
 }
 

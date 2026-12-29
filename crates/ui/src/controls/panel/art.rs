@@ -438,23 +438,6 @@ impl Pen<'_> {
                     }
                 }
             }
-        } else if id == GroupId::RowsLine {
-            if i == 1 {
-                for y in [2., 7., 12., 17.] {
-                    self.rect([2., y, 22., 1.], 0., 1.);
-                }
-            } else {
-                self.lines(
-                    &[
-                        (3., 1.5, 16.),
-                        (3., 5.5, 20.),
-                        (3., 13.5, 18.),
-                        (3., 17.5, 13.),
-                    ],
-                    0.28,
-                );
-                self.rect([2., 10., 22., 1.3], 0., 1.);
-            }
         } else if id == GroupId::ColsLine {
             if i == 1 {
                 self.lines(
@@ -490,16 +473,46 @@ impl Pen<'_> {
         }
     }
 }
+// Four miniature body rows cannot show the fifth boundary literally.
+pub(crate) fn row_art(
+    rows: pell_views::table_style::RowLines,
+    ink: u32,
+    face: u32,
+) -> impl IntoElement {
+    use pell_views::table_style::RowLines;
+    drawing(ink, move |pen| match rows {
+        RowLines::None => pen.picture(GroupId::RowsLine, 0, face),
+        RowLines::All => {
+            for y in [2., 7., 12., 17.] {
+                pen.rect([2., y, 22., 1.], 0., 1.);
+            }
+        }
+        RowLines::Fifth => {
+            pen.lines(
+                &[
+                    (3., 1.5, 16.),
+                    (3., 5.5, 20.),
+                    (3., 13.5, 18.),
+                    (3., 17.5, 13.),
+                ],
+                0.28,
+            );
+            pen.rect([2., 10., 22., 1.3], 0., 1.);
+        }
+    })
+}
 pub(crate) fn picture(id: GroupId, i: usize, ink: u32, face: u32) -> impl IntoElement {
+    drawing(ink, move |pen| pen.picture(id, i, face))
+}
+fn drawing(ink: u32, draw: impl FnOnce(&mut Pen<'_>) + 'static) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            Pen {
+            draw(&mut Pen {
                 window,
                 origin: bounds.center() - point(px(13.), px(10.)),
                 ink,
-            }
-            .picture(id, i, face);
+            });
         },
     )
     .w(px(26.))

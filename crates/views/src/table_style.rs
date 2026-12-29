@@ -33,14 +33,15 @@ pub use preview::*;
 
 // Order is part of the v1 byte format. Append new choices, never reorder.
 macro_rules! choices {
-    ($($name:ident { $($item:ident),+ })+) => {$(
+    ($($name:ident { $($item:ident $(= $tag:literal)?),+ })+) => {$(
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         #[repr(u8)]
-        pub enum $name { $($item),+ }
+        pub enum $name { $($item $(= $tag)?),+ }
         impl $name {
             pub const ALL: &'static [Self] = &[$(Self::$item),+];
             fn read(input: &mut &[u8]) -> Result<Self, DecodeError> {
-                Self::ALL.get(codec::byte(input)? as usize).copied().ok_or(DecodeError::Invalid)
+                let tag = codec::byte(input)?;
+                Self::ALL.iter().copied().find(|value| *value as u8 == tag).ok_or(DecodeError::Invalid)
             }
         }
     )+}
@@ -57,7 +58,7 @@ choices! {
     Accent { None, Soft, Match }
     Fill { None, Alternate, All, Columns }
     Shade { Quiet, Clear }
-    RowLines { None, All, Fifth }
+    RowLines { None = 0, All = 1, Fifth = 2 }
     ColumnLines { None, Pinned, All }
     Pattern { Solid, Dashed, Dotted }
     HeaderLine { None, Thin, Thick, Double, Split }

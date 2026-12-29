@@ -1,5 +1,5 @@
 //! Collect visible grid artwork below the existing selection contours and ink.
-use super::super::Metrics;
+use super::super::{Metrics, RoleMap};
 use super::{Layout, Palette, Selection, clips, contrast, range};
 use gpui::{
     BorderStyle, Bounds, BoxShadow, ContentMask, Corners, Edges, Font, PaintQuad, Pixels, Point,
@@ -17,7 +17,7 @@ pub(super) struct Skin<'a> {
     pub resolved: ts::Resolved,
     previous: Vec<(ts::Resolved, f32)>,
     pub metrics: &'a Metrics,
-    pub fonts: [Font; 5],
+    pub fonts: RoleMap<Font>,
     pub view: super::Viewport,
     pub palette: Palette,
     theme: ts::Theme,
@@ -37,7 +37,7 @@ impl<'a> Skin<'a> {
     pub fn new(
         grid: &super::GridState<'_, impl std::ops::Deref<Target = super::super::TablePane>>,
         metrics: &'a Metrics,
-        fonts: &[Font; 5],
+        fonts: &RoleMap<Font>,
         p: Palette,
         layout: &Layout<'_>,
         frame: &super::super::Frame,
@@ -768,7 +768,6 @@ mod tests {
                     let metrics = Metrics::new(grid);
                     let fonts = metrics
                         .text
-                        .each_ref()
                         .map(|t| crate::content::table::typography::native_font(font, t));
                     for source in Preset::ALL {
                         for fraction in [0., 0.125, 0.25, 0.5, 0.75, 0.875, 1.] {
@@ -817,7 +816,6 @@ mod tests {
                         let metrics = Metrics::new(grid);
                         let fonts = metrics
                             .text
-                            .each_ref()
                             .map(|t| crate::content::table::typography::native_font(font, t));
                         let render = |layers: &[(ts::Style, f32)]| {
                             let mut skin = Skin::new(grid, &metrics, &fonts, p, layout, frame);
@@ -871,7 +869,6 @@ mod tests {
                     &metrics,
                     &metrics
                         .text
-                        .each_ref()
                         .map(|t| crate::content::table::typography::native_font(font, t)),
                     p,
                     layout,
@@ -984,7 +981,6 @@ mod tests {
                     &metrics,
                     &metrics
                         .text
-                        .each_ref()
                         .map(|t| crate::content::table::typography::native_font(font, t)),
                     p,
                     layout,

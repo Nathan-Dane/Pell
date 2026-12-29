@@ -133,6 +133,7 @@ impl GroupId {
 /// own identity even when a role omits some choices.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OptionId {
+    RowsLine(RowLines),
     Value(usize),
     Link,
 }
@@ -154,8 +155,8 @@ pub struct Group {
 impl Group {
     pub fn follows_parent(&self) -> bool {
         self.options
-            .last()
-            .is_some_and(|o| o.id == OptionId::Link && o.selected)
+            .iter()
+            .any(|o| o.id == OptionId::Link && o.selected)
     }
 
     /// An empty set of formatting toggles is a valid independent choice.
@@ -246,185 +247,238 @@ pub fn shade_sample(theme: Theme, header: Header, id: GroupId, index: usize) -> 
     shades.get(index).copied()
 }
 
-/// Hidden dependencies remain selectable. Style::apply restores their prerequisites.
+fn row_lines(s: &Style, current: RowLines, values: &[RowLines]) -> Group {
+    let options = values
+        .iter()
+        .map(|&rows| {
+            let label = match rows {
+                RowLines::None => l::ROWS_LINE.1[0],
+                RowLines::All => l::ROWS_LINE.1[1],
+                RowLines::Fifth => l::ROWS_LINE.1[2],
+            };
+            let mut style = s.clone();
+            style.apply(Change::Rows(rows));
+            OptionView {
+                id: OptionId::RowsLine(rows),
+                enabled: true,
+                label: label.into(),
+                selected: rows == current,
+                style,
+            }
+        })
+        .collect();
+    Group {
+        id: GroupId::RowsLine,
+        label: l::ROWS_LINE.0,
+        options,
+        step: None,
+        role: None,
+    }
+}
+
+pub enum Block {
+    Choice(Group),
+    Family(Group),
+    Spacing,
+    Text(Box<TextBlock>),
+}
+pub struct TextBlock {
+    pub role: Role,
+    pub link: Option<Group>,
+    pub font: Group,
+    pub weight: Group,
+    pub switches: Group,
+    pub size: Group,
+    pub case: Group,
+    pub ink: Group,
+    pub align: Group,
+    pub numbers: Option<NumberControls>,
+}
+pub struct NumberControls {
+    pub marks: Group,
+    pub places: Group,
+}
+impl TextBlock {
+    pub fn reset_target(&self) -> GroupId {
+        if self.numbers.is_some() {
+            GroupId::Numbers
+        } else {
+            GroupId::Text
+        }
+    }
+}
+
+/// Flat command list for popups and keyboard handling, in panel order.
 pub fn groups(s: &Style, part: Part) -> Vec<Group> {
+    let mut list = Vec::new();
+    for block in blocks(s, part) {
+        match block {
+            Block::Choice(g) | Block::Family(g) => list.push(g),
+            Block::Spacing => {}
+            Block::Text(t) => {
+                list.extend(t.link);
+                list.extend([t.font, t.weight, t.switches, t.size, t.case, t.ink, t.align]);
+                if let Some(n) = t.numbers {
+                    list.extend([n.marks, n.places]);
+                }
+            }
+        }
+    }
+    list
+}
+
+/// Hidden dependencies remain selectable. Style::apply restores their prerequisites.
+pub fn blocks(s: &Style, part: Part) -> Vec<Block> {
     let v = s.visible();
     let mut list = Vec::new();
     match part {
         Part::Styles => {}
         Part::Table => {
-            list.push(choices(
+            list.push(Block::Family(choices(
                 s,
                 GroupId::Font,
                 l::FONTS,
                 &FONTS,
                 s.common_font(),
                 |s, f| s.apply(Change::Font(f)),
-            ));
-            list.push(choices(
+            )));
+            list.push(Block::Spacing);
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::Surface,
                 l::SURFACE,
                 Surface::ALL,
                 Some(&s.surface),
                 |s, x| s.surface = x,
-            ));
-            list.push(choices(
+            )));
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::Pieces,
                 l::PIECES,
                 Pieces::ALL,
                 Some(&s.pieces),
                 |s, x| s.apply(Change::Pieces(x)),
-            ));
-            list.push(choices(
+            )));
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::Corners,
                 l::CORNERS,
                 Corners::ALL,
                 v.corners.as_ref(),
                 |s, x| s.apply(Change::Corners(x)),
-            ));
+            )));
         }
         Part::Header => {
-            list.push(choices(
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::HeadFill,
                 l::HEAD_FILL,
                 Header::ALL,
                 Some(&s.header),
                 |s, x| s.header = x,
-            ));
-            text(&mut list, s, Role::Header);
-            list.push(choices(
+            )));
+            list.push(Block::Text(Box::new(text(s, Role::Header))));
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::HeadLine,
                 l::HEAD_LINE,
                 HeaderLine::ALL,
                 Some(&v.header_line),
                 |s, x| s.apply(Change::HeaderLine(x)),
-            ));
+            )));
         }
         Part::Rows => {
-            list.push(choices(
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::Fill,
                 l::FILL,
                 Fill::ALL,
                 Some(&s.fill),
                 |s, x| s.apply(Change::Fill(x)),
-            ));
-            list.push(choices(
+            )));
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::FillShade,
                 l::FILL_SHADE,
                 Shade::ALL,
                 v.fill_shade.as_ref(),
                 |s, x| s.apply(Change::FillShade(x)),
-            ));
-            text(&mut list, s, Role::Row);
-            text(&mut list, s, Role::Number);
-            let mut marks = choices(
-                s,
-                GroupId::Marks,
-                l::MARKS,
-                Numbers::ALL,
-                Some(&s.numbers),
-                |s, x| s.numbers = x,
-            );
-            marks.role = Some(Role::Number);
-            list.push(marks);
-            let mut decimals = choices(
-                s,
-                GroupId::Places,
-                l::PLACES,
-                Places::ALL,
-                Some(&s.places),
-                |s, x| s.places = x,
-            );
-            decimals.role = Some(Role::Number);
-            decimals.step = Some(Step::Places);
-            list.push(decimals);
+            )));
+            list.push(Block::Text(Box::new(text(s, Role::Row))));
+            list.push(Block::Text(Box::new(text(s, Role::Number))));
         }
         Part::Lines => {
-            list.push(choices(
-                s,
-                GroupId::RowsLine,
-                l::ROWS_LINE,
-                RowLines::ALL,
-                Some(&v.rows),
-                |s, x| s.apply(Change::Rows(x)),
-            ));
-            list.push(choices(
+            list.push(Block::Choice(row_lines(s, v.rows, RowLines::ALL)));
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::ColsLine,
                 l::COLS_LINE,
                 ColumnLines::ALL,
                 Some(&v.columns),
                 |s, x| s.apply(Change::Columns(x)),
-            ));
-            list.push(choices(
+            )));
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::Pattern,
                 l::PATTERN,
                 Pattern::ALL,
                 v.pattern.as_ref(),
                 |s, x| s.apply(Change::Pattern(x)),
-            ));
-            list.push(choices(
+            )));
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::LineShade,
                 l::LINE_SHADE,
                 Shade::ALL,
                 v.line_shade.as_ref(),
                 |s, x| s.apply(Change::LineShade(x)),
-            ));
-            list.push(choices(
+            )));
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::Edge,
                 l::EDGE,
                 Edge::ALL,
                 Some(&v.edge),
                 |s, x| s.apply(Change::Edge(x)),
-            ));
-            list.push(choices(
+            )));
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::Stroke,
                 l::STROKE,
                 Stroke::ALL,
                 v.stroke.as_ref(),
                 |s, x| s.apply(Change::Stroke(x)),
-            ));
+            )));
         }
         Part::Pinned => {
-            list.push(choices(
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::Accent,
                 l::ACCENT,
                 Accent::ALL,
                 Some(&s.pinned_fill),
                 |s, x| s.pinned_fill = x,
-            ));
-            text(&mut list, s, Role::Pinned);
+            )));
+            list.push(Block::Text(Box::new(text(s, Role::Pinned))));
         }
         Part::Total => {
-            list.push(choices(
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::Accent,
                 l::ACCENT,
                 Accent::ALL,
                 Some(&s.total_fill),
                 |s, x| s.total_fill = x,
-            ));
-            text(&mut list, s, Role::Total);
-            list.push(choices(
+            )));
+            list.push(Block::Text(Box::new(text(s, Role::Total))));
+            list.push(Block::Choice(choices(
                 s,
                 GroupId::TotalLine,
                 l::TOTAL_LINE,
                 TotalLine::ALL,
                 Some(&v.total_line),
                 |s, x| s.apply(Change::TotalLine(x)),
-            ));
+            )));
         }
     }
     list
@@ -569,19 +623,13 @@ pub fn font(s: &mut Style, role: Option<Role>, font: Font) {
         }
     }
 }
-fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
-    let (t, own) = match role {
-        Role::Header => (s.head.clone(), None),
-        Role::Row => (s.row.clone(), None),
-        Role::Number => (s.number.resolve(&s.row), Some(&s.number)),
-        Role::Pinned => (s.pinned.resolve(&s.head), Some(&s.pinned)),
-        Role::Total => (s.total.resolve(&s.head), Some(&s.total)),
-    };
-    let start = list.len();
-    if let Some(o) = own {
+fn text(s: &Style, role: Role) -> TextBlock {
+    let t = s.resolved_text(role);
+    let (_, own) = s.text_source(role);
+    let link = own.map(|o| {
         let mut style = s.clone();
         *linked(&mut style, role).expect("linked role") = Overrides::default();
-        list.push(Group {
+        Group {
             id: if role == Role::Number {
                 GroupId::Numbers
             } else {
@@ -606,8 +654,8 @@ fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
             }],
             step: None,
             role: Some(role),
-        });
-    }
+        }
+    });
     // A linked field follows later parent changes independently of the others.
     macro_rules! field {
         ($name:ident,$id:expr,$labels:expr,$values:expr) => {{
@@ -629,11 +677,12 @@ fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
                     style,
                 });
             }
-            list.push(group);
+            group.role = Some(role);
+            group
         }};
     }
-    field!(font, GroupId::Font, l::FONTS, &FONTS);
-    field!(weight, GroupId::Weight, l::WEIGHT, Weight::ALL);
+    let font = field!(font, GroupId::Font, l::FONTS, &FONTS);
+    let weight = field!(weight, GroupId::Weight, l::WEIGHT, Weight::ALL);
     let mut switches = Vec::new();
     for (switch, label, selected) in [
         (Toggle::Bold, l::BOLD, t.weight.value() >= 600),
@@ -661,25 +710,25 @@ fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
             style,
         });
     }
-    list.push(Group {
+    let switches = Group {
         id: GroupId::Style,
         label: l::STYLE,
         options: switches,
         step: None,
         role: Some(role),
-    });
+    };
     let sizes = [
         t.size.saturating_sub(1).max(10),
         t.size,
         (t.size + 1).min(18),
     ];
-    field!(
+    let mut size = field!(
         size,
         GroupId::Size,
         (l::SIZE, &[l::LESS, "", l::MORE]),
         &sizes
     );
-    let size = list.last_mut().expect("size choices");
+
     // A clamped step must not turn a linked value into a local override.
     for index in [0, 2] {
         let option = &mut size.options[index];
@@ -694,99 +743,115 @@ fn text(list: &mut Vec<Group>, s: &Style, role: Role) {
     center.label = t.size.to_string();
     center.style = size_step(s, role, 0).unwrap_or_else(|| s.clone());
     size.step = Some(Step::Size(role));
-    field!(case, GroupId::Case, l::CASE, Case::ALL);
-    field!(ink, GroupId::Ink, l::INK, Ink::ALL);
+    let case = field!(case, GroupId::Case, l::CASE, Case::ALL);
+    let ink = field!(ink, GroupId::Ink, l::INK, Ink::ALL);
     // Row text and numbers supply the alignment that "Column" follows.
     let alignments = match role {
-        Role::Row | Role::Number => &[Align::Left, Align::Center, Align::Right][..],
-        _ => Align::ALL,
+        Role::Row | Role::Number | Role::Pinned | Role::Total => {
+            &[Align::Left, Align::Center, Align::Right][..]
+        }
+        Role::Header => Align::ALL,
     };
-    field!(align, GroupId::Align, l::ALIGN, alignments);
-    for group in &mut list[start..] {
-        group.role = Some(role);
+    let align = field!(align, GroupId::Align, l::ALIGN, alignments);
+    let numbers = (role == Role::Number).then(|| {
+        let mut marks = choices(
+            s,
+            GroupId::Marks,
+            l::MARKS,
+            Numbers::ALL,
+            Some(&s.numbers),
+            |s, x| s.numbers = x,
+        );
+        marks.role = Some(Role::Number);
+
+        let mut decimals = choices(
+            s,
+            GroupId::Places,
+            l::PLACES,
+            Places::ALL,
+            Some(&s.places),
+            |s, x| s.places = x,
+        );
+        decimals.role = Some(Role::Number);
+        decimals.step = Some(Step::Places);
+
+        NumberControls {
+            marks,
+            places: decimals,
+        }
+    });
+    TextBlock {
+        role,
+        link,
+        font,
+        weight,
+        switches,
+        size,
+        case,
+        ink,
+        align,
+        numbers,
     }
 }
 
 pub fn resolved(s: &Style, role: Role) -> Text {
-    match role {
-        Role::Header => s.head.clone(),
-        Role::Row => s.row.clone(),
-        Role::Number => s.number.resolve(&s.row),
-        Role::Pinned => s.pinned.resolve(&s.head),
-        Role::Total => s.total.resolve(&s.head),
-    }
+    s.resolved_text(role)
 }
 
 /// Reset exactly one set, preserving unrelated overrides, including hidden ones.
 pub fn reset_set(s: &Style, base: &Style, part: Part, id: GroupId) -> Option<Style> {
     let mut next = s.clone();
-    macro_rules! copy { ($($field:ident),+) => {{$(next.$field=base.$field.clone();)+}} }
-    match part {
-        Part::Styles => return None,
-        Part::Table if id == GroupId::Font => {
-            s.common_font()?;
-            next.head.font = base.head.font.clone();
-            next.row.font = base.row.font.clone();
-            next.number.font = base.number.font.clone();
-            next.total.font = base.total.font.clone();
-            next.pinned.font = base.pinned.font.clone();
-        }
-        Part::Table if id == GroupId::Surface => copy!(surface),
-        Part::Table if id == GroupId::Pieces => copy!(pieces),
-        Part::Table if id == GroupId::Corners => copy!(corners),
-        Part::Header if id == GroupId::HeadFill => copy!(header),
-        Part::Header if id == GroupId::HeadLine => copy!(header_line),
-        Part::Header if id == GroupId::Text => copy!(head),
-        Part::Rows if id == GroupId::Fill => copy!(fill),
-        Part::Rows if id == GroupId::FillShade => copy!(fill_shade),
-        Part::Rows if id == GroupId::Text => copy!(row),
-        Part::Rows if id == GroupId::Numbers => copy!(number, numbers, places),
-        Part::Lines if id == GroupId::RowsLine => copy!(rows),
-        Part::Lines if id == GroupId::ColsLine => copy!(columns),
-        Part::Lines if id == GroupId::Pattern => copy!(pattern),
-        Part::Lines if id == GroupId::LineShade => copy!(line_shade),
-        Part::Lines if id == GroupId::Edge || id == GroupId::Stroke => copy!(edge, stroke),
-        Part::Pinned if id == GroupId::Accent => copy!(pinned_fill),
-        Part::Pinned if id == GroupId::Text => copy!(pinned),
-        Part::Total if id == GroupId::Accent => copy!(total_fill),
-        Part::Total if id == GroupId::TotalLine => copy!(total_line),
-        Part::Total if id == GroupId::Text => copy!(total),
-        _ => return None,
-    }
-    (next != *s).then_some(next)
+    difference(s, base, part, Some((id, &mut next))).then_some(next)
 }
 
-pub fn changed(s: &Style, b: &Style, part: Part) -> bool {
-    match part {
-        Part::Styles => false,
-        Part::Table => {
-            s.surface != b.surface
-                || s.pieces != b.pieces
-                || s.corners != b.corners
-                || reset_set(s, b, part, GroupId::Font).is_some()
-        }
-        Part::Header => s.header != b.header || s.header_line != b.header_line || s.head != b.head,
-        Part::Rows => {
-            s.fill != b.fill
-                || s.fill_shade != b.fill_shade
-                || s.row != b.row
-                || s.number != b.number
-                || s.places != b.places
-                || s.numbers != b.numbers
-        }
-        Part::Lines => {
-            s.rows != b.rows
-                || s.columns != b.columns
-                || s.pattern != b.pattern
-                || s.line_shade != b.line_shade
-                || s.edge != b.edge
-                || s.stroke != b.stroke
-        }
-        Part::Pinned => s.pinned_fill != b.pinned_fill || s.pinned != b.pinned,
-        Part::Total => {
-            s.total_fill != b.total_fill || s.total_line != b.total_line || s.total != b.total
-        }
+pub fn changed(s: &Style, base: &Style, part: Part) -> bool {
+    difference(s, base, part, None)
+}
+
+// One field list drives both the part dot and each reset command.
+fn difference(
+    s: &Style,
+    base: &Style,
+    part: Part,
+    mut reset: Option<(GroupId, &mut Style)>,
+) -> bool {
+    macro_rules! fields {
+        ($($p:pat => {$($id:ident)|+: $($field:ident $(.$sub:ident)?),+}),+ $(,)?) => {{
+            $(
+                if matches!(part,$p) && reset.as_ref().is_none_or(|(id,_)| matches!(id,$(GroupId::$id)|+))
+                    && ($(s.$field$(.$sub)? != base.$field$(.$sub)?)||+) {
+                    if let Some((_,next))=&mut reset {$(next.$field$(.$sub)?=base.$field$(.$sub)?.clone();)+}
+                    return true;
+                }
+            )+
+        }};
     }
+    if part == Part::Table && s.common_font().is_some() {
+        fields!(Part::Table=>{Font:head.font,row.font,number.font,total.font,pinned.font});
+    }
+    fields!(
+        Part::Table => {Surface: surface},
+        Part::Table => {Pieces: pieces},
+        Part::Table => {Corners: corners},
+        Part::Header => {HeadFill: header},
+        Part::Header => {HeadLine: header_line},
+        Part::Header => {Text: head},
+        Part::Rows => {Fill: fill},
+        Part::Rows => {FillShade: fill_shade},
+        Part::Rows => {Text: row},
+        Part::Rows => {Numbers: number, numbers, places},
+        Part::Lines => {RowsLine: rows},
+        Part::Lines => {ColsLine: columns},
+        Part::Lines => {Pattern: pattern},
+        Part::Lines => {LineShade: line_shade},
+        Part::Lines => {Edge | Stroke: edge, stroke},
+        Part::Pinned => {Accent: pinned_fill},
+        Part::Pinned => {Text: pinned},
+        Part::Total => {Accent: total_fill},
+        Part::Total => {TotalLine: total_line},
+        Part::Total => {Text: total},
+    );
+    false
 }
 
 pub fn decimal_step(s: &Style, detected: u8, direction: i8) -> Option<Style> {
@@ -804,4 +869,78 @@ pub fn decimal_step(s: &Style, detected: u8, direction: i8) -> Option<Style> {
         _ => return None,
     };
     (next != *s).then_some(next)
+}
+
+#[test]
+fn reordered_row_lines_keep_their_commands_labels_and_reset() {
+    let base = Style {
+        rows: RowLines::None,
+        ..Style::default()
+    };
+    let values: Vec<_> = RowLines::ALL.iter().rev().copied().collect();
+    let group = row_lines(&base, base.rows, &values);
+    assert_eq!(group.options.len(), l::ROWS_LINE.1.len());
+    for (i, &rows) in [RowLines::None, RowLines::All, RowLines::Fifth]
+        .iter()
+        .enumerate()
+    {
+        let opt = group
+            .options
+            .iter()
+            .find(|o| o.id == OptionId::RowsLine(rows))
+            .expect("row option");
+        assert_eq!(opt.label, l::ROWS_LINE.1[i]);
+        assert_eq!(opt.style.rows, rows);
+        let restored = Style::decode(&opt.style.encode().expect("valid")).expect("reopen");
+        assert_eq!(changed(&restored, &base, Part::Lines), rows != base.rows);
+        assert_eq!(
+            reset_set(&restored, &base, Part::Lines, GroupId::RowsLine).unwrap_or(restored),
+            base
+        );
+    }
+}
+
+#[test]
+fn projected_text_controls_are_complete_and_inheritance_is_order_independent() {
+    let mut s = Style::default();
+    s.head.align = Align::Column;
+    for (part, roles) in [
+        (Part::Header, &[Role::Header][..]),
+        (Part::Rows, &[Role::Row, Role::Number]),
+        (Part::Pinned, &[Role::Pinned]),
+        (Part::Total, &[Role::Total]),
+    ] {
+        let mut seen = Vec::new();
+        for b in blocks(&s, part) {
+            let Block::Text(mut t) = b else { continue };
+            seen.push(t.role);
+            assert_eq!(t.numbers.is_some(), t.role == Role::Number);
+            assert_eq!(
+                t.align.options.iter().any(|o| o.id == OptionId::Value(3)),
+                t.role == Role::Header
+            );
+            if t.link.is_some() {
+                t.align.options.reverse();
+                assert!(t.align.follows_parent());
+                if t.role != Role::Number {
+                    assert_eq!(resolved(&s, t.role).align, Align::Column);
+                }
+            }
+        }
+        assert_eq!(seen, roles);
+    }
+    s.number.weight = Some(s.row.weight);
+    assert!(changed(
+        &s,
+        &Style {
+            head: s.head.clone(),
+            ..Style::default()
+        },
+        Part::Rows
+    ));
+    let g = groups(&s, Part::Rows)
+        .into_iter()
+        .find(|g| g.role == Some(Role::Number) && g.id == GroupId::Style)
+        .expect("switches");
+    assert!(!g.follows_parent() && !g.inactive());
 }

@@ -141,6 +141,9 @@ pub(super) fn fill(a: Option<Paint>, b: Option<Paint>, t: f32) -> Option<Paint> 
     }
 }
 
+/// Pattern and thickness are discrete like the live glyphs. Switch them
+/// on the first frame, even at zero progress. Only pigment interpolates.
+/// A removed rule retains its geometry while fading on compatible pieces.
 pub(super) fn rule(a: Option<Rule>, b: Option<Rule>, t: f32) -> Option<Rule> {
     let mut line = b.or(a)?;
     line.paint = fill(a.map(|r| r.paint), b.map(|r| r.paint), t)?;
@@ -189,6 +192,93 @@ mod tests {
     use super::*;
     use pell_views::table_style::{Layout, Mark, Preset, Row, Theme};
     use std::time::Duration;
+
+    #[test]
+    fn rule_geometry_is_live_while_interrupted_pigment_tracks_presented_frames() {
+        use pell_views::table_style::{Pattern, Shade};
+        let theme = Theme::default();
+        let layout = Layout {
+            rows: 11,
+            columns: 3,
+            header: true,
+            pins: 1,
+            total: true,
+        };
+        let solid = Style {
+            rows: RowLines::All,
+            pattern: Pattern::Solid,
+            line_shade: Shade::Quiet,
+            ..Style::default()
+        };
+        let dotted = Style {
+            pattern: Pattern::Dotted,
+            line_shade: Shade::Clear,
+            ..solid.clone()
+        };
+        let line = |r: &Resolved| {
+            r.cell(Row::Body(0), 1, false, None, 0xffffff)
+                .expect("body")
+                .below
+        };
+        let start = Instant::now();
+        let mut motion = Transition::default();
+        let mut frame = |ms, style: &Style, reduced| {
+            motion.sample(style, reduced, start + Duration::from_millis(ms));
+            let layers: Vec<_> = motion
+                .layers()
+                .iter()
+                .map(|(s, t)| (s.resolve(layout, theme), *t))
+                .collect();
+            let live = style.resolve(layout, theme);
+            let preview = style
+                .preview(theme)
+                .cell(1, 1, 0xffffff)
+                .expect("miniature")
+                .0
+                .below;
+            assert_eq!(preview, line(&live));
+            mix(&layers, &live, line, rule).expect("row line")
+        };
+        let a = frame(0, &solid, false);
+        let b = line(&dotted.resolve(layout, theme)).expect("dots");
+        assert_ne!(a.paint, b.paint);
+        assert_eq!(
+            frame(8, &dotted, false),
+            Rule {
+                paint: a.paint,
+                ..b
+            }
+        );
+        let before = frame(40, &dotted, false);
+        assert_eq!(before.pattern, Pattern::Dotted);
+        assert_ne!(before.paint, a.paint);
+        assert_eq!(
+            frame(112, &solid, false),
+            Rule {
+                paint: before.paint,
+                ..a
+            }
+        );
+        assert_eq!(frame(320, &solid, false), a);
+        assert_eq!(frame(328, &dotted, true), b);
+        assert_eq!(frame(336, &solid, true), a);
+        assert!(motion.layers().is_empty());
+        let double = Rule {
+            kind: HeaderLine::Double,
+            ..b
+        };
+        assert_eq!(
+            rule(Some(a), Some(double), 0.),
+            Some(Rule {
+                paint: a.paint,
+                ..double
+            })
+        );
+        assert_eq!(
+            rule(Some(a), None, 0.5).expect("fading").paint.alpha,
+            a.paint.alpha * 0.5
+        );
+    }
 
     #[test]
     fn replay_uses_presentation_samples_and_settles_at_every_cadence() {

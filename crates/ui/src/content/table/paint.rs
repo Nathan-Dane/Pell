@@ -549,7 +549,7 @@ fn row(
                 let scale = index.and_then(|_| skin.metrics.scale(col));
                 let shown = super::display(value, paint.text, scale, skin.metrics.places);
                 let cell = cell
-                    .font(skin.fonts[paint.role as usize].clone())
+                    .font(skin.fonts[paint.role].clone())
                     .text_size(px(f32::from(paint.text.size) * zoom))
                     .text_color(style::color(paint.ink))
                     .when(paint.text.underline, |el| el.underline())

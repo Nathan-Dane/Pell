@@ -1,5 +1,8 @@
 use super::{Model, Presenter};
-use pell_actions::draft::{Keeper, Protection, Unprotected};
+use pell_actions::{
+    OpenId, Rejection,
+    draft::{Keeper, Protection, SecureRequest, Secured, Unprotected},
+};
 
 impl Presenter {
     pub(crate) fn attach_draft(

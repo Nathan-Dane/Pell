@@ -6,12 +6,14 @@ use pell_format_tabular::{Delimited, Weakness};
 use pell_views::{
     operations::FileSource,
     presentation::{
-        Presenter,
+        Presenter, SourceCommand,
         files::{CheckedFiles, Files, Opened, ReadOnlyReason},
+        styles::Target,
     },
     surface::{
         Builtin, ContentKey, ContentReasons, Display, DisplayReason, PLAIN_TEXT, table::TableState,
     },
+    window::Screen,
 };
 use std::{fs, io, path::PathBuf};
 
@@ -34,6 +36,16 @@ const TSV: Builtin = Builtin::Delimited(&Delimited {
     alternates: &[],
 });
 const FORMATS: &[Builtin] = &[Builtin::Plain(&PLAIN_TEXT), CSV, TSV];
+/// Two aliases that both differ from the ID. Only tests register it.
+const LEDGER: Builtin = Builtin::Delimited(&Delimited {
+    format: Format {
+        id: "ledger",
+        extensions: &["book", "accounts"],
+    },
+    delimiter: b'|',
+    quote: Some(b'"'),
+    alternates: &[],
+});
 
 struct Folder(PathBuf);
 impl Folder {
@@ -47,9 +59,19 @@ impl Folder {
     }
 
     fn open(&self, name: &str, bytes: &[u8], writable: bool) -> Opened {
+        self.open_as(FORMATS, name, bytes, writable)
+    }
+
+    fn open_as(
+        &self,
+        formats: &'static [Builtin],
+        name: &str,
+        bytes: &[u8],
+        writable: bool,
+    ) -> Opened {
         let path = self.0.join(name);
         fs::write(&path, bytes).expect("fixture");
-        let mut files = Files::native(FORMATS);
+        let mut files = Files::native(formats);
         if !writable {
             files.checked = CheckedFiles::Fixture(Fixture {
                 same_destination: |_, _| unreachable!(),
@@ -315,4 +337,123 @@ fn only_safe_complete_delimited_openings_are_candidates() {
     };
     assert!(i.content_reasons().oversized && i.content_reasons().raw.is_some());
     assert_eq!(i.access_reason(), None);
+}
+
+const ALIASED: &[Builtin] = &[Builtin::Plain(&PLAIN_TEXT), CSV, LEDGER];
+
+fn switch(p: &mut Presenter, expected: Display) {
+    let control = p.present().view_destination().expect("other view");
+    p.activate(control.activation.expect("enabled"));
+    assert_eq!(p.shown().expect("display").display, expected);
+}
+
+#[test]
+fn every_alias_opens_the_same_format_with_and_without_write_access() {
+    let dir = Folder::new("aliases");
+    let id = OpenId::new();
+    let text = "\u{feff}Item|Note\r\n1|\"two|three\"\n";
+    for name in ["rows.BooK", "rows.AccountS"] {
+        for writable in [false, true] {
+            let mut opened = dir.open_as(ALIASED, name, text.as_bytes(), writable);
+            let (shown, grid) = match &opened {
+                Opened::Editable(p) => {
+                    assert!(writable, "{name}");
+                    check_format(p, "LEDGER table");
+                    assert_eq!(p.draft().expect("draft").text(), text);
+                    (p.shown(), p.table(id))
+                }
+                Opened::ReadOnly(i) => {
+                    assert!(!writable, "{name}");
+                    assert_eq!(i.file_facts()[0].value, "LEDGER table");
+                    (i.shown(), i.table(id))
+                }
+            };
+            let shown = shown.expect("display");
+            assert_eq!(shown.recognized, Some(LEDGER), "{name}");
+            assert_eq!(shown.display, Display::Table);
+            assert_eq!(shown.reason, None);
+            let offered: &[Display] = if writable {
+                &[Display::Table, Display::Text]
+            } else {
+                &[Display::Table]
+            };
+            assert_eq!(shown.offered, offered);
+            let grid = grid.expect("table");
+            assert_eq!(grid.index_key().dialect.delimiter, b'|');
+            assert_eq!(grid.index().records(), 2);
+            if let Opened::Editable(p) = &mut opened {
+                switch(p, Display::Text);
+                switch(p, Display::Table);
+                assert!(!p.file_identity().expect("file").modified);
+            }
+        }
+        let bytes = b"Item|Note\n1|\xff\n";
+        let Opened::ReadOnly(i) = dir.open_as(ALIASED, name, bytes, true) else {
+            panic!("{name}: expected bytes")
+        };
+        let shown = i.shown().expect("display");
+        assert_eq!(shown.recognized, None, "{name}");
+        assert_eq!(shown.offered, &[Display::Bytes]);
+        assert!(i.table(id).is_none());
+        assert!(i.present().edit_copy.is_none());
+    }
+}
+
+#[test]
+fn saving_under_another_alias_moves_the_file_and_keeps_format_and_history() {
+    let dir = Folder::new("alias-save");
+    let text = "\u{feff}Item|Note\r\n1|two\n";
+    let Opened::Editable(mut p) = dir.open_as(ALIASED, "rows.book", text.as_bytes(), true) else {
+        panic!("editor")
+    };
+    switch(&mut p, Display::Text);
+    let input = p.source_input().expect("source");
+    let end = input.text.len();
+    p.insert_source(
+        &p.source_capture().expect("source"),
+        Some(end..end),
+        "2|end\n",
+    )
+    .expect("edit");
+    let edited = format!("{text}2|end\n");
+    let target = |opened: Presenter| {
+        let screen = Screen::Example(opened);
+        let target = Target::mounted(&screen).expect("style target");
+        let Screen::Example(p) = screen else {
+            unreachable!()
+        };
+        (p, target)
+    };
+    let (mut p, before) = target(p);
+
+    let copy = dir.0.join("copy.ACCOUNTS");
+    let path = copy.to_str().expect("fixture path");
+    let job = support::job(1, FileSource::Document(&p), true, path);
+    let saved = support::receipt(job.execute(Files::native(ALIASED)), 1, path, &p);
+    assert!(saved.record(&mut p));
+    assert_eq!(p.destination(), Some(copy.as_path()));
+    check_format(&p, "LEDGER table");
+    let shown = p.shown().expect("display");
+    assert_eq!(shown.recognized, Some(LEDGER));
+    assert_eq!(shown.offered, &[Display::Table, Display::Text]);
+    let (mut p, after) = target(p);
+    assert_eq!((before.kind(), after.kind()), ("ledger", "ledger"));
+    assert!(before != after, "the style target follows the new path");
+    let Some(Opened::Editable(reopened)) = Files::native(ALIASED).open(copy.clone()) else {
+        panic!("saved table")
+    };
+    assert_eq!(reopened.shown().expect("display").display, Display::Table);
+    assert!(target(reopened).1 == after);
+
+    assert!(!p.file_identity().expect("file").modified);
+    p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+        .expect("undo across the save");
+    assert_eq!(p.draft().expect("draft").text(), text);
+    assert!(p.file_identity().expect("file").modified);
+    switch(&mut p, Display::Table);
+    assert_eq!(fs::read(copy).expect("saved"), edited.as_bytes());
+    assert_eq!(
+        fs::read(dir.0.join("rows.book")).expect("original"),
+        text.as_bytes()
+    );
 }

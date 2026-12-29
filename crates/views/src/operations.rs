@@ -1449,7 +1449,10 @@ impl Decision {
         if request != self.request || presenter.pending_close() != Some(request) {
             return Transition::Confirm(self);
         }
-        if let Some(fresh) = presenter.refresh_close(request) {
+        let Some(fresh) = presenter.refresh_close(request) else {
+            return Transition::Stay;
+        };
+        if fresh != request {
             return Transition::Confirm(Self {
                 request: fresh,
                 next: self.next,

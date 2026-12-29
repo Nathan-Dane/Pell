@@ -156,10 +156,14 @@ impl FileLifecycle {
     }
 
     pub fn refresh_decision(&mut self, presenter: &mut Presenter) {
-        if let Some(decision) = &mut self.decision
-            && let Some(request) = presenter.refresh_close(decision.request)
-        {
+        let Some(decision) = &mut self.decision else {
+            return;
+        };
+        if let Some(request) = presenter.refresh_close(decision.request) {
             decision.request = request;
+        } else {
+            self.decision = None;
+            self.dismiss();
         }
     }
 
@@ -441,6 +445,17 @@ impl FileLifecycle {
 }
 
 impl WindowSessions {
+    /// A recheck can end the question without authorizing the old intention.
+    pub fn refresh_file_decision(&mut self, flow: &mut FileLifecycle) {
+        if let Some(Screen::Example(p)) = self.active_mut() {
+            let deciding = flow.decision.is_some();
+            flow.refresh_decision(p);
+            if deciding && flow.decision.is_none() {
+                self.workspace.cancel_close();
+            }
+        }
+    }
+
     pub fn parked_review(&self, owner: super::OpenId) -> Option<&FileLifecycle> {
         self.parked
             .get(&owner)

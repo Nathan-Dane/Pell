@@ -3991,3 +3991,54 @@ fn newer_input_ends_the_window_walk_and_keeps_the_edited_save_status() {
     assert_eq!(w.cancel_close(), None);
     assert_eq!(w.count(), 1);
 }
+
+#[test]
+fn the_original_returning_ends_a_clean_question_without_closing() {
+    for edited in [false, true] {
+        let mut w = WindowSessions::new(Screen::Example(opened()));
+        let original = take_file("bound");
+        assert!(recheck(&mut w));
+        if edited {
+            insert(editor(w.active_mut()), "new");
+        }
+        w.begin_window_close();
+        let decision = ask(editor(w.active_mut()), Continuation::Close);
+        let old = decision.request();
+        let mut flow = FileLifecycle::default();
+        flow.set_decision(decision);
+        put_file("bound", original);
+        assert!(recheck(&mut w));
+        flow.refresh_decision(editor(w.active_mut()));
+        if edited {
+            let new = flow.decision().expect("edits remain").request();
+            assert_ne!(old.id(), new.id());
+            assert!(!new.has_protection());
+            assert!(matches!(
+                flow.answer_leave(&mut w, new, CloseAnswer::Cancel),
+                Some(Transition::Stay)
+            ));
+        } else {
+            assert!(flow.decision().is_none());
+            assert!(editor(w.active_mut()).pending_close().is_none());
+        }
+        assert!(!editor(w.active_mut()).answer_close(&old, CloseAnswer::Discard));
+        assert_eq!(w.count(), 1);
+        assert_eq!(w.finish_close(), pell_views::CloseStep::Stale);
+    }
+}
+
+#[test]
+fn a_recheck_retires_the_whole_walk_when_the_only_reason_ends() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let original = take_file("bound");
+    assert!(recheck(&mut w));
+    w.begin_window_close();
+    let mut flow = FileLifecycle::default();
+    flow.set_decision(ask(editor(w.active_mut()), Continuation::Close));
+    put_file("bound", original);
+    assert!(recheck(&mut w));
+    w.refresh_file_decision(&mut flow);
+    assert!(flow.decision().is_none());
+    assert_eq!(w.cancel_close(), None);
+    assert_eq!(w.count(), 1);
+}

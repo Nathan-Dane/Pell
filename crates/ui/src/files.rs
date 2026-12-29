@@ -1345,11 +1345,16 @@ impl Host {
                 if host.sessions.finish_recheck(reply) {
                     host.tabs.rechecked = true;
                     let before = host.file_lifecycle.decision().map(|d| d.request());
-                    if let Some(Screen::Example(p)) = host.sessions.active_mut() {
-                        host.file_lifecycle.refresh_decision(p);
-                    }
+                    host.sessions
+                        .refresh_file_decision(&mut host.file_lifecycle);
                     if before != host.file_lifecycle.decision().map(|d| d.request()) {
                         host.reset_leave_details();
+                        if host.file_lifecycle.decision().is_none() {
+                            host.dialog = None;
+                            host.panel = None;
+                            host.file_failure = None;
+                        }
+                        host.tabs.recheck_focus = true;
                     }
                     cx.notify();
                 }

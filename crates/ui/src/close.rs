@@ -359,9 +359,10 @@ impl Host {
             }
             Transition::Confirm(decision) => {
                 self.file_lifecycle.set_decision(decision);
+                window.focus(&dialog.cancel, cx);
                 self.dialog = Some(dialog);
                 self.reset_leave_details();
-                self.focus_leave_save(window, cx);
+                cx.notify();
             }
             Transition::Stay => {
                 self.file_failure = None;

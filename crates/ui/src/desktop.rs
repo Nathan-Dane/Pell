@@ -95,6 +95,7 @@ pub(super) struct Tabs {
     pub status: Option<pell_design::placement::LowerBounds>,
     pub pristine: bool,
     pub(super) rechecked: bool,
+    pub(super) recheck_focus: bool,
 }
 
 impl Tabs {
@@ -1513,6 +1514,27 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        // The comparison callback has no Window. Restore focus once the
+        // new controls have been painted, before the next input.
+        if std::mem::take(&mut self.tabs.recheck_focus) {
+            let host = cx.weak_entity();
+            let active = self.sessions.active_id();
+            let scope = self.file_scope();
+            window.defer(cx, move |window, cx| {
+                let _ = host.update(cx, |host, cx| {
+                    if active != host.sessions.active_id() || scope != host.file_scope() {
+                        return;
+                    }
+                    if let Some(focus) = host.file_review_focus() {
+                        window.focus(focus, cx);
+                    } else if let Some(dialog) = &host.dialog {
+                        window.focus(&dialog.cancel, cx);
+                    } else if !host.menu_open() {
+                        host.focus_screen(window, cx);
+                    }
+                });
+            });
+        }
         let chrome = self.chrome(window);
         let client = window.viewport_size().width;
         let icons = client > px(COMPACT_WIDTH);

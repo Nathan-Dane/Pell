@@ -338,15 +338,16 @@ impl Presenter {
         let Model::Editor(editor) = &mut self.0 else {
             return None;
         };
-        if editor.close != Some(request)
-            || editor.evidence() == request.evidence
-            || editor.session.actions.snapshot() != request.snapshot
-        {
+        if editor.close != Some(request) {
             return None;
         }
-        let fresh = CloseRequest::new(editor, request.destination);
-        editor.close = Some(fresh);
-        Some(fresh)
+        if editor.evidence() != request.evidence {
+            editor.close = (editor.session.actions.snapshot() == request.snapshot
+                && editor.pane.composition.is_none()
+                && editor.needs_confirmation())
+            .then(|| CloseRequest::new(editor, request.destination));
+        }
+        editor.close
     }
 
     /// Consume only this request. A late reply cannot dismiss a newer prompt.

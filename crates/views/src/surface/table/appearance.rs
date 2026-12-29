@@ -114,7 +114,7 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
         };
         let job = NumericScan {
             key,
-            bytes: self.index.bytes.into(),
+            bytes: Arc::clone(&self.index.bytes),
             offsets: self.index.offsets.clone(),
             rows: usize::from(self.header())
                 ..self
@@ -131,7 +131,7 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
 /// A worker holds only the bounded source snapshot and a weak delivery slot.
 pub struct NumericScan {
     key: IndexKey,
-    bytes: Box<[u8]>,
+    bytes: Arc<[u8]>,
     offsets: Arc<Offsets>,
     rows: std::ops::Range<usize>,
     result: Weak<OnceLock<Scales>>,
@@ -141,7 +141,7 @@ impl NumericScan {
     pub fn run(&self) -> Result<(), TableError> {
         let index = TableIndex {
             key: self.key,
-            bytes: &self.bytes,
+            bytes: std::borrow::Cow::Borrowed(&self.bytes),
             offsets: self.offsets.clone(),
         };
         let mut columns = Vec::new();

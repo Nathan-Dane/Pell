@@ -26,7 +26,7 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
         column: usize,
         cancelled: C,
     ) -> impl FnOnce() -> Option<Impact> + Send + 'static + use<S, C> {
-        let bytes = self.index.bytes.to_vec();
+        let bytes = std::sync::Arc::clone(&self.index.bytes);
         let offsets = self.index.offsets.clone();
         let key = self.index.key;
         let selection = self.selection();
@@ -37,7 +37,7 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
                 return None;
             }
             let index = TableIndex {
-                bytes: &bytes,
+                bytes: std::borrow::Cow::Borrowed(&bytes),
                 offsets,
                 key,
             };

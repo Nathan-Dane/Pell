@@ -16,7 +16,7 @@ impl Ready {
     fn index(&self, key: IndexKey) -> TableIndex<'_> {
         TableIndex {
             key,
-            bytes: &self.bytes,
+            bytes: std::borrow::Cow::Borrowed(&self.bytes),
             offsets: self.offsets.clone(),
         }
     }

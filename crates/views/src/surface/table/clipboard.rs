@@ -30,7 +30,7 @@ pub struct Paste {
 
 pub struct Clipboard {
     key: super::IndexKey,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     offsets: Arc<Offsets>,
     records: Vec<usize>,
     first: usize,
@@ -50,7 +50,7 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
         }
         Ok(Clipboard {
             key: self.index.key,
-            bytes: self.index.bytes.to_vec(),
+            bytes: Arc::clone(&self.index.bytes),
             offsets: self.index.offsets.clone(),
             records,
             first: usize::from(self.header()),
@@ -65,7 +65,7 @@ impl Clipboard {
     fn index(&self) -> TableIndex<'_> {
         TableIndex {
             key: self.key,
-            bytes: &self.bytes,
+            bytes: std::borrow::Cow::Borrowed(&self.bytes),
             offsets: self.offsets.clone(),
         }
     }

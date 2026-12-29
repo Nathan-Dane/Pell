@@ -304,7 +304,7 @@ impl<'a> GridState<'a> {
             surface,
             index: TableIndex {
                 key,
-                bytes,
+                bytes: std::borrow::Cow::Owned(bytes.into()),
                 offsets: offsets.into(),
             },
             state: Box::default(),

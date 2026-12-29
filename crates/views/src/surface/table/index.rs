@@ -7,7 +7,9 @@ use std::{ops::Range, sync::Arc};
 /// for both the scanner and the decoder, including on a stopped table.
 pub struct TableIndex<'a> {
     pub(super) key: IndexKey,
-    pub(super) bytes: &'a [u8],
+    // Native indexes borrow the ready revision. Standalone samples own
+    // their snapshot once. Workers clone the Arc in either case.
+    pub(super) bytes: std::borrow::Cow<'a, Arc<[u8]>>,
     pub(super) offsets: Arc<Offsets>,
 }
 
@@ -122,7 +124,7 @@ impl TableIndex<'_> {
         column: usize,
     ) -> Result<Option<Range<u64>>, TableError> {
         self.offsets
-            .field_range(self.bytes, self.key.dialect, file_record, column)
+            .field_range(&self.bytes, self.key.dialect, file_record, column)
     }
 
     /// File record, column and raw range containing this source byte.
@@ -149,7 +151,7 @@ impl TableIndex<'_> {
         scratch: &mut Vec<Field>,
     ) -> Result<(&[u8], u64), TableError> {
         self.offsets
-            .record(self.bytes, self.key.dialect, row, scratch)
+            .record(&self.bytes, self.key.dialect, row, scratch)
     }
 }
 

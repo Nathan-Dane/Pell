@@ -239,7 +239,7 @@ impl Host {
         if window.last_input_was_touch() {
             return false;
         }
-        let editable = matches!(self.sessions.active(), Some(Screen::Example(_)));
+        let editable = self.sessions.table_edit_authority(frame.key).is_ok();
         let Some(scene) = &self.table else {
             return false;
         };
@@ -255,13 +255,7 @@ impl Host {
         let Some(l) = scene.renderer.hit_layout(&g, frame.key) else {
             return false;
         };
-        let Some(edge) = hit(
-            &l,
-            point.0,
-            point.1,
-            editable && !g.edits_locked(),
-            g.display_rows(),
-        ) else {
+        let Some(edge) = hit(&l, point.0, point.1, editable, g.display_rows()) else {
             return false;
         };
         let zoom = l.zoom();
@@ -325,6 +319,7 @@ impl Host {
             || size != window.viewport_size()
             || self.table_blocked()
             || !frame.current(&self.sessions)
+            || self.sessions.table_edit_authority(frame.key).is_err()
         {
             return true;
         }

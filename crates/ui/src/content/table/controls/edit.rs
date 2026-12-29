@@ -36,6 +36,18 @@ impl Landing {
     }
 }
 
+fn disposable_input(armed: bool, value: Option<&str>, original: &str) -> bool {
+    armed && value == Some(original)
+}
+
+#[test]
+fn loss_of_access_only_retires_unchanged_armed_input() {
+    assert!(disposable_input(true, Some("old"), "old"));
+    assert!(!disposable_input(false, Some("old"), "old"));
+    assert!(!disposable_input(true, Some("draft"), "old"));
+    assert!(!disposable_input(true, None, "old"));
+}
+
 impl Scene {
     pub(super) fn arm(
         &mut self,
@@ -43,10 +55,7 @@ impl Scene {
         window: &mut Window,
         cx: &mut Context<Host>,
     ) {
-        if self.moves.pending
-            || self.open.is_some()
-            || !matches!(sessions.active(), Some(Screen::Example(_)))
-        {
+        if self.moves.pending || self.open.is_some() || !active_editor(sessions) {
             return;
         }
         let Some(mut g) = grid(sessions) else { return };
@@ -173,6 +182,28 @@ impl Scene {
         )
     }
 
+    pub(super) fn retire_armed(
+        &mut self,
+        grid: &FocusHandle,
+        exposed: bool,
+        window: &mut Window,
+        cx: &mut Context<Host>,
+    ) {
+        let Some(cell) = &self.cell else {
+            return;
+        };
+        let input = cell.input.read(cx);
+        // Keep drafts, preedit and unresolved field transfers intact.
+        if !disposable_input(input.armed(), input.submittable(), &cell.original) {
+            return;
+        }
+        let focused = input.focus().is_focused(window);
+        self.retire_cell(window, cx);
+        if focused && exposed && window.is_window_active() {
+            window.focus(grid, cx);
+        }
+    }
+
     pub(super) fn retire_cell(&mut self, window: &mut Window, cx: &mut Context<Host>) {
         if let Some(cell) = self.cell.take() {
             cell.input.update(cx, |field, cx| field.retire(window, cx));
@@ -188,7 +219,11 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.table_blocked() || !frame.current(&self.sessions) || !window.is_window_active() {
+        if self.table_blocked()
+            || !frame.current(&self.sessions)
+            || self.sessions.table_edit_authority(frame.key).is_err()
+            || !window.is_window_active()
+        {
             return;
         }
         if self.finish_cell(Landing::Append(i), window, cx) {
@@ -210,6 +245,9 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.sessions.table_edit_authority(key).is_err() {
+            return;
+        }
         let Some(scene) = self.table.as_mut() else {
             return;
         };
@@ -257,7 +295,11 @@ impl Host {
                             host.rebuild.retained = retained;
                             host.rebuild.after_edit = host.table_surface().map(|k| (k, next));
                         }
-                    } else if let Some(edit) = &scene.cell {
+                    } else if let Some(edit) = &scene.cell
+                        && window.is_window_active()
+                        && host.grid_focus.is_focused(window)
+                        && host.sessions.table_edit_authority(edit.key).is_ok()
+                    {
                         window.focus(&edit.input.read(cx).focus().clone(), cx);
                     }
                 }
@@ -307,7 +349,8 @@ impl Host {
     pub(crate) fn table_cell_input(&self) -> Option<&Entity<TextField>> {
         let scene = self.table.as_ref()?;
         let cell = scene.cell.as_ref()?;
-        (!scene.moves.pending && self.table_surface() == Some(cell.key)).then_some(&cell.input)
+        (!scene.moves.pending && self.sessions.table_edit_authority(cell.key).is_ok())
+            .then_some(&cell.input)
     }
 
     pub(crate) fn commit_before_save(
@@ -428,7 +471,7 @@ impl Host {
             }
             if self.grid_focus.is_focused(window)
                 && matches!(key, "f2" | "enter")
-                && matches!(self.sessions.active(), Some(Screen::Example(_)))
+                && self.sessions.table_edit_authority(frame.key).is_ok()
             {
                 scene.arm(&mut self.sessions, window, cx);
                 if let Some(cell) = &scene.cell {
@@ -442,6 +485,17 @@ impl Host {
         };
         let field = cell.input.read(cx);
         if !field.focus().is_focused(window) || field.composing() {
+            return;
+        }
+        if key != "escape" && self.sessions.table_edit_authority(frame.key).is_err() {
+            // A retained draft still supports selection and Copy.
+            if matches!(key, "left" | "right" | "home" | "end")
+                || (matches!(key, "c" | "a") && (k.modifiers.platform || k.modifiers.control))
+            {
+                return;
+            }
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         let armed = field.armed();

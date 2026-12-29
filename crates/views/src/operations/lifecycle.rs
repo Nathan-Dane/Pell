@@ -9,7 +9,8 @@ use super::{
     Continuation, CreateReceipt, Decision, DeliveryOutcome, FileDelivery, FileError, FileJob,
     FileOutcome, FileReview, FileScope, FileSource, Picker, Transition,
 };
-use crate::presentation::{Inspection, Presenter, files::Opened};
+use crate::presentation::{CloseAnswer, CloseRequest, Inspection, Presenter, files::Opened};
+use crate::window::{Screen, WindowSessions};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -104,6 +105,31 @@ impl FileLifecycle {
 
     pub fn take_decision(&mut self) -> Option<Decision> {
         self.decision.take()
+    }
+
+    /// Cancel retires only the decision. An admitted write can still report
+    /// its own receipt, even if another tab has returned to the front.
+    pub fn answer_locked(&self, answer: CloseAnswer) -> bool {
+        matches!(
+            self.phase,
+            FilePhase::Picking(_) | FilePhase::Working { .. }
+        ) && matches!(answer, CloseAnswer::Discard)
+    }
+
+    pub fn answer_leave(
+        &mut self,
+        sessions: &mut WindowSessions,
+        request: CloseRequest,
+        answer: CloseAnswer,
+    ) -> Option<Transition> {
+        if self.answer_locked(answer) {
+            return None;
+        }
+        let transition = sessions.answer_decision(self.take_decision()?, request, answer);
+        if !matches!(transition, Transition::Confirm(_)) {
+            self.dismiss();
+        }
+        Some(transition)
     }
 
     pub fn scope(&self) -> FileScope {
@@ -368,6 +394,42 @@ impl FileLifecycle {
             return Ok(FileCompletion::Saved);
         }
         Err(FileError::Stale)
+    }
+}
+
+impl WindowSessions {
+    /// Capture the attempted destination before the one-shot handoff drops it.
+    pub fn take_parked_failure(
+        &mut self,
+        owner: super::OpenId,
+    ) -> Option<(String, FileKind, FileError)> {
+        let flow = self.parked.get(&owner)?;
+        let path = flow.phase().path()?;
+        let duplicate = self.items().any(|(_, screen)| {
+            screen
+                .path()
+                .is_some_and(|other| other != path && other.file_name() == path.file_name())
+        });
+        let mut name = CloseRequest::native_label(if duplicate {
+            path.as_os_str()
+        } else {
+            path.file_name().unwrap_or(path.as_os_str())
+        });
+        if let Some((_, Screen::Example(p))) = self.items().find(|(id, _)| *id == owner)
+            && let Some(refusal) = p.save_refusal()
+            && refusal
+                .latest
+                .as_ref()
+                .is_some_and(|a| a.id == flow.generation())
+        {
+            if !duplicate {
+                name = refusal.notice_name();
+            } else if let Some(earlier) = refusal.earlier() {
+                name = super::labels::notice_with_earlier(&name, &earlier);
+            }
+        }
+        let (kind, error) = self.take_parked_error(owner)?;
+        Some((name, kind, error))
     }
 }
 

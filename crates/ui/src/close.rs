@@ -32,14 +32,6 @@ fn leave_save_in_flight(phase: &FilePhase) -> bool {
     matches!(phase, FilePhase::Picking(_) | FilePhase::Working { .. })
 }
 
-fn answer_locked(busy: bool, answer: CloseAnswer) -> bool {
-    busy && matches!(answer, CloseAnswer::Discard)
-}
-
-fn focus_save_after_picker(command: Option<FileCommand>, warning: bool, refused: bool) -> bool {
-    command.is_some() && !warning && !refused
-}
-
 fn detail_offset(offset: Pixels, lines: f32, limit: Pixels) -> Pixels {
     let line = (offset.as_f32() / DETAIL_LINE).round();
     px((line + lines) * DETAIL_LINE).clamp(-limit, px(0.))
@@ -307,20 +299,22 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.panel.is_some() || answer_locked(self.leave_actions_locked(), answer) {
+        if self.panel.is_some() || self.dialog.is_none() {
             return;
         }
-        let Some(dialog) = self.dialog.take() else {
+        let replacement = self
+            .file_lifecycle
+            .decision()
+            .is_some_and(Decision::is_replacement);
+        let Some(transition) =
+            self.file_lifecycle
+                .answer_leave(&mut self.sessions, *request, answer)
+        else {
             return;
         };
-        let decision = self
-            .file_lifecycle
-            .take_decision()
-            .expect("active confirmation");
-        let replacement = decision.is_replacement();
-        match self.sessions.answer_decision(decision, *request, answer) {
+        let dialog = self.dialog.take().expect("active confirmation");
+        match transition {
             Transition::Proceed(next) => {
-                self.file_lifecycle.dismiss();
                 self.proceed(next, window, cx);
             }
             Transition::Confirm(decision) => {
@@ -328,7 +322,6 @@ impl Host {
                 self.dialog = Some(dialog);
             }
             Transition::Stay => {
-                self.file_lifecycle.dismiss();
                 self.tab_navigation = window.last_input_was_keyboard();
                 if self.files.is_some() && !replacement {
                     self.cancel_window_close(window, cx);
@@ -354,11 +347,10 @@ impl Host {
             return;
         };
         // Returning to Cancel prevents another Return from reopening the picker.
-        let focus = if focus_save_after_picker(
-            self.leave_save_command(decision.request()),
-            self.disk_warning().is_some(),
-            self.save_refusal().is_some(),
-        ) {
+        let focus = if self.leave_save_command(decision.request()).is_some()
+            && self.disk_warning().is_none()
+            && self.save_refusal().is_none()
+        {
             &dialog.save
         } else {
             &dialog.cancel
@@ -449,7 +441,7 @@ impl Host {
         let answer_button = |id: &'static str, label: &'static str, answer| {
             // Cancel retires the close request. An admitted write can still
             // update its own baseline but can no longer close the window.
-            let busy = answer_locked(busy, answer);
+            let busy = self.file_lifecycle.answer_locked(answer);
             let (kind, focus) = match answer {
                 CloseAnswer::Cancel => (ButtonKind::Normal, &dialog.cancel),
                 CloseAnswer::Discard if note_discard => (ButtonKind::Discard, &dialog.discard),

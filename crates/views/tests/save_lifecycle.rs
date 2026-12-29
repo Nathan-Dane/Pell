@@ -2705,15 +2705,14 @@ fn cancel_during_copy_restores_the_window_origin_and_keeps_the_parked_receipt() 
     assert!(flow.review().is_none());
     let copy = select(&mut flow, editor(w.active_mut()), "copy.md");
     let work = w.start_write(&mut flow, copy).expect("admitted copy");
+    assert!(
+        flow.answer_leave(&mut w, request, CloseAnswer::Discard)
+            .is_none()
+    );
     assert!(matches!(
-        w.answer_decision(
-            flow.take_decision().expect("pending close"),
-            request,
-            CloseAnswer::Cancel
-        ),
-        Transition::Stay
+        flow.answer_leave(&mut w, request, CloseAnswer::Cancel),
+        Some(Transition::Stay)
     ));
-    flow.dismiss();
     insert(editor(w.active_mut()), "later ");
     assert_eq!(w.cancel_close(), Some(origin));
     assert!(w.activate(origin));
@@ -2764,10 +2763,20 @@ fn parked_save_as_keeps_both_unclear_destinations_after_denial_or_success() {
             assert!(
                 matches!(w.deliver_write(&mut flow, work.execute(files)), Some((tab, FileCompletion::Failed)) if tab == owner)
             );
+            let (name, kind, error) = w.take_parked_failure(owner).expect("named failure");
             assert_eq!(
-                w.take_parked_error(owner),
-                Some((FileKind::SaveAs, FileError::Unclear(SaveCause::InUse)))
+                (kind, error),
+                (FileKind::SaveAs, FileError::Unclear(SaveCause::InUse))
             );
+            if path.starts_with("a/") {
+                assert_eq!(name, "Note.md");
+            } else {
+                assert!(
+                    name.starts_with("b/Note.md") && name.contains("a/Note.md"),
+                    "{name}"
+                );
+            }
+            assert!(w.take_parked_failure(owner).is_none());
             assert!(w.file_source().retry().is_none());
             assert!(w.activate(owner));
             let retry = w.file_source().retry().expect("save retry");
@@ -2810,5 +2819,41 @@ fn parked_save_as_keeps_both_unclear_destinations_after_denial_or_success() {
             "{detail}"
         );
         assert!(!detail.contains("not changed"));
+    }
+}
+
+#[test]
+fn failed_worker_delivers_a_ready_picker_hint_and_refreshes_it_on_collision() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    let mut flow = FileLifecycle::default();
+    let mut files = FILES;
+    let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
+        unreachable!()
+    };
+    fixture.create = |_, _| Err(ErrorKind::PermissionDenied.into());
+    for (chosen, suggested) in [("Note.md", "Note 2.md"), ("Other.md", "Other 2.md")] {
+        flow.open_menu();
+        let path = dir.join(chosen);
+        let job = select(
+            &mut flow,
+            editor(w.active_mut()),
+            path.to_str().expect("UTF-8 test path"),
+        );
+        let work = w.start_write(&mut flow, job).expect("admitted");
+        assert!(matches!(
+            w.deliver_write(&mut flow, work.execute(files)),
+            Some((_, FileCompletion::Failed))
+        ));
+        assert!(flow.review().is_none());
+        let attempt = w.file_source().retry().expect("copy retry");
+        assert_eq!(
+            attempt.suggestion,
+            Some((dir.to_owned(), Some(suggested.to_owned())))
+        );
+        let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
+            unreachable!()
+        };
+        fixture.create = |_, _| Err(ErrorKind::AlreadyExists.into());
     }
 }

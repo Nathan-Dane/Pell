@@ -311,29 +311,23 @@ impl Host {
     }
 
     pub(super) fn settle_parked_save(&mut self, owner: OpenId, result: FileCompletion) {
-        let details = self
-            .sessions
-            .items()
-            .find(|(id, _)| *id == owner)
-            .and_then(|(_, screen)| {
-                let name = screen.details()?.identity.name.clone();
-                Some((name, screen.path()))
-            });
         match result {
             FileCompletion::Saved => {
-                if let Some((_, Some(path))) = details {
+                if let Some(path) = self
+                    .sessions
+                    .items()
+                    .find(|(id, _)| *id == owner)
+                    .and_then(|(_, screen)| screen.path())
+                {
                     self.tabs.remember(&path);
                 }
             }
             FileCompletion::Failed => {
-                let message = self
-                    .sessions
-                    .take_parked_error(owner)
-                    .map(|(kind, error)| super::files::failure(kind, error));
-                if !self.sessions.holds_review(owner) {
-                    self.tabs.set_failure(owner, message);
-                }
-                if let (Some((name, _)), Some(message)) = (details, message) {
+                if let Some((name, kind, error)) = self.sessions.take_parked_failure(owner) {
+                    let message = super::files::failure(kind, error);
+                    if !self.sessions.holds_review(owner) {
+                        self.tabs.set_failure(owner, Some(message));
+                    }
                     self.file_notice
                         .replace(Some(frame::FileNotice::named(name, message)));
                 }

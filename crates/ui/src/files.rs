@@ -278,13 +278,8 @@ impl Render for FileHint {
     }
 }
 
-pub(super) fn save_notice(refusal: &SaveRefusal) -> frame::FileNotice {
-    let name = refusal.name();
-    let name = match refusal.earlier() {
-        Some(earlier) => text::notice_with_earlier(&name, &earlier),
-        None => name,
-    };
-    frame::FileNotice::named(name, refusal.message())
+fn save_notice(refusal: &SaveRefusal) -> frame::FileNotice {
+    frame::FileNotice::named(refusal.notice_name(), refusal.message())
 }
 
 pub(super) fn failure(kind: FileKind, error: FileError) -> &'static str {

@@ -332,6 +332,13 @@ impl SaveRefusal {
         (!names.is_empty()).then(|| names.join(", "))
     }
 
+    pub fn notice_name(&self) -> String {
+        match self.earlier() {
+            Some(earlier) => labels::notice_with_earlier(&self.name(), &earlier),
+            None => self.name(),
+        }
+    }
+
     pub fn detail(&self) -> String {
         let reason = labels::save_reason(&self.name(), self.message());
         match self.earlier() {

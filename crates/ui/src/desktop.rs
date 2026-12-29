@@ -443,7 +443,7 @@ impl Host {
         if self.checking_close(cx) {
             return;
         }
-        if self.commit_table_input(window, cx) {
+        if self.commit_before_close(window, cx) {
             return;
         }
         match CloseRoute::new(self.window_empty(), || self.hold_file_work(cx)) {
@@ -916,7 +916,8 @@ impl Host {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let epoch = self.tabs.epoch;
-        let face = if matches!(action, Action::Settings | Action::Page(Page::More)) {
+        let tab_close = slot == CLOSE_TAB && matches!(action, Action::Close);
+        let face = if tab_close || matches!(action, Action::Settings | Action::Page(Page::More)) {
             let host = cx.weak_entity();
             let accessible = action.clone();
             face.on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
@@ -930,6 +931,27 @@ impl Host {
         } else {
             face
         };
+        // A held pointer press must leave the input client focused until
+        // release. Keyboard and accessibility focus still belong to the X.
+        if tab_close {
+            let host = cx.weak_entity();
+            let destination = focus.clone();
+            let face = face.on_a11y_action(gpui::accesskit::Action::Focus, move |_, window, cx| {
+                let _ = host.update(cx, |host, cx| {
+                    if host.desktop_current(epoch) && !destination.is_focused(window) {
+                        host.modal_press = None;
+                        window.focus(&destination, cx);
+                    }
+                });
+            });
+            return self.guarded_toggle(
+                face,
+                modal::Target::Desktop(epoch, slot),
+                focus,
+                cx,
+                |host, _, window, cx| host.activate_desktop(Action::Close, window, cx),
+            );
+        }
         self.guarded_action(
             face,
             modal::Target::Desktop(epoch, slot),
@@ -1002,7 +1024,12 @@ impl Host {
             }
             return;
         }
-        if !matches!(action, Action::Command(_)) && self.commit_table_input(window, cx) {
+        let blocked = match action {
+            Action::Command(_) => false,
+            Action::Close => self.commit_before_close(window, cx),
+            _ => self.commit_table_input(window, cx),
+        };
+        if blocked {
             return;
         }
         if let Action::Page(page) = action {
@@ -2349,6 +2376,218 @@ fn tab_hint(details: &FileDetails<'_>) -> String {
         },
         details.destination_label()
     )
+}
+
+// Exercise the same registered input client throughout the three refusals.
+// Native input methods may also finish the mark just before delivering a click.
+#[cfg(test)]
+pub(super) fn exercise_composing_close<T: gpui::EntityInputHandler>(
+    mut sessions: WindowSessions,
+    registered: fn(&Host, &gpui::App) -> gpui::Entity<T>,
+) {
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point};
+    use pell_views::presentation::files::Files;
+    use std::time::{Duration, Instant};
+
+    fn key(name: &'static str) -> PlatformInput {
+        let mut keystroke = gpui::Keystroke::parse(name).expect("key");
+        if name == "w" {
+            keystroke.modifiers.platform = cfg!(target_os = "macos");
+            keystroke.modifiers.control = !cfg!(target_os = "macos");
+        }
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke,
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    let original = sessions.active_table_mut().map(|mut grid| {
+        grid.set_selected(Some((1, 1)));
+        grid.cell_text(1, 1).expect("cell")
+    });
+    let completed = Rc::new(Cell::new(false));
+    let done = completed.clone();
+    let title = "Composition and Close";
+    pell_platform::run(title, move |window, cx| {
+        let view =
+            crate::build_host(title, sessions, Some((Files::native(&[]), None)), None)(window, cx);
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |host, cx| {
+            let until = Instant::now() + Duration::from_secs(3);
+            while !cx
+                .update(|window, _| window.is_window_active())
+                .expect("window")
+            {
+                assert!(Instant::now() < until, "window must be active");
+                executor.timer(Duration::from_millis(20)).await;
+            }
+            host.update_in(cx, |host, window, cx| host.focus_editor(window, cx))
+                .expect("focus");
+            if original.is_some() {
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.dispatch_event(key("f2"), cx);
+                })
+                .expect("edit cell");
+            }
+            let input = cx
+                .update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    let input = host.read_with(cx, registered).expect("host");
+                    input.update(cx, |client, cx| {
+                        client.replace_and_mark_text_in_range(Some(0..0), "日", None, window, cx)
+                    });
+                    input
+                })
+                .expect("mark");
+            for route in ["shortcut", "outside", "tab", "window", "unmark"] {
+                host.update_in(cx, |host, _, _| host.file_failure = None)
+                    .expect("reset message");
+                cx.update(|window, cx| window.draw(cx).clear(cx))
+                    .expect("draw");
+                match route {
+                    "shortcut" => {
+                        cx.update(|window, cx| {
+                            window.dispatch_event(key("w"), cx);
+                        })
+                        .expect("shortcut");
+                    }
+                    "window" => host
+                        .update_in(cx, Host::request_close)
+                        .expect("window close"),
+                    _ => {
+                        let position = cx
+                            .update(|window, cx| {
+                                let position = host
+                                    .read_with(cx, |host, _| {
+                                        let header = host.tabs.header.as_ref().expect("header");
+                                        let Fit::Visible { active_width, .. } = &header.tabs else {
+                                            panic!("visible tab")
+                                        };
+                                        point(
+                                            px(header.strip.start
+                                                + pell_design::ISLAND_INSET
+                                                + *active_width
+                                                - TAB_CLOSE
+                                                + TAB_CLOSE_FACE / 2.),
+                                            px(frame::TOP + 16.),
+                                        )
+                                    })
+                                    .expect("tab");
+                                if route == "unmark" {
+                                    input.update(cx, |client, cx| client.unmark_text(window, cx));
+                                }
+                                window.dispatch_event(
+                                    PlatformInput::MouseDown(MouseDownEvent {
+                                        button: MouseButton::Left,
+                                        position,
+                                        click_count: 1,
+                                        ..Default::default()
+                                    }),
+                                    cx,
+                                );
+                                position
+                            })
+                            .expect("down");
+                        cx.update(|window, cx| {
+                            window.draw(cx).clear(cx);
+                            let position = if route == "outside" {
+                                point(px(2.), px(100.))
+                            } else {
+                                position
+                            };
+                            window.dispatch_event(
+                                PlatformInput::MouseUp(MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position,
+                                    click_count: 1,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                        })
+                        .expect("up");
+                    }
+                }
+                if route == "unmark" {
+                    break;
+                }
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    host.read_with(cx, |host, cx| {
+                        assert!(host.dialog.is_none());
+                        if let Some(original) = &original {
+                            let cell = host.table_cell_input().expect("still editing").read(cx);
+                            assert_eq!(cell.value(), original.as_str());
+                            assert_eq!(cell.submittable(), None);
+                        }
+                        assert_eq!(
+                            host.file_failure,
+                            (route != "outside").then_some(text::CLOSE_COMPOSING),
+                            "{route}"
+                        );
+                    })
+                    .expect("host");
+                    input.update(cx, |client, cx| {
+                        assert_eq!(client.marked_text_range(window, cx), Some(0..1), "{route}");
+                        assert_eq!(
+                            client
+                                .text_for_range(0..1, &mut None, window, cx)
+                                .as_deref(),
+                            Some("日")
+                        );
+                    });
+                })
+                .expect("still composing");
+            }
+            if let Some(original) = original {
+                // A changed cell submits asynchronously. Close again once accepted.
+                let until = Instant::now() + Duration::from_secs(3);
+                let expected = format!("日{original}");
+                while !host
+                    .update_in(cx, |host, _, _| {
+                        host.sessions
+                            .active_table_mut()
+                            .and_then(|grid| grid.cell_text(1, 1))
+                            .as_ref()
+                            == Some(&expected)
+                    })
+                    .expect("table")
+                {
+                    assert!(Instant::now() < until, "cell edit must reach the document");
+                    executor.timer(Duration::from_millis(20)).await;
+                }
+                host.update_in(cx, Host::request_close).expect("retry");
+            } else {
+                host.read_with(cx, |host, _| {
+                    let Some(Screen::Example(p)) = host.sessions.active() else {
+                        panic!("note")
+                    };
+                    let input = p.source_input().expect("text");
+                    assert_eq!(input.text, "日");
+                    assert!(input.marked.is_none());
+                })
+                .expect("note");
+            }
+            host.update_in(cx, |host, _, cx| {
+                assert!(host.dialog.is_some());
+                assert!(
+                    host.file_lifecycle
+                        .decision()
+                        .expect("question")
+                        .request()
+                        .has_edits()
+                );
+                done.set(true);
+                cx.quit();
+            })
+            .expect("ordinary edit");
+        })
+        .detach();
+        view
+    });
+    assert!(completed.get());
 }
 
 #[cfg(test)]

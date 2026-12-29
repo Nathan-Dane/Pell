@@ -620,8 +620,9 @@ Closing a window includes the tabs in the background. Pell skips read-only
 inspections and notes that already need a close question. The check takes up
 to two seconds. If **Checking open files…** appears, choose **Cancel** or
 press Escape to keep everything open. Typing also stops the close.
-If you’re still composing text with an input method, Pell keeps that text
-and asks you to finish entering it before closing again.
+If you're still composing text with an input method when Pell receives Close,
+Pell keeps that text and asks you to finish entering it. A click can end the
+composition first. The text then counts as an ordinary edit.
 
 If the original changed, was replaced, went missing or could not be checked,
 Pell asks before closing. Choose **Save As** to keep a new copy, **Discard**

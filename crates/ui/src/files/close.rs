@@ -359,6 +359,31 @@ fn refused_close_preserves_composition_and_explains_busy_work() {
 }
 
 #[test]
+fn unmark_before_tab_close_keeps_source_and_cell_edits() {
+    use pell_views::presentation::field::Field;
+
+    let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    let p = editor(&mut sessions);
+    p.mark_source(&p.source_capture().expect("target"), None, "日", None)
+        .expect("compose");
+    p.unmark_source(&p.source_capture().expect("mark"))
+        .expect("finish");
+    checked_close(&mut sessions, CloseScope::Tab);
+    assert!(prompt(&mut sessions).request().has_edits());
+    let text = editor(&mut sessions).source_input().expect("note");
+    assert_eq!(text.text, "日");
+    assert!(text.marked.is_none());
+
+    let mut cell = Field::cell("old").expect("cell");
+    cell.mark(&cell.target(), Some(0..0), "日", None)
+        .expect("compose");
+    assert_eq!(cell.value(), "old");
+    assert_eq!(cell.submittable(), None);
+    assert!(cell.unmark(&cell.target()).expect("finish"));
+    assert_eq!(cell.submittable(), Some("日old"));
+}
+
+#[test]
 fn cancel_close_preserves_focus_only_for_an_unchanged_automatic_restore() {
     for window in [false, true] {
         for (edit_after, choose_again) in [(false, false), (true, false), (false, true)] {

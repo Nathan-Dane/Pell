@@ -391,6 +391,15 @@ impl Host {
         self.finish_cell(save, window, cx)
     }
 
+    // A clipboard operation can also block submission. Only an input method
+    // needs the instruction to finish composing before Close.
+    pub(crate) fn cell_composing(&self, cx: &Context<Self>) -> bool {
+        self.table
+            .as_ref()
+            .and_then(|scene| scene.cell.as_ref())
+            .is_some_and(|cell| cell.input.read(cx).composing())
+    }
+
     // Only retire modified input after the original checked edit succeeds.
     pub(crate) fn commit_table_input(
         &mut self,

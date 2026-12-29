@@ -584,11 +584,24 @@ impl Host {
         )
     }
 
+    pub(super) fn commit_before_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.cell_composing(cx) {
+            self.file_failure = Some(labels::CLOSE_COMPOSING);
+            cx.notify();
+            return true;
+        }
+        self.commit_table_input(window, cx)
+    }
+
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.checking_close(cx) || self.dismiss_settings(window, cx) {
             return;
         }
-        if self.commit_table_input(window, cx) {
+        if self.commit_before_close(window, cx) {
             return;
         }
         if self.defer_style_close() {

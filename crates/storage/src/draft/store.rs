@@ -12,10 +12,10 @@
 //! Nothing here reads, names or writes the document a draft came from.
 //!
 //! Dropping a writer keeps its draft. Only `Journal::retire` and
-//! `Recovery::discard` remove one, and only when the folder holds nothing but
-//! the files that writer made or that recovery verified, and a lease. Pell
-//! never writes to a lease, so one with content is unknown and stays with its
-//! draft. Every removal,
+//! explicit discard through Recovery remove one, and only when the folder
+//! holds nothing but a lease and the files that writer made or recovery
+//! verified. Pell never writes to a lease, so one with content is unknown
+//! and stays with its draft. Every removal,
 //! including of a superseded journal, first checks on Unix that the name still
 //! leads to a file held open. A different file there stays, and the removal
 //! refuses to go on rather than guess.
@@ -41,21 +41,24 @@
 //! Tests cover failed calls and interrupted steps, not a real power loss. A
 //! disk or file system that ignores a sync can still lose a durable edit.
 
-use super::{DraftId, FRAME_BYTES, Prefix, Stop, encode, recover, replay};
+use super::{
+    DraftId, FRAME_BYTES, LABEL_BYTES, LABEL_FIELD, Prefix, SUFFIX_BYTES, Stop, encode, recover,
+    replay,
+};
 use crate::save;
 use pell_document::EDITABLE_LIMIT;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read as _, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[cfg(test)]
 mod tests;
 
 /// Bounds replay after a crash as well as the size of each file.
 const SUFFIX_RECORDS: usize = 4096;
-const SUFFIX_BYTES: usize = 256 * 1024;
-const JOURNAL_BYTES: usize = EDITABLE_LIMIT + FRAME_BYTES + SUFFIX_BYTES;
+const JOURNAL_BYTES: usize = EDITABLE_LIMIT + LABEL_FIELD + FRAME_BYTES + SUFFIX_BYTES;
 /// Pell leaves at most two journals. Extra entries are not searched forever.
 const FOLDER_ENTRIES: usize = 16;
 /// `discard` holds every journal open with its bytes, so it refuses a draft
@@ -72,6 +75,7 @@ const _: () = assert!(2 * JOURNAL_BYTES <= DRAFT_BYTES);
 pub struct Store {
     root: PathBuf,
     max_drafts: usize,
+    parent_synced: bool,
 }
 
 impl Store {
@@ -83,11 +87,7 @@ impl Store {
     /// Only Linux and macOS check ownership and access. Elsewhere, including
     /// Windows, the store refuses to open outside its tests.
     pub fn open(root: &Path, max_drafts: usize) -> io::Result<Self> {
-        if cfg!(not(any(target_os = "linux", target_os = "macos", test))) {
-            return Err(ErrorKind::Unsupported.into());
-        }
-        let parent = root.parent().filter(|_| root.is_absolute());
-        let parent = parent.ok_or(ErrorKind::InvalidInput)?;
+        let parent = Self::parent(root)?;
         match create_folder(root) {
             Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
             _ => check_folder(root)?,
@@ -97,14 +97,48 @@ impl Store {
         Ok(Self {
             root: root.into(),
             max_drafts,
+            parent_synced: true,
         })
+    }
+
+    /// Open for discovery without creating, syncing or cleaning anything.
+    /// A missing root means there are no drafts.
+    pub fn open_existing(root: &Path, max_drafts: usize) -> io::Result<Option<Self>> {
+        Self::parent(root)?;
+        match check_folder(root) {
+            Ok(()) => Ok(Some(Self {
+                root: root.into(),
+                max_drafts,
+                parent_synced: false,
+            })),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn parent(root: &Path) -> io::Result<&Path> {
+        if cfg!(not(any(target_os = "linux", target_os = "macos", test))) {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        root.parent()
+            .filter(|_| root.is_absolute())
+            .ok_or_else(|| ErrorKind::InvalidInput.into())
     }
 
     /// Start a draft with a durable checkpoint of `text`, including any BOM.
     /// A full store refuses and never makes room by removing another draft.
-    /// `WouldBlock` means another process is starting a draft or taking the
+    /// `ResourceBusy` means another process is starting a draft or taking the
     /// lease of one at this moment.
     pub fn create(&self, text: &str) -> io::Result<Journal> {
+        self.create_with_label(text, "")
+    }
+
+    /// The label is a display hint and never identifies a file.
+    pub fn create_with_label(&self, text: &str, label: &str) -> io::Result<Journal> {
+        // Discovery may have found a root whose creator never synced its name.
+        if !self.parent_synced {
+            sync_folder(Self::parent(&self.root)?)?;
+        }
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|error| io::Error::other(error.to_string()))?;
         let id = DraftId(id);
@@ -113,7 +147,7 @@ impl Store {
             // Other processes count the same folders, and `recover` shares the
             // lock while it takes a lease. Leaving this block unlocks the file.
             // A holder only counts, creates a folder and holds its new lease,
-            // so a busy lock is refused with `WouldBlock` rather than waited
+            // so a busy lock is refused with `ResourceBusy` rather than waited
             // for. Syncs and the checkpoint come after it is released.
             check_folder(&self.root)?;
             let lock = private()
@@ -121,7 +155,7 @@ impl Store {
                 .truncate(false)
                 .open(self.root.join(LOCK))?;
             check_file(&lock)?;
-            let _lock = Lock::try_hold(lock)?;
+            let _lock = Lock::try_hold(lock).map_err(root_lock_error)?;
             // Reads at most one entry past the quota, plus the lock.
             let mut drafts = 0;
             for entry in fs::read_dir(&self.root)? {
@@ -161,7 +195,7 @@ impl Store {
         };
         let started = check_file(&journal._lease.0)
             .and_then(|()| sync_folder(&self.root))
-            .and_then(|()| journal.checkpoint(text));
+            .and_then(|()| journal.checkpoint_with_label(text, label));
         match started {
             Ok(_) => Ok(journal),
             Err(error) => {
@@ -212,7 +246,7 @@ impl Store {
 
     /// Hold the draft and verify what it contains without creating, changing
     /// or removing any file. `WouldBlock` means another owner still has it,
-    /// or another process is starting a draft at this moment.
+    /// and `ResourceBusy` means the root lock is contended.
     ///
     /// `NotFound` means there is no folder or no lease. A finished retirement
     /// removes the folder, so it is no longer listed. A listed folder that
@@ -229,64 +263,77 @@ impl Store {
         check_named(&lease.0, &folder.join(LEASE))?;
         // Content in the lease is not Pell's, so it rules out discard without
         // changing what recovery returns.
-        let empty_lease = check_empty(&lease.0).is_ok();
-
+        let mut verified = check_empty(&lease.0)
+            .map(|()| Verified::default())
+            .map_err(|_| DiscardRefusal::Lease);
         let mut starts = Vec::new();
         for (index, entry) in fs::read_dir(&folder)?.enumerate() {
             if index == FOLDER_ENTRIES {
                 return Err(ErrorKind::InvalidData.into());
             }
-            starts.extend(journal_start(&entry?.file_name().to_string_lossy()));
+            let name = entry?.file_name();
+            if let Some(start) = name.to_str().and_then(journal_start) {
+                starts.push(start);
+            } else if name != LEASE {
+                verified = Err(DiscardRefusal::UnexpectedEntry);
+            }
         }
-        // A later journal starts after every sequence in the ones before it.
+        if starts.len() > DISCARD_JOURNALS {
+            verified = Err(DiscardRefusal::TooManyJournals);
+        }
         starts.sort_unstable();
+        let modified = starts.last().and_then(|&start| {
+            let metadata = fs::symlink_metadata(journal_path(&folder, start)).ok()?;
+            if metadata.is_file() {
+                metadata.modified().ok()
+            } else {
+                None
+            }
+        });
+        let mut shown = None;
         let mut newer_rejected = None;
-        let mut newer_unreadable: Option<io::Error> = None;
-        for (index, &start) in starts.iter().enumerate().rev() {
+        let mut newer_unreadable = None;
+        for start in starts.into_iter().rev() {
+            // Once removal is ruled out, only search until we can restore.
+            if shown.is_some() && verified.is_err() {
+                break;
+            }
             match read_journal(&folder, id, start) {
                 Ok(Read {
                     content: Ok(prefix),
                     seen,
                 }) => {
-                    // Only a draft whose every journal verifies completely can
-                    // be discarded, and only as the files and bytes read now.
-                    // Failing that never changes what recovery returns.
-                    let complete = empty_lease
-                        && newer_rejected.is_none()
-                        && newer_unreadable.is_none()
-                        && prefix.stopped.is_none();
-                    let verified = seen
-                        .filter(|_| complete)
-                        .and_then(|newest| verify_older(&folder, id, &starts[..index], newest));
-                    return Ok(Recovery {
-                        prefix: Ok(prefix),
-                        newer_rejected,
-                        newer_unreadable: newer_unreadable.map(|error| error.kind()),
-                        folder,
-                        verified,
-                        _lease: lease,
-                    });
+                    verified = verified.and_then(|held| held.include(seen, &prefix));
+                    shown.get_or_insert(prefix);
                 }
                 Ok(Read {
                     content: Err(reason),
                     ..
-                }) => newer_rejected = newer_rejected.or(Some(reason)),
+                }) => {
+                    verified = Err(DiscardRefusal::Checkpoint(reason));
+                    if shown.is_none() {
+                        newer_rejected.get_or_insert(reason);
+                    }
+                }
                 Err(error) => {
-                    newer_unreadable.get_or_insert(error);
+                    verified = Err(DiscardRefusal::Unreadable(error.kind()));
+                    if shown.is_none() {
+                        newer_unreadable.get_or_insert(error);
+                    }
                 }
             }
         }
-        // A journal that could not be read may still hold the draft, so it is
-        // never reported as damaged.
-        if let Some(error) = newer_unreadable {
+        // An unreadable journal might still hold the draft.
+        if shown.is_none()
+            && let Some(error) = newer_unreadable
+        {
             return Err(error);
         }
-        // A folder without any journal holds no text, so it can be discarded.
-        let verified = (empty_lease && starts.is_empty()).then_some(Verified(Vec::new()));
         Ok(Recovery {
-            prefix: Err(newer_rejected.unwrap_or(Stop::Torn)),
+            prefix: shown.ok_or(newer_rejected.unwrap_or(Stop::Torn)),
             newer_rejected,
-            newer_unreadable: None,
+            newer_unreadable: newer_unreadable.map(|error| error.kind()),
+            modified,
             folder,
             verified,
             _lease: lease,
@@ -302,7 +349,7 @@ impl Store {
         let starting = match options().open(self.root.join(LOCK)) {
             Ok(lock) => {
                 check_file(&lock)?;
-                Some(Lock::try_share(lock)?)
+                Some(Lock::try_share(lock).map_err(root_lock_error)?)
             }
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(error),
@@ -361,6 +408,14 @@ impl Lock {
     }
 }
 
+fn root_lock_error(error: io::Error) -> io::Error {
+    if error.kind() == ErrorKind::WouldBlock {
+        ErrorKind::ResourceBusy.into()
+    } else {
+        error
+    }
+}
+
 impl Drop for Lock {
     fn drop(&mut self) {
         // Closing the file releases it too, once no other process shares it.
@@ -369,7 +424,7 @@ impl Drop for Lock {
 }
 
 /// Holds the draft until dropped or discarded. The files stay as they were
-/// unless `discard` removes them. While discard is allowed it also holds each
+/// unless explicitly discarded. While discard is allowed it also holds each
 /// journal open with its bytes, at most two and `DRAFT_BYTES` in all.
 pub struct Recovery {
     /// An error means no checkpoint could be verified. With `newer_rejected`
@@ -382,54 +437,67 @@ pub struct Recovery {
     /// A later journal could not be read, so nothing is known about what it
     /// holds. It may have later edits. Keep the draft while this is set.
     pub newer_unreadable: Option<ErrorKind>,
+    /// Modification time of the highest numbered journal, for display only.
+    pub modified: Option<SystemTime>,
     folder: PathBuf,
-    /// What `discard` may remove. Unset when it is not allowed.
-    verified: Option<Verified>,
+    verified: Result<Verified, DiscardRefusal>,
     _lease: Lock,
 }
 
-/// Every journal recovery found, oldest first, each held open with every byte
-/// it had and verified completely as this draft's. Empty only when the folder
-/// had no journal at all. Holds at most `DISCARD_JOURNALS`.
-struct Verified(Vec<Seen>);
+/// Why this recovery cannot authorize removal, even if it can restore text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiscardRefusal {
+    Lease,
+    UnexpectedEntry,
+    TooManyJournals,
+    Unreadable(ErrorKind),
+    Checkpoint(Stop),
+    Suffix(Stop),
+    Overlap,
+}
 
-/// Read and verify each older journal completely, or give up on discard.
-/// Each must end before the next one starts, as a checkpoint that replaced it
-/// would, so no sequence is held twice.
-fn verify_older(folder: &Path, id: DraftId, older: &[u64], newest: Seen) -> Option<Verified> {
-    if older.len() >= DISCARD_JOURNALS {
-        return None;
-    }
-    let mut journals = Vec::with_capacity(older.len() + 1);
-    let mut end = None;
-    for &start in older {
-        if end.is_some_and(|end| end >= start) {
-            return None;
-        }
-        match read_journal(folder, id, start).ok()? {
-            Read {
-                content:
-                    Ok(Prefix {
-                        stopped: None,
-                        sequence,
-                        ..
-                    }),
-                seen: Some(seen),
-            } => {
-                end = Some(sequence);
-                journals.push(seen);
+/// Journals in removal order. The journal supplying the shown text goes
+/// last. A rejected checkpoint always rules out removal of the entire draft.
+#[derive(Default)]
+struct Verified {
+    journals: Vec<Seen>,
+    interrupted: Option<Stop>,
+}
+
+impl Verified {
+    fn include(mut self, seen: Option<Seen>, prefix: &Prefix) -> Result<Self, DiscardRefusal> {
+        if let Some(stop) = prefix.stopped {
+            if !matches!(stop, Stop::Torn | Stop::Checksum) {
+                return Err(DiscardRefusal::Suffix(stop));
             }
-            _ => return None,
+            self.interrupted.get_or_insert(stop);
         }
+        if let Some(next) = self.journals.first()
+            && prefix.sequence >= next.journal.start
+        {
+            return Err(DiscardRefusal::Overlap);
+        }
+        let seen = seen.ok_or(DiscardRefusal::Suffix(Stop::TooLarge))?;
+        self.journals.insert(0, seen);
+        Ok(self)
     }
-    if end.is_some_and(|end| end >= newest.journal.start) {
-        return None;
-    }
-    journals.push(newest);
-    Some(Verified(journals))
 }
 
 impl Recovery {
+    /// Folder to identify for manual review when removal is unavailable.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// None permits strict discard. A stop requires explicit incomplete
+    /// discard, even if only an older journal was interrupted.
+    pub fn discard_status(&self) -> Result<Option<Stop>, DiscardRefusal> {
+        self.verified
+            .as_ref()
+            .map(|held| held.interrupted)
+            .map_err(|reason| *reason)
+    }
+
     /// Remove the draft for good because the person chose to discard it after
     /// seeing what recovery found. Choosing when is the host's decision.
     /// Nothing here discards a draft on its own, and nothing ever takes a
@@ -471,10 +539,27 @@ impl Recovery {
     /// Another process of this user can still change a file between the last
     /// check and its removal. The private folder keeps out everyone else.
     pub fn discard(self) -> io::Result<()> {
+        self.remove(false)
+    }
+
+    /// Consume the same held review after confirmation that later edits
+    /// may be lost. Only Torn or Checksum after a verified checkpoint qualify.
+    pub fn discard_incomplete(self) -> io::Result<()> {
+        self.remove(true)
+    }
+
+    fn remove(self, incomplete: bool) -> io::Result<()> {
         if cfg!(not(unix)) {
             return Err(ErrorKind::Unsupported.into());
         }
-        let Verified(journals) = self.verified.ok_or(ErrorKind::InvalidData)?;
+        let held = self.verified.map_err(|reason| match reason {
+            DiscardRefusal::UnexpectedEntry => ErrorKind::DirectoryNotEmpty,
+            _ => ErrorKind::InvalidData,
+        })?;
+        if held.interrupted.is_some() != incomplete {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let journals = held.journals;
         let lease = &self._lease.0;
         for seen in &journals {
             check_unchanged(&self.folder, seen)?;
@@ -569,7 +654,7 @@ impl Journal {
         if active.records == SUFFIX_RECORDS || active.bytes + frame.len() > SUFFIX_BYTES {
             return Ok(None);
         }
-        let (_, checksum) =
+        let (_, checksum, _) =
             replay(&frame, self.id, sequence, previous, &mut active.text).map_err(invalid)?;
         self.sequence = sequence;
         if let Err(error) = write(&base.file, &frame) {
@@ -612,7 +697,12 @@ impl Journal {
     /// written, and then no edits are taken until a checkpoint succeeds. A
     /// missing base journal is not refused, so a checkpoint can replace it.
     pub fn checkpoint(&mut self, text: &str) -> io::Result<u64> {
-        let result = self.replace(text);
+        self.checkpoint_with_label(text, "")
+    }
+
+    /// Replace the display label along with the text.
+    pub fn checkpoint_with_label(&mut self, text: &str, label: &str) -> io::Result<u64> {
+        let result = self.replace(text, label);
         if result.is_err()
             && let Some(active) = self.active.as_mut()
         {
@@ -623,14 +713,15 @@ impl Journal {
         result
     }
 
-    fn replace(&mut self, text: &str) -> io::Result<u64> {
-        if text.len() > EDITABLE_LIMIT {
+    fn replace(&mut self, text: &str, label: &str) -> io::Result<u64> {
+        if text.len() > EDITABLE_LIMIT || label.len() > LABEL_BYTES {
             return Err(invalid(Stop::TooLarge));
         }
         let start = self.sequence + 1;
-        let frame = encode(self.id, start, None, &[], text);
+        let frame = encode(self.id, start, None, label.as_bytes(), text);
         let mut current = String::new();
-        let (_, checksum) = replay(&frame, self.id, start, None, &mut current).map_err(invalid)?;
+        let (_, checksum, _) =
+            replay(&frame, self.id, start, None, &mut current).map_err(invalid)?;
 
         // A draft whose lease is gone or replaced is no longer ours to write,
         // so it takes no edits either, even when it already holds `text`.
@@ -653,7 +744,8 @@ impl Journal {
         sync_file(&new.file)?;
         sync_folder(&self.folder)?;
         match read_journal(&self.folder, self.id, start)?.content {
-            Ok(prefix) if prefix.stopped.is_none() && prefix.text == current => {}
+            Ok(prefix)
+                if prefix.stopped.is_none() && prefix.text == current && prefix.label == label => {}
             _ => return Err(ErrorKind::InvalidData.into()),
         }
         // The read went by name, so it proves nothing about our file unless

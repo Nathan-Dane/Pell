@@ -12,8 +12,8 @@ fn torn_tail_keeps_only_the_last_verified_text() {
     let boundary = journal.len();
     append(&mut journal, 1, 3, &splice(5, 5, "!"));
     // Independent CRC-32 values for the second and third frames.
-    assert_eq!(&journal[boundary - 4..boundary], &[9, 121, 128, 118]);
-    assert!(journal.ends_with(&[29, 157, 245, 113]));
+    assert_eq!(&journal[boundary - 4..boundary], &[81, 34, 117, 138]);
+    assert!(journal.ends_with(&[193, 214, 98, 218]));
 
     for cut in boundary..journal.len() {
         let prefix = recover(&journal[..cut], DRAFT, 1, 3).expect("two verified records");
@@ -34,7 +34,13 @@ fn checkpoint(text: &str) -> Vec<u8> {
 
 fn checkpoint_of(draft: DraftId, text: &str) -> Vec<u8> {
     let mut journal = Vec::new();
-    append_to(draft, &mut journal, 0, 1, text.as_bytes());
+    append_to(
+        draft,
+        &mut journal,
+        0,
+        1,
+        &[&[0, 0][..], text.as_bytes()].concat(),
+    );
     journal
 }
 
@@ -54,7 +60,7 @@ fn append(journal: &mut Vec<u8>, kind: u8, sequence: u64, payload: &[u8]) {
 fn append_to(draft: DraftId, journal: &mut Vec<u8>, kind: u8, sequence: u64, payload: &[u8]) {
     let start = journal.len();
     let previous = journal.last_chunk::<4>().copied().unwrap_or_default();
-    journal.extend(b"PD02");
+    journal.extend(b"PD03");
     journal.extend(draft.0);
     journal.push(kind);
     journal.extend((payload.len() as u32).to_le_bytes());
@@ -190,7 +196,7 @@ fn damaged_identity_is_not_reported_as_another_draft() {
 fn equal_checkpoints_of_one_draft_do_not_make_edits_exchangeable() {
     let checkpoint_at = |sequence| {
         let mut journal = Vec::new();
-        append(&mut journal, 0, sequence, b"");
+        append(&mut journal, 0, sequence, &[0, 0]);
         journal
     };
     let mut first = checkpoint("");
@@ -230,4 +236,44 @@ fn a_journal_must_start_with_its_only_checkpoint() {
     let prefix = recover(&journal, DRAFT, 1, 2).expect("checkpoint");
     assert_eq!(prefix.stopped, Some(Stop::Unsupported));
     assert_eq!(prefix.text, "a");
+}
+
+#[test]
+fn pd03_checkpoint_matches_the_stored_wire_format() {
+    // Independent little-endian fixture with IEEE CRC-32.
+    let mut bytes = [
+        0x50, 0x44, 0x30, 0x33, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 14, 0, 0,
+        0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0xc3, 0x85, 0x2e, 0x74, 0x78, 0x74, 0xef,
+        0xbb, 0xbf, 0x41, 0x0d, 0x0a, 0xb1, 0x98, 0x0a, 0xa9,
+    ];
+    let id = DraftId(std::array::from_fn(|i| i as u8));
+    let text = "\u{feff}A\r\n";
+    assert_eq!(encode(id, 7, None, "Å.txt".as_bytes(), text), bytes);
+    let prefix = recover(&bytes, id, 7, 1).expect("fixed checkpoint");
+    assert_eq!(prefix.label, "Å.txt");
+    assert_eq!(prefix.text, text);
+    assert_eq!(prefix.verified_bytes, 55);
+    assert_eq!(prefix.stopped, None);
+    bytes[HEADER + 4] ^= 1;
+    assert_eq!(recover(&bytes, id, 7, 1).err(), Some(Stop::Checksum));
+}
+
+#[test]
+fn malformed_labels_are_rejected_after_crc_verification() {
+    for (payload, reason) in [
+        (vec![], Stop::InvalidText),
+        (vec![0], Stop::InvalidText),
+        (vec![2, 0, b'a'], Stop::InvalidText),
+        (vec![1, 0, 0xc3, 0x85], Stop::InvalidText),
+        (vec![1, 4], Stop::TooLarge),
+        (vec![255, 255], Stop::TooLarge),
+        (
+            [&[0, 0][..], &vec![b'a'; EDITABLE_LIMIT + 1]].concat(),
+            Stop::TooLarge,
+        ),
+    ] {
+        let mut bytes = Vec::new();
+        append(&mut bytes, 0, 1, &payload);
+        assert_eq!(recover(&bytes, DRAFT, 1, 1).err(), Some(reason));
+    }
 }

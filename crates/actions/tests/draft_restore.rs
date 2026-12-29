@@ -227,7 +227,9 @@ fn rejected_newer_checkpoint_preserves_fallback_diagnostics() {
     let original = source(&store, "", "verified");
     let newer = folder(dir.path(), original).join("0000000000000002.draft");
     fs::copy(journal(dir.path(), original), &newer).expect("private fixture file");
-    fs::write(&newer, b"PD02").expect("incomplete newer checkpoint");
+    let mut torn = fs::read(&newer).expect("copied checkpoint");
+    torn.pop();
+    fs::write(&newer, &torn).expect("incomplete newer checkpoint");
     let restored = store.restore(original).expect("copy older checkpoint");
     let copy = restored.worker.draft().expect("fresh checkpoint");
     assert_eq!(restored.source.sequence, 1);
@@ -236,8 +238,5 @@ fn rejected_newer_checkpoint_preserves_fallback_diagnostics() {
     assert_eq!(restored.source.newer_unreadable, None);
     drop(restored);
     assert_recovers(dir.path(), copy, 1, "verified");
-    assert_eq!(
-        fs::read(newer).expect("untouched newer checkpoint"),
-        b"PD02"
-    );
+    assert_eq!(fs::read(newer).expect("untouched newer checkpoint"), torn);
 }

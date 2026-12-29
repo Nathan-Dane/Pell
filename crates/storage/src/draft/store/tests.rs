@@ -2,6 +2,9 @@ use super::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+#[cfg(unix)]
+mod recovery;
+
 thread_local! {
     /// Steps left before a failure, and whether every later step fails too.
     static FAULT: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
@@ -247,7 +250,7 @@ fn dropping_an_owner_releases_the_draft_while_its_file_is_still_shared() -> io::
     let shared_lock = admission.0.try_clone()?;
     assert_eq!(
         store.create("b").err().expect("busy").kind(),
-        ErrorKind::WouldBlock
+        ErrorKind::ResourceBusy
     );
     drop(admission);
     store.create("b")?;
@@ -619,7 +622,7 @@ fn a_store_without_room_or_with_a_busy_lock_refuses_at_once() -> io::Result<()> 
     let lock = Lock::try_hold(File::open(root.join(LOCK))?)?;
     assert_eq!(
         store.create("a").err().expect("busy").kind(),
-        ErrorKind::WouldBlock
+        ErrorKind::ResourceBusy
     );
     assert!(drafts(&store).is_empty());
     drop(lock);
@@ -666,6 +669,7 @@ fn probe_leases(store: &Store, idle: &[DraftId]) -> Rc<Cell<usize>> {
     let lister = Store {
         root: store.root.clone(),
         max_drafts: store.max_drafts,
+        parent_synced: store.parent_synced,
     };
     let idle: Vec<_> = idle.iter().map(|&id| store.folder(id)).collect();
     PROBE.set(Some(Box::new(move || {
@@ -1410,6 +1414,7 @@ fn a_shared_or_linked_root_is_never_listed() -> io::Result<()> {
     let link = Store {
         root: dir.path().join("link"),
         max_drafts: 8,
+        parent_synced: false,
     };
     symlink(&store.root, &link.root)?;
     assert_eq!(
@@ -1436,6 +1441,7 @@ fn a_lister_never_takes_a_draft_from_its_writer() -> io::Result<()> {
         Store {
             root: store.root.clone(),
             max_drafts: store.max_drafts,
+            parent_synced: store.parent_synced,
         },
         seen.clone(),
         idle.clone(),
@@ -1462,7 +1468,10 @@ fn a_lister_never_takes_a_draft_from_its_writer() -> io::Result<()> {
     // Busy, or a folder that is starting or retiring without its lease yet.
     for kind in &seen {
         assert!(
-            matches!(kind, Some(ErrorKind::WouldBlock | ErrorKind::NotFound)),
+            matches!(
+                kind,
+                Some(ErrorKind::WouldBlock | ErrorKind::ResourceBusy | ErrorKind::NotFound)
+            ),
             "{kind:?}"
         );
     }
@@ -1482,6 +1491,7 @@ fn a_lister_cannot_take_a_lease_before_its_creator_holds_it() -> io::Result<()> 
     let lister = Store {
         root: store.root.clone(),
         max_drafts: store.max_drafts,
+        parent_synced: store.parent_synced,
     };
     let seen = Rc::new(RefCell::new(Vec::new()));
     let record = seen.clone();
@@ -1500,7 +1510,10 @@ fn a_lister_cannot_take_a_lease_before_its_creator_holds_it() -> io::Result<()> 
     assert!(seen.iter().any(|&(starting, _)| starting), "{seen:?}");
     for (_, kind) in &seen {
         assert!(
-            matches!(kind, Some(ErrorKind::WouldBlock | ErrorKind::NotFound)),
+            matches!(
+                kind,
+                Some(ErrorKind::WouldBlock | ErrorKind::ResourceBusy | ErrorKind::NotFound)
+            ),
             "{kind:?}"
         );
     }
@@ -1530,6 +1543,7 @@ fn recovery_without_the_root_lock_creates_nothing() -> io::Result<()> {
     let id = store.create("a")?.id();
     fs::remove_file(store.root.join(LOCK))?;
     let before = tree(&store)?;
+    let store = Store::open_existing(&store.root, 8)?.expect("existing root");
     assert_eq!(store.list()?.ids, [id]);
     assert_eq!(text(&store, id), ("a".into(), 1));
     assert_eq!(tree(&store)?, before);
@@ -1546,12 +1560,12 @@ fn recovery_waits_for_a_start_but_not_for_another_recovery() -> io::Result<()> {
     let id = store.create("a")?.id();
     let lock = Lock::try_hold(File::open(store.root.join(LOCK))?)?;
     let busy = store.recover(id).err().map(|error| error.kind());
-    assert_eq!(busy, Some(ErrorKind::WouldBlock));
+    assert_eq!(busy, Some(ErrorKind::ResourceBusy));
     drop(lock);
     let other = Store::open(&store.root, 8)?.create("b")?.id();
     let shared = Lock::try_share(File::open(store.root.join(LOCK))?)?;
     let start = store.create("c").err().map(|error| error.kind());
-    assert_eq!(start, Some(ErrorKind::WouldBlock));
+    assert_eq!(start, Some(ErrorKind::ResourceBusy));
     assert_eq!(text(&store, id), ("a".into(), 1));
     assert_eq!(text(&store, other), ("b".into(), 1));
     drop(shared);
@@ -1892,7 +1906,7 @@ fn discard_refuses_unverified_or_changed_contents_before_any_removal() -> io::Re
             Box::new(move |folder| {
                 let id = id_of(folder);
                 let mut bytes = encode(id, 1, None, &[], "a");
-                let (_, checksum) =
+                let (_, checksum, _) =
                     replay(&bytes, id, 1, None, &mut String::new()).map_err(invalid)?;
                 let offsets = [1u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
                 bytes.extend(encode(id, 2, Some(checksum), &offsets, "x"));
@@ -1952,7 +1966,11 @@ fn a_journal_over_the_record_budget_is_recovered_but_never_discarded() -> io::Re
     let prefix = found.prefix.as_ref().expect("verified prefix");
     assert_eq!(prefix.stopped, Some(Stop::Budget));
     assert_eq!((prefix.text.as_str(), prefix.sequence), ("", sequence - 1));
-    drop(found);
+    assert_eq!(
+        found.discard_status(),
+        Err(DiscardRefusal::Suffix(Stop::Budget))
+    );
+    assert!(found.discard_incomplete().is_err());
     assert_discard_refused(
         &store,
         id,
@@ -2130,7 +2148,8 @@ fn a_lease_with_content_is_never_discarded() -> io::Result<()> {
     fs::write(folder.join(LEASE), "keep")?;
     let found = store.recover(id)?;
     assert!(found.prefix.is_err());
-    drop(found);
+    assert_eq!(found.discard_status(), Err(DiscardRefusal::Lease));
+    assert!(found.discard_incomplete().is_err());
     assert_discard_refused(
         &store,
         id,

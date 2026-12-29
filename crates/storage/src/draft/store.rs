@@ -564,11 +564,15 @@ impl Recovery {
         for seen in &journals {
             check_unchanged(&self.folder, seen)?;
         }
-        let held: Vec<_> = journals.iter().map(|seen| &seen.journal).collect();
-        check_only(&self.folder, lease, &held)?;
-
-        for seen in journals {
+        let mut remaining = journals.into_iter();
+        while let Some(seen) = remaining.next() {
             check_unchanged(&self.folder, &seen)?;
+            // Another owner may have acquired a replacement lease while
+            // the previous unlink was syncing. Only remaining names belong.
+            let held: Vec<_> = std::iter::once(&seen.journal)
+                .chain(remaining.as_slice().iter().map(|next| &next.journal))
+                .collect();
+            check_only(&self.folder, lease, &held)?;
             remove_journals(&self.folder, [seen.journal])?;
         }
         remove_lease_and_folder(&self.folder, lease)

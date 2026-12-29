@@ -266,6 +266,55 @@ fn verified_empty_note_and_an_in_place_change_during_review() -> io::Result<()> 
 }
 
 #[test]
+fn a_new_lease_owner_keeps_the_shown_journal_after_the_older_unlink() -> io::Result<()> {
+    for incomplete in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let store = store(&dir);
+        let id = dropped_with_stale(&store)?;
+        if incomplete {
+            interrupt(&store, id, 2, Stop::Torn)?;
+        }
+        let folder = store.folder(id);
+        let shown = journal_path(&folder, 2);
+        let bytes = fs::read(&shown)?;
+        let found = store.recover(id)?;
+        let other = Store::open_existing(&store.root, 8)?.expect("second owner");
+        let replacement = Rc::new(RefCell::new(None));
+        let held = replacement.clone();
+        let older = journal_path(&folder, 1);
+        let lease = folder.join(LEASE);
+        PROBE.set(Some(Box::new(move || {
+            // The first step after unlink is the folder sync.
+            if !older.exists() && held.borrow().is_none() {
+                replace_file(&lease).expect("replace lease");
+                held.replace(Some(other.recover(id).expect("take replacement lease")));
+            }
+        })));
+        let result = if incomplete {
+            found.discard_incomplete()
+        } else {
+            found.discard()
+        };
+        PROBE.set(None);
+        let owner = replacement.take().expect("second owner acquired the draft");
+        assert_eq!(owner.prefix.as_ref().expect("shown text").text, "b!");
+        assert_eq!(
+            result.expect_err("replaced lease").kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert!(!journal_path(&folder, 1).exists());
+        assert_eq!(fs::read(&shown)?, bytes);
+        assert_eq!(
+            store.recover(id).err().expect("still leased").kind(),
+            ErrorKind::WouldBlock
+        );
+        drop(owner);
+        assert_eq!(text(&store, id), ("b!".into(), 3));
+    }
+    Ok(())
+}
+
+#[test]
 fn interrupted_removal_preserves_shown_text_until_its_unlink() -> io::Result<()> {
     // Older unlink, sync, shown unlink, sync, lease unlink, folder removal.
     for step in 0..=5 {

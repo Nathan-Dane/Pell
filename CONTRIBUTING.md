@@ -129,7 +129,20 @@ Check that opening the panel creates no settings file. Change the theme,
 then inspect `Library/Application Support/Pell/settings.toml` in the temporary
 home. Change the file externally, try another setting and verify that the
 external bytes survive. Reload before retrying. Check that Cancel during
-**Reset all** leaves the file alone.
+**Reset all** leaves the file alone. Arm it again, switch windows and return.
+The next click must ask for confirmation again.
+
+In the temporary home, replace a working file with malformed TOML before
+reloading after a conflict. Check that the last applied theme stays selected.
+Repair the file and verify that modified Enter leaves Reload idle and plain
+Enter reads it. Repeat with a protected file containing a comment.
+
+With a delayed settings write in a disposable build, dismiss the panel and
+request window close twice. Success should run the normal close checks once.
+Repeat with a dirty note and verify the save prompt. In a separate run change
+the settings file externally during the delay. Verify the window stays open,
+the external bytes survive and the failure notice leaves focus in place.
+Reopen Settings and reload.
 
 Select text in a narrow window and try all three **Status bar counts** choices.
 Check both rows, the persistent notice and the full counts in **Document

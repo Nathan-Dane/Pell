@@ -16,7 +16,14 @@ outside it closes just the list.
 
 Each change takes effect after Pell saves it. If another writer has changed
 the file or is still saving, choose **Reload** and make the change again.
-Pell shows known values from a protected file and leaves it untouched.
+If a reload fails, Pell keeps your last working settings. Pell shows known
+values from a protected file and leaves it untouched. After repairing the
+file, choose **Reload** to read it again.
+
+If you dismiss Settings while a change is saving, closing the window waits
+for that save. Reopening Settings cancels the pending close. If the save
+fails, the window stays open. Open Settings to review the error and reload.
+
 Transparency is available only on macOS. Resetting on other systems preserves
 that choice.
 

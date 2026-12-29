@@ -528,7 +528,7 @@ impl Host {
         let Some(input) = self.capture(window) else {
             return;
         };
-        self.cancel_check(cx);
+        self.stop_for_input(cx);
         let Some(Screen::Example(presenter)) = self.sessions.active_mut() else {
             return;
         };

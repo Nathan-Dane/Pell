@@ -16,10 +16,14 @@ use gpui::{
 };
 use pell_design::appearance::SurfaceRole;
 use pell_views::operations::{
-    CloseCheck, ClosePoll, CloseScope, Continuation, Decision, FileCommand, FileKind, FilePhase,
-    OpenId, Transition,
+    CloseCheck, ClosePoll, CloseRefusal, CloseReply, CloseScope, CloseWork, Continuation, Decision,
+    FileCommand, FileKind, FilePhase, OpenId, Transition,
 };
-use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels, shell::OpenState};
+use pell_views::presentation::{
+    CloseAnswer, CloseRequest,
+    files::{Files, labels},
+    shell::OpenState,
+};
 use pell_views::{file_type::FileType, tool::Tool, window::WindowSessions};
 use std::{
     cell::{Cell, RefCell},
@@ -301,6 +305,7 @@ pub(super) struct Checking {
     visible: bool,
     notice_at: Instant,
     _wake: Option<[gpui::Task<()>; 2]>,
+    readers: Vec<Option<gpui::Task<()>>>,
 }
 
 impl Checking {
@@ -308,30 +313,77 @@ impl Checking {
         sessions: &mut WindowSessions,
         scope: CloseScope,
         now: Instant,
-    ) -> Result<Self, Option<OpenId>> {
-        let Some(check) = sessions.begin_close_check(scope, now) else {
-            let question = sessions.items().find_map(|(id, screen)| {
-                if matches!(scope, CloseScope::Tab) && Some(id) != sessions.active_id() {
-                    return None;
-                }
-                match screen {
-                    Screen::Example(p) => p.pending_close().map(|_| id),
-                    _ => None,
-                }
-            });
-            return Err(question);
-        };
+    ) -> Result<Self, CloseRefusal> {
+        let check = sessions.begin_close_check(scope, now)?;
         Ok(Self {
             check,
             visible: false,
             notice_at: now + NOTICE_DELAY,
             _wake: None,
+            readers: Vec::new(),
         })
     }
 
     pub(super) fn reveal(&mut self, now: Instant) -> bool {
         now >= self.notice_at && !std::mem::replace(&mut self.visible, true)
     }
+}
+
+pub(super) fn refusal_owner(reason: CloseRefusal) -> Option<OpenId> {
+    match reason {
+        CloseRefusal::Question(id) | CloseRefusal::Composing(id) => Some(id),
+        _ => None,
+    }
+}
+
+pub(super) fn explain_refusal(sessions: &mut WindowSessions, reason: CloseRefusal) -> &'static str {
+    match reason {
+        CloseRefusal::Saving => labels::SAVE_BUSY,
+        CloseRefusal::Opening => labels::FILES_BUSY,
+        CloseRefusal::Composing(_) => labels::CLOSE_COMPOSING,
+        CloseRefusal::Question(id) if sessions.active_id() == Some(id) => {
+            // No host dialog owns this question. Release it without answering
+            // Discard so a fresh Close can capture the entire window again.
+            sessions.cancel_close();
+            labels::CLOSE_CHANGED
+        }
+        _ => labels::CLOSE_CHANGED,
+    }
+}
+
+fn checking_status() -> Stateful<Div> {
+    div()
+        .id("checking-files")
+        .role(Role::Status)
+        .aria_value(labels::CHECKING_FILES)
+        .a11y_synthetic_children(|b| polite_check(b.parent_node()))
+        .child(gpui::Text::new_inaccessible(labels::CHECKING_FILES.into()))
+}
+
+fn polite_check(node: &mut Node) {
+    node.set_live(Live::Polite);
+}
+
+#[test]
+fn checking_files_has_one_polite_value() {
+    use gpui::Element;
+    let status = checking_status();
+    let mut node = Node::new(Role::Status);
+    status.write_a11y_info(&mut node);
+    polite_check(&mut node);
+    assert_eq!(node.live(), Some(Live::Polite));
+    assert_eq!(node.value(), Some(labels::CHECKING_FILES));
+    assert_eq!(node.label(), None);
+}
+
+// CloseWork owns the process-wide reader permit until I/O finishes.
+// A failed spawn drops the sender and leaves the deadline in charge.
+fn start_read(work: CloseWork, files: Files) -> super::launch::Delivery<CloseReply> {
+    let (delivery, sender) = super::launch::Delivery::pair();
+    let _ = std::thread::Builder::new()
+        .name("pell-close".into())
+        .spawn(move || sender.run(|| work.execute(files)));
+    delivery
 }
 
 #[cfg(test)]
@@ -341,7 +393,8 @@ pub(crate) fn checked_close(sessions: &mut WindowSessions, scope: CloseScope) {
     loop {
         match sessions.poll_close_check(pending.check, now) {
             ClosePoll::Work(read) => {
-                let reply = read.execute(pell_views::presentation::files::Files::native(&[]));
+                let reply =
+                    gpui::block_on(start_read(read, Files::native(&[])).receive()).expect("reader");
                 assert!(sessions.deliver_close_check(reply, now));
             }
             ClosePoll::Ready => return,
@@ -357,6 +410,13 @@ impl Host {
             self.cancel_check(cx);
         }
         self.tabs.checking.is_some()
+    }
+
+    pub(super) fn stop_for_input(&mut self, cx: &mut Context<Self>) {
+        if self.tabs.checking.is_some() {
+            self.file_failure = Some(labels::CLOSE_STOPPED);
+            self.cancel_check(cx);
+        }
     }
 
     pub(super) fn cancel_check(&mut self, cx: &mut Context<Self>) {
@@ -376,11 +436,13 @@ impl Host {
         let now = Instant::now();
         let mut pending = match Checking::begin(&mut self.sessions, scope, now) {
             Ok(pending) => pending,
-            Err(question) => {
-                if let Some(id) = question {
+            Err(reason) => {
+                if let Some(id) = refusal_owner(reason)
+                    && self.sessions.active_id() != Some(id)
+                {
                     self.switch_tab(id, window, cx);
                 }
-                self.file_failure = Some(labels::CLOSE_CHANGED);
+                self.file_failure = Some(explain_refusal(&mut self.sessions, reason));
                 self.recheck_file(cx);
                 cx.notify();
                 return;
@@ -411,12 +473,14 @@ impl Host {
                 });
             })
         }));
-        self.file_failure = None;
+        if self.file_failure.take().is_some() {
+            cx.notify();
+        }
         self.tabs.checking = Some(pending);
         self.poll_close(check, window, cx);
     }
 
-    fn owns_check(&self, check: CloseCheck) -> bool {
+    pub(super) fn owns_check(&self, check: CloseCheck) -> bool {
         self.tabs
             .checking
             .as_ref()
@@ -432,17 +496,27 @@ impl Host {
                         // produce the same safe question as an unanswered read.
                         continue;
                     };
-                    let reply = cx.background_spawn(async move { work.execute(files) });
-                    cx.spawn_in(window, async move |host, cx| {
-                        let reply = reply.await;
+                    let delivery = start_read(work, files);
+                    let readers = &mut self.tabs.checking.as_mut().expect("live check").readers;
+                    let slot = readers.iter().position(Option::is_none).unwrap_or_else(|| {
+                        readers.push(None);
+                        readers.len() - 1
+                    });
+                    readers[slot] = Some(cx.spawn_in(window, async move |host, cx| {
+                        let reply = delivery.receive().await;
                         let _ = host.update_in(cx, |host, window, cx| {
                             if host.owns_check(check) && host.checking_close(cx) {
-                                host.sessions.deliver_close_check(reply, Instant::now());
+                                host.tabs.checking.as_mut().expect("live check").readers[slot] =
+                                    None;
+                                // A failed spawn leaves this read unanswered.
+                                // The deadline will ask before discarding it.
+                                if let Some(reply) = reply {
+                                    host.sessions.deliver_close_check(reply, Instant::now());
+                                }
                                 host.poll_close(check, window, cx);
                             }
                         });
-                    })
-                    .detach();
+                    }));
                 }
                 ClosePoll::Wait => return,
                 ClosePoll::Stale => {
@@ -474,12 +548,6 @@ impl Host {
     pub(super) fn check_notice(&self, p: Palette, cx: &Context<Self>) -> Option<Div> {
         let current = self.tabs.checking.as_ref().filter(|c| c.visible)?;
         let check = current.check;
-        let label = div()
-            .id("checking-files")
-            .role(Role::Status)
-            .aria_label(labels::CHECKING_FILES)
-            .a11y_synthetic_children(|b| b.parent_node().set_live(Live::Polite))
-            .child(gpui::Text::new_inaccessible(labels::CHECKING_FILES.into()));
         let cancel = button(
             false,
             cx,
@@ -489,9 +557,15 @@ impl Host {
             ButtonKind::Normal,
         )
         .child(CloseRequest::CANCEL)
-        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-            window.prevent_default()
-        })
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |host, _, window, cx| {
+                window.prevent_default();
+                if host.owns_check(check) {
+                    host.cancel_check(cx);
+                }
+            }),
+        )
         .on_click(cx.listener(move |host, _, _, cx| {
             if host.owns_check(check) {
                 host.cancel_check(cx);
@@ -505,7 +579,7 @@ impl Host {
                 .items_center()
                 .gap_2()
                 .px_2()
-                .child(label)
+                .child(checking_status())
                 .child(cancel),
         )
     }
@@ -522,7 +596,10 @@ impl Host {
         }
         self.sessions.yield_focus();
         if self.file_in_flight() {
-            self.hold_file_work(cx);
+            if !self.hold_file_work(cx) && self.sessions.writer().is_some() {
+                self.file_failure = Some(labels::SAVE_BUSY);
+                cx.notify();
+            }
             return;
         }
         if self.panel.is_some() {

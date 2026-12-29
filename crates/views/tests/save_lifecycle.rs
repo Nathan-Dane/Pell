@@ -1,9 +1,9 @@
 use pell_views::{
     operations::{
-        CloseCheck, ClosePoll, CloseScope, CloseWork, Continuation, Decision, FileCommand,
-        FileCompletion, FileError, FileJob, FileKind, FileLifecycle, FilePhase, FileSource,
-        FileSource::Document, OpenId, OpenResult, OpenWork, PickerCompletion, SaveCause,
-        Transition,
+        CloseCheck, ClosePoll, CloseRefusal, CloseScope, CloseWork, Continuation, Decision,
+        FileCommand, FileCompletion, FileError, FileJob, FileKind, FileLifecycle, FilePhase,
+        FileSource, FileSource::Document, OpenId, OpenResult, OpenWork, PickerCompletion,
+        SaveCause, Transition,
     },
     presentation::{
         CloseAnswer, Inspection, Presenter, ReadError, SourceCommand, SourcePage, SourceSpan,
@@ -1992,12 +1992,12 @@ fn parked_save_conflict_stays_with_its_tab_until_reviewed() {
     assert_eq!(w.pending_review(), Some(owner));
     assert!(w.take_review(owner).is_none());
     let now = Instant::now();
-    assert!(w.begin_close_check(CloseScope::Window, now).is_none());
+    assert!(w.begin_close_check(CloseScope::Window, now).is_err());
     assert_eq!(w.finish_close(), pell_views::CloseStep::Stale);
     checked_close(&mut w, CloseScope::Tab, 0);
     assert_eq!(w.finish_close(), pell_views::CloseStep::Removed(current));
     assert_eq!(w.active_id(), Some(owner));
-    assert!(w.begin_close_check(CloseScope::Tab, now).is_none());
+    assert!(w.begin_close_check(CloseScope::Tab, now).is_err());
     let mut review = w.take_review(owner).expect("parked comparison");
     assert_eq!(review.review().expect("comparison").disk(), Some("outside"));
     assert!(review.confirm_replace(w.file_source()).is_some());
@@ -4910,11 +4910,17 @@ fn close_check_respects_existing_gates_and_never_rereads_a_discard() {
     let job = flow.start_save(w.file_source()).expect("save");
     let write = w.start_write(&mut flow, job).expect("writer");
     for scope in [CloseScope::Tab, CloseScope::Window] {
-        assert!(w.begin_close_check(scope, now).is_none());
+        assert!(matches!(
+            w.begin_close_check(scope, now),
+            Err(CloseRefusal::Saving)
+        ));
     }
     assert!(w.deliver_write(&mut flow, write.execute(FILES)).is_some());
     let open = request(&mut w, &mut flow, "other").expect("pending open");
-    assert!(w.begin_close_check(CloseScope::Tab, now).is_none());
+    assert!(matches!(
+        w.begin_close_check(CloseScope::Tab, now),
+        Err(CloseRefusal::Opening)
+    ));
     insert(editor(w.active_mut()), "changed");
     checked_close(&mut w, CloseScope::Window, 0);
     assert!(matches!(
@@ -4923,7 +4929,7 @@ fn close_check_respects_existing_gates_and_never_rereads_a_discard() {
     ));
     DISK.with_borrow_mut(|d| d.deny_probe = true);
     discard(&mut w);
-    assert!(w.begin_close_check(CloseScope::Window, now).is_none());
+    assert!(w.begin_close_check(CloseScope::Window, now).is_err());
     assert_eq!(w.finish_close(), pell_views::CloseStep::Window);
 }
 
@@ -5159,7 +5165,7 @@ fn close_check_refusal_keeps_opens_and_fresh_opens_end_an_admitted_check() {
     install("next", INITIAL);
     let mut flow = FileLifecycle::default();
     let pending = request(&mut w, &mut flow, "next").expect("pending");
-    assert!(w.begin_close_check(CloseScope::Window, now).is_none());
+    assert!(w.begin_close_check(CloseScope::Window, now).is_err());
     assert!(matches!(
         w.finish_open(pending.execute(FILES)),
         OpenResult::Opened(_, _)

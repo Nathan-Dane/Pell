@@ -599,6 +599,72 @@ fn more_actions(
     list
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Activity {
+    Keep,
+    Cancel,
+    Work,
+}
+
+fn check_key(event: &KeyDownEvent, close_focused: bool) -> Activity {
+    let key = &event.keystroke;
+    if key.is_modifier_key()
+        || close_request(event, true).is_some()
+        || (close_focused && matches!(key.key.as_str(), "enter" | "space"))
+    {
+        Activity::Keep
+    } else if key.key == "escape" {
+        Activity::Cancel
+    } else {
+        Activity::Work
+    }
+}
+
+fn check_press(target: Option<modal::Target>, epoch: u64) -> Activity {
+    match target {
+        Some(modal::Target::Desktop(current, CLOSE_TAB)) if current == epoch => Activity::Keep,
+        Some(_) => Activity::Cancel,
+        None => Activity::Work,
+    }
+}
+
+// A control such as Files can occlude its parent. Observe the window directly,
+// then let the pressed control claim the event before deciding what to report.
+pub(super) fn check_pointer_activity(cx: &Context<Host>) -> impl IntoElement {
+    let host = cx.weak_entity();
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, window, cx| {
+                if !phase.capture() {
+                    return;
+                }
+                let _ = host.update(cx, |host, cx| {
+                    let Some(check) = host.tabs.checking.as_ref().map(|pending| pending.check)
+                    else {
+                        return;
+                    };
+                    cx.defer_in(window, move |host, _, cx| {
+                        if !host.owns_check(check) {
+                            return;
+                        }
+                        match check_press(
+                            host.modal_press.map(|press| press.target()),
+                            host.tabs.epoch,
+                        ) {
+                            Activity::Keep => {}
+                            Activity::Cancel => host.cancel_check(cx),
+                            Activity::Work => host.stop_for_input(cx),
+                        }
+                    });
+                });
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
 /// Forget a press once its release has been handled. A row gets no click when
 /// the pointer is released elsewhere, so its press would otherwise stay.
 pub(super) fn press_release(cx: &Context<Host>) -> impl IntoElement {
@@ -1200,50 +1266,42 @@ impl Host {
         cx.notify();
     }
 
-    // Header action slots are shared with the press guard. Wait until
-    // capture finishes so another press of the active X keeps its check.
-    pub(super) fn check_pointer_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(check) = self.tabs.checking.as_ref().map(|pending| pending.check) else {
-            return;
-        };
-        cx.defer_in(window, move |host, _, cx| {
-            if host
-                .tabs
-                .checking
-                .as_ref()
-                .is_some_and(|pending| pending.check == check)
-                && host.modal_press.map(|press| press.target())
-                    != Some(modal::Target::Desktop(host.tabs.epoch, CLOSE_TAB))
-            {
-                host.cancel_check(cx);
-            }
-        });
-    }
-
     pub(super) fn check_key_activity(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.tabs.checking.is_none() || close_request(event, true).is_some() {
+        let Some(check) = self.tabs.checking.as_ref().map(|pending| pending.check) else {
             return false;
+        };
+        let close_focused = self
+            .buttons
+            .get(&("desktop", CLOSE_TAB))
+            .is_some_and(|focus| focus.is_focused(window));
+        match check_key(event, close_focused) {
+            Activity::Keep => {}
+            Activity::Cancel => {
+                if self.cancel_visible_check(cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return true;
+                }
+                self.cancel_check(cx);
+            }
+            Activity::Work => {
+                // A shortcut may switch tabs or open a panel during dispatch.
+                cx.defer_in(window, move |host, _, cx| {
+                    if host.owns_check(check) {
+                        if host.menu_open() || host.tabs.menu.is_some() {
+                            host.cancel_check(cx);
+                        } else {
+                            host.stop_for_input(cx);
+                        }
+                    }
+                });
+            }
         }
-        let key = event.keystroke.key.as_str();
-        if key == "escape" && self.cancel_visible_check(cx) {
-            window.prevent_default();
-            cx.stop_propagation();
-            return true;
-        }
-        if matches!(key, "enter" | "space")
-            && self
-                .buttons
-                .get(&("desktop", CLOSE_TAB))
-                .is_some_and(|focus| focus.is_focused(window))
-        {
-            return false;
-        }
-        self.cancel_check(cx);
         false
     }
 
@@ -3085,6 +3143,167 @@ mod tests {
             tab_hint(&details),
             format!("{edited}\n{}", text::NO_DESTINATION)
         );
+    }
+
+    #[test]
+    #[ignore = "requires a desktop session with a wide window"]
+    fn close_host_wakes_and_observes_occluded_controls() {
+        use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point};
+        use pell_views::{operations::CloseScope, presentation::files::Files};
+        use std::time::Duration;
+
+        // Leave the read unanswered using the host's no-reader path. Restore
+        // Files before rendering so its real header control remains available.
+        fn begin(host: &mut Host, window: &mut Window, cx: &mut Context<Host>) {
+            let files = host.files.take();
+            host.start_close_check(CloseScope::Window, window, cx);
+            host.files = files;
+            assert!(host.checking_close(cx));
+        }
+
+        let files = Files::native(&[]);
+        let path = std::env::current_dir().expect("folder").join("Cargo.toml");
+        let sessions = WindowSessions::new(files.open(path).expect("document").into());
+        let done = Rc::new(Cell::new(false));
+        let completed = done.clone();
+        let title = "Close checks";
+        pell_platform::run(title, move |window, cx| {
+            let mut view =
+                crate::build_host(title, sessions, Some((files, None)), None)(window, cx);
+            begin(&mut view, window, cx);
+            let executor = cx.background_executor().clone();
+            cx.spawn_in(window, async move |host, cx| {
+                for action in ["escape", "cancel", "typing", "text", "files", "deadline"] {
+                    if action != "escape" {
+                        host.update_in(cx, begin).expect("begin");
+                    }
+                    if action == "deadline" {
+                        executor.timer(Duration::from_millis(2300)).await;
+                        host.update_in(cx, |host, _, cx| {
+                            assert!(!host.checking_close(cx));
+                            assert!(host.dialog.is_some());
+                            completed.set(true);
+                            cx.quit();
+                        })
+                        .expect("deadline");
+                        return;
+                    }
+                    if matches!(action, "escape" | "cancel") {
+                        executor.timer(Duration::from_millis(350)).await;
+                        host.update_in(cx, |host, window, cx| {
+                            assert!(
+                                host.check_notice(crate::window_palette(window), cx)
+                                    .is_some()
+                            );
+                        })
+                        .expect("notice");
+                    }
+                    let release = cx
+                        .update(|window, cx| {
+                            window.refresh();
+                            window.draw(cx).clear(cx);
+                            if matches!(action, "escape" | "typing") {
+                                window.dispatch_event(
+                                    PlatformInput::KeyDown(KeyDownEvent {
+                                        keystroke: gpui::Keystroke::parse(if action == "escape" {
+                                            "escape"
+                                        } else {
+                                            "x"
+                                        })
+                                        .expect("key"),
+                                        is_held: false,
+                                        prefer_character_input: false,
+                                    }),
+                                    cx,
+                                );
+                                return None;
+                            }
+                            let size = window.viewport_size();
+                            let position = match action {
+                                "files" => host
+                                    .read_with(cx, |host, _| {
+                                        let header = host.tabs.header.as_ref().expect("header");
+                                        point(px(header.files.start + 16.), px(frame::TOP + 16.))
+                                    })
+                                    .expect("Files"),
+                                "cancel" => point(size.width - px(46.), size.height - px(66.)),
+                                _ => point(size.width / 2., size.height / 2.),
+                            };
+                            window.dispatch_event(
+                                PlatformInput::MouseDown(MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position,
+                                    click_count: 1,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                            Some(position)
+                        })
+                        .expect("input");
+                    if let Some(position) = release {
+                        cx.update(|window, cx| {
+                            window.dispatch_event(
+                                PlatformInput::MouseUp(MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position,
+                                    click_count: 1,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                        })
+                        .expect("release");
+                    }
+                    host.update_in(cx, |host, window, cx| {
+                        if action == "files" {
+                            assert!(host.document_pane(window).start > 0., "Files dock opened");
+                        }
+                        assert!(!host.checking_close(cx), "{action}");
+                        assert_eq!(
+                            host.file_failure,
+                            matches!(action, "text" | "typing").then_some(text::CLOSE_STOPPED),
+                            "{action}"
+                        );
+                        assert!(host.dialog.is_none());
+                    })
+                    .expect("canceled");
+                }
+            })
+            .detach();
+            view
+        });
+        assert!(done.get());
+    }
+
+    #[test]
+    fn close_wait_distinguishes_files_cancel_text_and_repeat_close() {
+        use modal::Target;
+        assert_eq!(check_press(Some(Target::Files(4)), 7), Activity::Cancel);
+        assert_eq!(
+            check_press(Some(Target::Desktop(7, CLOSE_TAB)), 7),
+            Activity::Keep
+        );
+        assert_eq!(check_press(None, 7), Activity::Work);
+        let mut event = KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("x").expect("typing"),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(check_key(&event, false), Activity::Work);
+        event.keystroke.key = "escape".into();
+        assert_eq!(check_key(&event, false), Activity::Cancel);
+        for key in ["platform", "control", "alt", "shift", "function"] {
+            event.keystroke.key = key.into();
+            assert_eq!(check_key(&event, false), Activity::Keep);
+        }
+        event.keystroke.key = "w".into();
+        event.keystroke.modifiers.platform = cfg!(target_os = "macos");
+        event.keystroke.modifiers.control = !cfg!(target_os = "macos");
+        for held in [false, true] {
+            event.is_held = held;
+            assert_eq!(check_key(&event, false), Activity::Keep);
+        }
     }
 
     #[test]

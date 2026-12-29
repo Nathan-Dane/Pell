@@ -13,7 +13,7 @@ use pell_design::placement::{
     self, CLEAR, LowerBounds, LowerInput, LowerLayout, StatusInput, StatusLayout,
 };
 use pell_views::preferences::StatusCounts;
-use pell_views::presentation::{StatusMetrics, TextMetrics, table_tools};
+use pell_views::presentation::{StatusMetrics, TextMetrics, files::labels, table_tools};
 use std::sync::{Arc, LazyLock};
 
 const LABEL_SIZE: f32 = 12.;
@@ -837,6 +837,11 @@ fn announces(id: &str) -> bool {
 
 /// Screen readers get the whole message, whatever fits on screen.
 fn notice_face(p: Palette, message: Message, shown: SharedString) -> Stateful<Div> {
+    let close_message = message.id == "file-failure"
+        && matches!(
+            &*message.text,
+            labels::CLOSE_STOPPED | labels::CLOSE_COMPOSING
+        );
     status_shell(p)
         .id(message.id)
         .px(px(ROW_PAD))
@@ -846,10 +851,10 @@ fn notice_face(p: Palette, message: Message, shown: SharedString) -> Stateful<Di
         .whitespace_normal()
         .role(Role::Status)
         // The macOS adapter announces changes to the live value.
-        .when(announces(message.id), |face| {
+        .when(announces(message.id) || close_message, |face| {
             face.aria_value(message.text.clone())
         })
-        .aria_label(message.text)
+        .when(!close_message, |face| face.aria_label(message.text))
         .a11y_synthetic_children(|b| polite_notice(b.parent_node()))
         .flex()
         .gap(px(LABEL_GAP))
@@ -901,6 +906,41 @@ fn status_shell(p: Palette) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_and_unfinished_close_messages_have_one_polite_value() {
+        use gpui::{
+            Element,
+            accesskit::{Live, Node},
+        };
+        for text in [
+            labels::CLOSE_STOPPED,
+            labels::CLOSE_COMPOSING,
+            labels::CLOSE_CHANGED,
+        ] {
+            let face = notice_face(
+                Palette::new(Default::default()),
+                Message {
+                    id: "file-failure",
+                    icon: Icon::Warning,
+                    text: text.into(),
+                },
+                text.into(),
+            );
+            let mut node = Node::new(Role::Status);
+            face.write_a11y_info(&mut node);
+            polite_notice(&mut node);
+            assert_eq!(node.live(), Some(Live::Polite));
+            assert_eq!(
+                node.value(),
+                (text != labels::CLOSE_CHANGED).then_some(text)
+            );
+            assert_eq!(
+                node.label(),
+                (text == labels::CLOSE_CHANGED).then_some(text)
+            );
+        }
+    }
 
     #[test]
     fn only_failed_background_saves_announce_the_full_unclipped_notice_value() {

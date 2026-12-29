@@ -553,14 +553,21 @@ impl CloseBinding {
 }
 
 impl Presenter {
-    pub(crate) fn close_binding(&self, id: OpenId) -> Option<CloseBinding> {
+    pub(crate) fn close_binding(
+        &self,
+        id: OpenId,
+    ) -> Result<CloseBinding, crate::operations::CloseRefusal> {
+        use crate::operations::CloseRefusal;
         let Model::Editor(e) = &self.0 else {
-            return None;
+            return Err(CloseRefusal::Changed);
         };
-        if e.close.is_some() || e.pane.composition.is_some() {
-            return None;
+        if e.pane.composition.is_some() {
+            return Err(CloseRefusal::Composing(id));
         }
-        Some(CloseBinding {
+        if e.close.is_some() {
+            return Err(CloseRefusal::Question(id));
+        }
+        Ok(CloseBinding {
             target: DraftTarget::new(e),
             saved: e.session.saved.clone(),
             view: e.view_target().1,

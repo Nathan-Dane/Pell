@@ -17,7 +17,7 @@ use std::{
 pub use pell_actions::OpenId;
 mod lifecycle;
 pub(crate) use lifecycle::{Checking, Rechecks, SystemOpens};
-pub use lifecycle::{CloseCheck, ClosePoll, CloseReply, CloseScope, CloseWork};
+pub use lifecycle::{CloseCheck, ClosePoll, CloseRefusal, CloseReply, CloseScope, CloseWork};
 pub use lifecycle::{FileCompletion, FileKind, FileLifecycle, FilePhase, PickerCompletion};
 pub use lifecycle::{OpenReply, OpenResult, OpenWork, RecheckReply, RecheckWork, WriteWork};
 

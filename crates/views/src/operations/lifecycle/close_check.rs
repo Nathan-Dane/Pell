@@ -41,6 +41,15 @@ pub enum CloseScope {
     Window,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseRefusal {
+    Opening,
+    Saving,
+    Composing(OpenId),
+    Question(OpenId),
+    Changed,
+}
+
 /// Schedule a timer for this deadline even if the worker never replies.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CloseCheck {
@@ -110,7 +119,7 @@ pub(crate) struct Checking {
 impl Checking {
     fn matches(&self, window: &WindowSessions) -> bool {
         self.origin == window.active_id()
-            && window.can_check(self.scope)
+            && window.can_check(self.scope).is_ok()
             && self.tabs.len() == window.count()
             && self
                 .tabs
@@ -128,24 +137,36 @@ impl Checking {
 }
 
 impl WindowSessions {
-    fn can_check(&self, scope: CloseScope) -> bool {
-        !self.workspace.is_closing()
-            && self.writer().is_none()
-            && match scope {
-                CloseScope::Window => self.pending_review().is_none(),
-                CloseScope::Tab => {
-                    !self.opening() && self.active_id().is_some_and(|id| !self.holds_review(id))
-                }
+    fn can_check(&self, scope: CloseScope) -> Result<(), CloseRefusal> {
+        if self.writer().is_some() {
+            return Err(CloseRefusal::Saving);
+        }
+        if scope == CloseScope::Tab && self.opening() {
+            return Err(CloseRefusal::Opening);
+        }
+        if self.workspace.is_closing()
+            || match scope {
+                CloseScope::Window => self.pending_review().is_some(),
+                CloseScope::Tab => self.active_id().is_none_or(|id| self.holds_review(id)),
             }
+        {
+            return Err(CloseRefusal::Changed);
+        }
+        Ok(())
     }
 
     /// Call after the host's close gates. Cancel on host-only activity,
     /// such as opening a picker before a job reaches the window.
     /// Schedule the deadline timer immediately, then poll for work.
-    pub fn begin_close_check(&mut self, scope: CloseScope, now: Instant) -> Option<CloseCheck> {
-        if self.checking.is_some() || !self.can_check(scope) {
-            return None;
+    pub fn begin_close_check(
+        &mut self,
+        scope: CloseScope,
+        now: Instant,
+    ) -> Result<CloseCheck, CloseRefusal> {
+        if self.checking.is_some() {
+            return Err(CloseRefusal::Changed);
         }
+        self.can_check(scope)?;
         self.cancel_table_move();
         let origin = self.active_id();
         let check = CloseCheck {
@@ -190,7 +211,7 @@ impl WindowSessions {
             next: 0,
             running: Vec::new(),
         });
-        Some(check)
+        Ok(check)
     }
 
     // An old timer or foreign reply must not retire a newer attempt.

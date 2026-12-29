@@ -788,9 +788,7 @@ impl Render for Host {
             (body, None)
         };
         let content = pointer_focus(interactive, cx)
-            .capture_any_mouse_down(cx.listener(|host, _: &gpui::MouseDownEvent, window, cx| {
-                host.check_pointer_activity(window, cx);
-            }))
+            .child(desktop::check_pointer_activity(cx))
             .capture_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
                 if host.check_key_activity(event, window, cx) {
                     return;

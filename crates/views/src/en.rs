@@ -411,6 +411,9 @@ pub mod file {
     pub fn earlier_save(reason: &str, name: &str) -> String {
         format!("{reason} Earlier saves to check before closing · {name}")
     }
+    pub const CLOSE_COMPOSING: &str = "Finish entering the current text, then close again.";
+    pub const CLOSE_STOPPED: &str =
+        "Closing stopped because you kept working. Close again when you're ready.";
     pub const CHECKING_FILES: &str = "Checking open files…";
     pub const CLOSE_CHANGED: &str =
         "This note changed while you were closing. Close again to check it.";

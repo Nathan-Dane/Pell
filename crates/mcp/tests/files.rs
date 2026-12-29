@@ -242,7 +242,7 @@ fn empty_and_closing_windows_cannot_install_a_late_result() -> io::Result<()> {
     let note = target(&mut w, &grant, "note.txt");
     let request = start(&mut w, &grant, note);
     let now = std::time::Instant::now();
-    assert!(w.begin_close_check(CloseScope::Tab, now).is_none());
+    assert!(w.begin_close_check(CloseScope::Tab, now).is_err());
     assert!(matches!(w.finish_close(), CloseStep::Stale));
     let check = w
         .begin_close_check(CloseScope::Window, now)

@@ -1,8 +1,9 @@
 //! Exercise the host's mount and write policies with actual close decisions.
 use super::Notices;
-use crate::close::{Checking, checked_close};
+use crate::close::{Checking, checked_close, explain_refusal, refusal_owner};
 use crate::desktop::Mount;
-use pell_views::operations::{ClosePoll, CloseScope};
+use pell_views::operations::{ClosePoll, CloseRefusal, CloseScope};
+use pell_views::presentation::files::labels;
 use pell_views::{
     CloseStep,
     operations::{
@@ -285,21 +286,76 @@ fn dropped_window_read_cannot_answer_a_new_window() {
 
 #[test]
 fn refused_window_check_identifies_the_parked_question() {
-    let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
-    let mut other = Presenter::untitled();
-    edit(&mut other);
-    let _question = other.request_close().expect("question");
-    let parked = sessions.add_background(Screen::Example(other));
-    assert!(
-        matches!(Checking::begin(&mut sessions, CloseScope::Window, Instant::now()), Err(Some(id)) if id == parked)
-    );
-    mount(
-        &mut sessions,
-        &mut Notices::default(),
-        parked,
-        Mount::Choose,
-    );
-    assert!(editor(&mut sessions).pending_close().is_some());
+    for parked in [true, false] {
+        let mut note = Presenter::untitled();
+        edit(&mut note);
+        let _question = note.request_close().expect("question");
+        let (mut sessions, owner) = with_owner(note, parked);
+        let reason = refused(&mut sessions, owner);
+        assert_eq!(reason, CloseRefusal::Question(owner));
+        assert!(editor(&mut sessions).pending_close().is_some());
+        assert_eq!(
+            explain_refusal(&mut sessions, reason),
+            labels::CLOSE_CHANGED
+        );
+        assert!(editor(&mut sessions).pending_close().is_none());
+        checked_close(&mut sessions, CloseScope::Window);
+        assert!(prompt(&mut sessions).request().has_edits());
+    }
+}
+
+fn with_owner(note: Presenter, parked: bool) -> (WindowSessions, OpenId) {
+    if parked {
+        let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
+        let owner = sessions.add_background(Screen::Example(note));
+        (sessions, owner)
+    } else {
+        let sessions = WindowSessions::new(Screen::Example(note));
+        let owner = sessions.active_id().expect("front");
+        (sessions, owner)
+    }
+}
+
+fn refused(sessions: &mut WindowSessions, owner: OpenId) -> CloseRefusal {
+    let Err(reason) = Checking::begin(sessions, CloseScope::Window, Instant::now()) else {
+        panic!("close must wait")
+    };
+    assert_eq!(refusal_owner(reason), Some(owner));
+    if sessions.active_id() != Some(owner) {
+        mount(sessions, &mut Notices::default(), owner, Mount::Choose);
+    }
+    reason
+}
+
+#[test]
+fn refused_close_preserves_composition_and_explains_busy_work() {
+    for parked in [true, false] {
+        let mut note = Presenter::untitled();
+        note.mark_source(&note.source_capture().expect("target"), None, "日", None)
+            .expect("compose");
+        let (mut sessions, owner) = with_owner(note, parked);
+        let reason = refused(&mut sessions, owner);
+        assert_eq!(reason, CloseRefusal::Composing(owner));
+        assert_eq!(
+            explain_refusal(&mut sessions, reason),
+            labels::CLOSE_COMPOSING
+        );
+        let p = editor(&mut sessions);
+        let marked = p.source_capture().expect("composition");
+        assert!(marked.marked().is_some());
+        p.unmark_source(&marked).expect("commit");
+        assert_eq!(p.source_input().expect("text").text, "日");
+        checked_close(&mut sessions, CloseScope::Window);
+        assert!(prompt(&mut sessions).request().has_edits());
+        assert_eq!(
+            explain_refusal(&mut sessions, CloseRefusal::Saving),
+            labels::SAVE_BUSY
+        );
+        assert_eq!(
+            explain_refusal(&mut sessions, CloseRefusal::Opening),
+            labels::FILES_BUSY
+        );
+    }
 }
 
 #[test]

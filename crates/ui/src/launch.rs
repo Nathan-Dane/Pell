@@ -1,6 +1,6 @@
 //! One reserved Open crosses platform startup. Only the worker leaves the main thread.
 use pell_views::{
-    operations::{FileLifecycle, OpenReply, OpenWork},
+    operations::{FileLifecycle, OpenReply},
     presentation::files::Files,
     window::WindowSessions,
 };
@@ -21,7 +21,7 @@ pub(super) struct Pending {
     pub path: PathBuf,
     pub started: Instant,
     pub flow: FileLifecycle,
-    pub delivery: Delivery,
+    pub delivery: Delivery<OpenReply>,
 }
 
 impl FileLaunch {
@@ -46,11 +46,7 @@ impl FileLaunch {
         let work = sessions
             .start_launch(&mut flow, job)
             .expect("first worker slot");
-        let delivery = Delivery::default();
-        let sender = Sender {
-            slot: Arc::downgrade(&delivery.0),
-            reply: None,
-        };
+        let (delivery, sender) = Delivery::pair();
         let pending = Pending {
             path,
             started,
@@ -58,40 +54,38 @@ impl FileLaunch {
             delivery,
         };
         (Self { sessions, pending }, move |files| {
-            sender.run(work, files)
+            sender.run(|| work.execute(files))
         })
     }
 }
 
 // A single-use channel. The window owns the buffer, so a failed window
 // releases even a queued document. Never hold the lock during I/O or wake.
-#[derive(Default)]
-pub(super) struct Delivery(Arc<Mutex<Slot>>);
+pub(super) struct Delivery<T>(Arc<Mutex<Slot<T>>>);
 
-#[derive(Default)]
-struct Slot {
+struct Slot<T> {
     waiter: Option<Waker>,
-    reply: Option<OpenReply>,
+    reply: Option<T>,
     closed: bool,
 }
 
-struct Sender {
-    slot: Weak<Mutex<Slot>>,
-    reply: Option<OpenReply>,
+pub(super) struct Sender<T> {
+    slot: Weak<Mutex<Slot<T>>>,
+    reply: Option<T>,
 }
 
-impl Sender {
-    fn run(mut self, work: OpenWork, files: Files) {
+impl<T> Sender<T> {
+    pub(super) fn run(mut self, work: impl FnOnce() -> T) {
         if self.slot.strong_count() != 0 {
-            self.reply = Some(work.execute(files));
+            self.reply = Some(work());
         }
     }
 }
 
-impl Drop for Sender {
+impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.upgrade() {
-            let mut slot = slot.lock().expect("launch slot");
+            let mut slot = slot.lock().expect("delivery slot");
             slot.reply = self.reply.take();
             slot.closed = true;
             let waiter = slot.waiter.take();
@@ -103,10 +97,23 @@ impl Drop for Sender {
     }
 }
 
-impl Delivery {
-    pub(super) async fn receive(self) -> Option<OpenReply> {
+impl<T> Delivery<T> {
+    pub(super) fn pair() -> (Self, Sender<T>) {
+        let slot = Arc::new(Mutex::new(Slot {
+            waiter: None,
+            reply: None,
+            closed: false,
+        }));
+        let sender = Sender {
+            slot: Arc::downgrade(&slot),
+            reply: None,
+        };
+        (Self(slot), sender)
+    }
+
+    pub(super) async fn receive(self) -> Option<T> {
         poll_fn(|cx| {
-            let mut slot = self.0.lock().expect("launch slot");
+            let mut slot = self.0.lock().expect("delivery slot");
             if slot.closed {
                 Poll::Ready(slot.reply.take())
             } else {
@@ -218,6 +225,31 @@ mod tests {
             OpenResult::Opened(_, true)
         ));
         assert!(!sessions.opening());
+    }
+
+    #[test]
+    fn delivery_wakes_outside_the_lock_and_skips_abandoned_work() {
+        struct Signal(Weak<Mutex<Slot<u8>>>);
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                let slot = self.0.upgrade().expect("receiver");
+                assert!(slot.try_lock().expect("unlocked before wake").closed);
+            }
+        }
+        let (delivery, sender) = Delivery::pair();
+        let waker = Waker::from(Arc::new(Signal(Arc::downgrade(&delivery.0))));
+        let mut cx = Context::from_waker(&waker);
+        let mut reply = std::pin::pin!(delivery.receive());
+        assert!(reply.as_mut().poll(&mut cx).is_pending());
+        sender.run(|| 7);
+        assert_eq!(reply.poll(&mut cx), Poll::Ready(Some(7)));
+
+        let (delivery, sender) = Delivery::<u8>::pair();
+        drop(delivery);
+        sender.run(|| panic!("window gone"));
+        let (delivery, sender) = Delivery::<u8>::pair();
+        drop(sender);
+        assert_eq!(gpui::block_on(delivery.receive()), None);
     }
 
     #[test]

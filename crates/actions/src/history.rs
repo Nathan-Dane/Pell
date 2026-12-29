@@ -39,7 +39,7 @@ pub enum Outcome {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub enum Failure {
+pub enum HistoryFailure {
     Denied,
     Stale,
     Storage(ErrorKind),
@@ -54,14 +54,14 @@ struct Grant {
 }
 
 impl Grant {
-    fn check(&self, request: Request) -> Result<(), Failure> {
+    fn check(&self, request: Request) -> Result<(), HistoryFailure> {
         let allowed = match request {
             Request::List => true,
             Request::Preview(_) => self.read,
             Request::Restore(_) => self.open,
         };
         if !allowed || self.revoked.load(Ordering::Acquire) {
-            return Err(Failure::Denied);
+            return Err(HistoryFailure::Denied);
         }
         Ok(())
     }
@@ -86,7 +86,7 @@ enum Prepared {
 /// Keep even failures private until the originating grant is checked again.
 pub struct Delivery {
     work: Work,
-    result: Result<Prepared, Failure>,
+    result: Result<Prepared, HistoryFailure>,
 }
 
 impl History {
@@ -94,7 +94,7 @@ impl History {
         self.grant.revoked.store(true, Ordering::Release);
     }
 
-    pub fn start(&self, request: Request) -> Result<Work, Failure> {
+    pub fn start(&self, request: Request) -> Result<Work, HistoryFailure> {
         self.grant.check(request)?;
         Ok(Work {
             grant: Arc::clone(&self.grant),
@@ -102,16 +102,16 @@ impl History {
         })
     }
 
-    pub fn finish(&mut self, delivery: Delivery) -> Result<Outcome, Failure> {
+    pub fn finish(&mut self, delivery: Delivery) -> Result<Outcome, HistoryFailure> {
         if !Arc::ptr_eq(&self.grant, &delivery.work.grant) {
-            return Err(Failure::Denied);
+            return Err(HistoryFailure::Denied);
         }
         self.grant.check(delivery.work.request)?;
         match delivery.result? {
             Prepared::Reply(outcome) => Ok(outcome),
             Prepared::Copy(session) => (self.install)(*session)
                 .map(Outcome::Restored)
-                .map_err(Failure::Admission),
+                .map_err(HistoryFailure::Admission),
         }
     }
 }
@@ -128,13 +128,13 @@ impl Work {
         Delivery { work: self, result }
     }
 
-    fn prepare(&self) -> Result<Prepared, Failure> {
+    fn prepare(&self) -> Result<Prepared, HistoryFailure> {
         self.grant.check(self.request)?;
         let versions = self
             .grant
             .archive
             .read()
-            .map_err(|error| Failure::Storage(error.kind()))?;
+            .map_err(|error| HistoryFailure::Storage(error.kind()))?;
         let id = match self.request {
             Request::List => {
                 let rows = versions
@@ -152,13 +152,13 @@ impl Work {
         let mut text = versions
             .into_iter()
             .find(|version| version.id == id.0)
-            .ok_or(Failure::Stale)?
+            .ok_or(HistoryFailure::Stale)?
             .text;
         if matches!(self.request, Request::Restore(_)) {
             return RestoredSession::from_text(&text)
                 .map(Box::new)
                 .map(Prepared::Copy)
-                .map_err(Failure::Admission);
+                .map_err(HistoryFailure::Admission);
         }
         let truncated = text.len() > PREVIEW_BYTES;
         if truncated {

@@ -29,7 +29,7 @@ impl Host {
     }
 }
 
-fn invoke(history: &mut History, request: Request) -> Result<Outcome, Failure> {
+fn invoke(history: &mut History, request: Request) -> Result<Outcome, HistoryFailure> {
     let delivery = history.start(request)?.run();
     history.finish(delivery)
 }
@@ -65,7 +65,7 @@ fn metadata_is_chronological_and_preview_stops_before_a_split_scalar() {
     );
     assert_eq!(
         invoke(&mut history, Request::Restore(rows[0].id)),
-        Err(Failure::Denied)
+        Err(HistoryFailure::Denied)
     );
 }
 
@@ -77,7 +77,7 @@ fn only_the_host_receives_fresh_copies_with_exact_prefix_and_body() {
     let rows = list(&mut history);
     assert_eq!(
         invoke(&mut history, Request::Preview(rows[0].id)),
-        Err(Failure::Denied)
+        Err(HistoryFailure::Denied)
     );
     let mut ids = Vec::new();
     for index in [0, 0, 1] {
@@ -119,8 +119,11 @@ fn stale_versions_are_scoped_and_denial_precedes_lookup() {
     let mut other = host.issue(&rows, true, true);
     let mut restricted = host.issue(&rows, false, false);
     for request in [Request::Preview(id), Request::Restore(id)] {
-        assert_eq!(invoke(&mut other, request), Err(Failure::Stale));
-        assert_eq!(invoke(&mut restricted, request), Err(Failure::Denied));
+        assert_eq!(invoke(&mut other, request), Err(HistoryFailure::Stale));
+        assert_eq!(
+            invoke(&mut restricted, request),
+            Err(HistoryFailure::Denied)
+        );
     }
     assert!(host.0.borrow().is_empty());
 }
@@ -144,12 +147,15 @@ fn revoke_and_reissue_hide_pending_successes_and_errors_without_installing() {
     history.revoke();
     let mut fresh = host.grant(Arc::clone(&history.grant.archive), true, true);
     assert_eq!(list(&mut fresh)[0].id, id);
-    assert!(matches!(queued.run().result, Err(Failure::Denied)));
+    assert!(matches!(queued.run().result, Err(HistoryFailure::Denied)));
     for delivery in pending {
-        assert_eq!(history.finish(delivery), Err(Failure::Denied));
+        assert_eq!(history.finish(delivery), Err(HistoryFailure::Denied));
     }
-    assert_eq!(fresh.finish(wrong_grant), Err(Failure::Denied));
-    assert_eq!(invoke(&mut history, Request::List), Err(Failure::Denied));
+    assert_eq!(fresh.finish(wrong_grant), Err(HistoryFailure::Denied));
+    assert_eq!(
+        invoke(&mut history, Request::List),
+        Err(HistoryFailure::Denied)
+    );
     assert!(host.0.borrow().is_empty());
 }
 
@@ -160,8 +166,8 @@ fn revocation_also_hides_a_storage_error() {
     let result = history.start(Request::List).expect("access").run();
     assert!(matches!(
         result.result,
-        Err(Failure::Storage(ErrorKind::InvalidData))
+        Err(HistoryFailure::Storage(ErrorKind::InvalidData))
     ));
     history.revoke();
-    assert_eq!(history.finish(result), Err(Failure::Denied));
+    assert_eq!(history.finish(result), Err(HistoryFailure::Denied));
 }

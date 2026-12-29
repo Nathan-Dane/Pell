@@ -14,8 +14,8 @@ use gpui::{
     Size, Stateful, Toggled, Window, div, point, prelude::*, px, rgb,
 };
 use pell_design::{
-    CONTROL_HEIGHT, LABEL_SIZE,
-    appearance::{MENU_INSET, MENU_ROW_PADDING},
+    LABEL_SIZE,
+    appearance::{MENU_GROUP_GAP, MENU_INSET, MENU_ROW_HEIGHT, MENU_ROW_PADDING},
     placement::browser::{self, Area},
 };
 use pell_views::{
@@ -245,15 +245,13 @@ impl Part {
     fn space(self) -> (f32, f32) {
         match self {
             Self::Caption => (4., 5.),
-            Self::Rule => (3., 3.),
+            Self::Rule => {
+                let gap = (MENU_GROUP_GAP - 1.) / 2.;
+                (gap, gap)
+            }
             Self::Item(_) => (0., 0.),
         }
     }
-}
-
-/// These menus have taller rows than others, except where touch needs more.
-fn row_height(shared: f32) -> f32 {
-    shared.max(CONTROL_HEIGHT)
 }
 
 /// The room for a name beside its icon.
@@ -304,7 +302,8 @@ fn fit_caption(parts: &[Part], rows: &[f32], caption: f32, painted: f32, max_hei
     if caption <= room.max(CAPTION_LINE) {
         return caption;
     }
-    whole_lines(room, painted).max(1.) * painted
+    // Unlike a rounded scroll offset, the available height is a hard limit.
+    (room / painted).floor().max(1.) * painted
 }
 
 /// How far down a page key moves a caption that shows this much of itself and
@@ -343,7 +342,7 @@ fn layout(parts: &[Part], rows: &[f32], caption: f32, width: f32) -> Vec<Area> {
             let (indent, width, height) = match part {
                 Part::Caption => (CAPTION_INDENT, caption_width(width), caption),
                 Part::Rule => (RULE_INDENT, inner * RULE_WIDTH, 1.),
-                Part::Item(_) => (0., inner, rows.next().unwrap_or(CONTROL_HEIGHT)),
+                Part::Item(_) => (0., inner, rows.next().unwrap_or(MENU_ROW_HEIGHT)),
             };
             let area = Area {
                 left: MENU_INSET + indent,
@@ -700,9 +699,8 @@ impl Host {
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let popup = self.sidebar.popup.as_ref()?;
-        let mut menu = controls::MenuStyle::new(p, pell_platform::primary_pointer(window));
-        let row = row_height(menu.row_height.into());
-        menu.row_height = px(row);
+        let menu = controls::MenuStyle::new(p, pell_platform::primary_pointer(window));
+        let row: f32 = menu.row_height.into();
         let client = window.viewport_size();
         let client = (client.width.into(), client.height.into());
         let parts = popup.kind.parts();
@@ -899,7 +897,7 @@ impl Host {
 mod tests {
     use super::*;
     use gpui::{NoopTextSystem, TextSystem, WindowTextSystem};
-    use pell_design::appearance::{COARSE_MENU_ROW_HEIGHT, MENU_ROW_HEIGHT};
+    use pell_design::appearance::COARSE_MENU_ROW_HEIGHT;
     use std::sync::Arc;
 
     #[test]
@@ -943,82 +941,82 @@ mod tests {
 
     #[test]
     fn a_rule_and_the_caption_below_it_share_their_space() {
-        let fine = row_height(MENU_ROW_HEIGHT);
-        let coarse = row_height(COARSE_MENU_ROW_HEIGHT);
-        assert_eq!((fine, coarse), (32., 36.));
+        let fine = MENU_ROW_HEIGHT;
+        let coarse = COARSE_MENU_ROW_HEIGHT;
+        assert_eq!((fine, coarse), (28., 36.));
         for full in [false, true] {
             let menu = Kind::Sort { full };
             let expected = [
-                [5., 5., 284., 32.],
-                [5., 37., 284., 32.],
-                [11., 72., 266.96, 1.],
-                [14., 77., 266., 17.04],
-                [5., 99.04, 284., 32.],
+                [4., 4., 286., 28.],
+                [4., 32., 286., 28.],
+                [10., 63., 268.84, 1.],
+                [13., 68., 268., 17.04],
+                [4., 90.04, 286., 28.],
             ];
-            check(menu.parts(), fine, 294., &expected, 136.04);
+            check(menu.parts(), fine, 294., &expected, 122.04);
             let expected = [
-                [5., 5., 284., 36.],
-                [5., 41., 284., 36.],
-                [11., 80., 266.96, 1.],
-                [14., 85., 266., 17.04],
-                [5., 107.04, 284., 36.],
+                [4., 4., 286., 36.],
+                [4., 40., 286., 36.],
+                [10., 79., 268.84, 1.],
+                [13., 84., 268., 17.04],
+                [4., 106.04, 286., 36.],
             ];
-            check(menu.parts(), coarse, 294., &expected, 148.04);
+            check(menu.parts(), coarse, 294., &expected, 146.04);
             // A narrower menu keeps its insets, and the rule its share.
             let expected = [
-                [5., 5., 190., 32.],
-                [5., 37., 190., 32.],
-                [11., 72., 178.6, 1.],
-                [14., 77., 172., 17.04],
-                [5., 99.04, 190., 32.],
+                [4., 4., 192., 28.],
+                [4., 32., 192., 28.],
+                [10., 63., 180.48, 1.],
+                [13., 68., 174., 17.04],
+                [4., 90.04, 192., 28.],
             ];
-            check(menu.parts(), fine, 200., &expected, 136.04);
+            check(menu.parts(), fine, 200., &expected, 122.04);
         }
     }
 
     #[test]
     fn a_folder_menu_keeps_its_caption_below_the_padding() {
-        let expected = [[14., 9., 266., 17.04], [5., 31.04, 284., 32.]];
-        check(FOLDER, 32., 294., &expected, 68.04);
-        let expected = [[14., 9., 266., 17.04], [5., 31.04, 284., 36.]];
-        check(FOLDER, 36., 294., &expected, 72.04);
+        let expected = [[13., 8., 268., 17.04], [4., 30.04, 286., 28.]];
+        check(FOLDER, 28., 294., &expected, 62.04);
+        let expected = [[13., 8., 268., 17.04], [4., 30.04, 286., 36.]];
+        check(FOLDER, 36., 294., &expected, 70.04);
     }
 
     #[test]
     fn browsing_lists_its_places_above_the_picker() {
         for (parts, row, total) in [
-            (PICKED, 32., 107.04),
-            (PICKED, 36., 115.04),
-            (NESTED, 32., 139.04),
-            (NESTED, 36., 151.04),
+            (PICKED, 28., 97.04),
+            (PICKED, 36., 113.04),
+            (NESTED, 28., 125.04),
+            (NESTED, 36., 149.04),
         ] {
-            let mut expected = vec![[14., 9., 266., 17.04], [5., 31.04, 284., row]];
-            let mut bottom = 31.04 + row;
+            let mut expected = vec![[13., 8., 268., 17.04], [4., 30.04, 286., row]];
+            let mut bottom = 30.04 + row;
             if parts == NESTED {
-                expected.push([5., bottom, 284., row]);
+                expected.push([4., bottom, 286., row]);
                 bottom += row;
             }
-            expected.push([11., bottom + 3., 266.96, 1.]);
-            expected.push([5., bottom + 7., 284., row]);
+            expected.push([10., bottom + 3., 268.84, 1.]);
+            expected.push([4., bottom + 7., 286., row]);
             check(parts, row, 294., &expected, total);
         }
     }
 
     #[test]
     fn a_long_place_name_makes_only_its_own_row_taller() {
-        assert_eq!(name_width(294.), 244.);
-        assert_eq!(place_height(1, 20., 32.), 32.);
+        assert_eq!(name_width(294.), 246.);
+        assert_eq!(place_height(1, 20., 28.), 28.);
         assert_eq!(place_height(1, 20., 36.), 36.);
-        let tall = place_height(3, 20., 32.);
+        let tall = place_height(3, 20., 28.);
         assert_eq!(tall, 68.);
-        let rows = [32., tall, 32.];
+        let rows = [28., tall, 28.];
         let areas = layout(NESTED, &rows, CAPTION_LINE, 294.);
         let items: Vec<_> = areas.iter().map(|area| (area.top, area.height)).collect();
-        near(items[1].1, 32.);
-        near(items[2].0, 63.04);
+        near(items[1].1, 28.);
+        near(items[2].0, 58.04);
         near(items[2].1, tall);
-        near(items[4].0, 63.04 + tall + 7.);
-        near(height(NESTED, &rows, CAPTION_LINE), 139.04 + tall - 32.);
+        near(items[4].0, 58.04 + tall + 7.);
+        near(height(NESTED, &rows, CAPTION_LINE), 125.04 + tall - 28.);
     }
 
     #[test]
@@ -1041,7 +1039,7 @@ mod tests {
             ((740., 510.), area(52., 74., 212.), 52., 110.),
         ] {
             for parts in [PICKED, NESTED] {
-                let tall = height(parts, &[32.; MAX_ITEMS], CAPTION_LINE);
+                let tall = height(parts, &[MENU_ROW_HEIGHT; MAX_ITEMS], CAPTION_LINE);
                 let place = browser::popup(client, trigger, tall);
                 assert_eq!((place.left, place.top), (left, top));
                 assert!(tall <= place.max_height);
@@ -1191,7 +1189,7 @@ mod tests {
             boxes.sum::<f32>() + 2. * MENU_INSET - shown
         };
         // Two names of 240 letters in a low window, below either button.
-        let rows = [168., 168., 32.];
+        let rows = [168., 168., MENU_ROW_HEIGHT];
         for (width, left, top) in [430., 740., 1080.]
             .into_iter()
             .flat_map(|width| [(width, 20., 96.), (width, 238., 52.)])
@@ -1216,8 +1214,8 @@ mod tests {
         }
         for full in [false, true] {
             let parts = Kind::Sort { full }.parts();
-            let areas = layout(parts, &[32.; MAX_ITEMS], CAPTION_LINE, 294.);
-            near(scrolls(&areas, 100.), 36.04);
+            let areas = layout(parts, &[MENU_ROW_HEIGHT; MAX_ITEMS], CAPTION_LINE, 294.);
+            near(scrolls(&areas, 100.), 22.04);
         }
     }
 
@@ -1231,11 +1229,12 @@ mod tests {
             lines::wrap(&text, name, CAPTION_SIZE, &run, width).len()
         };
         let width = caption_width(294.);
-        assert_eq!(width, 266.);
+        assert_eq!(width, 268.);
         for (name, expected) in [
             (text::SORT_BY.to_owned(), 1),
             ("a".repeat(36), 1),
-            ("a".repeat(37), 2),
+            ("a".repeat(37), 1),
+            ("a".repeat(38), 2),
             ("a".repeat(100), 3),
             (format!("{} {}", "a".repeat(30), "b".repeat(30)), 2),
             ("\u{1f4c1}".repeat(40), 3),
@@ -1256,15 +1255,15 @@ mod tests {
                 // The box and its text round to the same device pixels.
                 let text = lines as f32 * painted * scale;
                 near((caption * scale).round(), text);
-                let [name, item] = layout(FOLDER, &[32.], caption, 294.)[..] else {
+                let [name, item] = layout(FOLDER, &[MENU_ROW_HEIGHT], caption, 294.)[..] else {
                     panic!("a caption and one item");
                 };
-                near(name.top, 9.);
+                near(name.top, 8.);
                 near(name.height, caption);
-                near(item.top, 9. + caption + 5.);
+                near(item.top, 8. + caption + 5.);
                 near(
-                    height(FOLDER, &[32.], caption),
-                    68.04 + caption - CAPTION_LINE,
+                    height(FOLDER, &[MENU_ROW_HEIGHT], caption),
+                    62.04 + caption - CAPTION_LINE,
                 );
             }
         }
@@ -1283,7 +1282,7 @@ mod tests {
             width: 26.,
             height: 30.,
         };
-        for (row, painted) in [32., 36.]
+        for (row, painted) in [MENU_ROW_HEIGHT, COARSE_MENU_ROW_HEIGHT]
             .into_iter()
             .flat_map(|row| painted_lines().map(|painted| (row, painted)))
         {
@@ -1311,7 +1310,7 @@ mod tests {
             near(item.top + item.height + MENU_INSET, tall);
         }
         // Without any room it keeps one line, and the whole menu scrolls.
-        assert_eq!(fit_caption(FOLDER, &[32.], 500., 17., 20.), 17.);
+        assert_eq!(fit_caption(FOLDER, &[MENU_ROW_HEIGHT], 500., 17., 20.), 17.);
     }
 
     #[test]
@@ -1322,7 +1321,13 @@ mod tests {
             .flat_map(|lines| painted_lines().map(|painted| (lines, painted)))
         {
             let caption = caption_height(lines, painted);
-            let shown = fit_caption(FOLDER, &[32.], caption, painted, space.max_height);
+            let shown = fit_caption(
+                FOLDER,
+                &[MENU_ROW_HEIGHT],
+                caption,
+                painted,
+                space.max_height,
+            );
             let limit = lines as f32 * painted - shown;
             let page = (shown / painted).round() - 1.;
             let turn = |key, top| page_caption(key, top, shown, limit, painted);
@@ -1362,7 +1367,13 @@ mod tests {
             let painted = (CAPTION_LINE * scale).round() / scale;
             for lines in [17, 60] {
                 let caption = caption_height(lines, painted);
-                let shown = fit_caption(FOLDER, &[32.], caption, painted, space.max_height);
+                let shown = fit_caption(
+                    FOLDER,
+                    &[MENU_ROW_HEIGHT],
+                    caption,
+                    painted,
+                    space.max_height,
+                );
                 let last = lines as f32 * painted - shown;
                 let page = shown - painted;
                 // The text can be a device pixel taller than its lines, and the
@@ -1444,7 +1455,11 @@ mod tests {
             ((430., 390.), false, 236., 8.),
             ((430., 390.), false, 204., 128.),
         ] {
-            let tall = height(Kind::Sort { full }.parts(), &[32.; MAX_ITEMS], CAPTION_LINE);
+            let tall = height(
+                Kind::Sort { full }.parts(),
+                &[MENU_ROW_HEIGHT; MAX_ITEMS],
+                CAPTION_LINE,
+            );
             let place = browser::popup(client, sort(trigger), tall);
             assert_eq!((place.left, place.top, place.width), (left, 111., 294.));
             assert!(tall <= place.max_height);
@@ -1457,7 +1472,7 @@ mod tests {
             height: 30.,
         };
         for parts in [FOLDER, Kind::Sort { full: false }.parts()] {
-            for row in [32., 36.] {
+            for row in [MENU_ROW_HEIGHT, COARSE_MENU_ROW_HEIGHT] {
                 let tall = height(parts, &[row; MAX_ITEMS], CAPTION_LINE);
                 let place = browser::popup((740., 510.), low, tall);
                 near(place.top + tall, 502.);

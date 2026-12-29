@@ -145,6 +145,9 @@ pub(super) struct Sidebar {
     // Keep an invalidated request until delivery so it can never fall back
     // to the ordinary focus rule after the tree loses focus.
     listed: Option<ListedFocus>,
+    // A row change cancels activation, but the key can still repeat.
+    held_enter: bool,
+    held_space: bool,
     file_key: Option<(u64, pell_views::presentation::sidebar::Target, bool)>,
     open: bool,
     sheet: bool,
@@ -172,6 +175,8 @@ impl Default for Sidebar {
     fn default() -> Self {
         Self {
             listed: None,
+            held_enter: false,
+            held_space: false,
             file_key: None,
             open: false,
             sheet: false,
@@ -194,7 +199,42 @@ impl Sidebar {
         // A previous click may finish during this key press. It must not
         // move focus to an editor that would receive the remaining repeats.
         self.cancel_activation();
+        if enter {
+            self.held_enter = true;
+        } else {
+            self.held_space = true;
+        }
         self.file_key = Some((self.epoch, entry, enter));
+    }
+
+    pub(super) fn holds_file_key(&self, key: &str) -> bool {
+        match key {
+            "enter" => self.held_enter,
+            "space" => self.held_space,
+            _ => false,
+        }
+    }
+
+    pub(super) fn release_file_key(&mut self, key: &str) {
+        match key {
+            "enter" => self.held_enter = false,
+            "space" => self.held_space = false,
+            _ => {}
+        }
+    }
+
+    pub(super) fn deactivate_files(&mut self) {
+        self.held_enter = false;
+        self.held_space = false;
+        self.cancel_activation();
+    }
+
+    fn accepts_file_activation(&mut self) -> bool {
+        if self.held_enter || self.held_space {
+            self.cancel_activation();
+            return false;
+        }
+        true
     }
 
     fn cancel_activation(&mut self) {

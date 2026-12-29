@@ -227,7 +227,7 @@ fn build_host(
         }
         cx.observe_window_activation(window, |host, window, cx| {
             if !window.is_window_active() {
-                host.cancel_listed_focus();
+                host.sidebar.deactivate_files();
             }
             host.restore_focus(window, cx);
             if window.is_window_active() && !host.table_gallery {
@@ -738,7 +738,9 @@ impl Render for Host {
                 if let Some(request) = &mut host.opening {
                     request.key_down();
                 }
-                if host.launch_keys.suppress(host.opening.is_some(), event) {
+                if host.sidebar.holds_file_key(&event.keystroke.key)
+                    || host.launch_keys.suppress(host.opening.is_some(), event)
+                {
                     // X11 checks propagation before forwarding key_char to
                     // the text handler, independently of the default action.
                     window.prevent_default();
@@ -746,6 +748,7 @@ impl Render for Host {
                 }
             }))
             .capture_key_up(cx.listener(|host, event: &gpui::KeyUpEvent, _, _| {
+                host.sidebar.release_file_key(&event.keystroke.key);
                 host.launch_keys.release(&event.keystroke.key);
             }))
             // Native caption presses fall outside the client hitbox.

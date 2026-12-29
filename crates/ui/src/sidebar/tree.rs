@@ -499,7 +499,8 @@ impl Host {
         let Some(tree) = self.tree_focus() else {
             return;
         };
-        if !window.is_window_active()
+        if !self.sidebar.accepts_file_activation()
+            || !window.is_window_active()
             || self.sessions.browser().resolve_file(&entry).is_none()
             || self.commit_table_input(window, cx)
             || !self.sessions.browser_mut().focus(&entry)
@@ -1245,6 +1246,26 @@ mod tests {
             assert!(late.row.is_none());
             assert_eq!(sidebar.file_key.take(), Some((epoch, entry, enter)));
             assert!(sidebar.file_key.is_none());
+        }
+    }
+
+    #[test]
+    fn a_click_during_a_file_key_press_cannot_send_repeats_to_the_editor() {
+        let folder = Folder::new("key-then-click", &["first.txt", "other.txt"]);
+        let browser = browse(&folder.0);
+        let entry = browser.row(0).expect("first").target;
+        for key in ["enter", "space"] {
+            let mut sidebar = crate::sidebar::Sidebar::default();
+            sidebar.press_file(entry, key == "enter");
+            assert!(!sidebar.accepts_file_activation());
+            assert!(sidebar.file_key.is_none());
+            // A second click or accessibility action still cannot open a
+            // file even though the first cancelled the row's activation.
+            assert!(sidebar.holds_file_key(key));
+            assert!(!sidebar.accepts_file_activation());
+            sidebar.release_file_key(key);
+            assert!(sidebar.accepts_file_activation());
+            assert!(!sidebar.holds_file_key(key));
         }
     }
 

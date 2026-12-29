@@ -1,5 +1,5 @@
 use pell_document::{Document, Rejection, Revision, TextSnapshot};
-use pell_navigation::find::{self, Case, Error, Found, Matches, POLL_BYTES};
+use pell_navigation::find::{self, Case, Error, Matches, Needle, POLL_BYTES};
 use std::ops::Range;
 
 type Check = Result<(), Error>;
@@ -13,26 +13,6 @@ fn all(
     cancelled: impl FnMut() -> bool,
 ) -> Result<Matches, Error> {
     find::all(text, needle, Case::Exact, limit, cancelled)
-}
-
-fn next(
-    text: &TextSnapshot,
-    needle: &str,
-    from: usize,
-    wrap: bool,
-    cancelled: impl FnMut() -> bool,
-) -> Result<Option<Found>, Error> {
-    find::next(text, needle, Case::Exact, from, wrap, cancelled)
-}
-
-fn previous(
-    text: &TextSnapshot,
-    needle: &str,
-    from: usize,
-    wrap: bool,
-    cancelled: impl FnMut() -> bool,
-) -> Result<Option<Found>, Error> {
-    find::previous(text, needle, Case::Exact, from, wrap, cancelled)
 }
 
 fn matches(text: &TextSnapshot, needle: &str) -> Result<Vec<Range<usize>>, Error> {
@@ -49,14 +29,6 @@ fn oracle(haystack: &str, needle: &str) -> Vec<Range<usize>> {
 /// A single-element expectation; Clippy rejects `[a..b]` as an array of one range.
 fn one(start: usize, end: usize) -> Vec<Range<usize>> {
     std::iter::once(start..end).collect()
-}
-
-fn found(range: Range<usize>, wrapped: bool, revision: Revision) -> Option<Found> {
-    Some(Found {
-        revision,
-        range,
-        wrapped,
-    })
 }
 
 /// Interior chunk boundaries as observed from the snapshot.
@@ -134,10 +106,7 @@ fn matches_multibyte_scalars_over_a_seam() -> Check {
             assert!(text.is_char_boundary(seam));
             if let Some(hit) = stream.iter().find(|r| r.start < seam && seam < r.end) {
                 straddled += 1;
-                let found = next(doc.content(), "界界", hit.start, false, || false)?;
-                assert_eq!(found.map(|f| f.range), Some(hit.clone()));
-                let found = previous(doc.content(), "界界", hit.end, false, || false)?;
-                assert_eq!(found.map(|f| f.range), Some(hit.clone()));
+                assert_eq!(&text[hit.clone()], "界界");
             }
         }
     }
@@ -233,102 +202,18 @@ fn empty_needle_and_empty_text_match_nothing() -> Check {
             more: false
         }
     );
-    assert_eq!(next(text, "", 1, true, || true)?, None);
-    assert_eq!(previous(text, "", 1, true, || true)?, None);
     assert!(matches(empty.content(), "a")?.is_empty());
-    assert_eq!(next(empty.content(), "a", 0, true, || false)?, None);
-    assert_eq!(previous(empty.content(), "a", 0, true, || false)?, None);
     assert!(matches(text, "abcd")?.is_empty());
     Ok(())
 }
 
 #[test]
-fn overlap_follows_one_forward_stream_for_all_next_and_previous() -> Check {
+fn overlap_follows_one_forward_stream() -> Check {
     let doc = Document::new("aaaa");
     assert_eq!(matches(doc.content(), "aa")?, [0..2, 2..4]);
     let doc = Document::new("aaa");
-    let (text, rev) = (doc.content(), doc.revision());
-    assert_eq!(matches(text, "aa")?, one(0, 2));
-    assert_eq!(
-        previous(text, "aa", 3, false, || false)?,
-        found(0..2, false, rev)
-    );
-    assert_eq!(
-        previous(text, "aa", 2, false, || false)?,
-        found(0..2, false, rev)
-    );
-    assert_eq!(previous(text, "aa", 1, false, || false)?, None);
-    assert_eq!(
-        next(text, "aa", 0, false, || false)?,
-        found(0..2, false, rev)
-    );
-    assert_eq!(next(text, "aa", 1, false, || false)?, None);
-    assert_eq!(next(text, "aa", 1, true, || false)?, found(0..2, true, rev));
+    assert_eq!(matches(doc.content(), "aa")?, one(0, 2));
     Ok(())
-}
-
-#[test]
-fn next_and_previous_step_and_wrap() -> Check {
-    let doc = Document::new("ab ab ab");
-    let (t, rev) = (doc.content(), doc.revision());
-    let n = |from, wrap| next(t, "ab", from, wrap, || false);
-    assert_eq!(n(0, false)?, found(0..2, false, rev));
-    assert_eq!(n(2, false)?, found(3..5, false, rev));
-    assert_eq!(n(3, false)?, found(3..5, false, rev));
-    assert_eq!(n(6, false)?, found(6..8, false, rev));
-    assert_eq!(n(7, true)?, found(0..2, true, rev));
-    assert_eq!(n(7, false)?, None);
-    assert_eq!(n(8, true)?, found(0..2, true, rev));
-    let p = |from, wrap| previous(t, "ab", from, wrap, || false);
-    assert_eq!(p(8, false)?, found(6..8, false, rev));
-    assert_eq!(p(6, false)?, found(3..5, false, rev));
-    assert_eq!(p(5, false)?, found(3..5, false, rev));
-    assert_eq!(p(4, false)?, found(0..2, false, rev));
-    assert_eq!(p(2, false)?, found(0..2, false, rev));
-    assert_eq!(p(1, true)?, found(6..8, true, rev));
-    assert_eq!(p(1, false)?, None);
-    assert_eq!(p(0, true)?, found(6..8, true, rev));
-    let doc = Document::new("xabx");
-    assert_eq!(
-        next(doc.content(), "ab", 3, true, || false)?,
-        found(1..3, true, doc.revision())
-    );
-    assert_eq!(
-        previous(doc.content(), "ab", 1, true, || false)?,
-        found(1..3, true, doc.revision())
-    );
-    assert_eq!(next(doc.content(), "q", 0, true, || false)?, None);
-    assert_eq!(previous(doc.content(), "q", 4, true, || false)?, None);
-    Ok(())
-}
-
-#[test]
-fn next_and_previous_agree_with_all_across_seams() -> Check {
-    let text = "ab".repeat(5000);
-    let doc = Document::new(&text);
-    let stream = matches(doc.content(), "abab")?;
-    assert_eq!(stream.len(), 2500);
-    for seam in seams(doc.content())? {
-        let n = next(doc.content(), "abab", seam, false, || false)?.map(|f| f.range);
-        assert_eq!(n, stream.iter().find(|r| r.start >= seam).cloned());
-        let p = previous(doc.content(), "abab", seam, false, || false)?.map(|f| f.range);
-        assert_eq!(p, stream.iter().rev().find(|r| r.end <= seam).cloned());
-    }
-    Ok(())
-}
-
-#[test]
-fn invalid_from_is_rejected_before_any_search() {
-    let doc = Document::new("aø🌱b");
-    let text = doc.content();
-    for from in [2, 4, 5, 6, 9, usize::MAX] {
-        let rejected = Err(Error::Range(Rejection::InvalidRange));
-        assert_eq!(next(text, "a", from, true, || true), rejected);
-        assert_eq!(previous(text, "a", from, true, || true), rejected);
-        assert_eq!(next(text, "", from, true, || false), rejected);
-    }
-    assert!(next(text, "a", 8, false, || false).is_ok());
-    assert!(previous(text, "a", 8, false, || false).is_ok());
 }
 
 #[test]
@@ -380,19 +265,9 @@ fn cancellation_polls_within_chunks_and_returns_no_partial_result() -> Check {
         };
         assert_eq!(all(t, "ab", usize::MAX, cancel), Err(Error::Cancelled));
         assert_eq!(polls, trip);
-        let mut polls = 0;
-        let cancel = || {
-            polls += 1;
-            polls == trip
-        };
-        assert_eq!(next(t, "bb", 0, true, cancel), Err(Error::Cancelled));
-        assert_eq!(polls, trip);
-        let mut polls = 0;
-        let cancel = || {
-            polls += 1;
-            polls == trip
-        };
-        assert_eq!(previous(t, "bb", 4, true, cancel), Err(Error::Cancelled));
+        let mut matcher = Needle::new("bb", Case::Exact, || false)?;
+        let (result, polls) = cancel_on(trip, |c| matcher.contains(&"ab".repeat(20_000), c));
+        assert_eq!(result, Err(Error::Cancelled));
         assert_eq!(polls, trip);
     }
     assert_eq!(
@@ -431,17 +306,9 @@ fn assert_cancels_beyond(text: &TextSnapshot, needle: &str, case: Case, lower: u
     let full = full_polls(text, needle, case)?;
     assert!(full > lower + 1, "{full} polls, expected more than {lower}");
     let trip = lower + 1;
-    for wrap in [false, true] {
-        let (result, polls) = cancel_on(trip, |c| find::all(text, needle, case, usize::MAX, c));
-        assert_eq!(result, Err(Error::Cancelled));
-        assert_eq!(polls, trip);
-        let (result, polls) = cancel_on(trip, |c| find::next(text, needle, case, 0, wrap, c));
-        assert_eq!(result, Err(Error::Cancelled));
-        assert_eq!(polls, trip);
-        let (result, polls) = cancel_on(trip, |c| find::previous(text, needle, case, 0, wrap, c));
-        assert_eq!(result, Err(Error::Cancelled));
-        assert_eq!(polls, trip);
-    }
+    let (result, polls) = cancel_on(trip, |c| find::all(text, needle, case, usize::MAX, c));
+    assert_eq!(result, Err(Error::Cancelled));
+    assert_eq!(polls, trip);
     Ok(())
 }
 
@@ -505,10 +372,7 @@ fn retained_snapshots_report_their_own_revision() -> Check {
     let undone = all(doc.content(), "ab", 9, || false)?;
     assert_eq!(undone.ranges, first.ranges);
     assert_ne!(undone.revision, first.revision);
-    assert_eq!(
-        next(&old, "ab", 1, false, || false)?,
-        found(3..5, false, Revision(0))
-    );
+
     Ok(())
 }
 
@@ -520,8 +384,6 @@ fn searching_leaves_the_document_and_history_unchanged() -> Check {
     let before = doc.content().clone();
     let t = doc.content();
     all(t, "ab", 1, || false)?;
-    next(t, "two", 0, true, || false)?;
-    previous(t, "ab", 6, true, || false)?;
     let _ = all(t, "ab", 1, || true);
     assert_eq!(doc.revision(), rev);
     assert_eq!((doc.can_undo(), doc.can_redo()), (undo, redo));
@@ -669,24 +531,7 @@ fn insensitive_matches_straddle_seams_with_source_offsets() -> Check {
         for seam in seams(doc.content())? {
             if let Some(hit) = stream.iter().find(|r| r.start < seam && seam < r.end) {
                 straddled += 1;
-                let n = find::next(
-                    doc.content(),
-                    "akßσ",
-                    Case::Insensitive,
-                    hit.start,
-                    false,
-                    || false,
-                )?;
-                assert_eq!(n.map(|f| f.range), Some(hit.clone()));
-                let p = find::previous(
-                    doc.content(),
-                    "akßσ",
-                    Case::Insensitive,
-                    hit.end,
-                    false,
-                    || false,
-                )?;
-                assert_eq!(p.map(|f| f.range), Some(hit.clone()));
+                assert_eq!(&text[hit.clone()], unit);
             }
         }
     }
@@ -712,53 +557,47 @@ fn insensitive_needle_spans_three_chunks() -> Check {
 }
 
 #[test]
-fn next_and_previous_agree_with_all_in_both_modes() -> Check {
-    let text = "Straße STRAẞE ſtraße \u{212A}elvin kelvin ΣΟΦΟΣ σοφος\r\nE\r\nſ\n".repeat(300);
-    let doc = Document::new(&text);
-    let t = doc.content();
-    assert!(chunk_count(t)? > 2);
-    let mut froms: Vec<usize> = (0..=64).collect();
-    for seam in seams(t)? {
-        froms.extend(seam - 6..=seam + 6);
-    }
-    froms.push(text.len());
-    froms.retain(|&from| text.is_char_boundary(from));
+fn reused_needle_matches_independent_snapshots_in_both_modes() -> Check {
+    let long = "Straße STRAẞE ſtraße Kelvin kelvin ΣΟΦΟΣ σοφος\r\nE\r\nſ\n".repeat(300);
     for case in [Case::Exact, Case::Insensitive] {
-        for needle in ["ſtraße", "KELVIN", "σοφος", "\r\n", "e\r\nſ"] {
-            let stream = find::all(t, needle, case, usize::MAX, || false)?.ranges;
-            if case == Case::Exact {
-                assert_eq!(stream, oracle(&text, needle), "{needle:?}");
-            } else {
-                assert!(!stream.is_empty(), "{needle:?}");
-            }
-            for &from in &froms {
-                for wrap in [false, true] {
-                    let n = find::next(t, needle, case, from, wrap, || false)?;
-                    let expect = stream
-                        .iter()
-                        .find(|r| r.start >= from)
-                        .map(|r| (r.clone(), false))
-                        .or_else(|| stream.first().filter(|_| wrap).map(|r| (r.clone(), true)));
-                    assert_eq!(
-                        n.map(|f| (f.range, f.wrapped)),
-                        expect,
-                        "{needle:?} next {from}"
-                    );
-                    let p = find::previous(t, needle, case, from, wrap, || false)?;
-                    let expect = stream
-                        .iter()
-                        .rev()
-                        .find(|r| r.end <= from)
-                        .map(|r| (r.clone(), false))
-                        .or_else(|| stream.last().filter(|_| wrap).map(|r| (r.clone(), true)));
-                    assert_eq!(
-                        p.map(|f| (f.range, f.wrapped)),
-                        expect,
-                        "{needle:?} prev {from}"
-                    );
+        for needle in [
+            "",
+            "aa",
+            "aba",
+            "ſtraße",
+            "KELVIN",
+            "σοφος",
+            "\r\n",
+            "e\r\nſ",
+            "k",
+            "ß",
+        ] {
+            let mut matcher = Needle::new(needle, case, || false)?;
+            for text in [
+                "a", "ba", "aaababa", "K", "ẞ", "", &long, "ſtra", "ße", "k", "k",
+            ] {
+                let doc = Document::new(text);
+                let expected = find::all(doc.content(), needle, case, usize::MAX, || false)?.ranges;
+                if case == Case::Exact && !needle.is_empty() {
+                    assert_eq!(expected, oracle(text, needle));
                 }
+                assert_eq!(matcher.contains(text, || false)?, !expected.is_empty());
+                assert_eq!(matcher.ranges(text, || false)?, expected);
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn cancelled_string_does_not_leak_a_prefix_into_the_next() -> Check {
+    for case in [Case::Exact, Case::Insensitive] {
+        let mut matcher = Needle::new("aaab", case, || false)?;
+        let (result, polls) = cancel_on(2, |c| matcher.ranges(&"a".repeat(5000), c));
+        assert_eq!(result, Err(Error::Cancelled));
+        assert_eq!(polls, 2);
+        assert!(!matcher.contains("b", || false)?);
+        assert!(matcher.contains("aaab", || false)?);
     }
     Ok(())
 }

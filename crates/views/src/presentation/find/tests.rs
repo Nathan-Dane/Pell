@@ -1,11 +1,8 @@
 use super::*;
+use crate::presentation::gallery_table::{COMMA, synthetic};
 use crate::presentation::{Content, SourceCommand};
 use pell_actions::Snapshot;
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize},
-    mpsc,
-};
-use std::thread;
+use table::{Direction::Ascending, Order};
 
 // Multibyte text before and between matches keeps byte offsets honest.
 const TEXT: &str = "Ø beta\r\n星 beta\nbeta";
@@ -46,63 +43,53 @@ fn document(p: &Presenter) -> (String, Snapshot, bool, bool, bool) {
     )
 }
 
-/// The worker sees only the moved request, as the host's thread would.
-fn search(request: FindRequest) -> Option<FindReply> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || tx.send(request.run(|| false)).expect("deliver"));
-    rx.recv().expect("reply").expect("in range")
+fn scan(request: FindRequest) -> FindReply {
+    request.run(|| false).expect("scan").expect("complete")
 }
 
-fn reply(p: &Presenter, find: &mut Find, direction: Direction) -> FindReply {
-    search(p.find_request(find, direction).expect("request")).expect("complete")
+fn query(p: &Presenter, find: &mut Find) -> FindReply {
+    scan(p.find_request(find, Mode::Query).expect("request"))
 }
 
-/// Activate with a capture taken at the moment of the jump.
-fn jump(result: &FindReply, find: &Find, p: &mut Presenter) -> Result<(), Rejection> {
-    let current = source(p);
-    result.jump(find, p, &current)
+fn live(p: &Presenter) -> Capture {
+    source(p).find_capture().expect("unmarked")
 }
 
-fn selected_text(p: &Presenter) -> String {
-    let input = p.source_input().expect("source");
-    input.text[input.selected()].to_owned()
-}
-
-#[test]
-fn requests_and_replies_move_to_a_worker() {
-    fn is_send<T: Send>() {}
-    is_send::<FindRequest>();
-    is_send::<FindReply>();
+fn caret(p: &mut Presenter, byte: usize) {
+    p.select_source(
+        &source(p),
+        Selection::caret(Anchor {
+            byte,
+            affinity: Affinity::After,
+        }),
+    )
+    .expect("select");
 }
 
 #[test]
-fn fresh_jump_selects_utf8_bytes_without_touching_history() -> Result<(), Rejection> {
+fn one_scan_supports_every_step_and_keeps_history() -> Result<(), Rejection> {
     let mut p = note();
-    let mut find = Find::open("beta");
+    let mut find = Find::open("BETA")?;
+    assert_eq!((find.case(), find.wraps()), (Case::Insensitive, true));
     let before = document(&p);
-    assert!(before.2 && before.3, "an edited draft is dirty with undo");
-
-    let result = reply(&p, &mut find, Direction::Next);
-    let current = source(&p);
-    assert!(result.matches(&find, &current));
-    // The insert left the caret at the end, so the first search wraps.
-    assert_eq!((result.hit(), result.wrapped()), (Some(FIRST), true));
-    result.jump(&find, &mut p, &current)?;
-    assert_eq!(source(&p).selected(), FIRST);
-    assert_eq!(selected_text(&p), "beta");
-
-    // Next starts after the selected match, Previous before it.
-    let result = reply(&p, &mut find, Direction::Next);
-    jump(&result, &find, &mut p)?;
-    assert_eq!(source(&p).selected(), SECOND);
-    let result = reply(&p, &mut find, Direction::Previous);
-    jump(&result, &find, &mut p)?;
-    assert_eq!(source(&p).selected(), FIRST);
-    let result = reply(&p, &mut find, Direction::Previous);
-    assert_eq!((result.hit(), result.wrapped()), (Some(LAST), true));
-    jump(&result, &find, &mut p)?;
-    assert_eq!(source(&p).selected(), LAST);
-
+    let result = query(&p, &mut find);
+    assert_eq!(result.hits(), &Hits::Text(vec![FIRST, SECOND, LAST]));
+    for (direction, expected, index, wrapped) in [
+        (Direction::Next, FIRST, 0, true),
+        (Direction::Next, SECOND, 1, false),
+        (Direction::Previous, FIRST, 0, false),
+        (Direction::Previous, LAST, 2, true),
+    ] {
+        let capture = live(&p);
+        assert!(result.matches(&find, &capture));
+        let step = result
+            .step(&capture.position, direction, true)?
+            .expect("match");
+        assert_eq!((step.index, step.wrapped), (index, wrapped));
+        result.jump_source(&find, &mut p, &step.hit)?;
+        assert_eq!(source(&p).selected(), expected);
+        assert_eq!(result.current(&live(&p).position)?, Some(index));
+    }
     assert_eq!(document(&p), before);
     p.source_command(&source(&p), SourceCommand::Undo)
         .expect("undo");
@@ -112,460 +99,448 @@ fn fresh_jump_selects_utf8_bytes_without_touching_history() -> Result<(), Reject
 }
 
 #[test]
-fn a_clean_document_stays_clean_after_a_jump() -> Result<(), Rejection> {
-    let mut p = Presenter::source_fixture();
-    let text = editor(&p).session.text();
-    let needle = &text[text.len() / 2..][..1];
-    let mut find = Find::open(needle);
-    let before = document(&p);
-    assert!(!before.2 && !before.3, "fixture starts clean");
-    let result = reply(&p, &mut find, Direction::Next);
-    jump(&result, &find, &mut p)?;
-    assert_eq!(selected_text(&p), needle);
-    assert_eq!(document(&p), before);
-    Ok(())
-}
-
-/// Delivery and jump refuse the reply, and the refused jump changes nothing.
-fn assert_stale(result: &FindReply, find: &Find, p: &mut Presenter) {
-    let current = source(p);
-    let selection = current.selection();
-    let before = document(p);
-    assert!(!result.matches(find, &current));
-    assert_eq!(result.jump(find, p, &current), Err(Rejection::Stale));
-    assert_eq!(source(p).selection(), selection);
-    assert_eq!(document(p), before);
-}
-
-#[test]
-fn another_session_with_identical_text_is_stale() {
-    let p = note();
-    let mut find = Find::open("beta");
-    let result = reply(&p, &mut find, Direction::Next);
-    let mut other = note();
-    assert_eq!(editor(&other).session.text(), TEXT);
-    assert_stale(&result, &find, &mut other);
-}
-
-#[test]
-fn edits_and_undo_to_identical_text_are_stale() -> Result<(), Rejection> {
-    let mut p = note();
-    let mut find = Find::open("beta");
-    let result = reply(&p, &mut find, Direction::Next);
-    p.replace_source(&source(&p), "!")?;
-    assert_stale(&result, &find, &mut p);
-    p.source_command(&source(&p), SourceCommand::Undo)
-        .expect("undo");
-    assert_eq!(editor(&p).session.text(), TEXT);
-    assert_stale(&result, &find, &mut p);
-    Ok(())
-}
-
-#[test]
-fn query_away_and_back_retires_the_request() {
-    let mut p = note();
-    let mut find = Find::open("beta");
-    let result = reply(&p, &mut find, Direction::Next);
-    find.set_query("gamma");
-    assert_stale(&result, &find, &mut p);
-    find.set_query("beta");
-    assert_stale(&result, &find, &mut p);
-    // A reply never matches a different Find with the same query.
-    assert_stale(&result, &Find::open("beta"), &mut p);
-    let fresh = reply(&p, &mut find, Direction::Next);
-    assert!(fresh.matches(&find, &source(&p)));
-}
-
-#[test]
-fn an_episode_starts_insensitive_with_wraparound() -> Result<(), Rejection> {
+fn extension_uses_origin_and_manual_step_resets_it() -> Result<(), Rejection> {
     let mut p = Presenter::untitled();
-    // KELVIN SIGN is three bytes, so the hit is wider than the query.
-    p.replace_source(&source(&p), "Beta \u{212A}appa")?;
-    let mut find = Find::open("BETA");
-    assert_eq!((find.case(), find.wraps()), (Case::Insensitive, true));
-    let result = reply(&p, &mut find, Direction::Next);
-    assert_eq!((result.hit(), result.wrapped()), (Some(0..4), true));
-    find.set_query("kappa");
-    let result = reply(&p, &mut find, Direction::Previous);
-    assert_eq!(result.hit(), Some(5..12));
-    let before = document(&p);
-    jump(&result, &find, &mut p)?;
-    assert_eq!(selected_text(&p), "\u{212A}appa");
-    assert_eq!(document(&p), before);
+    p.replace_source(&source(&p), "ab ab")?;
+    caret(&mut p, 0);
+    let mut find = Find::open("a")?;
+    for (q, expected) in [("a", 0..1), ("ab", 0..2)] {
+        find.set_query(q)?;
+        let result = query(&p, &mut find);
+        let step = result.automatic(&mut find, &live(&p))?.expect("first");
+        result.jump_source(&find, &mut p, &step.hit)?;
+        assert_eq!(source(&p).selected(), expected);
+        assert_eq!(result.automatic(&mut find, &live(&p))?, None);
+    }
+    let result = query(&p, &mut find);
+    let next = result
+        .manual(&mut find, &live(&p), Direction::Next)?
+        .expect("second");
+    result.jump_source(&find, &mut p, &next.hit)?;
+    assert_eq!(source(&p).selected(), 3..5);
+    assert_eq!(result.automatic(&mut find, &live(&p))?, None);
+    find.set_query("a")?;
+    let result = query(&p, &mut find);
+    assert_eq!(
+        result.automatic(&mut find, &live(&p))?.expect("match").hit,
+        Hit::Text(3..4)
+    );
     Ok(())
 }
 
 #[test]
-fn exact_case_and_no_wrap_are_opt_outs() {
+fn moved_caret_keeps_hits_but_spends_automatic_selection() -> Result<(), Rejection> {
+    let mut p = note();
+    let mut find = Find::open("beta")?;
+    for restore in [false, true] {
+        let saved = source(&p).selection();
+        let pending = p.find_request(&mut find, Mode::Query)?;
+        caret(&mut p, LAST.start);
+        if restore {
+            p.select_source(&source(&p), saved)?;
+        }
+        let reply = scan(pending);
+        let capture = live(&p);
+        assert!(reply.matches(&find, &capture));
+        assert_eq!(reply.automatic(&mut find, &capture)?, None);
+        let step = reply
+            .step(&capture.position, Direction::Next, true)?
+            .expect("match");
+        assert_eq!(step.hit, Hit::Text(if restore { FIRST } else { LAST }));
+        reply.jump_source(&find, &mut p, &step.hit)?;
+    }
+    let passive = scan(p.find_request(&mut find, Mode::Passive)?);
+    assert_eq!(passive.automatic(&mut find, &live(&p))?, None);
+    Ok(())
+}
+
+#[test]
+fn latest_request_alone_can_spend_guard() -> Result<(), Rejection> {
     let p = note();
-    let mut find = Find::open("BETA");
-    find.set_case(Case::Exact);
-    assert_eq!(reply(&p, &mut find, Direction::Next).hit(), None);
-    find.set_case(Case::Insensitive);
-    // The caret is at the end, so only wraparound finds a match.
-    find.set_wrap(false);
-    assert!(!find.wraps());
-    assert_eq!(reply(&p, &mut find, Direction::Next).hit(), None);
-    find.set_wrap(true);
-    let result = reply(&p, &mut find, Direction::Next);
-    assert_eq!((result.hit(), result.wrapped()), (Some(FIRST), true));
+    let mut find = Find::open("beta")?;
+    let old = p.find_request(&mut find, Mode::Query)?;
+    let new = query(&p, &mut find);
+    let old = scan(old);
+    assert_eq!(old.automatic(&mut find, &live(&p)), Err(Rejection::Stale));
+    assert!(new.automatic(&mut find, &live(&p))?.is_some());
+    for change in 0..4 {
+        let pending = p.find_request(&mut find, Mode::Query)?;
+        match change {
+            0 => {
+                find.set_case(Case::Exact);
+                find.set_case(Case::Insensitive);
+            }
+            1 => {
+                find.set_wrap(false);
+                find.set_wrap(true);
+            }
+            2 => {
+                find.dismiss();
+                find.set_query("beta")?;
+                assert!(!find.is_open());
+                assert!(p.find_request(&mut find, Mode::Query).is_err());
+                find.reopen();
+            }
+            _ => {
+                find.set_query("other")?;
+                find.set_query("beta")?;
+            }
+        }
+        let late = scan(pending);
+        assert!(!late.matches(&find, &live(&p)));
+        assert!(!late.matches(&Find::open("beta")?, &live(&p)));
+    }
+    Ok(())
 }
 
 #[test]
-fn option_changes_retire_the_request_even_when_restored() {
-    let mut p = note();
-    let mut find = Find::open("beta");
-    let result = reply(&p, &mut find, Direction::Next);
-    find.set_case(Case::Exact);
-    assert_stale(&result, &find, &mut p);
-    find.set_case(Case::Insensitive);
-    assert_stale(&result, &find, &mut p);
-
-    let result = reply(&p, &mut find, Direction::Next);
-    find.set_wrap(false);
-    find.set_wrap(true);
-    assert_stale(&result, &find, &mut p);
-
-    // A request in flight keeps the options it was issued with.
-    let pending = request(&p, &mut find, Direction::Next);
-    find.set_case(Case::Exact);
-    let late = search(pending).expect("complete");
-    assert_eq!(late.hit(), Some(FIRST));
-    assert_stale(&late, &find, &mut p);
-
-    // Options set while dismissed apply after reopening, which retires.
-    find.dismiss();
-    find.set_case(Case::Insensitive);
-    find.set_wrap(false);
-    assert!(!find.is_open());
-    find.reopen();
-    let fresh = reply(&p, &mut find, Direction::Next);
-    assert_eq!(fresh.hit(), None, "no wraparound from the end");
-    assert!(fresh.matches(&find, &source(&p)));
-}
-
-#[test]
-fn dismissal_and_reopening_retire_the_request() {
-    let mut p = note();
-    let mut find = Find::open("beta");
-    let result = reply(&p, &mut find, Direction::Next);
-    find.dismiss();
-    assert!(!find.is_open());
-    assert_stale(&result, &find, &mut p);
-    assert!(matches!(
-        p.find_request(&mut find, Direction::Next),
-        Err(Rejection::Stale)
-    ));
-    // A query edit while dismissed does not reopen Find.
-    find.set_query("beta");
-    assert!(!find.is_open());
-    find.reopen();
-    assert_stale(&result, &find, &mut p);
-    let fresh = reply(&p, &mut find, Direction::Next);
-    assert!(fresh.matches(&find, &source(&p)));
-}
-
-#[test]
-fn returning_to_source_retires_the_previous_binding() {
+fn clean_source_and_binding_survive_only_the_jump() -> Result<(), Rejection> {
     let mut p = Presenter::source_fixture();
-    let mut find = Find::open("e");
-    let result = reply(&p, &mut find, Direction::Next);
+    let before = document(&p);
+    assert!(!before.2 && !before.3);
+    let mut find = Find::open(&before.0[..1])?;
+    let result = query(&p, &mut find);
+    let step = result.automatic(&mut find, &live(&p))?.expect("match");
+    result.jump_source(&find, &mut p, &step.hit)?;
+    assert_eq!(document(&p), before);
     for _ in 0..2 {
         let view = p.present().view_destination().expect("other view");
         p.activate(view.activation.expect("switch"));
     }
-    let current = source(&p);
-    assert_eq!(current.binding().snapshot(), result.binding.snapshot());
-    assert_stale(&result, &find, &mut p);
-}
-
-#[test]
-fn a_reply_delivered_fresh_can_go_stale_before_the_jump() -> Result<(), Rejection> {
-    let mut p = note();
-    let mut find = Find::open("beta");
-    let result = reply(&p, &mut find, Direction::Next);
-    assert!(result.matches(&find, &source(&p)));
-    // A capture taken before an edit is refused by the pane itself.
-    let early = source(&p);
-    p.replace_source(&source(&p), "x")?;
-    let before = document(&p);
-    assert_eq!(result.jump(&find, &mut p, &early), Err(Rejection::Stale));
-    assert_eq!(document(&p), before);
-    assert_stale(&result, &find, &mut p);
-
-    let result = reply(&p, &mut find, Direction::Next);
-    assert!(result.matches(&find, &source(&p)));
-    find.set_query("beta");
-    assert_stale(&result, &find, &mut p);
-    Ok(())
-}
-
-#[test]
-fn composition_refuses_requests_and_jumps_and_keeps_its_preedit() -> Result<(), Rejection> {
-    let mut p = note();
-    let mut find = Find::open("beta");
-    let result = reply(&p, &mut find, Direction::Next);
-    p.mark_source(&source(&p), None, " beta", None)?;
-    let marked = source(&p);
-    let input = p.source_input().expect("source");
-    let committed = editor(&p).session.actions.snapshot();
-
-    assert!(matches!(
-        p.find_request(&mut find, Direction::Next),
+    assert_eq!(
+        result.jump_source(&find, &mut p, &step.hit),
         Err(Rejection::Stale)
-    ));
-    assert!(!result.matches(&find, &marked));
-    assert_eq!(result.jump(&find, &mut p, &marked), Err(Rejection::Stale));
-
-    let after = source(&p);
-    assert!(after.is_marked());
-    assert_eq!(after.marked(), marked.marked());
-    assert_eq!(after.selection(), marked.selection());
-    assert_eq!(p.source_input().expect("source").text, input.text);
-    assert_eq!(editor(&p).session.actions.snapshot(), committed);
-    assert_eq!(editor(&p).session.text(), TEXT);
-
-    // The mark replaced the target, so the reply stays retired afterwards.
-    p.cancel_source(&source(&p))?;
-    assert!(!source(&p).is_marked());
-    assert_stale(&result, &find, &mut p);
+    );
     Ok(())
 }
 
 #[test]
-fn missing_and_invalid_hits_are_refused() {
-    let mut p = note();
-    let mut find = Find::open("absent");
-    let none = reply(&p, &mut find, Direction::Next);
-    assert!(none.matches(&find, &source(&p)));
-    assert_eq!(none.hit(), None);
-    let before = document(&p);
-    let selection = source(&p).selection();
-    assert_eq!(jump(&none, &find, &mut p), Err(Rejection::InvalidRange));
-
-    // Hits the engine cannot produce: inside a scalar, past the end, empty.
-    let mut find = Find::open("beta");
-    let valid = reply(&p, &mut find, Direction::Next);
-    for range in [1..3, 0..TEXT.len() + 1, 3..3] {
-        let mut hit = valid.hit.clone().expect("hit");
-        hit.range = range;
-        let invalid = FindReply {
-            binding: valid.binding,
-            ticket: valid.ticket,
-            request: valid.request,
-            target: valid.target.clone(),
-            hit: Some(hit),
-        };
-        let current = source(&p);
-        assert!(invalid.matches(&find, &current));
-        assert_eq!(
-            invalid.jump(&find, &mut p, &current),
-            Err(Rejection::InvalidRange)
-        );
-        assert_eq!(source(&p).selection(), selection);
-        assert_eq!(document(&p), before);
+fn wrapping_to_only_match_retires_queued_input() -> Result<(), Rejection> {
+    let mut p = Presenter::untitled();
+    p.replace_source(&source(&p), "Kappa")?;
+    let mut find = Find::open("kappa")?;
+    let result = query(&p, &mut find);
+    for _ in 0..2 {
+        let early = source(&p);
+        let step = result
+            .step(&live(&p).position, Direction::Next, true)?
+            .expect("only match");
+        assert!(step.wrapped);
+        assert_eq!(step.hit, Hit::Text(0..7));
+        result.jump_source(&find, &mut p, &step.hit)?;
+        assert_eq!(p.replace_source(&early, "!"), Err(Rejection::Stale));
     }
+    assert_eq!(
+        result.step(&live(&p).position, Direction::Previous, false)?,
+        None
+    );
+    Ok(())
 }
 
 #[test]
-fn cancellation_returns_nothing_and_releases_the_text() {
+fn invalid_ranges_and_kinds_cannot_change_selection() -> Result<(), Rejection> {
     let mut p = Presenter::untitled();
-    let long = format!("{}needle", "a".repeat(find::POLL_BYTES * 64));
-    p.replace_source(&source(&p), &long).expect("insert");
-    let mut find = Find::open("needle");
-
-    // Cancelled before it starts, on a real worker.
-    let cancel = Arc::new(AtomicBool::new(true));
-    let request = p.find_request(&mut find, Direction::Next).expect("request");
-    let flag = cancel.clone();
-    let result = thread::spawn(move || request.run(|| flag.load(Ordering::Relaxed)))
-        .join()
-        .expect("worker");
-    assert!(matches!(result, Ok(None)));
-
-    // Cancelled mid-scan: polls continue until the host cancels.
-    let polls = Arc::new(AtomicUsize::new(0));
-    let request = p.find_request(&mut find, Direction::Next).expect("request");
-    let counter = polls.clone();
-    let result =
-        thread::spawn(move || request.run(|| counter.fetch_add(1, Ordering::Relaxed) == 3))
-            .join()
-            .expect("worker");
-    assert!(matches!(result, Ok(None)));
-    assert_eq!(polls.load(Ordering::Relaxed), 4);
-
-    // The released captures leave room for the next one.
-    let fresh = reply(&p, &mut find, Direction::Next);
-    assert_eq!(fresh.hit(), Some(long.len() - 6..long.len()));
-}
-
-// Request races. Next and Previous keep the episode ticket, so each request
-// carries its own identity and the source target it started from.
-
-fn request(p: &Presenter, find: &mut Find, direction: Direction) -> FindRequest {
-    p.find_request(find, direction).expect("request")
-}
-
-/// Select FIRST through a fresh reply so later requests start from a match.
-fn at_first(p: &mut Presenter, find: &mut Find) {
-    let result = reply(p, find, Direction::Next);
-    jump(&result, find, p).expect("first jump");
-    assert_eq!(source(p).selected(), FIRST);
-}
-
-#[test]
-fn out_of_order_replies_apply_only_the_latest_intent() -> Result<(), Rejection> {
-    // Next then Previous, with Previous answered first.
-    let mut p = note();
-    let mut find = Find::open("beta");
-    at_first(&mut p, &mut find);
-    let ticket = find.ticket;
-    let next = request(&p, &mut find, Direction::Next);
-    let previous = request(&p, &mut find, Direction::Previous);
-    assert_eq!(find.ticket, ticket, "the episode ticket is unchanged");
-    let previous = search(previous).expect("complete");
-    let next = search(next).expect("complete");
-    assert_eq!(next.hit(), Some(SECOND));
-    jump(&previous, &find, &mut p)?;
-    assert_eq!(source(&p).selected(), LAST);
-    // The superseded Next arrives late against an unchanged revision.
-    assert_stale(&next, &find, &mut p);
-    assert_eq!(source(&p).selected(), LAST);
-
-    // Same requests, delivered in issue order: the older one is refused
-    // before the newer one jumps.
-    let mut p = note();
-    at_first(&mut p, &mut find);
-    let next = search(request(&p, &mut find, Direction::Next)).expect("complete");
-    let previous = search(request(&p, &mut find, Direction::Previous)).expect("complete");
-    assert_stale(&next, &find, &mut p);
-    assert_eq!(source(&p).selected(), FIRST);
-    jump(&previous, &find, &mut p)?;
-    assert_eq!(source(&p).selected(), LAST);
-    Ok(())
-}
-
-#[test]
-fn a_caret_move_while_in_flight_retires_the_request() -> Result<(), Rejection> {
-    let mut p = note();
-    let mut find = Find::open("beta");
-    at_first(&mut p, &mut find);
+    p.replace_source(&source(&p), "aø🌱b")?;
     let before = document(&p);
-    let next = request(&p, &mut find, Direction::Next);
-    // The person clicks into the last line before the reply arrives. Only
-    // the selection changes, not the revision.
-    let caret = Anchor {
-        byte: LAST.start,
-        affinity: Affinity::After,
-    };
-    p.select_source(&source(&p), Selection::caret(caret))?;
-    assert_eq!(document(&p), before);
-    let next = search(next).expect("complete");
-    assert_eq!(next.hit(), Some(SECOND), "searched from the old selection");
-    assert!(next.binding.snapshot() == source(&p).binding().snapshot());
-    assert_stale(&next, &find, &mut p);
-    assert_eq!(source(&p).selected(), LAST.start..LAST.start);
-
-    // A new request starts at the caret.
-    let fresh = reply(&p, &mut find, Direction::Next);
-    assert_eq!(fresh.hit(), Some(LAST));
-    jump(&fresh, &find, &mut p)?;
-    assert_eq!(source(&p).selected(), LAST);
-    assert_eq!(document(&p), before);
-    Ok(())
-}
-
-#[test]
-fn moving_away_and_back_before_the_first_jump_retires_the_request() -> Result<(), Rejection> {
-    let mut p = note();
-    let mut find = Find::open("beta");
-    let origin = source(&p).selection();
-    let before = document(&p);
-    let next = request(&p, &mut find, Direction::Next);
-    let caret = Anchor {
-        byte: LAST.start,
-        affinity: Affinity::After,
-    };
-    p.select_source(&source(&p), Selection::caret(caret))?;
-    // The late reply loses to the click even once the caret is back.
-    p.select_source(&source(&p), origin)?;
-    assert_eq!(source(&p).selection(), origin);
-    let next = search(next).expect("complete");
-    assert_eq!(next.hit(), Some(FIRST));
-    assert_stale(&next, &find, &mut p);
-    assert_eq!(source(&p).selection(), origin);
-    assert_eq!(document(&p), before);
-
-    // A new request from the restored selection may jump.
-    let fresh = reply(&p, &mut find, Direction::Next);
-    assert_eq!(fresh.hit(), Some(FIRST));
-    jump(&fresh, &find, &mut p)?;
-    assert_eq!(source(&p).selected(), FIRST);
+    for needle in ["", "absent", "a"] {
+        let mut find = Find::open(needle)?;
+        let result = query(&p, &mut find);
+        for at in [2, 4, 5, 6, 9, usize::MAX] {
+            for direction in [Direction::Next, Direction::Previous] {
+                assert_eq!(
+                    result.step(&Position::Text(at..at), direction, true),
+                    Err(Rejection::InvalidRange)
+                );
+                let at_end = result.step(&Position::Text(8..8), direction, true)?;
+                assert_eq!(at_end.is_some(), needle == "a");
+            }
+        }
+        for hit in [
+            Hit::Text(2..3),
+            Hit::Text(0..9),
+            Hit::Text(3..3),
+            Hit::Cell(0, 0),
+        ] {
+            assert_eq!(
+                result.jump_source(&find, &mut p, &hit),
+                Err(Rejection::InvalidRange)
+            );
+        }
+    }
+    assert_eq!(source(&p).selected(), 8..8);
     assert_eq!(document(&p), before);
     Ok(())
 }
 
 #[test]
-fn repeat_navigation_needs_a_new_request() -> Result<(), Rejection> {
-    let mut p = note();
-    let mut find = Find::open("beta");
-    let first = reply(&p, &mut find, Direction::Next);
-    jump(&first, &find, &mut p)?;
-    assert_eq!(source(&p).selected(), FIRST);
-    // Activating the same reply again, even with a fresh capture, is refused.
-    assert_stale(&first, &find, &mut p);
-
-    // Each intentional Next issues a new request from the current selection.
-    let second = reply(&p, &mut find, Direction::Next);
-    jump(&second, &find, &mut p)?;
-    assert_eq!(source(&p).selected(), SECOND);
-    // A replayed older reply cannot pull the selection back.
-    assert_stale(&first, &find, &mut p);
-    assert_eq!(source(&p).selected(), SECOND);
-    let last = reply(&p, &mut find, Direction::Next);
-    jump(&last, &find, &mut p)?;
-    assert_eq!(source(&p).selected(), LAST);
-    assert_stale(&second, &find, &mut p);
-    assert_stale(&last, &find, &mut p);
-    assert_eq!(source(&p).selected(), LAST);
-    Ok(())
-}
-
-#[test]
-fn restoring_the_origin_after_a_jump_does_not_revive_the_reply() -> Result<(), Rejection> {
-    let mut p = note();
-    let mut find = Find::open("beta");
-    let origin = source(&p).selection();
-    let first = reply(&p, &mut find, Direction::Next);
-    jump(&first, &find, &mut p)?;
-    assert_eq!(source(&p).selected(), FIRST);
-    p.select_source(&source(&p), origin)?;
-    assert_eq!(source(&p).selection(), origin);
-    let before = document(&p);
-    assert_stale(&first, &find, &mut p);
-    assert_eq!(source(&p).selection(), origin);
-    assert_eq!(document(&p), before);
-    Ok(())
-}
-
-#[test]
-fn a_wrapped_jump_to_the_selected_match_retires_the_reply() -> Result<(), Rejection> {
+fn field_rules_and_cancellation() -> Result<(), Rejection> {
+    let mut find = Find::open(&"ø".repeat(512))?;
+    assert_eq!(find.set_query(&"ø".repeat(513)), Err(Rejection::TooLarge));
+    assert_eq!(find.query().len(), 1024);
+    for value in ["a\nb", "a\tb", "\u{2028}"] {
+        assert!(matches!(Find::open(value), Err(Rejection::RawControl)));
+    }
     let mut p = Presenter::untitled();
-    p.replace_source(&source(&p), "beta")?;
-    let mut find = Find::open("beta");
-    let first = reply(&p, &mut find, Direction::Next);
-    jump(&first, &find, &mut p)?;
-    assert_eq!(source(&p).selected(), 0..4);
-    let before = document(&p);
+    p.replace_source(&source(&p), &"a".repeat(pell_actions::EDITABLE_LIMIT))?;
+    find.set_query("a")?;
+    let mut polls = 0;
+    assert!(
+        p.find_request(&mut find, Mode::Query)?
+            .run(|| {
+                polls += 1;
+                polls == 4
+            })?
+            .is_none()
+    );
+    assert_eq!(polls, 4);
+    let reply = query(&p, &mut find);
+    assert!(matches!(reply.hits(), Hits::Text(h) if h.len() == pell_actions::EDITABLE_LIMIT));
+    Ok(())
+}
 
-    // The only match is already selected, so Next wraps back to it.
-    let again = reply(&p, &mut find, Direction::Next);
-    assert_eq!((again.hit(), again.wrapped()), (Some(0..4), true));
-    jump(&again, &find, &mut p)?;
-    assert_eq!(source(&p).selected(), 0..4);
-    assert_eq!(document(&p), before);
-    // The selection is unchanged, yet neither reply can jump again.
-    assert_stale(&again, &find, &mut p);
-    assert_stale(&first, &find, &mut p);
+#[test]
+fn binary_steps_agree_with_the_nonoverlapping_stream() -> Result<(), Rejection> {
+    let long = "Straße STRAẞE ſtraße Kelvin kelvin ΣΟΦΟΣ σοφος\r\nE\r\nſ\n".repeat(300);
+    for text in ["aaa", "aaaa", "ab ab ab", "xabx", long.as_str()] {
+        let mut p = Presenter::untitled();
+        p.replace_source(&source(&p), text)?;
+        for case in [Case::Exact, Case::Insensitive] {
+            for needle in ["aa", "ab", "ſtraße", "KELVIN", "σοφος", "K", "Σ", "x"] {
+                let mut find = Find::open(needle)?;
+                find.set_case(case);
+                let result = query(&p, &mut find);
+                let Hits::Text(stream) = result.hits() else {
+                    panic!("text")
+                };
+                for at in (0..=text.len()).filter(|&i| {
+                    text.is_char_boundary(i) && (i < 80 || i % 4096 < 12 || i == text.len())
+                }) {
+                    for wrap in [false, true] {
+                        for direction in [Direction::Next, Direction::Previous] {
+                            let (candidate, fallback) = match direction {
+                                Direction::Next => {
+                                    (stream.iter().find(|r| r.start >= at), stream.first())
+                                }
+                                Direction::Previous => {
+                                    (stream.iter().rev().find(|r| r.end <= at), stream.last())
+                                }
+                            };
+                            let expected = candidate
+                                .map(|r| (Hit::Text(r.clone()), false))
+                                .or_else(|| {
+                                    fallback
+                                        .filter(|_| wrap)
+                                        .map(|r| (Hit::Text(r.clone()), true))
+                                });
+                            let actual = result.step(&Position::Text(at..at), direction, wrap)?;
+                            assert_eq!(
+                                actual.map(|s| (s.hit, s.wrapped)),
+                                expected,
+                                "{case:?} {needle} {at}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn decoded_cells_include_full_values_and_only_complete_records() -> Result<(), Rejection> {
+    let input = format!(
+        "a,b,\"say \"\"hi\"\"\"\n\"First\nSecond\",\"York\"!\n{}beta beta\n\"beta",
+        "x".repeat(300)
+    );
+    let mut grid = synthetic(input.as_bytes(), COMMA).expect("fixture");
+    assert!(matches!(
+        grid.index().state(),
+        table::TableState::Stopped(_)
+    ));
+    for (needle, cells) in [
+        ("say \"hi\"", vec![(0, 2)]),
+        ("a,b", vec![]),
+        ("second", vec![(1, 0)]),
+        ("York", vec![(1, 1)]),
+        ("beta", vec![(2, 0)]),
+        ("", vec![]),
+        ("1", vec![]),
+    ] {
+        let mut find = Find::open(needle)?;
+        let result = scan(grid.find_request(&mut find, Mode::Query)?);
+        assert_eq!(result.hits(), &Hits::Cells(cells), "{needle}");
+        assert_eq!(result.hidden_rows(), 0);
+        for invalid in [Hit::Cell(2, 1), Hit::Cell(3, 0), Hit::Text(0..1)] {
+            assert_eq!(
+                result.jump_table(&find, &mut grid, &invalid),
+                Err(Rejection::InvalidRange)
+            );
+        }
+        assert_eq!(grid.selected, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn display_order_drives_steps_and_only_accepted_order_retires_hits() -> Result<(), Rejection> {
+    let mut grid = synthetic(b"B,x,x\nC,x\nA,x", COMMA).expect("fixture");
+    let mut find = Find::open("x")?;
+    let original = scan(grid.find_request(&mut find, Mode::Query)?);
+    let order = || Order {
+        sort: Some((0, Ascending)),
+        filter: None,
+    };
+    let pending = grid.start_order(order()).expect("start");
+    assert!(original.matches(&find, &grid.find_capture()));
+    let during = scan(grid.find_request(&mut find, Mode::Passive)?);
+    grid.cancel_order();
+    assert!(pending.run(|| false).is_err());
+    assert_eq!(
+        during.hits(),
+        &Hits::Cells(vec![(0, 1), (0, 2), (1, 1), (2, 1)])
+    );
+    assert!(during.matches(&find, &grid.find_capture()));
+    let sorted = grid
+        .start_order(order())
+        .expect("start")
+        .run(|| false)
+        .expect("sort");
+    grid.accept_order(sorted).expect("accept");
+    assert_eq!(
+        during.jump_table(&find, &mut grid, &Hit::Cell(0, 1)),
+        Err(Rejection::Stale)
+    );
+    grid.set_selected(None);
+    let result = scan(grid.find_request(&mut find, Mode::Passive)?);
+    assert_eq!(result.automatic(&mut find, &grid.find_capture())?, None);
+    assert_eq!(
+        result.hits(),
+        &Hits::Cells(vec![(2, 1), (0, 1), (0, 2), (1, 1)])
+    );
+    for (direction, cell, wrapped) in [
+        (Direction::Previous, (1, 1), false),
+        (Direction::Next, (2, 1), true),
+        (Direction::Next, (0, 1), false),
+        (Direction::Next, (0, 2), false),
+        (Direction::Previous, (0, 1), false),
+        (Direction::Previous, (2, 1), false),
+        (Direction::Previous, (1, 1), true),
+    ] {
+        let step = result
+            .step(&grid.find_capture().position, direction, true)?
+            .expect("step");
+        assert_eq!(step.wrapped, wrapped);
+        result.jump_table(&find, &mut grid, &step.hit)?;
+        assert_eq!(grid.selected, Some(cell));
+        assert!(grid.take_reveal());
+        assert_eq!(
+            result.current(&grid.find_capture().position)?,
+            Some(step.index)
+        );
+    }
+    grid.set_selected(Some((2, 1)));
+    assert!(grid.select_all_data());
+    assert!(grid.selection_count() > 1);
+    let next = result
+        .manual(&mut find, &grid.find_capture(), Direction::Next)?
+        .expect("next from active cell");
+    assert_eq!(next.hit, Hit::Cell(0, 1));
+    result.jump_table(&find, &mut grid, &next.hit)?;
+    assert_eq!(grid.selection_count(), 1);
+    grid.set_header(true);
+    assert!(!result.matches(&find, &grid.find_capture()));
+    Ok(())
+}
+
+#[test]
+fn filter_counts_exclude_a_retained_heading_even_without_hits() -> Result<(), Rejection> {
+    let mut grid = synthetic(b"x,group\nx,keep\nx,omit", COMMA).expect("fixture");
+    let mut find = Find::open("x")?;
+    for (header, filter, records, hidden) in [
+        (false, "keep", vec![1], 2),
+        (true, "keep", vec![0, 1], 1),
+        (true, "none", vec![0], 2),
+        (false, "none", vec![], 3),
+        (true, "", vec![0, 1, 2], 0),
+    ] {
+        grid.set_header(header);
+        let before = scan(grid.find_request(&mut find, Mode::Passive)?);
+        let order = Order {
+            sort: Some((0, Ascending)),
+            filter: Some((1, filter.into())),
+        };
+        let reply = grid
+            .start_order(order)
+            .expect("start")
+            .run(|| false)
+            .expect("filter");
+        grid.accept_order(reply).expect("accept");
+        assert!(!before.matches(&find, &grid.find_capture()));
+        for needle in ["x", "absent"] {
+            find.set_query(needle)?;
+            let result = scan(grid.find_request(&mut find, Mode::Passive)?);
+            let expected = if needle == "x" {
+                records.iter().map(|&r| (r, 0)).collect()
+            } else {
+                vec![]
+            };
+            assert_eq!(result.hits(), &Hits::Cells(expected));
+            assert_eq!(result.hidden_rows(), hidden);
+            if hidden > 0 {
+                assert_eq!(
+                    result.jump_table(&find, &mut grid, &Hit::Cell(2, 0)),
+                    Err(Rejection::InvalidRange)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn grid_generation_and_explicit_interrupt_guard_automatic_selection() -> Result<(), Rejection> {
+    let mut grid = synthetic(b"x,x\nx,x", COMMA).expect("fixture");
+    grid.set_selected(Some((0, 1)));
+    let mut find = Find::open("x")?;
+    for action in 0..3 {
+        let pending = grid.find_request(&mut find, Mode::Query)?;
+        match action {
+            0 => {
+                grid.set_selected(Some((1, 1)));
+                grid.set_selected(Some((0, 1)));
+            }
+            1 => find.interrupt(),
+            _ => {}
+        }
+        let result = scan(pending);
+        let live = grid.find_capture();
+        assert!(result.matches(&find, &live));
+        let automatic = result.automatic(&mut find, &live)?;
+        assert_eq!(
+            automatic.map(|s| s.hit),
+            (action == 2).then_some(Hit::Cell(0, 1))
+        );
+        assert_eq!(result.automatic(&mut find, &live)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_fields_cannot_starve_cancellation() -> Result<(), Rejection> {
+    let input = ",\n".repeat(8000);
+    let grid = synthetic(input.as_bytes(), COMMA).expect("fixture");
+    let mut find = Find::open("absent")?;
+    let request = grid.find_request(&mut find, Mode::Query)?;
+    let mut polls = 0;
+    assert!(
+        request
+            .run(|| {
+                polls += 1;
+                polls == 4000
+            })?
+            .is_none()
+    );
+    assert_eq!(polls, 4000);
     Ok(())
 }

@@ -10,7 +10,7 @@ pub(crate) fn secondary_press(event: &gpui::MouseDownEvent) -> bool {
             && event.button == gpui::MouseButton::Left
             && event.modifiers.control)
 }
-use typography::{Metrics, display};
+use typography::{Metrics, RoleMap, display};
 mod motion;
 mod paint;
 pub(crate) use motion::Motion;
@@ -57,7 +57,7 @@ struct PaintedFrame {
 struct Widths {
     key: IndexKey,
     font: Font,
-    fonts: [Font; 5],
+    fonts: RoleMap<Font>,
     columns: Automatic,
     previews: Previews,
     refined: bool,
@@ -144,7 +144,7 @@ struct Measured {
 struct Previews {
     natural: Vec<f32>,
     metrics: Metrics,
-    runs: [HashMap<String, Measured>; 5],
+    runs: RoleMap<HashMap<String, Measured>>,
 }
 
 impl Previews {
@@ -152,7 +152,7 @@ impl Previews {
         &mut self,
         sample: &Cells,
         refined: bool,
-        fonts: &[Font; 5],
+        fonts: &RoleMap<Font>,
         shape: &mut impl FnMut(&Font, &str, &pell_views::table_style::Text, f32) -> f32,
     ) -> Vec<f32> {
         let mut widths = vec![0_f32; sample.columns.len()];
@@ -163,8 +163,8 @@ impl Previews {
                 }
                 let metrics = &self.metrics;
                 for role in metrics.roles(row, column) {
-                    let text_style = &metrics.text[role as usize];
-                    let runs = &mut self.runs[role as usize];
+                    let text_style = &metrics.text[role];
+                    let runs = &mut self.runs[role];
                     let scale = (role != pell_views::table_style::Role::Header)
                         .then(|| metrics.scale(column))
                         .flatten();
@@ -182,7 +182,7 @@ impl Previews {
                             run.used = true;
                             let raw = run.raw[i].get_or_insert_with(|| {
                                 shape(
-                                    &fonts[role as usize],
+                                    &fonts[role],
                                     text,
                                     text_style,
                                     size * f32::from(text_style.size) / 13.,
@@ -206,7 +206,7 @@ impl Previews {
                 *width = 64.;
             }
         }
-        for runs in &mut self.runs {
+        for (_, runs) in self.runs.entries_mut() {
             runs.retain(|_, run| std::mem::take(&mut run.used));
         }
         widths
@@ -267,7 +267,7 @@ impl Widths {
                     if same_pane(old.key, key) {
                         prior = Some(old.columns);
                     }
-                    for (i, runs) in old.previews.runs.iter_mut().enumerate() {
+                    for (i, runs) in old.previews.runs.entries_mut() {
                         if old.previews.metrics.text[i] == metrics.text[i] {
                             previews.runs[i] = std::mem::take(runs);
                         }
@@ -276,8 +276,8 @@ impl Widths {
                         cached_fonts = Some(old.fonts);
                     }
                 }
-                let fonts = cached_fonts
-                    .unwrap_or_else(|| metrics.text.each_ref().map(|style| resolve(font, style)));
+                let fonts =
+                    cached_fonts.unwrap_or_else(|| metrics.text.map(|style| resolve(font, style)));
                 previews.metrics = metrics;
                 let cells = grid.width_sample(grid.surface_key())?;
                 let records = complete_records(grid, &cells);

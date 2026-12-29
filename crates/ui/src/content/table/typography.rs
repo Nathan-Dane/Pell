@@ -159,8 +159,41 @@ pub(super) fn display(cell: &Cell, text: &Text, scale: Option<Scale>, places: Pl
     }
 }
 
+// Define storage and traversal together. The exhaustive index matches require
+// every new Role to have a field, independent of discriminants or field order.
+macro_rules! role_map {
+    ($($role:ident => $field:ident),+) => {
+        #[derive(Clone, Default, PartialEq, Eq)]
+        pub(super) struct RoleMap<T> { $($field: T),+ }
+
+        impl<T> RoleMap<T> {
+            pub fn new(mut make: impl FnMut(Role) -> T) -> Self {
+                Self { $($field: make(Role::$role)),+ }
+            }
+            pub fn map<U>(&self, mut f: impl FnMut(&T) -> U) -> RoleMap<U> {
+                RoleMap::new(|role| f(&self[role]))
+            }
+            pub fn entries_mut(&mut self) -> impl Iterator<Item = (Role, &mut T)> {
+                [$( (Role::$role, &mut self.$field) ),+].into_iter()
+            }
+        }
+        impl<T> std::ops::Index<Role> for RoleMap<T> {
+            type Output = T;
+            fn index(&self, role: Role) -> &T {
+                match role { $(Role::$role => &self.$field),+ }
+            }
+        }
+        impl<T> std::ops::IndexMut<Role> for RoleMap<T> {
+            fn index_mut(&mut self, role: Role) -> &mut T {
+                match role { $(Role::$role => &mut self.$field),+ }
+            }
+        }
+    };
+}
+role_map!(Header => header, Row => row, Number => number, Pinned => pinned, Total => total);
+
 pub(super) struct Metrics {
-    pub text: [Text; 5],
+    pub text: RoleMap<Text>,
     pub places: Places,
     scales: Option<Arc<[Option<Scale>]>>,
     header: bool,
@@ -177,14 +210,8 @@ impl Default for Metrics {
 impl Metrics {
     fn from_style(style: &Style) -> Self {
         Self {
-            text: [
-                style.head.clone(),
-                style.row.clone(),
-                style.number.resolve(&style.row),
-                style.pinned.resolve(&style.head),
-                style.total.resolve(&style.head),
-            ]
-            .map(|mut text| {
+            text: RoleMap::new(|role| {
+                let mut text = style.resolved_text(role);
                 // Paint and alignment do not change advances or shaping.
                 text.ink = pell_views::table_style::Ink::Normal;
                 text.underline = false;
@@ -245,8 +272,8 @@ impl Metrics {
         let reserve_body = !header
             || total
             || numeric
-            || self.text[Role::Row as usize] != Metrics::default().text[Role::Row as usize]
-            || self.text[Role::Header as usize] != Metrics::default().text[Role::Header as usize];
+            || self.text[Role::Row] != Metrics::default().text[Role::Row]
+            || self.text[Role::Header] != Metrics::default().text[Role::Header];
         [
             header.then_some(Role::Header),
             (body && reserve_body).then_some(data),
@@ -317,7 +344,7 @@ fn system_faces_keep_grid_weights_and_number_features() {
         editorial.apply(pell_views::table_style::Change::Font(family.clone()));
         let metrics = Metrics::from_style(&editorial);
         for (role, weight) in [(Role::Header, 600.), (Role::Row, 400.), (Role::Total, 600.)] {
-            let font = native_font(&base, &metrics.text[role as usize]);
+            let font = native_font(&base, &metrics.text[role]);
             assert_eq!(font.weight, FontWeight(weight));
             if family == Family::Rounded {
                 assert_eq!(font.features.0, base.features.0);
@@ -329,5 +356,44 @@ fn system_faces_keep_grid_weights_and_number_features() {
                 assert_eq!(font.family.as_str(), ".AppleSystemUIFontSerif");
             }
         }
+    }
+}
+
+#[test]
+fn each_role_keeps_its_face_from_projection_to_shaping_and_paint() {
+    use pell_views::table_style::{Layout, Theme};
+    let mut style = Style::default();
+    let cases = [
+        (Role::Header, Family::Serif),
+        (Role::Row, Family::Mono),
+        (Role::Number, Family::Rounded),
+        (Role::Pinned, Family::Sans),
+        (Role::Total, Family::Family("Test".into())),
+    ];
+    for (role, font) in &cases {
+        pell_views::presentation::styles::font(&mut style, Some(*role), font.clone());
+    }
+    let mut metrics = Metrics::from_style(&style);
+    let grid = style.resolve(
+        Layout {
+            columns: 3,
+            rows: 4,
+            header: true,
+            pins: 1,
+            total: true,
+        },
+        Theme::default(),
+    );
+    let faces = metrics.text.map(|text| text.font.clone());
+    for (role, font) in cases {
+        assert_eq!(faces[role], font);
+        assert_eq!(grid.text(role).font, font);
+        assert_eq!(
+            pell_views::presentation::styles::resolved(&style, role).font,
+            font
+        );
+    }
+    for (role, text) in metrics.text.entries_mut() {
+        assert_eq!(text.font, faces[role]);
     }
 }

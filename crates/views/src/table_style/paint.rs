@@ -97,6 +97,22 @@ pub struct Resolved {
 }
 
 impl Style {
+    /// Resolve linked fields once, using the same parent for editing, shaping and paint.
+    pub fn resolved_text(&self, role: Role) -> Text {
+        let (base, own) = self.text_source(role);
+        own.map_or_else(|| base.clone(), |fields| fields.resolve(base))
+    }
+
+    pub(crate) fn text_source(&self, role: Role) -> (&Text, Option<&Overrides>) {
+        match role {
+            Role::Header => (&self.head, None),
+            Role::Row => (&self.row, None),
+            Role::Number => (&self.row, Some(&self.number)),
+            Role::Pinned => (&self.head, Some(&self.pinned)),
+            Role::Total => (&self.head, Some(&self.total)),
+        }
+    }
+
     pub fn resolve(&self, mut layout: Layout, theme: Theme) -> Resolved {
         let mut s = self.clone();
         layout.pins = layout.pins.min(layout.columns.saturating_sub(1));
@@ -125,9 +141,9 @@ impl Style {
         Resolved {
             layout,
             theme,
-            number: s.number.resolve(&s.row),
-            pinned: s.pinned.resolve(&s.head),
-            total: s.total.resolve(&s.head),
+            number: s.resolved_text(Role::Number),
+            pinned: s.resolved_text(Role::Pinned),
+            total: s.resolved_text(Role::Total),
             style: s,
         }
     }

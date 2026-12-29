@@ -154,7 +154,6 @@ fn fixed_widths(grid: &GridState<'_, impl Deref<Target = TablePane>>) -> Widths 
         key: grid.index_key(),
         fonts: metrics
             .text
-            .each_ref()
             .map(|text| typography::native_font(&font, text)),
         font,
         columns: Automatic::new(&natural, None).expect("positive widths"),
@@ -747,7 +746,7 @@ fn filtered_resize_and_compact_refine_once_and_keep_scrolling_widths() {
 #[test]
 fn sample_boundary_evicts_departed_previews_and_reuses_multiline_marker() {
     let mut previews = Previews::default();
-    let fonts = std::array::from_fn(|_| gpui::font("system-ui"));
+    let fonts = RoleMap::new(|_| gpui::font("system-ui"));
     let mut read = |last: &str, outside: &str| {
         let source = format!("head\n{}{}\n{}", "\"a\nb\"\n".repeat(126), last, outside);
         let grid = synthetic(source.as_bytes(), COMMA).expect("sample");

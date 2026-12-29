@@ -624,13 +624,8 @@ pub fn font(s: &mut Style, role: Option<Role>, font: Font) {
     }
 }
 fn text(s: &Style, role: Role) -> TextBlock {
-    let (t, own) = match role {
-        Role::Header => (s.head.clone(), None),
-        Role::Row => (s.row.clone(), None),
-        Role::Number => (s.number.resolve(&s.row), Some(&s.number)),
-        Role::Pinned => (s.pinned.resolve(&s.head), Some(&s.pinned)),
-        Role::Total => (s.total.resolve(&s.head), Some(&s.total)),
-    };
+    let t = s.resolved_text(role);
+    let (_, own) = s.text_source(role);
     let link = own.map(|o| {
         let mut style = s.clone();
         *linked(&mut style, role).expect("linked role") = Overrides::default();
@@ -800,13 +795,7 @@ fn text(s: &Style, role: Role) -> TextBlock {
 }
 
 pub fn resolved(s: &Style, role: Role) -> Text {
-    match role {
-        Role::Header => s.head.clone(),
-        Role::Row => s.row.clone(),
-        Role::Number => s.number.resolve(&s.row),
-        Role::Pinned => s.pinned.resolve(&s.head),
-        Role::Total => s.total.resolve(&s.head),
-    }
+    s.resolved_text(role)
 }
 
 /// Reset exactly one set, preserving unrelated overrides, including hidden ones.

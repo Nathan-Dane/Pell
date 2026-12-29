@@ -227,3 +227,137 @@ fn close_notice_survives_discard_save_and_failed_save_with_a_successor_or_empty_
     }
     fs::remove_dir_all(dir).expect("remove fixtures");
 }
+
+#[cfg(windows)]
+mod native {
+    use super::*;
+    use gpui::{Context, Window};
+    use pell_views::presentation::files::{Opened, labels};
+    use std::{cell::Cell, path::Path, rc::Rc};
+
+    fn check_host(
+        check: impl FnOnce(&mut crate::Host, &mut Window, &mut Context<crate::Host>, &Path) + 'static,
+    ) {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("pell-close-check-{}-{unique}", std::process::id()));
+        fs::create_dir(&dir).expect("new directory");
+        let path = dir.canonicalize().expect("folder").join("note.txt");
+        fs::write(&path, "original").expect("note");
+        let files = Files::native(&[]);
+        let mut sessions = WindowSessions::new(files.open(path.clone()).expect("note").into());
+        edit(editor(&mut sessions));
+        let completed = Rc::new(Cell::new(false));
+        let done = completed.clone();
+        let title = "Close checks";
+        pell_platform::run(title, move |window, cx| {
+            let mut host =
+                crate::build_host(title, sessions, Some((files, None)), None)(window, cx);
+            check(&mut host, window, cx, &path);
+            window.defer(cx, move |_, cx| {
+                done.set(true);
+                cx.quit();
+            });
+            host
+        });
+        fs::remove_dir_all(dir).expect("remove fixtures");
+        assert!(completed.get());
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop session"]
+    fn a_missing_comparison_after_cancel_waits_for_the_mark_to_commit() {
+        check_host(|host, window, cx, path| {
+            host.sessions.begin_window_close();
+            let d = prompt(&mut host.sessions);
+            let request = d.request();
+            let flow = &mut host.file_lifecycle;
+            flow.set_decision(d);
+            let job = flow.start_save(host.sessions.file_source()).expect("save");
+            let work = host.sessions.start_write(flow, job).expect("writer");
+            assert!(matches!(
+                flow.answer_leave(&mut host.sessions, request, CloseAnswer::Cancel),
+                Some(Transition::Stay)
+            ));
+            let p = editor(&mut host.sessions);
+            p.mark_source(&p.source_capture().expect("target"), Some(0..1), "日", None)
+                .expect("compose");
+            let marked = p.source_capture().expect("mark");
+            fs::remove_file(path).expect("missing");
+            host.file_result(work.execute(Files::native(&[])), window, cx);
+            assert!(editor(&mut host.sessions).original_unavailable());
+            assert!(host.panel.is_none());
+            assert_eq!(host.background_file_feedback(), Some(labels::FILE_MISSING));
+            let palette = crate::window_palette(window);
+            assert!(host.save_review(palette, window, cx).is_none());
+            let p = editor(&mut host.sessions);
+            assert!(p.source_input().expect("mark").marked.is_some());
+            p.unmark_source(&marked).expect("commit");
+            assert!(host.save_review(palette, window, cx).is_some());
+            assert!(
+                host.file_review_focus()
+                    .is_some_and(|focus| focus.is_focused(window))
+            );
+            assert_eq!(
+                editor(&mut host.sessions)
+                    .source_input()
+                    .expect("text")
+                    .text,
+                "日original"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop session"]
+    fn stale_discard_returns_to_the_changed_tab_and_explains_once() {
+        check_host(|host, window, cx, path| {
+            let first = host.sessions.active_id().expect("first");
+            let mut second = Presenter::untitled();
+            edit(&mut second);
+            host.add_background_document(Opened::Editable(second));
+            let work = host.sessions.start_recheck().expect("comparison");
+            fs::remove_file(path).expect("missing");
+            let reply = work.execute(Files::native(&[]));
+            host.sessions.begin_window_close();
+            let d = prompt(&mut host.sessions);
+            let request = d.request();
+            assert!(matches!(
+                host.sessions
+                    .answer_decision(d, request, CloseAnswer::Discard),
+                Transition::Proceed(Continuation::Close)
+            ));
+            host.finish_desktop_close(window, cx);
+            assert_ne!(host.sessions.active_id(), Some(first));
+            assert!(host.sessions.finish_recheck(reply));
+            let request = host.file_lifecycle.decision().expect("second").request();
+            assert!(matches!(
+                host.file_lifecycle
+                    .answer_leave(&mut host.sessions, request, CloseAnswer::Discard),
+                Some(Transition::Proceed(Continuation::Close))
+            ));
+            host.dialog = None;
+            host.finish_desktop_close(window, cx);
+            assert_eq!(host.sessions.count(), 2);
+            assert_eq!(host.sessions.active_id(), Some(first));
+            assert_eq!(
+                host.file_messages(None)
+                    .filter(|m| &*m.text
+                        == "This note changed while you were closing. Close again to check it.")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                editor(&mut host.sessions)
+                    .source_input()
+                    .expect("text")
+                    .text,
+                "xoriginal"
+            );
+            assert!(host.sessions.items().all(|(_, screen)| screen.dirty()));
+        });
+    }
+}

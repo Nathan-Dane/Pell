@@ -218,11 +218,7 @@ impl WindowSessions {
         Ok(work)
     }
 
-    pub const OPEN_LISTED: Definition = Definition {
-        id: "files.open_listed",
-        access: &[Access::Open],
-        purpose: "Open a displayed file or return its existing tab.",
-    };
+    pub const OPEN_LISTED: Definition = pell_actions::command::OPEN_LISTED;
     pub const REFRESH_FILES: Definition = Definition {
         id: "files.refresh",
         access: &[Access::View],
@@ -283,13 +279,20 @@ impl WindowSessions {
     /// The worker stopped without a reply, including a failed thread start.
     pub fn fail_open(&mut self, generation: u64, path: std::path::PathBuf) -> OpenResult {
         self.system.settle_first(generation);
-        match self.workspace.resolve_open(generation, false) {
+        let result = match self.workspace.resolve_open(generation, false) {
             Some(_) => OpenResult::Failed(path, FileError::Read),
             None => OpenResult::Ignore,
-        }
+        };
+        self.route_listed(generation, result)
     }
 
     pub fn finish_open(&mut self, reply: OpenReply) -> OpenResult {
+        let id = reply.generation();
+        let result = self.resolve_open(reply);
+        self.route_listed(id, result)
+    }
+
+    fn resolve_open(&mut self, reply: OpenReply) -> OpenResult {
         let targets = self.targets();
         let OpenReply {
             request,

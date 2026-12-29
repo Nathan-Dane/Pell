@@ -19,6 +19,7 @@ use std::{
 
 pub mod browser;
 mod edit;
+mod files;
 pub mod find;
 pub use edit::HostInput;
 mod table_move;
@@ -84,6 +85,7 @@ pub struct WindowSessions {
     pub(crate) system: SystemOpens,
     pub(crate) rechecks: Rechecks,
     browser: Browser,
+    listed: Vec<files::Pending>,
 }
 
 impl WindowSessions {
@@ -102,6 +104,7 @@ impl WindowSessions {
             system: Default::default(),
             rechecks: Rechecks::default(),
             browser: Browser::default(),
+            listed: Vec::new(),
         }
     }
 

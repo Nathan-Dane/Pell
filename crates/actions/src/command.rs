@@ -33,3 +33,84 @@ pub trait DocumentPort {
     fn read(&self) -> Result<DocumentText, Rejection>;
     fn edit(&mut self, expected: Snapshot, edit: Edit<'_>) -> Result<EditOutcome, Rejection>;
 }
+
+pub const FILES_LIST: Definition = Definition {
+    id: "files.list",
+    access: &[Access::Open],
+    purpose: "List displayed rows at the granted folder location.",
+};
+
+pub const OPEN_LISTED: Definition = Definition {
+    id: "files.open_listed",
+    access: &[Access::Open],
+    purpose: "Open a displayed file or return its existing tab.",
+};
+
+/// Only the owner can interpret the row token. The name is never a path input.
+#[derive(Debug)]
+pub struct ListedRow<T, S> {
+    pub id: u64,
+    pub target: T,
+    pub name: String,
+    pub kind: crate::browse::EntryKind,
+    pub folder: Option<S>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenFailure {
+    Unavailable,
+    Busy,
+    Stale,
+    Gone,
+    EarlierVersion,
+    Ambiguous,
+    Unverified,
+    Unsupported,
+    Changed,
+    Read,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ListedOpen {
+    pub open: OpenId,
+    pub already_open: bool,
+}
+
+/// The host retains a copy until the last ownership recheck.
+#[derive(Clone)]
+pub struct OpenRequest {
+    pub id: u64,
+    result: std::sync::Arc<std::sync::OnceLock<Result<ListedOpen, OpenFailure>>>,
+}
+
+impl OpenRequest {
+    pub fn new(id: u64) -> Self {
+        Self {
+            id,
+            result: Default::default(),
+        }
+    }
+
+    pub fn finish(self, result: Result<ListedOpen, OpenFailure>) {
+        self.result
+            .set(result)
+            .expect("one terminal result per open");
+    }
+
+    pub fn outcome(&self) -> Result<Option<ListedOpen>, OpenFailure> {
+        self.result.get().copied().transpose()
+    }
+}
+
+/// Bound to one window. Each visit, including Back, gets a fresh identity.
+pub trait FilesPort {
+    type Target;
+    type FolderState;
+
+    fn visit(&self) -> Option<u32>;
+    fn list(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Vec<ListedRow<Self::Target, Self::FolderState>>;
+    fn start(&mut self, target: Self::Target) -> Result<OpenRequest, OpenFailure>;
+}

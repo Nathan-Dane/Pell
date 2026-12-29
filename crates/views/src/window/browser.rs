@@ -52,6 +52,7 @@ pub struct FolderPicker(u32);
 pub struct Browser {
     files: BrowseFiles,
     tree: Option<Tree>,
+    visit_id: Option<u32>,
     history: Vec<Tree>,
     picker: Option<u32>,
     opening: Option<u32>,
@@ -124,6 +125,7 @@ impl Browser {
         Self {
             files,
             tree: None,
+            visit_id: None,
             history: Vec::new(),
             picker: None,
             opening: None,
@@ -274,6 +276,7 @@ impl Browser {
         self.retire_choice();
         self.clear_filter();
         tree.set_folders_first(self.folders_first);
+        self.visit_id = Some(mint());
         if let Some(mut left) = self.tree.replace(tree) {
             left.stop();
             self.garbage.push(Box::new(left));
@@ -282,7 +285,13 @@ impl Browser {
         true
     }
 
+    // Back restores an older tree, but never its authorization.
+    pub(super) fn visit_id(&self) -> Option<u32> {
+        self.visit_id
+    }
+
     fn visit(&mut self, tree: Tree) {
+        self.visit_id = Some(mint());
         self.clear_filter();
         let base = tree.base;
         if let Some(mut left) = self.tree.replace(tree) {
@@ -654,6 +663,12 @@ impl Browser {
     /// The rows in a range. The cost depends on the range, not on the folder.
     pub fn rows(&self, range: Range<usize>) -> impl Iterator<Item = Row<'_>> {
         (range.start..range.end.min(self.count())).filter_map(move |row| self.row(row))
+    }
+
+    /// An older filter can still display entries removed by a refresh.
+    pub(super) fn current_rows(&self, range: Range<usize>) -> impl Iterator<Item = Row<'_>> {
+        self.rows(range)
+            .filter(|row| self.resolve(&row.target).is_some())
     }
 
     pub fn row(&self, row: usize) -> Option<Row<'_>> {

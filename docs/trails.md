@@ -340,6 +340,15 @@ for a press, keyboard release or accessibility click. The
 displayed target in `start_listed_open` and reserves a read. A worker opens
 the file and keeps the same pin across ownership retries.
 
+For the in-process route, follow the [Files client](../crates/mcp/src/files.rs)
+through the [window port](../crates/views/src/window/files.rs). Run jobs from
+`take_listed_work` off the input thread. Deliver through `finish_open`
+and run every `Retry` on a worker. Use `fail_open` if a worker fails.
+`route_listed` settles the client's request and returns `Ignore` so the
+host cannot install a second tab. Run
+`cargo test --locked -p pell-mcp --test files` for grant isolation,
+stale rows, ownership retries, dirty tabs and close handling.
+
 1. [Actions](../crates/actions/src/browse.rs) issues a `ListedFile` only from an
    entry reported as a file. If a row has no file, start at `ListedEntry::file`.
    `ListedFile::open` joins the names for one request and translates the error.

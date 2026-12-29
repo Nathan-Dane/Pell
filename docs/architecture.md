@@ -140,6 +140,23 @@ insertion or inside replaced text, affinity chooses the side. If endpoints
 meet or cross, keep one caret at the mapped head. A changed initiating edit ends at the new
 range's end. An identical replacement leaves both selections alone.
 
+## In-process Files grant
+
+The [Files client](../crates/mcp/src/files.rs) needs a separate Open grant
+for one visit to a folder. Returning with Back starts a new visit.
+`files.list` checks up to 128 displayed positions from the supplied offset
+and skips rows that a refresh has retired. `files.open_listed` takes the
+browser's row token and checks visibility again. Neither command accepts
+a path. The completed request returns a tab ID and whether the file was
+already open. Reading or editing the document still requires its own grant.
+
+The [window port](../crates/views/src/window/files.rs) refuses to start
+without an open tab. It uses the same read slots, pins and ownership checks
+as the sidebar. A new tab opens in the background. Reusing an existing tab
+preserves its edits, history and focus. A pending read blocks closing a tab.
+Window close abandons the read. Only the initiating grant can poll the
+result, and revocation or a change of visit denies further requests.
+
 ## Document history and lifetime
 
 Document owns a persistent piece tree and one revisioned history. The tree

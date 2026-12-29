@@ -1,8 +1,10 @@
-//! In-process document commands. No listener or external access is enabled.
+//! In-process document and Files commands. No listener or external access is enabled.
+pub mod files;
+
 use pell_actions::{
     DOCUMENT_READ, DOCUMENT_REDO, DOCUMENT_REPLACE, DOCUMENT_UNDO, Edit, EditOutcome, OpenId,
     Rejection, Snapshot,
-    command::{Access, Definition, DocumentPort, DocumentText},
+    command::{Access, Definition, DocumentPort, DocumentText, FILES_LIST, OPEN_LISTED},
 };
 
 pub fn commands() -> &'static [Definition] {
@@ -11,6 +13,8 @@ pub fn commands() -> &'static [Definition] {
         DOCUMENT_REPLACE,
         DOCUMENT_UNDO,
         DOCUMENT_REDO,
+        FILES_LIST,
+        OPEN_LISTED,
     ]
 }
 
@@ -372,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn every_listed_command_runs_and_has_a_unique_id() {
+    fn every_document_command_runs_and_discovery_ids_are_unique() {
         let mut port = Port::new(Session::new("a".into()));
         let grant = Grant::new(&port, Access::Edit).expect("granted");
         let mut client = Client::new(&grant, &mut port);
@@ -393,7 +397,9 @@ mod tests {
             snapshot = client.invoke(snapshot, edit).expect("granted").snapshot();
             assert_eq!(client.read().expect("granted").text, expected);
         }
-        assert_eq!(commands(), ran);
+        assert_eq!(&commands()[..ran.len()], ran);
+        let ids: std::collections::HashSet<_> = commands().iter().map(|d| d.id).collect();
+        assert_eq!(ids.len(), commands().len());
         assert_eq!(
             commands()
                 .iter()
@@ -403,7 +409,9 @@ mod tests {
                 "document.read",
                 "document.replace",
                 "document.undo",
-                "document.redo"
+                "document.redo",
+                "files.list",
+                "files.open_listed"
             ]
         );
     }

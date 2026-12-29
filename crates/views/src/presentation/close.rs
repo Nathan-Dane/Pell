@@ -90,6 +90,10 @@ impl CloseRequest {
         self.protected
     }
 
+    pub fn has_edits(&self) -> bool {
+        self.modified
+    }
+
     pub fn is_new(&self) -> bool {
         self.destination == Destination::New
     }
@@ -99,6 +103,13 @@ impl CloseRequest {
     }
 
     pub fn title(&self, can_save: bool) -> &'static str {
+        if !self.modified {
+            return match self.destination {
+                Destination::Close => en::CLOSE_DOCUMENT,
+                Destination::New => en::START_NEW,
+                Destination::Open => en::OPEN_ANOTHER,
+            };
+        }
         if !can_save {
             return en::DISCARD_UNSAVED_CHANGES;
         }
@@ -114,7 +125,9 @@ impl CloseRequest {
     }
 
     pub fn summary(&self, can_save: bool) -> &'static str {
-        if can_save {
+        if !self.modified {
+            en::DISCARD_DOCUMENT
+        } else if can_save {
             en::LEAVE_SAVE_WARNING
         } else {
             self.warning()
@@ -213,6 +226,31 @@ impl Presenter {
         }
     }
 
+    /// Draw each independent reason, even when two attempts name the same file.
+    pub fn close_files(&self, request: CloseRequest) -> Vec<(String, &'static str)> {
+        if self.pending_close() != Some(request) {
+            return Vec::new();
+        }
+        let mut files = Vec::new();
+        if self.original_unavailable()
+            && let Some(path) = self.destination()
+        {
+            files.push((
+                CloseRequest::native_label(path.as_os_str()),
+                en::file::ORIGINAL_UNAVAILABLE,
+            ));
+        }
+        if let Some(state) = self.save_refusal() {
+            files.extend(state.entries.iter().map(|entry| {
+                (
+                    CloseRequest::native_label(entry.destination.as_os_str()),
+                    entry.reason(),
+                )
+            }));
+        }
+        files
+    }
+
     /// The current name, unsaved state and native path, independent of any
     /// staged replacement or path chosen in a child Save As.
     pub fn close_item(
@@ -225,18 +263,26 @@ impl Presenter {
         if editor.close != Some(*request) {
             return None;
         }
+        let status = if request.has_edits() {
+            en::UNSAVED_EDITS
+        } else {
+            en::file::CHECK_SAVE
+        };
         if let Some(path) = self.destination() {
             let name = path.file_name().unwrap_or(path.as_os_str());
-            return Some((
-                CloseRequest::native_label(name),
-                en::UNSAVED_EDITS,
-                Some(path),
-            ));
+            return Some((CloseRequest::native_label(name), status, Some(path)));
         }
         let (name, state) = if editor.session.is_untitled() {
-            (en::UNTITLED_NAME, en::UNSAVED_EDITS)
+            (en::UNTITLED_NAME, status)
         } else if editor.session.source_only() {
-            (en::COPY_NAME, en::TEMPORARY_COPY)
+            (
+                en::COPY_NAME,
+                if request.has_edits() {
+                    en::TEMPORARY_COPY
+                } else {
+                    status
+                },
+            )
         } else {
             (en::SAMPLE, en::UNSAVED_EDITS)
         };

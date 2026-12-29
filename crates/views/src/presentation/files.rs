@@ -54,10 +54,19 @@ pub struct FileDetails<'a> {
     pub identity: NoteIdentity,
     destination: Option<&'a Path>,
     read_only: bool,
+    protected: bool,
     disk_warning: Option<&'static str>,
 }
 
+fn needs_confirmation(modified: bool, protected: bool) -> bool {
+    modified || protected
+}
+
 impl FileDetails<'_> {
+    pub fn needs_confirmation(&self) -> bool {
+        needs_confirmation(self.identity.modified, self.protected)
+    }
+
     pub fn open_target(&self) -> Option<OpenTarget> {
         if let Some(reader) = self.reader {
             return Some(OpenTarget::inspection(
@@ -84,6 +93,8 @@ impl FileDetails<'_> {
             warning
         } else if self.identity.modified {
             labels::UNSAVED_EDITS
+        } else if self.protected {
+            labels::CHECK_SAVE
         } else if self.destination.is_none() {
             labels::DRAFT
         } else {
@@ -97,7 +108,7 @@ impl FileDetails<'_> {
             Some(Icon::Lock)
         } else if self.disk_warning.is_some() {
             Some(Icon::FileChanged)
-        } else if self.identity.modified {
+        } else if self.needs_confirmation() {
             Some(Icon::FileMarked)
         } else {
             self.destination.map(|_| Icon::Saved)
@@ -139,6 +150,7 @@ impl FileDetails<'_> {
             destination: Some(path),
             version: None,
             read_only: true,
+            protected: false,
             disk_warning: None,
         }
     }
@@ -304,6 +316,19 @@ pub struct SaveEntry {
 }
 
 impl SaveEntry {
+    pub fn reason(&self) -> &'static str {
+        match &self.evidence {
+            SaveEvidence::Unclear { .. } => labels::UNCLEAR_DOCUMENT,
+            SaveEvidence::Unsettled { version, .. } if version.is_settled() => {
+                labels::SAVE_CURRENT_TEXT
+            }
+            SaveEvidence::Unsettled {
+                unchanged: true, ..
+            } => labels::UNSETTLED_CHECK,
+            SaveEvidence::Unsettled { .. } => labels::UNSETTLED_WRITE,
+        }
+    }
+
     fn follows(&self, path: &Path, expected: Option<&DiskVersion>) -> bool {
         let held = match &self.evidence {
             SaveEvidence::Unclear { expected } => expected.as_ref(),
@@ -431,10 +456,26 @@ impl SaveRefusal {
         }
     }
 
+    pub fn current_receipt(&self) -> Option<&SaveEntry> {
+        self.entries
+            .last()
+            .filter(|a| a.id == self.id && self.latest.is_none())
+    }
+
     pub fn message(&self) -> &'static str {
-        self.latest
-            .as_ref()
-            .map_or(labels::SAVED_UNCLEAR, |a| a.error.message())
+        if let Some(attempt) = &self.latest {
+            attempt.error.message()
+        } else if let Some(entry) = self.current_receipt() {
+            entry.reason()
+        } else if self
+            .entries
+            .iter()
+            .any(|a| matches!(a.evidence, SaveEvidence::Unsettled { .. }))
+        {
+            labels::SAVED_CHECK
+        } else {
+            labels::SAVED_UNCLEAR
+        }
     }
 
     pub fn retry(&self) -> Option<&SaveAttempt> {
@@ -458,7 +499,7 @@ impl super::Editor {
     }
 
     pub(super) fn needs_confirmation(&self) -> bool {
-        self.modified() || self.protected()
+        needs_confirmation(self.modified(), self.protected())
     }
 }
 
@@ -891,6 +932,8 @@ impl Presenter {
         } else if let Model::Editor(e) = &self.0 {
             if e.modified() {
                 labels::MODIFIED
+            } else if e.protected() {
+                labels::CHECK_SAVE
             } else if e.session.saved.is_some() {
                 labels::CLEAN
             } else {
@@ -918,6 +961,7 @@ impl Presenter {
                 _ => None,
             },
             read_only: false,
+            protected: self.protected(),
             disk_warning: self.disk_warning(),
         })
     }

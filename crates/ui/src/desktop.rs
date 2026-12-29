@@ -94,6 +94,7 @@ pub(super) struct Tabs {
     /// The painted document status, local to its pane. Its details open above it.
     pub status: Option<pell_design::placement::LowerBounds>,
     pub pristine: bool,
+    pub(super) rechecked: bool,
 }
 
 impl Tabs {
@@ -266,7 +267,7 @@ impl Host {
             && self
                 .sessions
                 .active()
-                .is_some_and(|current| !current.dirty() && current.path().is_none());
+                .is_some_and(|current| !current.needs_confirmation() && current.path().is_none());
         let screen = Screen::from(opened);
         let outgoing = self.exchange(NativeState::default());
         if replace {
@@ -987,7 +988,13 @@ impl Host {
 
     /// Resizing and finished file work change what an open menu may offer.
     /// Update it after this render, before the next input arrives.
-    pub(super) fn follow_commands(&self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn follow_commands(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.tabs.rechecked) && self.tabs.list.is_some() {
+            let host = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = host.update(cx, |host, cx| host.refresh_tab_list(window, cx));
+            });
+        }
         let stale = self.tabs.menu.as_ref().is_some_and(|menu| {
             self.command_rows(menu.page)
                 .is_some_and(|next| !same_commands(&menu.rows, &next))
@@ -1677,7 +1684,14 @@ impl Host {
                     let fitted = fit_title(name, folder, tabs[index].shared, room, |text| {
                         title_width(window, text)
                     });
-                    let label = text::tab_name(title, tab.modified);
+                    let label = if tab.modified
+                        && let Some((_, screen)) = self.sessions.at(index)
+                        && !screen.dirty()
+                    {
+                        text::save_reason(title, text::CHECK_SAVE)
+                    } else {
+                        text::tab_name(title, tab.modified)
+                    };
                     let ink = if tab.active {
                         tab_ink(p, true)
                     } else {
@@ -2174,7 +2188,11 @@ fn tab_hint(details: &FileDetails<'_>) -> String {
     let file = &details.identity;
     format!(
         "{}\n{}",
-        text::tab_name(&file.name, file.modified),
+        if !file.modified && details.needs_confirmation() {
+            text::save_reason(&file.name, details.state())
+        } else {
+            text::tab_name(&file.name, file.modified)
+        },
         details.destination_label()
     )
 }

@@ -512,6 +512,11 @@ impl Host {
                 }
             });
         let ink = if menu.is_some() { p.ink } else { p.disabled };
+        let mut file = file;
+        file.modified = self
+            .sessions
+            .active()
+            .is_some_and(Screen::needs_confirmation);
         file_face(button, p, file, warning, ink, chrome)
     }
 
@@ -1306,6 +1311,9 @@ impl Host {
             self.show_file_failure(window, cx);
             return;
         };
+        if let Some(dialog) = &self.dialog {
+            window.focus(&dialog.cancel, cx);
+        }
         if let Some(owner) = self.sessions.writer() {
             self.file_notice.remove_save(owner);
         }
@@ -1323,7 +1331,7 @@ impl Host {
     }
 
     /// Compare the note in front with its file, if that is due. The read runs
-    /// off the input thread and can only change a warning.
+    /// off the input thread and can also change the unsaved mark.
     pub(super) fn recheck_file(&mut self, cx: &mut Context<Self>) {
         let Some(files) = self.files else { return };
         let Some(work) = self.sessions.start_recheck() else {
@@ -1335,6 +1343,14 @@ impl Host {
             // Closing the window drops the host and its pending result.
             let _ = host.update(cx, |host, cx| {
                 if host.sessions.finish_recheck(reply) {
+                    host.tabs.rechecked = true;
+                    let before = host.file_lifecycle.decision().map(|d| d.request());
+                    if let Some(Screen::Example(p)) = host.sessions.active_mut() {
+                        host.file_lifecycle.refresh_decision(p);
+                    }
+                    if before != host.file_lifecycle.decision().map(|d| d.request()) {
+                        host.reset_leave_details();
+                    }
                     cx.notify();
                 }
                 host.recheck_file(cx);
@@ -1358,6 +1374,7 @@ impl Host {
         else {
             return;
         };
+        self.reset_leave_details();
         self.file_notice.publish(&self.sessions, owner, attempt);
         cx.notify();
         if save_as && matches!(result, FileCompletion::Saved) {
@@ -2537,7 +2554,10 @@ fn standard_menus_only_contain_supported_commands_and_compact_status() {
         (FileError::Exists, "Name taken · Choose a new name"),
         (FileError::Invalid, "Unsupported control characters"),
         (FileError::Stale, "Document changed · Check destination"),
-        (FileError::Missing, "File moved or deleted · Use Save As"),
+        (
+            FileError::Missing,
+            "File moved or deleted · Use Save\u{a0}As",
+        ),
         (
             FileError::Unreadable,
             "Cannot compare that file · Choose a new name",

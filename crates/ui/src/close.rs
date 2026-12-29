@@ -108,6 +108,7 @@ struct Feedback {
 impl Feedback {
     fn full(&self) -> String {
         match &self.location {
+            Some(name) if self.failed => labels::save_reason(name, &self.message),
             Some(location) => format!("{} · {location}", self.message),
             None => self.message.clone(),
         }
@@ -117,7 +118,13 @@ impl Feedback {
     /// It shortens the name first, since the location tells files apart.
     fn visible(&self, width: f32, measure: impl Fn(&str) -> f32) -> String {
         if self.failed {
-            return self.message.clone();
+            return match &self.location {
+                Some(name) => labels::save_reason(
+                    &filename::fit_middle(name, "", width / 2., &measure),
+                    &self.message,
+                ),
+                None => self.message.clone(),
+            };
         }
         let location = self.location.as_ref().map_or_else(String::new, |location| {
             format!(
@@ -165,13 +172,45 @@ fn leave_save_feedback(
     }
 }
 
+fn leave_label(command: FileCommand, protected: bool) -> (&'static str, &'static str) {
+    match command {
+        FileCommand::Save if protected => (labels::TRY_AGAIN, labels::TRY_AGAIN),
+        FileCommand::SaveAs => (labels::LEAVE_SAVE_AS, command.label()),
+        _ => (command.label(), command.label()),
+    }
+}
+
+// Cancel comes first in the footer. Only the ordinary, unprotected
+// question keeps its historical Discard, Save order.
+fn leave_actions<T>(
+    protected: bool,
+    primary: Option<T>,
+    copy: Option<T>,
+    discard: T,
+) -> [Option<T>; 3] {
+    if protected || copy.is_some() {
+        [primary, copy, Some(discard)]
+    } else {
+        [Some(discard), primary, None]
+    }
+}
+
+fn file_description(state: &str, files: &[(String, &'static str)]) -> String {
+    let mut description = state.to_owned();
+    for (path, reason) in files {
+        description.push('\n');
+        description.push_str(&labels::save_reason(path, reason));
+    }
+    description
+}
+
 pub(super) struct Dialog {
     pub cancel: FocusHandle,
     pub(super) note_backdrop_offset: Rc<Cell<Option<Pixels>>>,
     save: FocusHandle,
+    save_as: FocusHandle,
     discard: FocusHandle,
     previous: FocusHandle,
-    item: (String, &'static str, Option<PathBuf>),
     places: RefCell<Places>,
     details: ScrollHandle,
     wheel_remainder: Rc<Cell<f32>>,
@@ -271,21 +310,15 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(Screen::Example(presenter)) = self.sessions.active() else {
-            unreachable!("leave confirmation needs an editor");
-        };
-        let (name, state, path) = presenter
-            .close_item(&decision.request())
-            .expect("active leave item");
         self.tab_navigation = window.last_input_was_keyboard();
         self.file_lifecycle.set_decision(decision);
         let dialog = self.dialog.insert(Dialog {
             cancel: cx.focus_handle().tab_stop(true),
             note_backdrop_offset: Rc::default(),
             save: cx.focus_handle().tab_stop(true),
+            save_as: cx.focus_handle().tab_stop(true),
             discard: cx.focus_handle().tab_stop(true),
             previous: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
-            item: (name, state, path.map(ToOwned::to_owned)),
             places: RefCell::default(),
             details: ScrollHandle::new(),
             wheel_remainder: Rc::new(Cell::new(0.)),
@@ -323,6 +356,8 @@ impl Host {
             Transition::Confirm(decision) => {
                 self.file_lifecycle.set_decision(decision);
                 self.dialog = Some(dialog);
+                self.reset_leave_details();
+                self.focus_leave_save(window, cx);
             }
             Transition::Stay => {
                 self.file_failure = None;
@@ -341,6 +376,14 @@ impl Host {
         }
     }
 
+    pub(super) fn reset_leave_details(&mut self) {
+        if let Some(dialog) = &self.dialog {
+            self.modal_press = None;
+            dialog.details.set_offset(point(px(0.), px(0.)));
+            dialog.wheel_remainder.set(0.);
+        }
+    }
+
     pub(super) fn leave_actions_locked(&self) -> bool {
         self.dialog.is_some() && leave_save_in_flight(self.file_lifecycle.phase())
     }
@@ -351,7 +394,8 @@ impl Host {
             return;
         };
         // Returning to Cancel prevents another Return from reopening the picker.
-        let focus = if self.leave_save_command(decision.request()).is_some()
+        let focus = if !self.leave_actions_locked()
+            && self.leave_save_command(decision.request()).is_some()
             && self.disk_warning().is_none()
             && self.save_refusal().is_none()
         {
@@ -375,7 +419,9 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file_lifecycle.decision().map(Decision::request) != Some(request) {
+        if self.leave_actions_locked()
+            || self.file_lifecycle.decision().map(Decision::request) != Some(request)
+        {
             return;
         }
         self.run_file(self.file_target(), command, window, cx);
@@ -383,9 +429,12 @@ impl Host {
 
     /// A file can finish opening or saving behind the question, so look at the
     /// open files on each frame. That allocates nothing until one changed.
-    fn close_places(&self, dialog: &Dialog) -> (Option<String>, Option<String>) {
-        let (Some(shown), Some(active)) = (dialog.item.2.as_deref(), self.sessions.active_id())
-        else {
+    fn close_places(
+        &self,
+        dialog: &Dialog,
+        shown: Option<&Path>,
+    ) -> (Option<String>, Option<String>) {
+        let (Some(shown), Some(active)) = (shown, self.sessions.active_id()) else {
             return (None, None);
         };
         let mut places = dialog.places.borrow_mut();
@@ -418,16 +467,22 @@ impl Host {
             && matches!(self.sessions.active(), Some(Screen::Example(p)) if p.source_input().is_none());
         let busy = self.leave_actions_locked();
         let phase = self.file_lifecycle.phase();
-        let shown = dialog.item.2.as_deref();
-        let (here, elsewhere) = self.close_places(dialog);
+        let Some(Screen::Example(presenter)) = self.sessions.active() else {
+            unreachable!("leave confirmation needs an editor");
+        };
+        let item = presenter.close_item(&request).expect("active leave item");
+        let shown = item.2;
+        let files = presenter.close_files(request);
+        let (here, elsewhere) = self.close_places(dialog, shown);
         let feedback = if let Some(refusal) = self.save_refusal() {
-            Some(Feedback {
-                message: if refusal.unclear.is_empty() && shown == Some(refusal.destination()) {
-                    refusal.message().to_owned()
-                } else {
-                    refusal.detail()
-                },
-                location: None,
+            // The list already gives the full reason for this receipt.
+            refusal.current_receipt().is_none().then(|| Feedback {
+                message: refusal.message().to_owned(),
+                location: refusal
+                    .latest
+                    .as_ref()
+                    .filter(|_| shown != Some(refusal.destination()))
+                    .map(|attempt| attempt.name()),
                 failed: true,
             })
         } else {
@@ -454,6 +509,7 @@ impl Host {
             let busy = self.file_lifecycle.answer_locked(answer);
             let (kind, focus) = match answer {
                 CloseAnswer::Cancel => (ButtonKind::Normal, &dialog.cancel),
+                CloseAnswer::Discard if busy => (ButtonKind::Disabled, &dialog.discard),
                 CloseAnswer::Discard if note_discard => (ButtonKind::Discard, &dialog.discard),
                 CloseAnswer::Discard => (ButtonKind::Destructive, &dialog.discard),
             };
@@ -467,58 +523,57 @@ impl Host {
             .min_h(px(32.))
             .px_3()
             .font_weight(FontWeight::SEMIBOLD)
-            .when(busy, |el| {
-                el.a11y_synthetic_children(|builder| builder.parent_node().set_disabled())
-            })
             .when(kind == ButtonKind::Discard, |el| {
                 el.child(text_icon(Tool::Discard.icon(), IconSize::Small))
             })
             .child(label);
             if busy {
-                el.track_focus(focus)
+                el
             } else {
                 self.modal_action(el, id, focus, cx, move |host, window, cx| {
                     host.answer_close(&request, answer, window, cx);
                 })
             }
         };
-        let save = save_command.map(|command| {
+        let save = |command: FileCommand, focus: &FocusHandle| {
             let id = command.id();
-            let label = command.label();
-            let kind = ButtonKind::Affirmative;
+            let (label, spoken) = leave_label(command, request.has_protection());
+            let kind = if busy {
+                ButtonKind::Disabled
+            } else {
+                ButtonKind::Affirmative
+            };
             let el = super::controls::keyboard_cue(
-                button(false, cx, p, id, label, kind),
+                button(false, cx, p, id, spoken, kind),
                 self.tab_navigation,
                 p,
                 kind,
-                &dialog.save,
+                focus,
             )
             .min_h(px(32.))
             .aria_keyshortcuts(command.accessible_shortcuts())
-            .min_w(px(88.))
+            .min_w(px(if request.has_protection() { 76. } else { 88. }))
             .px_3()
             .font_weight(FontWeight::SEMIBOLD)
-            .when(busy, |el| {
-                el.a11y_synthetic_children(|builder| builder.parent_node().set_disabled())
-            })
             .child(label);
             if busy {
-                el.track_focus(&dialog.save)
+                el
             } else {
-                self.modal_action(el, id, &dialog.save, cx, move |host, window, cx| {
+                self.modal_action(el, id, focus, cx, move |host, window, cx| {
                     host.tab_navigation = window.last_input_was_keyboard();
                     host.save_before_leave(request, command, window, cx);
                 })
             }
-        });
+        };
+        let discard = answer_button("discard", CloseRequest::DISCARD, CloseAnswer::Discard);
+        let primary = save_command.map(|command| save(command, &dialog.save));
+        let copy = (save_command == Some(FileCommand::Save)
+            && (request.has_protection() || self.sessions.file_source().retry().is_some()))
+        .then(|| save(FileCommand::SaveAs, &dialog.save_as));
+        let actions = leave_actions(request.has_protection(), primary, copy, discard);
         let footer = decision::footer(
             answer_button("cancel", CloseRequest::CANCEL, CloseAnswer::Cancel),
-            std::iter::once(answer_button(
-                "discard",
-                CloseRequest::DISCARD,
-                CloseAnswer::Discard,
-            ))
-            .chain(save),
+            actions.into_iter().flatten(),
         );
 
         // GPUI derives AccessKit node IDs from the full element path. A delayed
@@ -593,7 +648,7 @@ impl Host {
                     .child(decision::attention_heading(
                         p,
                         title,
-                        summary,
+                        if request.has_edits() { summary } else { "" },
                         None,
                         icon(Icon::Leave, IconSize::Large, p.theme.warning().rgb),
                     ))
@@ -602,7 +657,26 @@ impl Host {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(affected_item(p, dialog, here, details_overflow))
+                            .child(affected_item(
+                                p,
+                                dialog,
+                                item,
+                                files,
+                                here,
+                                details_overflow,
+                                window.viewport_size().height.as_f32(),
+                            ))
+                            .when(!request.has_edits(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(FEEDBACK_SIZE))
+                                        .line_height(px(DETAIL_LINE))
+                                        .text_color(rgb(p.quiet))
+                                        .whitespace_normal()
+                                        .child(gpui::Text::new_inaccessible(summary.into())),
+                                )
+                            })
                             .child(div().flex_none().min_h(px(DETAIL_LINE)).when_some(
                                 feedback,
                                 |row, feedback| {
@@ -670,20 +744,32 @@ impl Host {
     }
 }
 
-/// A long name wraps in full, so the file appears once. Its location is as long
-/// as it needs to be. The full path is the accessible name.
+/// Names and reasons share one scrollable area. Expose every full path
+/// and reason to assistive technology even when the list is scrolled.
 fn affected_item(
     p: Palette,
     dialog: &Dialog,
+    item: (String, &'static str, Option<&Path>),
+    files: Vec<(String, &'static str)>,
     folder: Option<String>,
     details_overflow: bool,
+    height: f32,
 ) -> Stateful<Div> {
-    let (name, state, path) = &dialog.item;
-    let accessible_name = path.as_ref().map_or_else(
+    let (name, state, path) = item;
+    let accessible_name = path.map_or_else(
         || name.clone(),
         |path| CloseRequest::native_label(path.as_os_str()),
     );
-    let state = *state;
+    let lines = if !files.is_empty() && height >= 450. {
+        6.
+    } else {
+        DETAIL_LINES
+    };
+    let description = file_description(state, &files);
+    let show_name = path.is_none()
+        || files
+            .first()
+            .is_none_or(|(file, _)| file != &accessible_name);
     let layout_scroll = dialog.details.clone();
     let wheel_scroll = dialog.details.clone();
     let wheel_remainder = dialog.wheel_remainder.clone();
@@ -692,7 +778,7 @@ fn affected_item(
         .id("affected-document")
         .role(Role::Group)
         .aria_label(accessible_name)
-        .aria_description(state)
+        .aria_description(description)
         .on_scroll(move |event, window, cx| {
             let limit = wheel_scroll.max_offset().y;
             if !details_overflow || limit == px(0.) {
@@ -715,7 +801,7 @@ fn affected_item(
         .items_center()
         .gap(px(10.))
         .p_3()
-        .child(icon(FileType::of(name).icon(), IconSize::Medium, p.quiet))
+        .child(icon(FileType::of(&name).icon(), IconSize::Medium, p.quiet))
         .child(
             div()
                 .flex()
@@ -733,18 +819,35 @@ fn affected_item(
                         .flex()
                         .flex_col()
                         .w_full()
-                        .max_h(px(DETAIL_LINES * DETAIL_LINE))
+                        .max_h(px(lines * DETAIL_LINE))
                         .overflow_hidden()
                         .track_scroll(&dialog.details)
                         .whitespace_normal()
                         .text_size(px(14.))
                         .line_height(px(DETAIL_LINE))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(
+                        .when(show_name, |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .child(gpui::Text::new_inaccessible(name.into())),
+                            )
+                        })
+                        .children(files.into_iter().map(|(path, reason)| {
                             div()
                                 .flex_none()
-                                .child(gpui::Text::new_inaccessible(name.clone().into())),
-                        ),
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .text_size(px(FEEDBACK_SIZE))
+                                .child(div().child(gpui::Text::new_inaccessible(path.into())))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(rgb(p.ink))
+                                        .child(gpui::Text::new_inaccessible(reason.into())),
+                                )
+                        })),
                 )
                 .child(
                     div()
@@ -963,4 +1066,78 @@ fn wheel_accumulates_a_full_line_and_clears_outward_motion_at_an_edge() {
     let (offset, remainder) = wheel_offset(offset, remainder - 10., limit);
     assert_eq!((offset, remainder), (px(-18.), -2.));
     assert_eq!(wheel_offset(offset, remainder - 30., limit), (px(-36.), 0.));
+}
+
+#[test]
+fn retry_and_save_as_keep_spoken_names_and_search_terms() {
+    assert_eq!(
+        leave_label(FileCommand::Save, true),
+        ("Try again", "Try again")
+    );
+    assert_eq!(leave_label(FileCommand::Save, false), ("Save", "Save"));
+    let (visible, spoken) = leave_label(FileCommand::SaveAs, true);
+    assert_eq!(visible, "Save\u{a0}As…");
+    assert_eq!(visible.replace('\u{a0}', " "), spoken);
+    assert_eq!(spoken, "Save As…");
+    for message in [
+        labels::DENIED,
+        labels::NO_SPACE,
+        labels::IN_USE,
+        labels::UNSAFE_REPLACE,
+        labels::MISSING,
+        labels::FILE_MISSING,
+    ] {
+        assert!(message.contains("Save\u{a0}As"));
+    }
+}
+
+#[test]
+fn affected_files_announce_each_reason_even_at_the_same_path() {
+    let path = CloseRequest::native_label("one\nnote".as_ref());
+    let reasons = [
+        (path.clone(), labels::ORIGINAL_UNAVAILABLE),
+        (path.clone(), labels::UNCLEAR_DOCUMENT),
+    ];
+    let spoken = file_description(labels::CHECK_SAVE, &reasons);
+    assert_eq!(spoken.lines().count(), 3);
+    assert_eq!(spoken.matches(path.as_str()).count(), 2);
+    for (_, reason) in reasons {
+        assert!(spoken.contains(reason));
+    }
+    let feedback = Feedback {
+        message: labels::DENIED.into(),
+        location: Some("name".repeat(90)),
+        failed: true,
+    };
+    let visible = feedback.visible(42., |s| s.chars().count() as f32);
+    assert!(visible.ends_with(labels::DENIED));
+    assert!(visible.contains('…') && feedback.full().contains(&"name".repeat(90)));
+}
+
+#[test]
+fn protected_questions_only_offer_cancel_available_saves_and_discard() {
+    let labels = |protected, primary, copy| {
+        std::iter::once(CloseRequest::CANCEL)
+            .chain(
+                leave_actions(protected, primary, copy, CloseRequest::DISCARD)
+                    .into_iter()
+                    .flatten(),
+            )
+            .collect::<Vec<_>>()
+    };
+    let retry = leave_label(FileCommand::Save, true).1;
+    let copy = leave_label(FileCommand::SaveAs, true).1;
+    assert_eq!(
+        labels(true, Some(retry), Some(copy)),
+        ["Cancel", "Try again", "Save As…", "Discard"]
+    );
+    assert_eq!(
+        labels(true, Some(copy), None),
+        ["Cancel", "Save As…", "Discard"]
+    );
+    assert_eq!(labels(true, None, None), ["Cancel", "Discard"]);
+    assert_eq!(
+        labels(false, Some("Save"), None),
+        ["Cancel", "Discard", "Save"]
+    );
 }

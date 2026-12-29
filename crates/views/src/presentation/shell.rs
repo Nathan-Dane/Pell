@@ -55,7 +55,7 @@ impl OpenState {
                 Screen::Example(presenter) => match &presenter.0 {
                     Model::Editor(e) => (
                         presenter.destination(),
-                        e.modified(),
+                        e.needs_confirmation(),
                         e.session.is_untitled(),
                     ),
                     Model::Gallery(_) => (None, false, false),
@@ -100,7 +100,9 @@ pub fn tabs<'a>(
         .map(|(id, details)| Tab {
             id: *id,
             active: *id == active,
-            modified: details.as_ref().is_some_and(|d| d.identity.modified),
+            modified: details
+                .as_ref()
+                .is_some_and(FileDetails::needs_confirmation),
             parent: details.as_ref().and_then(FileDetails::origin),
             name: details
                 .as_ref()
@@ -387,7 +389,9 @@ fn open_tabs<'a>(
         tabs.push(OpenTab {
             id,
             active: id == active,
-            modified: details.as_ref().is_some_and(|d| d.identity.modified),
+            modified: details
+                .as_ref()
+                .is_some_and(FileDetails::needs_confirmation),
             full_path: details.as_ref().map(|d| d.destination_label().into()),
             name: details.map_or_else(|| labels::TITLE.into(), |d| d.identity.name),
             location: None,

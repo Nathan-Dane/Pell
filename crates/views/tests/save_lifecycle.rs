@@ -3519,6 +3519,11 @@ fn first_unsettled_copy_advances_through_retries_even_with_late_text() {
                 FileCompletion::Saved
             ));
             assert!(p.can_save() && p.needs_confirmation());
+            assert_eq!(
+                p.save_refusal().expect("receipt").message(),
+                labels::UNSETTLED_WRITE
+            );
+            assert_eq!(p.save_status(), labels::CHECK_SAVE);
             assert!(!p.file_identity().expect("text").modified);
             if edit {
                 insert(&mut p, "two");
@@ -3538,6 +3543,14 @@ fn first_unsettled_copy_advances_through_retries_even_with_late_text() {
                 panic!("unsettled")
             };
             assert_eq!(*unchanged, !edit);
+            assert_eq!(
+                state.message(),
+                if edit {
+                    labels::UNSETTLED_WRITE
+                } else {
+                    labels::UNSETTLED_CHECK
+                }
+            );
             assert_eq!(version.text(), on_disk("first").expect("checked"));
             DISK.with_borrow_mut(|d| d.unsettled = false);
             let job = save(&mut flow, &p);
@@ -3578,7 +3591,9 @@ fn unclear_and_unsettled_share_only_the_verified_ordinary_chain() {
         flow.deliver_document(reply, &mut p),
         Some(FileCompletion::Saved)
     ));
-    assert_eq!(p.save_refusal().expect("older text").entries.len(), 1);
+    let state = p.save_refusal().expect("older text");
+    assert_eq!(state.entries.len(), 1);
+    assert_eq!(state.message(), labels::SAVE_CURRENT_TEXT);
     p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
         .expect("undo");
     assert!(p.needs_confirmation());
@@ -3606,10 +3621,13 @@ fn unclear_and_unsettled_share_only_the_verified_ordinary_chain() {
 #[test]
 fn every_exit_renews_a_delivered_save_until_discard_or_resolution() {
     for modified in [false, true] {
-        for next in [
-            Continuation::Close,
-            Continuation::New,
-            Continuation::Open(Opened::Editable(Presenter::untitled())),
+        for (next, title) in [
+            (Continuation::Close, "Close this document?"),
+            (Continuation::New, "Start a new note?"),
+            (
+                Continuation::Open(Opened::Editable(Presenter::untitled())),
+                "Open another file?",
+            ),
         ] {
             let mut p = opened();
             let mut flow = FileLifecycle::default();
@@ -3623,6 +3641,12 @@ fn every_exit_renews_a_delivered_save_until_discard_or_resolution() {
             }
             let decision = ask(&mut p, next);
             let old = decision.request();
+            assert_eq!(old.has_edits(), modified);
+            assert_eq!(old.title(true).starts_with("Save before"), modified);
+            assert_eq!(
+                p.close_files(old),
+                [("bound".into(), labels::UNCLEAR_DOCUMENT)]
+            );
             flow.set_decision(decision);
             let job = select(&mut flow, &p, "copy");
             assert!(matches!(
@@ -3633,6 +3657,17 @@ fn every_exit_renews_a_delivered_save_until_discard_or_resolution() {
             let fresh = d.request();
             assert_ne!(old.id(), fresh.id());
             assert_eq!(p.close_item(&fresh).expect("new name").0, "copy");
+            assert!(p.close_files(old).is_empty());
+            assert_eq!(
+                p.close_files(fresh),
+                [("bound".into(), labels::UNCLEAR_DOCUMENT)]
+            );
+            assert_eq!(fresh.title(true), title);
+            assert_eq!(
+                fresh.summary(true),
+                "Discard closes this document without keeping a recovery copy. It won't delete the files listed here."
+            );
+            assert_eq!(Document(&p).leave_save(fresh), Some(FileCommand::Save));
             assert!(matches!(
                 Decision::start(&mut p, Continuation::Close),
                 Transition::Stay
@@ -3738,6 +3773,19 @@ fn missing_and_unclear_are_independent_even_when_a_copy_reuses_the_name() {
     assert!(recheck(&mut w));
     let p = editor(w.active_mut());
     assert!(p.original_unavailable());
+    let decision = ask(p, Continuation::Close);
+    let request = decision.request();
+    assert_eq!(
+        p.close_files(request),
+        [
+            ("bound".into(), labels::ORIGINAL_UNAVAILABLE),
+            ("bound".into(), labels::UNCLEAR_DOCUMENT),
+        ]
+    );
+    assert!(matches!(
+        decision.answer(p, request, CloseAnswer::Cancel),
+        Transition::Stay
+    ));
     DISK.with_borrow_mut(|d| d.unsettled = true);
     let recreate = select(&mut flow, p, "bound");
     assert!(matches!(
@@ -3826,4 +3874,33 @@ fn unavailable_front_and_parked_notes_keep_every_exit_pending_until_answered() {
             assert!(w.activate(front));
         }
     }
+}
+
+#[test]
+fn parked_tab_mark_and_unsaved_filter_follow_protection_without_an_edit() {
+    use pell_views::presentation::shell::{OpenState, OpenTabs, tabs};
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let note = w.active_id().expect("note");
+    let original = take_file("bound");
+    let reply = w.start_recheck().expect("probe").execute(FILES);
+    let front = w.add(Screen::Example(Presenter::untitled()));
+    let mut seen = OpenState::default();
+    let mut list = OpenTabs::default();
+    list.set_unsaved_only(true);
+    assert!(seen.changed(w.items(), front));
+    assert!(list.replace(w.items().map(|(id, s)| (id, s.details())), front));
+    assert_eq!(list.rows().count(), 0);
+    assert!(w.finish_recheck(reply));
+    assert!(seen.changed(w.items(), front));
+    assert!(!seen.changed(w.items(), front));
+    assert!(!w.at(0).expect("parked").1.dirty());
+    let strip = tabs(w.items().map(|(id, s)| (id, s.details())), front);
+    assert!(strip[0].modified && !strip[0].active);
+    assert!(list.replace(w.items().map(|(id, s)| (id, s.details())), front));
+    assert_eq!(list.rows().map(|row| row.id).collect::<Vec<_>>(), [note]);
+    put_file("bound", original);
+    assert!(w.activate(note));
+    assert!(recheck(&mut w));
+    assert!(list.replace(w.items().map(|(id, s)| (id, s.details())), note));
+    assert_eq!(list.rows().count(), 0);
 }

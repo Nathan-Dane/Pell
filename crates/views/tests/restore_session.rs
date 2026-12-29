@@ -339,11 +339,21 @@ fn late_first_save_as_receipt_sets_only_the_written_baseline() {
     assert_eq!(presenter.destination(), Some(path.as_path()));
     assert!(presenter.can_save());
     assert!(presenter.file_identity().expect("later edit").modified);
-    let pending = flow.take_decision().expect("close did not proceed");
+    assert!(flow.decision().is_none() && presenter.pending_close().is_none());
+    let Transition::Confirm(fresh) = Decision::start(&mut presenter, Continuation::Close) else {
+        panic!("the newer edit needs its own close decision");
+    };
+    let current = fresh.request();
+    let Transition::Confirm(fresh) = fresh.answer(&mut presenter, request, CloseAnswer::Discard)
+    else {
+        panic!("the old answer must not discard the newer edit");
+    };
+    assert!(presenter.pending_close() == Some(current));
     assert!(matches!(
-        pending.answer(&mut presenter, request, CloseAnswer::Cancel),
+        fresh.answer(&mut presenter, current, CloseAnswer::Cancel),
         Transition::Stay
     ));
+    assert!(presenter.pending_close().is_none());
     assert_eq!(presenter.draft().expect("newer draft").text(), edited);
 
     command(&mut presenter, SourceCommand::Undo);

@@ -110,4 +110,27 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn separate_case_sensitive_names_can_be_later_than_the_first_batch() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        for n in 0..crate::listing::BATCH_LIMIT + 1 {
+            fs::write(root.join(format!("a{n}")), "")?;
+        }
+        let leaf = root.join("z.txt");
+        let other = root.join("Z.txt");
+        fs::write(&leaf, "lower")?;
+        let pin = crate::listing::Root::open(&root)?.open_file(Path::new("z.txt"))?;
+        if other.try_exists()? {
+            fs::rename(&leaf, root.join("old"))?;
+            fs::write(&leaf, "new")?;
+            assert!(pin.same_entry(&other)?);
+            assert!(pin.same_destination(&other)?);
+        } else {
+            fs::write(&other, "upper")?;
+            assert!(!pin.same_entry(&other)?);
+            assert!(!pin.same_destination(&other)?);
+        }
+        Ok(())
+    }
 }

@@ -60,8 +60,10 @@ impl DiskVersion {
     }
     fn same_held(&self, other: &Self) -> io::Result<bool> {
         #[cfg(feature = "test-support")]
-        if let (Some(a), Some(b)) = (self.generation(), other.generation()) {
-            return Ok(a == b);
+        if self.generation().is_some() && other.generation().is_some() {
+            // Fixture generations are local to a path. The backend decides
+            // aliases in Resolution. Only a shared capture proves more here.
+            return Ok(self.same_capture(other));
         }
         self.version()?.same_held(other.version()?)
     }

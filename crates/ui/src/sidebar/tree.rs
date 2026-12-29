@@ -478,8 +478,11 @@ impl Host {
     }
 
     fn move_in_tree(&mut self, step: Move, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_listed_focus();
+        let before = self.focused_file();
         if let Some(row) = self.sessions.browser_mut().move_focus(step) {
+            if before != self.focused_file() {
+                self.cancel_listed_focus();
+            }
             self.scroll_tree(row);
         }
         self.tab_navigation = true;

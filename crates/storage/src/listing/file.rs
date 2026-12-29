@@ -67,9 +67,23 @@ impl ListedFile {
         if bound == self.path {
             return Ok(true);
         }
-        same_destination_held(bound, Some(&self.file), &self.path, || {
+        if same_destination_held(bound, Some(&self.file), &self.path, || {
             Ok(self.parent.as_ref())
-        })
+        })? {
+            return Ok(true);
+        }
+        // An inspection may have opened a replacement while this pin waited.
+        // Follow its parent as Save does, solely to refuse a collision.
+        let name = bound.file_name().ok_or_else(super::not_child_names)?;
+        if !self.similar_name(name) {
+            return Ok(false);
+        }
+        let dir = bound.parent().ok_or_else(super::not_child_names)?;
+        match native::open_root(dir) {
+            Ok(parent) => self.replaced_entry(parent, name),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Resolve every component from the open volume root. A temporary
@@ -119,6 +133,12 @@ impl ListedFile {
         }
     }
 
+    fn similar_name(&self, name: &std::ffi::OsStr) -> bool {
+        self.relative.file_name().is_some_and(|leaf| {
+            name.to_string_lossy().to_uppercase() == leaf.to_string_lossy().to_uppercase()
+        })
+    }
+
     // A replacement may have been opened while our reply waited. Only
     // consider a spelling collision in the very same held directory.
     fn replaced_entry(&self, parent: native::Folder, name: &std::ffi::OsStr) -> io::Result<bool> {
@@ -126,7 +146,7 @@ impl ListedFile {
             .relative
             .file_name()
             .ok_or_else(super::not_child_names)?;
-        if name.to_string_lossy().to_uppercase() != leaf.to_string_lossy().to_uppercase() {
+        if !self.similar_name(name) {
             return Ok(false);
         }
         if native::identity(&parent)? != self.parent_identity {
@@ -141,7 +161,10 @@ impl ListedFile {
         let mut names = native::read(parent, PathBuf::new())?;
         let mut listed = false;
         let mut bound = false;
-        for _ in 0..super::BATCH_LIMIT {
+        // A single display batch need not contain both entries. Bound
+        // directory work independently and retain only two exact matches.
+        const MAX_ALIAS_ENTRIES: usize = 65_536;
+        for _ in 0..MAX_ALIAS_ENTRIES {
             let Some(entry) = names.next() else {
                 return if listed && !bound {
                     Ok(true)

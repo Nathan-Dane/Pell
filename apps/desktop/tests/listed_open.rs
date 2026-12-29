@@ -188,19 +188,24 @@ fn replacement(dir: &Path, old_path: &Path, large: bool) -> io::Result<()> {
     let path = dir.join("note.txt");
     let original = vec![b'a'; pell_actions::EDITABLE_LIMIT + 1];
     fs::write(&path, &original)?;
+    let missing_spelling = !old_path.try_exists()?;
+    if missing_spelling {
+        fs::rename(&path, old_path)?;
+    }
     let mut w = WindowSessions::empty();
     let reply = picker(&mut w, old_path);
     let OpenResult::Opened(Opened::ReadOnly(old), _) = settle(&mut w, reply) else {
         panic!("expected inspection")
     };
     let old_id = w.add(Screen::Inspection(old));
-    let target = displayed(&mut w, dir, "note.txt");
+    let before = (!missing_spelling).then(|| displayed(&mut w, dir, "note.txt"));
     let moved = dir.join("previous.txt");
-    fs::rename(&path, &moved)?;
+    fs::rename(old_path, &moved)?;
     let next = vec![b'b'; if large { original.len() } else { 5 }];
     let incoming = dir.join("incoming.txt");
     fs::write(&incoming, &next)?;
     fs::rename(incoming, &path)?;
+    let target = before.unwrap_or_else(|| displayed(&mut w, dir, "note.txt"));
     let reply = listed(&mut w, &target);
     assert!(matches!(
         settle(&mut w, reply),
@@ -266,6 +271,11 @@ fn a_replaced_read_only_file_is_refused_under_any_spelling() -> io::Result<()> {
             replacement(&dir, &dir.join("NOTE.txt"), large)?;
         } else {
             eprintln!("case-sensitive directory, aliases unverified");
+            #[cfg(any(target_os = "macos", windows))]
+            {
+                let dir = fixture("missing-case")?;
+                replacement(&dir, &dir.join("NOTE.txt"), large)?;
+            }
         }
     }
     Ok(())
@@ -362,5 +372,53 @@ fn pending_listed_reply_cannot_duplicate_a_replacement_under_an_alias() -> io::R
     };
     assert_eq!(p.draft().expect("draft").text(), draft);
     assert_eq!(fs::read(path)?, b"replacement");
+    Ok(())
+}
+
+#[test]
+fn late_listed_reply_refuses_a_replacement_inspection_under_an_alias() -> io::Result<()> {
+    for linked in [false, true] {
+        let root = fixture("late-inspection")?;
+        let dir = root.join("notes");
+        fs::create_dir(&dir)?;
+        let path = dir.join("note.txt");
+        fs::write(&path, "original")?;
+        let mut w = WindowSessions::empty();
+        let target = displayed(&mut w, &dir, "note.txt");
+        let late = listed(&mut w, &target);
+        assert!(late.succeeded());
+        let mut alias = dir.join("NOTE.txt");
+        if linked {
+            let link = root.join("alias");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&dir, &link)?;
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .current_dir(&root)
+                    .args(["/d", "/c", "mklink", "/J", "alias", "notes"])
+                    .status()?;
+                assert!(status.success());
+            }
+            alias = link.join("note.txt");
+        } else if !alias.try_exists()? {
+            alias = path.clone();
+        }
+        fs::rename(&path, dir.join("old.txt"))?;
+        let replacement = vec![b'x'; pell_actions::EDITABLE_LIMIT + 1];
+        fs::write(&path, &replacement)?;
+        let reply = picker(&mut w, &alias);
+        let OpenResult::Opened(Opened::ReadOnly(old), _) = settle(&mut w, reply) else {
+            panic!("expected inspection")
+        };
+        let owner = w.add(Screen::Inspection(old));
+        assert!(matches!(
+            settle(&mut w, late),
+            OpenResult::Failed(_, FileError::EarlierVersion)
+        ));
+        assert_eq!(w.count(), 1);
+        assert_eq!(w.active_id(), Some(owner));
+        assert_eq!(fs::read(path)?, replacement);
+    }
     Ok(())
 }

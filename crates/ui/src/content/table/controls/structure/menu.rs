@@ -58,6 +58,35 @@ fn approved(armed: &mut Option<(Action, Instant)>, action: Action, now: Instant)
     false
 }
 
+impl Scene {
+    pub(in super::super) fn reconcile_edit_access(
+        &mut self,
+        sessions: &WindowSessions,
+        editable: bool,
+    ) {
+        if !editable {
+            self.structure.press = None;
+            if matches!(self.structure.over, Some(Edge::Row(_) | Edge::Column(_))) {
+                self.structure.clear();
+            }
+        }
+        if let Some(menu) = &mut self.structure.menu {
+            menu.restrict(sessions);
+        }
+    }
+}
+
+impl Menu {
+    // An open menu may lose authority but never gains new commands in place.
+    fn restrict(&mut self, sessions: &WindowSessions) {
+        if self.editable && sessions.table_edit_authority(self.frame.key).is_err() {
+            self.editable = false;
+            self.confirm = None;
+            self.impact = None;
+        }
+    }
+}
+
 impl Host {
     pub(in super::super) fn structure_menu(
         &mut self,
@@ -98,7 +127,7 @@ impl Host {
         {
             return;
         }
-        let editable = matches!(self.sessions.active(), Some(Screen::Example(_)));
+        let editable = self.sessions.table_edit_authority(frame.key).is_ok();
         let Some(scene) = self.table.as_mut() else {
             return;
         };
@@ -243,6 +272,8 @@ impl Host {
                 if let Some(m) = host.table.as_mut().and_then(|s| s.structure.menu.as_mut())
                     && m.input.entity_id() == id
                     && m.frame.current(&host.sessions)
+                    && m.editable
+                    && host.sessions.table_edit_authority(m.frame.key).is_ok()
                 {
                     m.target.filled = impact.is_some_and(|i| i.selection_filled);
                     m.impact = impact;
@@ -309,6 +340,7 @@ impl Host {
         {
             return;
         }
+        m.restrict(&self.sessions);
         let Some(g) = grid(&mut self.sessions) else {
             return;
         };

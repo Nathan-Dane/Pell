@@ -82,7 +82,14 @@ impl Host {
         if scene.moves.pending || scene.moves.held.is_some() {
             return;
         }
-        let editable = matches!(self.sessions.active(), Some(Screen::Example(_)));
+        if self
+            .sessions
+            .table_intent_authority(frame.key, intent)
+            .is_err()
+        {
+            self.table_notice(text::READ_ONLY.into(), cx);
+            return;
+        }
         let Some(mut g) = grid(&mut self.sessions) else {
             return;
         };
@@ -98,7 +105,7 @@ impl Host {
                 return;
             }
             Intent::Rename(column) => {
-                if editable && g.header() && g.selected == Some((0, column)) {
+                if g.header() && g.selected == Some((0, column)) {
                     scene.arm(&mut self.sessions, w, cx);
                     if let Some(cell) = &scene.cell {
                         cell.input.update(cx, |field, cx| field.caret_end(w, cx));
@@ -107,10 +114,6 @@ impl Host {
                 return;
             }
             _ => {}
-        }
-        if !matches!(intent, Intent::Copy) && (!editable || g.edits_locked()) {
-            self.table_notice(text::READ_ONLY.into(), cx);
-            return;
         }
         let selection = g.selection();
         if selection.count() == 0 {
@@ -140,6 +143,7 @@ impl Host {
             let current = |h: &Host, w: &Window| {
                 ticket.strong_count() > 0
                     && frame.current(&h.sessions)
+                    && h.sessions.table_intent_authority(frame.key, intent).is_ok()
                     && !h.table_blocked()
                     && w.is_window_active()
                     && h.grid_focus.is_focused(w)
@@ -175,6 +179,8 @@ impl Host {
                 .flatten();
             let Some(plan) = plan else { return };
             let written = if let Some(value) = plan.write {
+                // Recheck the live tab immediately before handing the write to
+                // the native worker. Transfer checks the weak ticket in its slot.
                 let port = host
                     .update_in(cx, |h, w, _| {
                         current(h, w).then(|| Clipboard::for_window(w)).flatten()

@@ -72,8 +72,17 @@ impl Action {
     }
 }
 
+fn composing(screen: Option<&super::Screen>) -> bool {
+    matches!(screen, Some(super::Screen::Example(p)) if p.source_capture().is_some_and(|input| input.marked().is_some()))
+}
+
 impl Host {
     pub(super) fn focus_file_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The failed phase already exposes the reason. Keep the editor and
+        // its native input handler mounted until preedit ends.
+        if composing(self.sessions.active()) {
+            return;
+        }
         self.press = None;
         self.modal_press = None;
         self.end_input(window, cx);
@@ -101,11 +110,16 @@ impl Host {
     }
 
     pub(crate) fn save_review(
-        &self,
+        &mut self,
         p: Palette,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
+        // Committing or canceling a mark redraws the editor. Only the live
+        // comparison can open, and an existing panel already owns focus.
+        if self.panel.is_none() && self.file_lifecycle.review().is_some() {
+            self.focus_file_review(window, cx);
+        }
         let review = self.file_lifecycle.review()?;
         let panel = self.panel.as_ref()?;
         let generation = self.file_lifecycle.generation();
@@ -614,4 +628,32 @@ fn cancel_is_first_and_conflict_has_no_replace_action() {
         actions(true).collect::<Vec<_>>(),
         [Action::Cancel, Action::SaveAs, Action::Replace]
     );
+}
+
+#[test]
+fn a_comparison_waits_for_either_end_of_composition() {
+    use pell_views::{presentation::Presenter, window::Screen};
+    for commit in [false, true] {
+        let mut screen = Screen::Example(Presenter::untitled());
+        let Screen::Example(p) = &mut screen else {
+            unreachable!()
+        };
+        p.mark_source(&p.source_capture().expect("target"), None, "日", None)
+            .expect("compose");
+        assert!(composing(Some(&screen)));
+        let Screen::Example(p) = &mut screen else {
+            unreachable!()
+        };
+        let marked = p.source_capture().expect("mark");
+        if commit {
+            p.unmark_source(&marked).expect("commit");
+        } else {
+            p.cancel_source(&marked).expect("cancel");
+        }
+        assert_eq!(
+            p.source_input().expect("input").text,
+            if commit { "日" } else { "" }
+        );
+        assert!(!composing(Some(&screen)));
+    }
 }

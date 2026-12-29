@@ -291,12 +291,13 @@ fn build_host_with_drafts(
             if !window.is_window_active() {
                 host.sidebar.deactivate_files();
                 #[cfg(target_os = "macos")]
-                {
-                    host.tabs.record_move(None);
-                    if let Some(dialog) = &host.dialog {
-                        dialog.speech.retire();
-                    }
-                }
+                host.tabs.record_move(None);
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(dialog) = &mut host.dialog
+                && dialog.speech.needs_active_paint(window.is_window_active())
+            {
+                cx.notify();
             }
             host.restore_focus(window, cx);
             if window.is_window_active() && !host.table_gallery {
@@ -417,8 +418,8 @@ struct HeaderControls {
     file: Option<gpui::AnyElement>,
 }
 
-// AccessKit posts live values before focus in the same update. Start the
-// delay at the first paint so the follow-up native focus update can land too.
+// AccessKit posts live values before focus in the same update. Finish the
+// first frame before allowing time for the follow-up native focus update.
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct Polite(std::rc::Rc<std::cell::Cell<Speech>>);
@@ -457,15 +458,28 @@ impl Polite {
 
     fn defer(&self, window: &Window, cx: &Context<Host>) {
         let Some(pending) = self.begin() else { return };
-        cx.spawn_in(window, async move |host, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
-            if pending() {
-                let _ = host.update(cx, |_, cx| cx.notify());
-            }
-        })
-        .detach();
+        let host = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    if pending() {
+                        let _ = host.update(cx, |_, cx| cx.notify());
+                    }
+                })
+                .detach();
+        });
+    }
+
+    // An inactive window may never paint. Drop the old cell on deactivation
+    // so even a timer firing after reactivation cannot shorten the new wait.
+    fn needs_active_paint(&mut self, active: bool) -> bool {
+        if !active && matches!(self.0.get(), Speech::Waiting | Speech::Ready) {
+            *self = Self::default();
+        }
+        active && self.0.get() == Speech::New
     }
 
     fn take(&self) -> bool {
@@ -1124,11 +1138,19 @@ impl Render for Host {
             let (body, p) = self.content(window, cx);
             (body, p, None)
         };
-        let (interactive, backdrop) = if let Some(review) = self.save_review(p, window, cx) {
-            #[cfg(target_os = "macos")]
-            if let Some(dialog) = &self.dialog {
-                dialog.speech.retire();
+        let review = self.save_review(p, window, cx);
+        #[cfg(target_os = "macos")]
+        {
+            let busy = self.leave_actions_locked();
+            if let Some(dialog) = &mut self.dialog {
+                if review.is_some() || busy {
+                    dialog.speech.retire();
+                } else if dialog.speech.needs_active_paint(window.is_window_active()) {
+                    dialog.speech.defer(window, cx);
+                }
             }
+        }
+        let (interactive, backdrop) = if let Some(review) = review {
             (review, Some(body))
         } else if let Some(dialog) = &self.dialog {
             (self.confirm_close(p, dialog, window, cx), Some(body))

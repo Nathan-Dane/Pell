@@ -918,13 +918,7 @@ impl Host {
         let attempt = self.file_lifecycle.generation();
         let title = question.title;
         #[cfg(target_os = "macos")]
-        let announcement = {
-            if request.id() != dialog.opening_id || busy || !window.is_window_active() {
-                dialog.speech.retire();
-            }
-            dialog.speech.defer(window, cx);
-            dialog.speech.take().then_some(question.announcement)
-        };
+        let announcement = dialog.speech.take().then_some(question.announcement);
         #[cfg(not(target_os = "macos"))]
         let announcement = Some(question.announcement);
         let summary = if note_discard {
@@ -1548,6 +1542,10 @@ fn renewed_questions_follow_the_file_and_retire_only_the_footer() {
         close_question(opening_id, request, &name, command)
     };
     let clean = current(&sessions, first);
+    #[cfg(target_os = "macos")]
+    let speech = super::Polite::default();
+    #[cfg(target_os = "macos")]
+    let pending = speech.begin().expect("first question");
     assert_eq!(
         clean.announcement,
         if cfg!(target_os = "macos") {
@@ -1575,6 +1573,18 @@ fn renewed_questions_follow_the_file_and_retire_only_the_footer() {
         }
     );
 
+    #[cfg(target_os = "macos")]
+    {
+        assert_ne!(clean.title, edited.title);
+        assert!(speech.begin().is_none(), "renewal keeps the original wait");
+        assert!(pending());
+        let mut node = Node::new(Role::AlertDialog);
+        announce_question(
+            &mut node,
+            speech.take().then(|| edited.announcement.clone()),
+        );
+        assert_eq!(node.value(), Some(edited.title));
+    }
     let mut flow = FileLifecycle::default();
     flow.set_decision(decision);
     fs::rename(&away, &path).expect("restore original");
@@ -1582,6 +1592,8 @@ fn renewed_questions_follow_the_file_and_retire_only_the_footer() {
     sessions.refresh_file_decision(&mut flow);
     let restored = flow.decision().expect("edits remain").request();
     let save = current(&sessions, restored);
+    #[cfg(target_os = "macos")]
+    assert!(speech.begin().is_none(), "renewal after speech stays quiet");
     assert_eq!(save.dialog_id, edited.dialog_id);
     assert_ne!(save.footer_id, edited.footer_id);
     assert_eq!(
@@ -1640,6 +1652,33 @@ fn identical_untitled_questions_have_separate_openings() {
     assert_eq!(first.announcement, second.announcement);
     assert_ne!(first.dialog_id, second.dialog_id);
     assert_ne!(first.footer_id, second.footer_id);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn inactive_question_waits_for_an_uninterrupted_active_frame() {
+    let mut speech = super::Polite::default();
+    assert!(!speech.needs_active_paint(false), "opened inactive");
+    assert!(speech.needs_active_paint(true));
+    let old = speech.begin().expect("first active paint");
+    assert!(!speech.needs_active_paint(false));
+    assert!(speech.needs_active_paint(true));
+    let current = speech.begin().expect("fresh wait on return");
+    assert!(!old());
+    assert!(!speech.take());
+    assert!(current());
+    assert!(
+        !speech.needs_active_paint(false),
+        "inactive before delivery"
+    );
+    assert!(!speech.take());
+    assert!(speech.needs_active_paint(true));
+    let resumed = speech.begin().expect("wait again before delivery");
+    assert!(resumed());
+    assert!(speech.take());
+    assert!(!speech.needs_active_paint(false));
+    assert!(!speech.needs_active_paint(true));
+    assert!(speech.begin().is_none(), "already spoken");
 }
 
 #[cfg(target_os = "macos")]

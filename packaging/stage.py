@@ -1,6 +1,7 @@
 """Stage an existing Pell desktop executable as a versioned local package."""
 
 import argparse
+import gzip
 import hashlib
 import io
 import json
@@ -13,6 +14,7 @@ import sys
 import tarfile
 import time
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 NOTICES = ("LICENSE", "LICENSES/AGPL-3.0-only.txt", "LICENSES/CC-BY-SA-4.0.txt")
@@ -100,28 +102,36 @@ HOSTS = {"darwin": "macos", "win32": "windows", "linux": "linux"}
 
 
 def target(data):
-    """Read the system and architecture from the executable's own header."""
+    """Read the system and architecture from the executable's own header.
+
+    An ELF header does not name Linux. Staging on the build host covers that.
+    """
     def number(offset, size):
         return int.from_bytes(data[offset:offset + size], "little")
 
-    if data[:4] == b"\xcf\xfa\xed\xfe":
-        found = "macos", {0x0100000C: "arm64", 0x01000007: "x64"}.get(number(4, 4))
-    elif data[:6] == b"\x7fELF\x02\x01":
-        found = "linux", {183: "arm64", 62: "x64"}.get(number(18, 2))
-    elif data[:2] == b"MZ" and data[number(60, 4):][:4] == b"PE\0\0":
-        found = "windows", {0xAA64: "arm64", 0x8664: "x64"}.get(number(number(60, 4) + 4, 2))
-    else:
-        found = None, None
-    if None in found:
+    system = arch = None
+    if len(data) >= 32 and data[:4] == b"\xcf\xfa\xed\xfe":
+        if number(12, 4) == 2:  # MH_EXECUTE
+            system, arch = "macos", {0x0100000C: "arm64", 0x01000007: "x64"}.get(number(4, 4))
+    elif len(data) >= 64 and data[:7] == b"\x7fELF\x02\x01\x01":
+        if number(16, 2) in (2, 3):  # ET_EXEC, or ET_DYN for a PIE
+            system, arch = "linux", {183: "arm64", 62: "x64"}.get(number(18, 2))
+    elif len(data) >= 64 and data[:2] == b"MZ":
+        pe = number(60, 4)
+        if (len(data) >= pe + 26 and data[pe:pe + 4] == b"PE\0\0"
+                and number(pe + 22, 2) & 0x2002 == 2  # EXECUTABLE_IMAGE, not DLL
+                and number(pe + 24, 2) == 0x20B):  # PE32+
+            system, arch = "windows", {0xAA64: "arm64", 0x8664: "x64"}.get(number(pe + 4, 2))
+    if arch is None:
         raise ValueError("expected a 64-bit desktop executable for one architecture")
-    return found
+    return system, arch
 
 
 def desktop_version():
     """Ask Cargo, so the workspace manifest stays the only place to change it."""
     result = subprocess.run(
         [os.environ.get("CARGO", "cargo"), "metadata", "--format-version", "1",
-         "--no-deps"],
+         "--locked", "--no-deps"],
         cwd=ROOT, stdout=subprocess.PIPE, check=True)
     version, = [p["version"] for p in json.loads(result.stdout)["packages"]
                 if p["name"] == "pell-desktop"]
@@ -151,17 +161,23 @@ def pack(archive, files, executable):
 
 
 def unpack(archive):
-    """Read a closed archive back without extracting it."""
-    if archive.suffix == ".zip":
-        with zipfile.ZipFile(archive) as source:
-            return {name: source.read(name) for name in source.namelist()}
-    with tarfile.open(archive) as source:
-        return {entry.name: source.extractfile(entry).read() for entry in source}
+    """List every name, mode and content in a closed archive, to its end."""
+    try:
+        if archive.suffix == ".zip":
+            with zipfile.ZipFile(archive) as source:
+                return [(entry.filename, entry.external_attr >> 16 & 0o777, source.read(entry))
+                        for entry in source.infolist()]
+        # tarfile stops before the gzip trailer. Decompress all of it first.
+        content = io.BytesIO(gzip.decompress(archive.read_bytes()))
+        with tarfile.open(fileobj=content, mode="r:") as source:
+            return [(entry.name, entry.mode, source.extractfile(entry).read())
+                    for entry in source]
+    except (EOFError, tarfile.TarError, zipfile.BadZipFile, zlib.error) as error:
+        raise ValueError(f"could not read the archive back: {error}") from error
 
 
-def stage(binary, destination, system, arch, version):
+def stage(data, destination, system, arch, version):
     """Leave `ready` in a new destination only after every file is checked."""
-    data = binary.read_bytes()
     ready = destination.resolve() / "ready"
     name = f"Pell-{version}-{system}-{arch}"
     executable, bundled, beside = LAYOUTS[system](ready / name, version)
@@ -180,10 +196,10 @@ def stage(binary, destination, system, arch, version):
         output.chmod(0o755 if path == executable else 0o644)
     archive = work / (name + (".tar.gz" if system == "linux" else ".zip"))
     pack(archive, files, executable)
-    packed = unpack(archive)
-    if packed != files:
+    if unpack(archive) != [(path, 0o755 if path == executable else 0o644, content)
+                           for path, content in files.items()]:
         raise ValueError("the archive does not match the staged files")
-    sums = {archive.name: archive.read_bytes(), executable: packed[executable]}
+    sums = {archive.name: archive.read_bytes(), executable: data}
     (work / "SHA256SUMS").write_bytes("".join(
         f"{hashlib.sha256(content).hexdigest()}  {path}\n"
         for path, content in sums.items()).encode())
@@ -191,19 +207,27 @@ def stage(binary, destination, system, arch, version):
     return [ready / path for path in (executable, *beside, archive.name, "SHA256SUMS")]
 
 
-def main():
+def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("destination", type=Path, help="new directory on this host")
-    args = parser.parse_args()
+    args = parser.parse_args(arguments)
     try:
-        system, arch = target(args.binary.read_bytes())
+        if not args.binary.is_file():
+            raise ValueError("expected a desktop executable file")
+        # Read once, so a rebuild cannot change the file after it is identified.
+        data = args.binary.read_bytes()
+        system, arch = target(data)
         if system != HOSTS.get(sys.platform):
             raise ValueError("stage the executable on the system it was built for")
-        for output in stage(args.binary, args.destination, system, arch, desktop_version()):
-            print(output)
+        outputs = stage(data, args.destination, system, arch, desktop_version())
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
+    # The package is complete. A narrow console encoding must not fail it now.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
+    for output in outputs:
+        print(output)
 
 
 if __name__ == "__main__":

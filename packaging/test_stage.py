@@ -1,28 +1,53 @@
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import plistlib
 import re
+import struct
 import subprocess
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
+import warnings
 import zipfile
 
 import stage
 
-BINARY = b"fixture\x00"
+NOTICES = ("LICENSE", "LICENSES/AGPL-3.0-only.txt", "LICENSES/CC-BY-SA-4.0.txt")
 PACKAGES = {
     "macos": ("Pell.app/Contents/MacOS/Pell", "Pell.app/Contents/Info.plist", None),
     "windows": ("PellLocal.exe", None, "OpenWith.reg.txt"),
     "linux": ("bin/pell-local", None,
               "share/applications/io.github.nathan_dane.PellLocal.desktop"),
 }
+HOSTS = {"macos": "darwin", "windows": "win32", "linux": "linux"}
+
+
+def mach(cpu=0x0100000C, kind=2):
+    return struct.pack("<8I", 0xFEEDFACF, cpu, 0, kind, 0, 0, 0, 0)
+
+
+def elf(machine=62, kind=3):
+    return (b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HHI", kind, machine, 1)
+            + bytes(40))
+
+
+def pe(machine=0x8664, flags=0x22, magic=0x20B):
+    return (b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0"
+            + struct.pack("<HHIIIHH", machine, 0, 0, 0, 0, 240, flags)
+            + struct.pack("<H", magic))
+
+
+BINARIES = {"macos": mach(), "windows": pe(), "linux": elf()}
 
 
 def tree(root):
-    return {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+    return {p.relative_to(root).as_posix(): p.read_bytes()
+            for p in root.rglob("*") if p.is_file()}
 
 
 class LocalPackages(unittest.TestCase):
@@ -30,70 +55,109 @@ class LocalPackages(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.base = Path(directory.name).resolve()
-        self.binary = self.base / "desktop"
-        self.binary.write_bytes(BINARY)
 
-    def stage(self, system, root, version="1.2.3"):
-        return stage.stage(self.binary, root, system, "arm64", version)
+    def stage(self, system, root):
+        return stage.stage(BINARIES[system], root, system, "arm64", "1.2.3")
 
-    def test_inventory_archive_and_checksums(self):
-        for system, (executable, bundled, beside) in PACKAGES.items():
-            root = self.base / ("日本 " + system)
-            outputs = self.stage(system, root)
-            ready = root / "ready"
-            name = f"Pell-1.2.3-{system}-arm64"
-            archive = name + (".tar.gz" if system == "linux" else ".zip")
-            inside = {f"{name}/{path}" for path in (executable, bundled, *stage.NOTICES) if path}
-            local = {beside} if beside else set()
-            self.assertEqual(tree(root), {
-                "ready/" + path for path in inside | local | {archive, "SHA256SUMS"}})
-            self.assertEqual(set(outputs), {
-                ready / path for path in {f"{name}/{executable}", archive, "SHA256SUMS"} | local})
+    def run_main(self, system, binary, root, version="1.2.3", during_lookup=None):
+        def metadata(command, **options):
+            self.assertIn("--locked", command)
+            self.assertTrue(options["check"])
+            if during_lookup:
+                during_lookup()
+            return mock.Mock(stdout=json.dumps({"packages": [
+                {"name": "other", "version": "9.9.9"},
+                {"name": "pell-desktop", "version": version}]}).encode())
 
-            if system == "linux":
-                with tarfile.open(ready / archive) as source:
-                    entries = source.getmembers()
-                    self.assertEqual({(e.uid, e.gid, e.uname, e.gname) for e in entries},
-                                     {(0, 0, "", "")})
-                    modes = {e.name: e.mode for e in entries}
-            else:
-                with zipfile.ZipFile(ready / archive) as source:
-                    modes = {e.filename: e.external_attr >> 16 & 0o777 for e in source.infolist()}
-            self.assertEqual(modes, {
-                path: 0o755 if path == f"{name}/{executable}" else 0o644 for path in inside})
-            packed = stage.unpack(ready / archive)
-            self.assertEqual(packed, {path: (ready / path).read_bytes() for path in inside})
-            self.assertEqual(packed[f"{name}/{executable}"], BINARY)
-            for notice in stage.NOTICES:
-                self.assertEqual(packed[f"{name}/{notice}"], (stage.ROOT / notice).read_bytes())
+        with mock.patch.object(subprocess, "run", metadata), \
+                mock.patch.object(sys, "platform", HOSTS[system]), \
+                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+            stage.main([str(binary), str(root)])
+        return output.getvalue().splitlines()
 
-            # The path-bound file must name the final directory.
-            if beside:
-                text = (ready / beside).read_bytes().decode(
-                    "utf-16" if system == "windows" else "utf-8")
-                self.assertIn("ready", text)
-                self.assertNotIn("incomplete", text)
-            self.assertEqual((ready / "SHA256SUMS").read_text().splitlines(), [
-                f"{hashlib.sha256((ready / path).read_bytes()).hexdigest()}  {path}"
-                for path in (archive, f"{name}/{executable}")])
+    def test_command_line_packages_every_system(self):
+        arches = {"macos": "arm64", "windows": "x64", "linux": "x64"}
+        for version in ("1.2.3", "4.5.6"):
+            for system, (executable, bundled, beside) in PACKAGES.items():
+                binary = self.base / "desktop"
+                binary.write_bytes(BINARIES[system])
+                root = self.base / f"日本 {system} {version}"
+                printed = self.run_main(system, binary, root, version)
+                ready = root / "ready"
+                name = f"Pell-{version}-{system}-{arches[system]}"
+                archive = name + (".tar.gz" if system == "linux" else ".zip")
+                inside = {f"{name}/{path}" for path in (executable, bundled, *NOTICES) if path}
+                local = {beside} if beside else set()
+                files = tree(ready)
+                self.assertEqual([p.name for p in root.iterdir()], ["ready"])
+                self.assertEqual(files.keys(), inside | local | {archive, "SHA256SUMS"})
+                main = f"{name}/{executable}"
+                self.assertEqual(set(printed), {
+                    str(ready / path) for path in {main, archive, "SHA256SUMS"} | local})
+                self.assertEqual(files[main], BINARIES[system])
+                for notice in NOTICES:
+                    self.assertEqual(files[f"{name}/{notice}"],
+                                     (stage.ROOT / notice).read_bytes())
 
-    def test_refusals_leave_nothing_and_keep_earlier_output(self):
+                entries = stage.unpack(ready / archive)
+                self.assertEqual(sorted(entries), sorted(
+                    (path, 0o755 if path == main else 0o644, files[path]) for path in inside))
+                if system == "linux":
+                    with tarfile.open(ready / archive) as source:
+                        self.assertEqual({(e.uid, e.gid, e.uname, e.gname) for e in source},
+                                         {(0, 0, "", "")})
+                self.assertEqual(files["SHA256SUMS"].decode().splitlines(), [
+                    f"{hashlib.sha256(files[path]).hexdigest()}  {path}"
+                    for path in (archive, main)])
+
+                path = str(ready / main)
+                if system == "macos":
+                    info = plistlib.loads(files[f"{name}/{bundled}"])
+                    self.assertEqual(info["CFBundleShortVersionString"], version)
+                    self.assertEqual(info["CFBundleVersion"], version)
+                elif system == "windows":
+                    command = path.replace("\\", "\\\\")
+                    self.assertIn(rf'@="\"{command}\" \"%1\""',
+                                  files[beside].decode("utf-16").split("\r\n"))
+                else:
+                    command = path.replace("\\", "\\" * 4)
+                    self.assertIn(f'Exec="{command}" %F', files[beside].decode().splitlines())
+
+    def test_every_layout_refuses_reuse_and_keeps_earlier_output(self):
+        for system in PACKAGES:
+            root = self.base / system
+            self.stage(system, root)
+            before = tree(root)
+            with self.assertRaises(FileExistsError):
+                self.stage(system, root)
+            self.assertEqual(tree(root), before)
+
+    def test_bad_input_creates_nothing(self):
+        binary = self.base / "desktop"
+        binary.write_bytes(BINARIES["macos"])
+        text = self.base / "text"
+        text.write_bytes(b"fixture\x00")
+        cases = [(self.base / "missing", "macos", "1.2.3"), (self.base, "macos", "1.2.3"),
+                 (text, "macos", "1.2.3"), (binary, "linux", "1.2.3"),
+                 (binary, "macos", "1.0.0-rc.1")]
+        for path, system, version in cases:
+            with self.assertRaises(SystemExit):
+                self.run_main(system, path, self.base / "unused", version)
+            self.assertFalse((self.base / "unused").exists())
+
+    def test_package_holds_the_bytes_that_were_identified(self):
+        binary = self.base / "desktop"
+        binary.write_bytes(BINARIES["macos"])
         root = self.base / "out"
-        self.stage("macos", root)
-        before = {path: (root / path).read_bytes() for path in tree(root)}
-        with self.assertRaises(FileExistsError):
-            self.stage("macos", root)
-        self.assertEqual({path: (root / path).read_bytes() for path in tree(root)}, before)
-        with self.assertRaises(OSError):
-            stage.stage(self.base / "missing", self.base / "unused", "macos", "arm64", "1.2.3")
-        self.assertFalse((self.base / "unused").exists())
+        self.run_main("macos", binary, root,
+                      during_lookup=lambda: binary.write_bytes(b"replacement"))
+        files = tree(root / "ready")
+        self.assertEqual(files["Pell-1.2.3-macos-arm64/Pell.app/Contents/MacOS/Pell"],
+                         BINARIES["macos"])
 
     def test_failure_or_interruption_never_looks_ready(self):
-        def cut_short(archive, files, executable):
-            archive.write_bytes(b"partial")
-            raise KeyboardInterrupt
-
         copy = Path.write_bytes
+        pack = stage.pack
 
         def disk_full_for(suffix):
             def write(path, data):
@@ -102,48 +166,61 @@ class LocalPackages(unittest.TestCase):
                 return copy(path, data)
             return write
 
-        failures = {
-            "copy": (Path, "write_bytes", disk_full_for("Info.plist"), OSError),
-            "archive": (stage, "pack", cut_short, KeyboardInterrupt),
-            "verify": (stage, "unpack", lambda archive: {}, ValueError),
-            "checksums": (Path, "write_bytes", disk_full_for("SHA256SUMS"), OSError),
-        }
-        for step, (owner, name, replacement, error) in failures.items():
+        def interrupted(archive, files, executable):
+            archive.write_bytes(b"partial")
+            raise KeyboardInterrupt
+
+        def cut_short(archive, files, executable):
+            pack(archive, files, executable)
+            archive.write_bytes(archive.read_bytes()[:-8])
+
+        def wrong_mode(archive, files, executable):
+            pack(archive, files, None)
+
+        def member_missing(archive, files, executable):
+            pack(archive, dict(list(files.items())[:-1]), executable)
+
+        def member_repeated(archive, files, executable):
+            pack(archive, files, executable)
+            with warnings.catch_warnings(), zipfile.ZipFile(archive, "a") as output:
+                warnings.simplefilter("ignore")
+                output.writestr(executable, files[executable])
+
+        for step, system, owner, name, replacement, error in (
+            ("copy", "macos", Path, "write_bytes", disk_full_for("Info.plist"), OSError),
+            ("checksums", "macos", Path, "write_bytes", disk_full_for("SHA256SUMS"), OSError),
+            ("interrupted", "macos", stage, "pack", interrupted, KeyboardInterrupt),
+            ("cut zip", "macos", stage, "pack", cut_short, ValueError),
+            ("cut gzip", "linux", stage, "pack", cut_short, ValueError),
+            ("mode", "linux", stage, "pack", wrong_mode, ValueError),
+            ("missing", "windows", stage, "pack", member_missing, ValueError),
+            ("repeated", "macos", stage, "pack", member_repeated, ValueError),
+        ):
             root = self.base / step
-            with self.subTest(step), mock.patch.object(owner, name, replacement):
-                with self.assertRaises(error):
-                    self.stage("macos", root)
-            self.assertEqual([p.name for p in root.iterdir()], ["incomplete"])
+            with self.subTest(step):
+                with mock.patch.object(owner, name, replacement), self.assertRaises(error):
+                    self.stage(system, root)
+                self.assertEqual([p.name for p in root.iterdir()], ["incomplete"])
 
-    def test_target_comes_from_the_executable(self):
-        elf = b"\x7fELF\x02\x01" + bytes(12)
-        pe = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0"
-        for data, expected in {
-            b"\xcf\xfa\xed\xfe\x0c\0\0\x01": ("macos", "arm64"),
-            b"\xcf\xfa\xed\xfe\x07\0\0\x01": ("macos", "x64"),
-            elf + b"\x3e\0": ("linux", "x64"),
-            elf + b"\xb7\0": ("linux", "arm64"),
-            pe + b"\x64\x86": ("windows", "x64"),
-            pe + b"\x64\xaa": ("windows", "arm64"),
-        }.items():
+    def test_target_comes_from_a_complete_executable_header(self):
+        for data, expected in (
+            (mach(), ("macos", "arm64")), (mach(0x01000007), ("macos", "x64")),
+            (elf(), ("linux", "x64")), (elf(183, 2), ("linux", "arm64")),
+            (pe(), ("windows", "x64")), (pe(0xAA64), ("windows", "arm64")),
+        ):
             self.assertEqual(stage.target(data), expected)
-        for data in (b"", b"MZ", BINARY, elf + b"\x03\0", b"\xca\xfe\xba\xbe" + bytes(8)):
-            with self.assertRaises(ValueError):
+            for end in range(len(data)):
+                with self.assertRaises(ValueError):
+                    stage.target(data[:end])
+        for name, data in {
+            "object": mach(kind=1), "library": mach(kind=6), "other cpu": mach(7),
+            "relocatable": elf(kind=1), "32-bit machine": elf(3),
+            "dll": pe(flags=0x2022), "not runnable": pe(flags=0x20), "pe32": pe(magic=0x10B),
+            "universal": b"\xca\xfe\xba\xbe" + bytes(60),
+            "far header": b"MZ" + bytes(58) + b"\xff" * 4 + bytes(64),
+        }.items():
+            with self.subTest(name), self.assertRaises(ValueError):
                 stage.target(data)
-
-    def test_version_is_the_desktop_package_version(self):
-        def reply(*versions):
-            packages = [{"name": "other", "version": "9.9.9"}]
-            packages += [{"name": "pell-desktop", "version": v} for v in versions]
-            return mock.patch.object(subprocess, "run", return_value=mock.Mock(
-                stdout=json.dumps({"packages": packages}).encode()))
-
-        with reply("4.5.6") as run:
-            self.assertEqual(stage.desktop_version(), "4.5.6")
-            self.assertTrue(run.call_args[1]["check"])
-        for versions in ((), ("1.0.0-rc.1",)):
-            with reply(*versions), self.assertRaises(ValueError):
-                stage.desktop_version()
 
     def test_alternate_editor_for_existing_types(self):
         executable, bundled, beside = stage.macos(Path("local"), "1.2.3")
@@ -188,6 +265,7 @@ class LocalPackages(unittest.TestCase):
             declared, = re.findall(r'^extensions = \[("[a-z0-9]+"(?:, "[a-z0-9]+")*)\]$',
                                    manifest.read_text(encoding="utf-8"), re.MULTILINE)
             extensions += json.loads(f"[{declared}]")
+        self.assertEqual(len(extensions), len(set(extensions)))
         self.assertEqual(sorted(lines[types:end]), sorted(f'".{e}"=""' for e in extensions))
         with self.assertRaises(ValueError):
             stage.windows(root / "%1", "1.2.3")

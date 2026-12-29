@@ -45,16 +45,18 @@ python3 packaging/stage.py target/debug/pell-desktop target/pell-local
 
 On Windows use `python` and add `.exe` to the input binary name. The first
 command checks temporary fixtures. The second creates the new directory and
-prints the main files in its `ready` folder. If staging stops early, you find
-only an `incomplete` folder. Start again with another new directory.
+prints the main files in its `ready` folder. Bad input creates nothing. If
+staging stops later, there is no `ready` folder. Ignore what it left and
+start again with another new directory.
 The script does not install or register Pell, change defaults or start the app.
 
-Everything is named `Pell-<version>-<system>-<architecture>`. The version is
-the workspace version in `Cargo.toml`, which the script reads through Cargo.
-Set `CARGO` if Cargo is not on your path. The system and architecture come
-from the executable. The folder and the archive of the same name hold the
-app with its [license notice](LICENSE) and both license texts. `SHA256SUMS`
-covers the archive and the executable inside it. The script cannot tell which
+The app folder and its archive are named
+`Pell-<version>-<system>-<architecture>`. Both hold the app with its
+[license notice](LICENSE) and both license texts. The version is the workspace
+version in `Cargo.toml`, which the script reads through Cargo. Set `CARGO` if
+Cargo is not on your path. The system and architecture come from the
+executable, so stage it on the system it was built for. `SHA256SUMS` covers
+the archive and the executable inside it. The script cannot tell which
 revision produced the executable. Record that when you build.
 
 The names below identify local tests only. Keep the output in place because
@@ -90,7 +92,8 @@ original default and other applications intact. If no entry exists, mark the
 delivery steps unverified. Do not manually register the staged files to create
 one. Repeat on macOS, Windows, X11 and Wayland and record unavailable cases
 separately. Mark Finder, Explorer and menu integration unverified unless you
-exercised it through that entry.
+exercised it through that entry. A missing entry leaves only discovery and
+menu delivery unverified. You can still check direct arguments in step 3.
 
 1. With Pell stopped after a fresh boot, choose Pell for `Blå 100%.txt`,
    `日本 %20.csv` and `A & B.tsv` individually. Use different content in each.

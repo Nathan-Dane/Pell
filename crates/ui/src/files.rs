@@ -1035,9 +1035,12 @@ impl Host {
                 }
             ) {
                 self.file_notice.replace(message.map(Into::into));
-            } else if let Some(refusal) = self.save_refusal() {
+            } else if let Some(refusal) = self.save_refusal()
+                && let Some(attempt) = &refusal.latest
+            {
+                let owner = attempt.owner;
                 let notice = save_notice(refusal, false);
-                self.file_notice.replace(Some(notice));
+                self.file_notice.save(owner, notice);
             } else {
                 self.file_failure = message;
             }
@@ -1271,7 +1274,7 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         self.file_failure = None;
-        if !self.sessions.opening() {
+        if job.is_open() && !self.sessions.opening() {
             self.file_notice.start_job(&self.file_lifecycle);
         }
         self.file_hold = false;
@@ -1355,12 +1358,17 @@ impl Host {
             self.run_browser(window, cx);
         }
         let parked = Some(owner) != self.sessions.active_id();
-        if matches!(result, FileCompletion::Saved)
-            && let Some((_, Screen::Example(p))) =
-                self.sessions.items().find(|(id, _)| *id == owner)
-            && let Some(refusal) = p.save_refusal()
-        {
-            self.file_notice.replace(Some(save_notice(refusal, parked)));
+        if matches!(result, FileCompletion::Saved | FileCompletion::Proceed(_)) {
+            let warning = self
+                .sessions
+                .items()
+                .find(|(id, _)| *id == owner)
+                .and_then(|(_, screen)| match screen {
+                    Screen::Example(p) => p.save_refusal(),
+                    _ => None,
+                })
+                .map(|r| save_notice(r, parked));
+            self.file_notice.saved(owner, warning);
         }
         if parked {
             self.settle_parked_save(owner, result);

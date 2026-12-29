@@ -329,7 +329,7 @@ impl Host {
                         self.tabs.set_failure(owner, Some(message));
                     }
                     self.file_notice
-                        .replace(Some(frame::FileNotice::named(name, message)));
+                        .save(owner, frame::FileNotice::named(name, message));
                 }
             }
             // A leave decision keeps its tab mounted. Reads never park here.

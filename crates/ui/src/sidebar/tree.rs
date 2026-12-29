@@ -10,11 +10,17 @@ use crate::{
     modal, surfaces, viewport,
 };
 use gpui::{
-    AnyElement, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollStrategy,
-    Stateful, Subscription, Task, UniformListScrollHandle, Window, accesskit, div, point,
-    prelude::*, px, rgb, uniform_list,
+    AnyElement, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels, Role,
+    SharedString, Stateful, Subscription, UniformListScrollHandle, Window, accesskit, canvas, div,
+    fill, point, prelude::*, px, rgb, size, uniform_list,
 };
-use pell_design::placement::browser::{self, Area, Contents, ROW_PITCH, ROW_RADIUS, RowKind};
+use pell_design::{
+    appearance::{BorderPolicy, BorderRole, Color},
+    placement::browser::{
+        self, Area, Contents, List, ListEnd, Motion, PANEL_PADDING, ROW_PITCH, ROW_RADIUS, RowKind,
+        SCROLL_RULE_TOP, SECTION_GAP,
+    },
+};
 use pell_views::{
     presentation::{
         field::Field,
@@ -24,7 +30,7 @@ use pell_views::{
     tool::Tool,
     window::browser::{Browser, PlaceTarget, Reply},
 };
-use std::{ops::Range, time::Duration};
+use std::{cell::Cell, ops::Range, rc::Rc};
 
 const SEARCH_BYTES: usize = 256;
 const LABEL_LINE: f32 = 16.;
@@ -33,8 +39,8 @@ const NOTED_LABEL_TOP: f32 = 1.;
 const NOTE_TOP: f32 = 16.;
 const NOTE_LINE: f32 = 14.;
 const FOLDER_WEIGHT: FontWeight = FontWeight::MEDIUM;
-/// How long a scroll rests before the tree settles on a whole row.
-const SETTLE: Duration = Duration::from_millis(120);
+/// The line under the search in more contrast.
+const SCROLL_RULE: f32 = 1.;
 /// Rows a crowded sheet keeps above its file messages.
 const LEAST_ROWS: f32 = 2.;
 const TREE: &str = "folder-tree";
@@ -47,23 +53,130 @@ pub(super) struct View {
     /// The tree is one stop. The browser knows which of its rows has focus.
     pub tree: FocusHandle,
     scroll: UniformListScrollHandle,
-    /// The whole rows that fit in the last frame.
-    fits: Option<usize>,
-    settling: Option<Task<()>>,
+    placed: Rc<Cell<Placed>>,
     _focus: Subscription,
 }
 
-/// Where a scrolled list should rest, given its viewport and content heights.
-/// GPUI rounds rows to device pixels, so this measures the rows it laid out.
-fn rest(scrolled: f32, viewport: f32, content: f32, rows: usize) -> Option<f32> {
-    let pitch = content / rows as f32;
-    if !pitch.is_finite() || pitch <= 0. {
-        return None;
+impl View {
+    fn scrolled(&self) -> f32 {
+        -f32::from(self.scroll.0.borrow().base_handle.offset().y)
     }
-    let scale = pitch / ROW_PITCH;
-    let fits = (viewport / pitch + 0.01) as usize;
-    let rest = browser::snap(scrolled / scale, fits, rows) * scale;
-    ((rest - scrolled).abs() > 0.01).then_some(rest)
+}
+
+/// What the next frame needs to place the rows. Their viewport is measured only
+/// then, because messages in a sheet can shorten it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Placed {
+    /// The height of the viewport in the last frame.
+    viewport: Option<f32>,
+    /// A row to bring into view.
+    reveal: Option<usize>,
+}
+
+impl Placed {
+    /// Why the list has to move for this viewport. `end` is how far the last
+    /// frame could scroll, and `focused` the row with keyboard focus.
+    fn motion(self, viewport: f32, scrolled: f32, end: f32, focused: Option<usize>) -> Motion {
+        let before = self.viewport.unwrap_or(viewport);
+        Motion {
+            // GPUI rounds the end of a list, so allow for less than a pixel.
+            at_end: viewport < before && end > 0. && scrolled > end - 1.,
+            reveal: self.reveal,
+            keep: focused.filter(|_| viewport != before),
+        }
+    }
+}
+
+/// Everything about a row that its place in the list and its entry decide. The
+/// drawing reads this and looks nothing up again.
+#[derive(Clone, Debug, PartialEq)]
+struct RowLook {
+    place: browser::Row,
+    /// The top of its face, measured from the top of the viewport.
+    top: f32,
+    opacity: f32,
+    fill: Color,
+    hover: Color,
+    pressed: Color,
+    label: SharedString,
+    label_area: Area,
+    note: Option<(&'static str, Area)>,
+    /// The name.
+    ink: u32,
+    /// Its icon, arrow and note.
+    mark: u32,
+}
+
+impl RowLook {
+    fn new(row: &Row<'_>, width: f32, top: f32, p: Palette) -> Self {
+        let kind = if row.kind == EntryKind::Folder {
+            RowKind::Folder
+        } else {
+            RowKind::File
+        };
+        let place = browser::row(width, row.depth.into(), kind);
+        let troubled =
+            row.kind == EntryKind::Unavailable || matches!(row.state, Some(FolderState::Failed(_)));
+        let (ink, mark) = if troubled {
+            let warning = p.theme.warning().rgb;
+            (warning, warning)
+        } else {
+            (p.ink, p.theme.files_secondary().rgb)
+        };
+        let note = folder_note(row).map(|note| {
+            let area = Area {
+                top: NOTE_TOP,
+                height: NOTE_LINE,
+                ..place.label
+            };
+            (note, area)
+        });
+        let mut label_area = place.label;
+        if note.is_some() {
+            label_area.top = NOTED_LABEL_TOP;
+        }
+        let quiet = p.theme.control(ButtonKind::Quiet);
+        Self {
+            place,
+            top,
+            opacity: 1.,
+            fill: quiet.fill,
+            hover: quiet.hover,
+            pressed: quiet.pressed,
+            label: row.label.to_owned().into(),
+            label_area,
+            note,
+            ink,
+            mark,
+        }
+    }
+
+    /// Fade the whole row by its place. Without this it is cut cleanly.
+    fn faded(mut self, list: List, end: ListEnd) -> Self {
+        self.opacity = list.opacity(self.top, end);
+        self
+    }
+}
+
+/// The width of the rows, and how they meet the edges of their viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Frame {
+    width: f32,
+    end: ListEnd,
+    /// More contrast rules off a scrolled list instead of fading its rows.
+    contrast: bool,
+}
+
+/// How far above the panel's edge the scroll thumb stops. It stands beside the
+/// rows, where the panel's round corner begins earlier.
+fn thumb_end(end: ListEnd) -> f32 {
+    match end {
+        ListEnd::Messages => 0.,
+        ListEnd::Panel => {
+            let side = PANEL_PADDING - f32::from(viewport::SCROLL_THUMB_WIDTH);
+            browser::corner_rise(side) + f32::from(viewport::SCROLL_THUMB_INSET)
+        }
+    }
 }
 
 fn browse_error(error: BrowseError) -> &'static str {
@@ -212,8 +325,7 @@ impl Host {
             search,
             tree,
             scroll: UniformListScrollHandle::new(),
-            fits: None,
-            settling: None,
+            placed: Rc::default(),
             _focus: focused,
         });
         focus
@@ -229,9 +341,13 @@ impl Host {
         browser.is_opening() || browser.location().is_some()
     }
 
+    /// Bring a row into view in the next frame.
     fn scroll_tree(&self, row: usize) {
         if let Some(view) = &self.sidebar.view {
-            view.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            view.placed.set(Placed {
+                reveal: Some(row),
+                ..view.placed.get()
+            });
         }
     }
 
@@ -367,7 +483,7 @@ impl Host {
     /// Messages about the last choice and the browsed folder, while Files shows.
     /// Neither hides or clears the other.
     pub(crate) fn folder_notices(&self) -> [Option<&'static str>; 2] {
-        if !self.sidebar.visible() || self.window_empty() {
+        if !self.sidebar.visible() {
             return [None; 2];
         }
         let listing = listing_error(self.sessions.browser()).map(browse_error);
@@ -610,7 +726,8 @@ impl Host {
     }
 
     /// Open a folder's options beside its row. A keyboard request can come
-    /// while the row is out of view, so the menu stays level with the tree.
+    /// while the row is out of view, so the menu opens where the row comes to
+    /// rest.
     fn show_folder_options(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         let browser = self.sessions.browser_mut();
         if !browser.focus(entry) {
@@ -623,16 +740,21 @@ impl Host {
             return;
         };
         let (name, depth) = (row.label.to_owned(), usize::from(row.depth));
-        let tree = self.sidebar_contents(window, cx).tree;
+        let count = browser.count();
+        let area = self.sidebar_contents(window, cx).list;
         let Some(view) = &self.sidebar.view else {
             return;
         };
-        let scrolled = -f32::from(view.scroll.0.borrow().base_handle.offset().y);
-        let last = (tree.bottom() - ROW_PITCH).max(tree.top);
-        let top = (tree.top + index as f32 * ROW_PITCH - scrolled).clamp(tree.top, last);
-        let context = browser::row(tree.width, depth, RowKind::Folder).context;
+        let list = List {
+            viewport: view.placed.get().viewport.unwrap_or(area.height),
+            pitch: window.pixel_snap(px(ROW_PITCH)).into(),
+            rows: count,
+        };
+        let shown = list.row_top(index, list.reveal(index, view.scrolled()));
+        let top = area.top + shown.clamp(0., (list.viewport - list.pitch).max(0.));
+        let context = browser::row(area.width, depth, RowKind::Folder).context;
         let anchor = Area {
-            left: tree.left + context.left,
+            left: area.left + context.left,
             top: top + context.top,
             ..context
         };
@@ -640,74 +762,31 @@ impl Host {
         self.open_popup(Kind::Folder(*entry, name), anchor, window, cx);
     }
 
-    // Scrolling
-
-    /// Settle on a whole row once a scroll has stopped.
-    fn settle_scroll(&mut self, cx: &mut Context<Self>) {
-        let timer = cx.background_executor().timer(SETTLE);
-        let task = cx.spawn(async move |host, cx| {
-            timer.await;
-            let _ = host.update(cx, |host, cx| host.rest_tree(cx));
-        });
-        if let Some(view) = &mut self.sidebar.view {
-            view.settling = Some(task);
-        }
-    }
-
-    fn rest_tree(&self, cx: &mut Context<Self>) {
-        let Some(view) = &self.sidebar.view else {
-            return;
-        };
-        let state = view.scroll.0.borrow();
-        let Some(size) = state.last_item_size else {
-            return;
-        };
-        let scrolled = -f32::from(state.base_handle.offset().y);
-        let rows = self.sessions.browser().count();
-        if let Some(rest) = rest(
-            scrolled,
-            size.item.height.into(),
-            size.contents.height.into(),
-            rows,
-        ) {
-            state.base_handle.set_offset(point(px(0.), px(-rest)));
-            cx.notify();
-        }
-    }
-
-    /// Keep the focused row in view when the number of rows that fit changes.
-    /// Run this before the rows are placed.
-    pub(super) fn fit_tree(&mut self, fits: usize, window: &Window) {
-        let Some(view) = &mut self.sidebar.view else {
-            return;
-        };
-        let changed = view.fits.replace(fits).is_some_and(|before| before != fits);
-        if changed
-            && view.tree.is_focused(window)
-            && let Some(row) = self.sessions.browser().focused_row()
-        {
-            view.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
-        }
-    }
-
     // Drawing
 
-    /// The rows in a viewport a whole number of them high, or the way to a
-    /// folder before there is one.
+    /// The rows, from the search to the panel's edge or to the messages that
+    /// follow them, or the way to a folder before there is one.
     pub(super) fn tree_body(
         &mut self,
         contents: &Contents,
+        end: ListEnd,
         live: bool,
         p: Palette,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let area = contents.tree;
+        let area = contents.list;
         if !self.has_tree() {
             return self
                 .choose_folder_row(area.width, live, p, cx)
+                .mt(px(SECTION_GAP))
                 .into_any_element();
         }
+        let frame = Frame {
+            width: area.width,
+            end,
+            contrast: p.theme.borders == BorderPolicy::HighContrast,
+        };
         let browser = self.sessions.browser();
         let count = browser.count();
         let filtering = browser.is_filtering();
@@ -729,28 +808,64 @@ impl Host {
         let Some(view) = &self.sidebar.view else {
             return div().into_any_element();
         };
-        let width = area.width;
+        let focused = view
+            .tree
+            .is_focused(window)
+            .then(|| browser.focused_row())
+            .flatten();
+        let ground = list_ground(view, count, focused, frame, p);
+        // The space at the end belongs to the content. GPUI skips rows that show
+        // only in a list's own bottom padding, so an empty row makes that space
+        // and the part of it that is too much stays below the viewport.
+        let items = if count == 0 { 0 } else { count + 1 };
         let rows = uniform_list(
             "folder-rows",
-            count,
+            items,
             cx.processor(move |host, range: Range<usize>, window, cx| {
-                host.tree_rows(range, width, live, p, window, cx)
+                host.tree_rows(range, frame, live, p, window, cx)
             }),
         )
         .track_scroll(&view.scroll)
-        .size_full();
+        .size_full()
+        .pt(px(SECTION_GAP));
+        // Rows never show above the line that more contrast draws.
+        let clip = if frame.contrast {
+            SCROLL_RULE_TOP + SCROLL_RULE
+        } else {
+            0.
+        };
+        let extra = window.pixel_snap(px(ROW_PITCH)) - px(PANEL_PADDING);
+        let rows = div()
+            .absolute()
+            .inset_0()
+            .top(px(clip))
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .top(px(-clip))
+                    .bottom(-extra)
+                    .child(rows),
+            );
         let secondary = p.theme.files_secondary().rgb;
         let stroke = p.theme.focus_ring().stroke;
         let cue = self.tab_navigation && live && view.tree.is_focused(window);
         // Without a focused row or a message, the ring goes around the tree.
-        let around = (cue && message.is_none() && browser.focused_row().is_none())
-            .then(|| surfaces::menu_focus_cue(&view.tree, ROW_RADIUS, stroke, 0.));
+        let around = (cue && message.is_none() && browser.focused_row().is_none()).then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .top(px(SECTION_GAP))
+                .bottom(px(PANEL_PADDING))
+                .child(surfaces::menu_focus_cue(&view.tree, ROW_RADIUS, stroke, 0.))
+        });
         let (host, epoch) = (cx.weak_entity(), self.sidebar.epoch);
         let mark = message_icon(browser.state(), browser.is_opening());
         let message = message.map(|message| {
             div()
                 .absolute()
-                .top_0()
+                .top(px(SECTION_GAP))
                 .left_0()
                 .w_full()
                 .h(px(ROW_PITCH - 2.))
@@ -775,6 +890,8 @@ impl Host {
         let position = div()
             .absolute()
             .inset_0()
+            .top(px(SECTION_GAP))
+            .bottom(px(thumb_end(end)))
             .opacity(0.)
             .group_hover(TREE, |bar| bar.opacity(1.))
             .child(viewport::list_cue(p, &view.scroll));
@@ -783,7 +900,7 @@ impl Host {
             .relative()
             .w_full()
             .h(px(area.height))
-            .min_h(px(area.height.min(LEAST_ROWS * ROW_PITCH)))
+            .min_h(px(area.height.min(SECTION_GAP + LEAST_ROWS * ROW_PITCH)))
             // File messages in a wide sheet take their room from the rows.
             .flex_shrink(1000.)
             .when(live, |el| {
@@ -791,7 +908,6 @@ impl Host {
                     .track_focus(&view.tree)
                     .role(Role::Tree)
                     .aria_label(label)
-                    .on_scroll(cx.listener(|host, _, _, cx| host.settle_scroll(cx)))
                     .on_a11y_action(accesskit::Action::Focus, move |_, window, cx| {
                         let _ = host.update(cx, |host, cx| {
                             if host.sidebar_current(epoch)
@@ -804,6 +920,7 @@ impl Host {
                         });
                     })
             })
+            .child(ground)
             .child(rows)
             .children(message)
             .children(around)
@@ -866,7 +983,7 @@ impl Host {
     fn tree_rows(
         &self,
         range: Range<usize>,
-        width: f32,
+        frame: Frame,
         live: bool,
         p: Palette,
         window: &Window,
@@ -876,18 +993,37 @@ impl Host {
             return Vec::new();
         };
         let inside = live && view.tree.is_focused(window);
-        self.sessions
-            .browser()
-            .rows(range)
-            .map(|row| {
+        let browser = self.sessions.browser();
+        // GPUI has already settled the scroll offset for this frame. It also
+        // asks for one row before the first frame, only to measure it.
+        let list = List {
+            viewport: view.placed.get().viewport.unwrap_or(f32::MAX),
+            pitch: window.pixel_snap(px(ROW_PITCH)).into(),
+            rows: browser.count(),
+        };
+        let scrolled = view.scrolled();
+        let wanted = range.len();
+        browser
+            .rows(range.clone())
+            .zip(range)
+            .map(|(row, index)| {
                 let focused = inside && row.focused;
+                let mut look = RowLook::new(&row, frame.width, list.row_top(index, scrolled), p);
+                if !frame.contrast {
+                    look = look.faded(list, frame.end);
+                }
                 div()
                     .relative()
                     .w_full()
                     .h(px(ROW_PITCH))
-                    .child(self.tree_row(&row, width, live, focused, p, cx))
+                    .child(self.tree_row(&row, look, live, focused, p, cx))
                     .into_any_element()
             })
+            // The empty row that keeps the last one clear of the edge.
+            .chain(std::iter::repeat_with(|| {
+                div().h(px(ROW_PITCH)).into_any_element()
+            }))
+            .take(wanted)
             .collect()
     }
 
@@ -896,33 +1032,30 @@ impl Host {
     fn tree_row(
         &self,
         row: &Row<'_>,
-        width: f32,
+        look: RowLook,
         live: bool,
         focused: bool,
         p: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let folder = row.kind == EntryKind::Folder;
-        let kind = if folder {
-            RowKind::Folder
-        } else {
-            RowKind::File
-        };
-        let place = browser::row(width, row.depth.into(), kind);
+        let RowLook {
+            place,
+            opacity,
+            fill,
+            hover,
+            pressed,
+            label,
+            label_area,
+            note,
+            ink,
+            mark,
+            ..
+        } = look;
         let origin = (place.face.left, place.face.top);
         let id = row.target.key().id();
         let detail = row_detail(row);
-        let troubled =
-            row.kind == EntryKind::Unavailable || matches!(row.state, Some(FolderState::Failed(_)));
         let secondary = p.theme.files_secondary().rgb;
-        let (ink, mark) = if troubled {
-            let warning = p.theme.warning().rgb;
-            (warning, warning)
-        } else {
-            (p.ink, secondary)
-        };
-        let label = row.label.to_owned();
-        let quiet = p.theme.control(ButtonKind::Quiet);
         let reacts = live && (folder || row.kind == EntryKind::File);
         let epoch = self.sidebar.epoch;
         let entry = row.target;
@@ -938,24 +1071,14 @@ impl Host {
                 .items_center()
                 .child(icon(arrow, IconSize::Medium, mark))
         });
-        let note = folder_note(row);
-        let mut label_area = place.label;
-        if note.is_some() {
-            label_area.top = NOTED_LABEL_TOP;
-        }
         let name = within(div(), label_area, origin)
             .truncate()
             .line_height(px(LABEL_LINE))
             .text_color(rgb(ink))
             .when(folder, |el| el.font_weight(FOLDER_WEIGHT))
-            .child(gpui::Text::new_inaccessible(label.clone().into()));
+            .child(gpui::Text::new_inaccessible(label.clone()));
         // The row's description already reads this to a screen reader.
-        let note = note.map(|note| {
-            let area = Area {
-                top: NOTE_TOP,
-                height: NOTE_LINE,
-                ..place.label
-            };
+        let note = note.map(|(note, area)| {
             within(div(), area, origin)
                 .truncate()
                 .line_height(px(NOTE_LINE))
@@ -966,9 +1089,11 @@ impl Host {
         let target = within(div().id("folder-target"), place.target, origin)
             .rounded(px(ROW_RADIUS))
             .when(live, |el| {
-                let hint =
-                    detail.map_or_else(|| label.clone(), |detail| format!("{label}\n{detail}"));
-                el.tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone().into())).into())
+                let hint = detail.map_or_else(
+                    || label.clone(),
+                    |detail| format!("{label}\n{detail}").into(),
+                );
+                el.tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone())).into())
             })
             .when_some(
                 self.sidebar
@@ -981,7 +1106,6 @@ impl Host {
                 },
             );
         let target = if reacts {
-            let pressed = quiet.pressed;
             let target = target
                 .cursor_pointer()
                 .active(move |style| style.bg(surfaces::color(pressed)));
@@ -998,7 +1122,6 @@ impl Host {
         };
         let options = (live && folder).then(|| {
             let shown = focused && self.tab_navigation || self.sidebar.shows_options(&entry);
-            let hover = quiet.hover;
             let button = within(div().id("folder-options"), place.context, origin)
                 .flex()
                 .items_center()
@@ -1021,9 +1144,10 @@ impl Host {
 
         let face = within(div().id((ROW, id)), place.face, (0., 0.))
             .rounded(px(ROW_RADIUS))
+            .bg(surfaces::color(fill))
+            .opacity(opacity)
             .text_size(px(pell_design::LABEL_SIZE))
             .when(reacts, |el| {
-                let hover = quiet.hover;
                 el.group(ROW)
                     .hover(move |style| style.bg(surfaces::color(hover)))
             })
@@ -1111,6 +1235,53 @@ impl Host {
     }
 }
 
+/// Lies behind the rows. It settles their scroll offset once their viewport is
+/// known and before they are placed, and draws the line that more contrast shows
+/// under the search while the list is scrolled.
+fn list_ground(
+    view: &View,
+    rows: usize,
+    focused: Option<usize>,
+    frame: Frame,
+    p: Palette,
+) -> impl IntoElement + use<> {
+    let handle = view.scroll.0.borrow().base_handle.clone();
+    let offset = handle.clone();
+    let placed = view.placed.clone();
+    let rule = p.theme.border(BorderRole::Divider);
+    canvas(
+        move |bounds: Bounds<Pixels>, window, _| {
+            let list = List {
+                viewport: bounds.size.height.into(),
+                pitch: window.pixel_snap(px(ROW_PITCH)).into(),
+                rows,
+            };
+            let at = -f32::from(handle.offset().y);
+            let end = f32::from(handle.max_offset().y);
+            let motion = placed.get().motion(list.viewport, at, end, focused);
+            let settled = list.settle(at, motion);
+            if settled != at {
+                handle.set_offset(point(px(0.), px(-settled)));
+            }
+            placed.set(Placed {
+                viewport: Some(list.viewport),
+                reveal: None,
+            });
+        },
+        move |bounds, (), window, _| {
+            if let Some(rule) = rule.filter(|_| frame.contrast && offset.offset().y < px(0.)) {
+                let line = Bounds::new(
+                    bounds.origin + point(px(0.), px(SCROLL_RULE_TOP)),
+                    size(bounds.size.width, px(SCROLL_RULE)),
+                );
+                window.paint_quad(fill(line, surfaces::color(rule.color)));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1120,30 +1291,41 @@ mod tests {
     };
 
     #[test]
-    fn a_scroll_rests_on_a_whole_row_at_any_scale() {
-        for scale in [1., 1.1, 1.25, 1.5, 2.] {
-            // GPUI lays out rows a whole number of device pixels high.
-            let pitch = (ROW_PITCH * scale - 0.5_f32).ceil() / scale;
-            let (rows, fits) = (40, 9);
-            let viewport = fits as f32 * ROW_PITCH;
-            let content = pitch * rows as f32;
-            let near = |at: f32, row: f32| {
-                let rest = rest(at, viewport, content, rows).unwrap_or(at);
-                assert!((rest - row * pitch).abs() < 0.02, "{scale} {at} {rest}");
-            };
-            near(0., 0.);
-            near(pitch * 3.4, 3.);
-            near(pitch * 3.6, 4.);
-            near(pitch * 7., 7.);
+    fn a_list_moves_for_a_request_or_a_new_viewport_and_never_by_itself() {
+        let placed = Placed {
+            viewport: Some(300.),
+            reveal: None,
+        };
+        // Drawing again, wherever it was left.
+        for at in [0., 13.5, 400.] {
+            assert_eq!(placed.motion(300., at, 400., Some(3)), Motion::default());
         }
-        // The end keeps the last row in view.
-        let content = ROW_PITCH * 40.;
-        let end = ROW_PITCH * 31.;
-        assert_eq!(rest(end, ROW_PITCH * 9., content, 40), None);
-        assert_eq!(rest(end - 3., ROW_PITCH * 9., content, 40), Some(end));
-        // Nothing to rest on.
-        assert_eq!(rest(0., 100., 0., 0), None);
-        assert_eq!(rest(5., 100., 0., 4), None);
+        // A shorter viewport holds a list that stood at its end there.
+        assert!(placed.motion(200., 400., 400., None).at_end);
+        assert!(placed.motion(200., 399.4, 400., None).at_end);
+        assert!(!placed.motion(200., 390., 400., None).at_end);
+        assert!(!placed.motion(320., 400., 400., None).at_end);
+        // One that did not scroll starts at the top, not at its end.
+        assert!(!placed.motion(200., 0., 0., None).at_end);
+        // The focused row stays in view through any change of height.
+        for viewport in [200., 320.] {
+            assert_eq!(placed.motion(viewport, 0., 400., Some(3)).keep, Some(3));
+        }
+        // The first frame has nothing to compare with, but can bring a row.
+        let first = Placed {
+            viewport: None,
+            reveal: Some(7),
+        };
+        let motion = first.motion(300., 0., 0., Some(3));
+        assert_eq!((motion.at_end, motion.keep), (false, None));
+        assert_eq!(motion.reveal, Some(7));
+    }
+
+    #[test]
+    fn the_scroll_thumb_clears_the_corner_of_the_panel() {
+        let side = PANEL_PADDING - f32::from(viewport::SCROLL_THUMB_WIDTH);
+        assert!(thumb_end(ListEnd::Panel) > browser::corner_rise(side));
+        assert_eq!(thumb_end(ListEnd::Messages), 0.);
     }
 
     #[test]

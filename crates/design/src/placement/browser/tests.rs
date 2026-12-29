@@ -49,13 +49,14 @@ fn a_full_panel_covers_the_document_without_moving_it() {
                 assert_eq!(full.splitter, None);
                 assert_eq!((full.pane, full.docked), (usual.pane, usual.docked));
 
-                // The same rows stay in view, and the tools move to the far end.
+                // The list keeps its place, and the tools move to the far end.
                 for location in [LocationRow::Hidden, LocationRow::CurrentWithBack] {
                     let (before, after) = (
                         usual.contents(location, true),
                         full.contents(location, true),
                     );
-                    assert_eq!(after.visible_rows, before.visible_rows);
+                    assert_eq!(after.list.top, before.list.top);
+                    assert_eq!(after.list.height, before.list.height);
                     assert_eq!(after.tree.top, before.tree.top);
                     assert_eq!(after.tree.right(), expected.right() - PANEL_PADDING);
                     assert_eq!(after.sort.target.right(), after.tree.right());
@@ -239,37 +240,174 @@ fn a_location_row_moves_the_toolbar_and_tree_together() {
 }
 
 #[test]
-fn the_tree_shows_only_whole_rows() {
-    for (client, root, away) in [(SMALLEST, 7, 6), (DEFAULT, 10, 9), (WIDE, 17, 16)] {
-        let place = open(client);
-        for (location, top, rows) in [
-            (LocationRow::Hidden, 113., root),
-            (LocationRow::CurrentWithBack, 149., away),
-        ] {
-            let contents = place.contents(location, false);
-            assert_eq!(contents.visible_rows, rows, "{client:?}");
-            assert_eq!(contents.tree, area(24., top, 240., rows as f32 * 34.));
-            let spare = place.panel.bottom() - 10. - contents.tree.bottom();
-            assert!((0. ..ROW_PITCH).contains(&spare));
+fn the_list_fills_the_panel_from_the_search_at_every_height() {
+    for width in [430., 734., 735., 1080.] {
+        for height in 390..=760 {
+            let place = open((width, height as f32));
+            for location in [
+                LocationRow::Hidden,
+                LocationRow::Current,
+                LocationRow::CurrentWithBack,
+            ] {
+                let contents = place.contents(location, false);
+                let (list, tree) = (contents.list, contents.tree);
+                assert_eq!(list.top, contents.search.field.bottom());
+                assert_eq!(list.bottom(), place.panel.bottom(), "{width} {height}");
+                assert_eq!((list.left, list.width), (tree.left, tree.width));
+
+                let rows = rows(list.height, 40);
+                assert_eq!(list.top + rows.row_top(0, 0.), list.top + SECTION_GAP);
+                assert_eq!(tree.top, list.top + SECTION_GAP);
+                assert_eq!(tree.bottom(), place.panel.bottom() - PANEL_PADDING);
+            }
         }
     }
-    // No partial row appears when a deep caption leaves too little height.
+    // A deep caption can leave no height at all.
     let short = place((430., 160.), 80., DEFAULT_WIDTH).contents(LocationRow::Current, false);
-    assert_eq!((short.visible_rows, short.tree.height), (0, 0.));
+    assert_eq!((short.list.height, short.tree.height), (0., 0.));
+}
+
+/// Scales that round a row's height differently.
+const SCALES: [f32; 5] = [1., 1.1, 1.25, 1.5, 2.];
+
+fn rows(viewport: f32, rows: usize) -> List {
+    List {
+        viewport,
+        pitch: ROW_PITCH,
+        rows,
+    }
+}
+
+fn scaled(viewport: f32, rows: usize) -> impl Iterator<Item = List> {
+    SCALES.into_iter().map(move |scale| List {
+        viewport,
+        pitch: (ROW_PITCH * scale).round() / scale,
+        rows,
+    })
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01
 }
 
 #[test]
-fn scrolling_rests_on_a_row_through_the_end_of_a_large_folder() {
-    for (scroll, rows, expected) in [
-        (-20., 14, 0.),
-        (16., 14, 0.),
-        (18., 14, 34.),
-        (900., 14, 136.),
-        (50., 3, 0.),
-        (f32::MAX, 100_000, 3_399_660.),
-    ] {
-        assert_eq!(snap(scroll, 10, rows), expected);
+fn a_list_rests_clear_of_the_search_and_the_panel_edge() {
+    for list in scaled(300., 40) {
+        assert_eq!(list.row_top(0, 0.), SECTION_GAP);
+        let last = list.row_top(39, list.end()) + list.face();
+        assert!(near(list.viewport - last, PANEL_PADDING + GAP), "{list:?}");
     }
+    // Nothing to scroll.
+    assert_eq!(rows(300., 3).end(), 0.);
+    assert_eq!(rows(300., 0).end(), 0.);
+}
+
+#[test]
+fn a_row_fades_with_the_part_of_it_in_view() {
+    for list in scaled(300., 40) {
+        let face = list.face();
+        // Leave this much of row 5 below the search.
+        let under = |share: f32| {
+            let scrolled = list.row_top(5, 0.) + face * (1. - share);
+            list.opacity(list.row_top(5, scrolled), ListEnd::Panel)
+        };
+        for (share, opacity) in [(1., 1.), (0.75, 1.), (0.375, 0.5), (0., 0.), (-1., 0.)] {
+            assert!(near(under(share), opacity), "{list:?} {share}");
+        }
+        // Leave this much of row 20 above the end of the viewport.
+        let over = |share: f32, end| {
+            let scrolled = list.row_top(20, 0.) + face * share - list.viewport;
+            list.opacity(list.row_top(20, scrolled), end)
+        };
+        for (share, panel, messages) in [
+            (1., 1., 1.),
+            (0.75, 0.8875, 1.),
+            (0.375, 0.71875, 0.5),
+            (0., 0.55, 0.),
+        ] {
+            assert!(near(over(share, ListEnd::Panel), panel), "{list:?} {share}");
+            assert!(near(over(share, ListEnd::Messages), messages));
+        }
+    }
+}
+
+#[test]
+fn the_first_and_last_rows_are_whole_at_the_top_and_end() {
+    for end in [ListEnd::Panel, ListEnd::Messages] {
+        for list in scaled(300., 40) {
+            assert_eq!(list.opacity(list.row_top(0, 0.), end), 1.);
+            assert_eq!(list.opacity(list.row_top(39, list.end()), end), 1.);
+        }
+        // Every row of a list shorter than its viewport.
+        for list in scaled(300., 6) {
+            assert!((0..6).all(|row| list.opacity(list.row_top(row, 0.), end) == 1.));
+        }
+    }
+}
+
+#[test]
+fn a_row_brought_into_view_stays_clear_of_both_edges() {
+    for list in scaled(300., 40) {
+        let face = list.face();
+        let above = list.reveal(10, list.end());
+        assert!(near(list.row_top(10, above), CLEAR_ABOVE * face));
+        let below = list.reveal(20, 0.);
+        let left = list.viewport - list.row_top(20, below) - face;
+        assert!(near(left, CLEAR_BELOW * face), "{list:?}");
+        // A row that is already clear moves nothing, also between two stops.
+        assert_eq!(list.reveal(20, below + 7.), below + 7.);
+        // The top and end come first.
+        assert_eq!(list.reveal(0, 500.), 0.);
+        assert_eq!(list.reveal(39, 0.), list.end());
+        // A row that a filter removed since stands for the last one.
+        assert_eq!(list.reveal(900, 0.), list.end());
+    }
+    assert_eq!(rows(300., 4).reveal(3, 0.), 0.);
+    assert_eq!(rows(300., 0).reveal(0, 0.), 0.);
+}
+
+#[test]
+fn a_list_moves_only_when_it_has_to() {
+    let list = rows(300., 40);
+    for scrolled in [0., 5., 171.3, list.end()] {
+        assert_eq!(list.settle(scrolled, Motion::default()), scrolled);
+    }
+    // A shorter viewport keeps the end, and the focused row in it.
+    let shorter = rows(200., 40);
+    let at_end = Motion {
+        at_end: true,
+        keep: Some(39),
+        ..Motion::default()
+    };
+    assert_eq!(shorter.settle(list.end(), at_end), shorter.end());
+    // A focused row that the end no longer shows comes first.
+    let higher = Motion {
+        keep: Some(20),
+        ..at_end
+    };
+    assert!(shorter.shows(20, shorter.settle(list.end(), higher)));
+
+    // Anywhere else, only a focused row that was cut moves the list.
+    let keep = |row| Motion {
+        keep: Some(row),
+        ..Motion::default()
+    };
+    assert_eq!(shorter.settle(0., keep(2)), 0.);
+    let moved = shorter.settle(0., keep(7));
+    assert!(moved > 0. && shorter.shows(7, moved));
+    let reveal = Motion {
+        reveal: Some(12),
+        ..Motion::default()
+    };
+    assert_eq!(list.settle(0., reveal), list.reveal(12, 0.));
+}
+
+#[test]
+fn a_corner_rises_from_nothing_to_its_radius() {
+    assert_eq!(corner_rise(PANEL_RADIUS), 0.);
+    assert_eq!(corner_rise(PANEL_RADIUS + 5.), 0.);
+    assert_eq!(corner_rise(0.), PANEL_RADIUS);
+    assert!(corner_rise(PANEL_PADDING) < corner_rise(PANEL_PADDING / 2.));
 }
 
 #[test]

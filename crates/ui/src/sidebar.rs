@@ -20,8 +20,8 @@ use pell_design::{
     appearance::SurfaceRole,
     placement::{
         browser::{
-            self, Area, Button, Contents, DEFAULT_WIDTH, LocationRow, PANEL_PADDING, PANEL_RADIUS,
-            Placement, ROW_RADIUS, TOOL_RADIUS,
+            self, Area, Button, Contents, DEFAULT_WIDTH, ListEnd, LocationRow, PANEL_PADDING,
+            PANEL_RADIUS, Placement, ROW_RADIUS, TOOL_RADIUS,
         },
         panels::Bounds,
     },
@@ -567,10 +567,6 @@ impl Host {
             self.modal_press = None;
         }
         self.settle_popup(window, cx);
-        if self.sidebar.visible() {
-            let fits = self.sidebar_contents(window, cx).visible_rows;
-            self.fit_tree(fits, window);
-        }
     }
 
     /// Where everything goes inside the open panel.
@@ -1015,7 +1011,16 @@ impl Host {
         let contents = self.sidebar_contents(window, cx);
         let origin = (place.panel.left, place.panel.top);
         let tools = self.sidebar_tools(&contents, origin, live, p, cx);
-        let body = self.tree_body(&contents, live, p, window, cx);
+        // A dock's messages are in the document pane.
+        let warnings = (notices == NoticePlace::InSheet)
+            .then(|| self.sheet_warnings(contents.list.width, p, window))
+            .flatten();
+        let end = if warnings.is_some() {
+            ListEnd::Messages
+        } else {
+            ListEnd::Panel
+        };
+        let body = self.tree_body(&contents, end, live, p, window, cx);
         let role = if mode == Mode::Dock {
             SurfaceRole::Space
         } else {
@@ -1044,15 +1049,6 @@ impl Host {
         // Outside the panel's clip, so its shadow survives.
         let root =
             root.children(backdrop.map(|face| within(div(), place.panel, (0., 0.)).child(face)));
-        // A dock's messages are in the document pane.
-        let warnings = (notices == NoticePlace::InSheet)
-            .then(|| self.sheet_warnings(contents.tree.width, p, window))
-            .flatten();
-        // The tree's whole rows can leave part of this space unused.
-        let slot = Area {
-            height: place.panel.bottom() - PANEL_PADDING - contents.tree.top,
-            ..contents.tree
-        };
         let panel = within(panel, place.panel, (0., 0.))
             .rounded(px(PANEL_RADIUS))
             .overflow_hidden()
@@ -1060,7 +1056,7 @@ impl Host {
             .text_size(px(pell_design::LABEL_SIZE))
             .children(tools)
             .child(
-                within(div(), slot, origin)
+                within(div(), contents.list, origin)
                     .flex()
                     .flex_col()
                     .child(body)
@@ -1108,6 +1104,7 @@ impl Host {
                 // scroll.
                 .min_h_0()
                 .mt(px(pell_design::ISLAND_INSET))
+                .mb(px(PANEL_PADDING))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()

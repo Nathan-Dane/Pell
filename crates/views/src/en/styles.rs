@@ -89,6 +89,7 @@ pub const FILL: (&str, &[&str]) = (
 );
 pub const FILL_SHADE: (&str, &[&str]) = ("Row shade", &["Light", "Medium"]);
 pub const ROWS_LINE: (&str, &[&str]) = ("Between rows", &["None", "Every row", "Every fifth row"]);
+const _: () = assert!(ROWS_LINE.1.len() == crate::table_style::RowLines::ALL.len());
 pub const COLS_LINE: (&str, &[&str]) =
     ("Between columns", &["None", "After pinned", "Every column"]);
 pub const PATTERN: (&str, &[&str]) = ("Line style", &["Solid", "Dashed", "Dotted"]);

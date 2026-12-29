@@ -2522,7 +2522,7 @@ fn uncertain_files() -> Files {
         unreachable!()
     };
     fixture.replace = |_, _, _| {
-        Err(pell_actions::files::SaveError::Unclear(ErrorKind::StorageFull.into()).into())
+        Err(pell_actions::files::SaveError::unclear(ErrorKind::StorageFull.into()).into())
     };
     files
 }
@@ -2697,7 +2697,7 @@ fn parked_copy(first: &str, saved: &str) {
         unreachable!()
     };
     fixture.create =
-        |_, _| Err(pell_actions::files::SaveError::Unclear(ErrorKind::AlreadyExists.into()).into());
+        |_, _| Err(pell_actions::files::SaveError::unclear(ErrorKind::AlreadyExists.into()).into());
     let work = w.start_write(&mut flow, job).expect("first attempt");
     assert!(matches!(
         w.deliver_write(&mut flow, work.execute(files)),
@@ -2772,7 +2772,7 @@ fn parked_save_as_keeps_both_unclear_destinations_after_denial_or_success() {
             unreachable!()
         };
         fixture.create = |_, _| {
-            Err(pell_actions::files::SaveError::Unclear(ErrorKind::ResourceBusy.into()).into())
+            Err(pell_actions::files::SaveError::unclear(ErrorKind::ResourceBusy.into()).into())
         };
         for path in ["a/Note.md", "b/Note.md", "b/Note.md"] {
             flow.open_menu();
@@ -3159,7 +3159,7 @@ fn parked_results_name_the_folder_even_when_the_front_tab_also_has_that_name() {
         unreachable!()
     };
     fixture.create =
-        |_, _| Err(pell_actions::files::SaveError::Unclear(ErrorKind::StorageFull.into()).into());
+        |_, _| Err(pell_actions::files::SaveError::unclear(ErrorKind::StorageFull.into()).into());
     for (path, backend) in [
         ("a/First", files),
         ("b/Note", FILES),

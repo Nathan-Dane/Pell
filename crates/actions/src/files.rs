@@ -2,7 +2,6 @@
 //! Native handles and version checks stay inside this boundary.
 use crate::{OpenId, TextSnapshot, browse::PinnedFile};
 use pell_storage::save;
-pub use pell_storage::save::{SaveError, suggest_copy};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -25,6 +24,44 @@ pub use resolve::{Intent, OpenTarget, Resolution, ResolveError};
 mod fixture;
 #[cfg(feature = "test-support")]
 pub use fixture::Fixture;
+
+/// A failed write retains whether publication may have begun.
+#[derive(Debug)]
+pub struct SaveError(save::SaveError);
+
+impl SaveError {
+    pub fn refused(error: io::Error) -> Self {
+        Self(save::SaveError::Refused(error))
+    }
+
+    pub fn unclear(error: io::Error) -> Self {
+        Self(save::SaveError::Unclear(error))
+    }
+
+    pub fn kind(&self) -> io::ErrorKind {
+        self.0.kind()
+    }
+
+    pub fn may_have_published(&self) -> bool {
+        self.0.may_have_published()
+    }
+}
+
+impl From<io::Error> for SaveError {
+    fn from(error: io::Error) -> Self {
+        Self(error.into())
+    }
+}
+
+impl From<SaveError> for io::Error {
+    fn from(error: SaveError) -> Self {
+        error.0.into()
+    }
+}
+
+pub fn suggest_copy(path: &Path) -> Option<(PathBuf, Option<String>)> {
+    save::suggest_copy(path)
+}
 
 /// A clone shares the exact capture, including its held file identity.
 #[derive(Clone)]
@@ -173,7 +210,7 @@ impl CheckedFiles {
     /// Whether a new destination can be compared at all, apart from any tab.
     fn check_target(self, path: &Path) -> Result<(), SaveError> {
         match self {
-            Self::Native => save::check_target(path).map_err(SaveError::Refused),
+            Self::Native => save::check_target(path).map_err(SaveError::refused),
             #[cfg(feature = "test-support")]
             Self::Fixture(_) | Self::CreateOnly(_) => Ok(()),
         }
@@ -236,7 +273,8 @@ impl Publication<'_> {
                 Some(version) => save::replace_snapshot(path, version.version()?, parts.0, parts.1),
                 None => save::create_snapshot(path, parts.0, parts.1),
             }
-            .map(DiskVersion::native),
+            .map(DiskVersion::native)
+            .map_err(SaveError),
             #[cfg(feature = "test-support")]
             CheckedFiles::Fixture(f) => match expected {
                 Some(version) => (f.replace)(path, version, parts),

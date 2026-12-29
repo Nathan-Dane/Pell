@@ -586,7 +586,7 @@ impl FileError {
     }
 
     fn refused(error: std::io::Error) -> Self {
-        Self::publication(pell_actions::files::SaveError::Refused(error))
+        Self::publication(pell_actions::files::SaveError::refused(error))
     }
 
     fn write(kind: ErrorKind) -> Self {
@@ -1416,10 +1416,10 @@ fn save_causes_survive_an_unclear_publication() {
         (ErrorKind::Unsupported, FileError::CannotReplace),
     ] {
         assert_eq!(
-            FileError::publication(SaveError::Refused(kind.into())),
+            FileError::publication(SaveError::refused(kind.into())),
             reason
         );
-        let unclear = FileError::publication(SaveError::Unclear(kind.into()));
+        let unclear = FileError::publication(SaveError::unclear(kind.into()));
         assert_eq!(unclear, FileError::Unclear(kind.into()));
         assert!(unclear.message().ends_with(labels::UNCLEAR_SAVE));
         assert_ne!(unclear.message(), labels::UNCLEAR_SAVE);

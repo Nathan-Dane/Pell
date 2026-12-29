@@ -625,7 +625,14 @@ impl Host {
         }
         self.cancel_listed_focus();
         window.focus(&tree, cx);
+        let first = self.window_empty() && self.opening.is_none();
         if let Some(id) = self.open_tree_file(&entry, window, cx) {
+            // Choosing the first file ends an abandoned launch, as New and Open
+            // do. No other reply can come in between, and none is held here.
+            if first {
+                let held = self.acknowledge_launch(None);
+                debug_assert!(held.is_none());
+            }
             self.sidebar.listed = Some(super::ListedFocus {
                 generation: id,
                 row: Some((self.sidebar.epoch, entry)),

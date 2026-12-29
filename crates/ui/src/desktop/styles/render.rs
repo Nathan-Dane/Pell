@@ -74,6 +74,17 @@ pub(super) struct Stop {
     motion: kit::Motion,
 }
 
+fn retiring_menu_focus(active: bool, focused: Option<&Key>) -> bool {
+    active && matches!(focused, Some(Key::Menu(_)))
+}
+
+impl State {
+    pub(super) fn menu_owns_focus(&self, window: &Window) -> bool {
+        let focused = self.stops.iter().find(|stop| stop.focus.is_focused(window));
+        retiring_menu_focus(window.is_window_active(), focused.map(|stop| &stop.key))
+    }
+}
+
 fn describe_error(node: &mut gpui::accesskit::Node, error: &'static str) {
     // The macOS adapter announces the live value, not the label.
     node.set_value(error);
@@ -1116,6 +1127,23 @@ mod tests {
             );
         }
         assert!(Key::Field.options_key().is_none());
+    }
+
+    #[test]
+    fn retiring_discard_returns_only_live_menu_focus() {
+        use super::{Command, Key, retiring_menu_focus};
+        let discard = Key::Menu(Command::Discard);
+        assert!(retiring_menu_focus(true, Some(&discard)));
+        assert!(!retiring_menu_focus(false, Some(&discard)));
+        assert!(!retiring_menu_focus(true, None));
+        assert!(!retiring_menu_focus(
+            true,
+            Some(&Key::Button(Command::Done))
+        ));
+        assert!(!retiring_menu_focus(
+            true,
+            Some(&Key::Tile(TileId::Edited, true))
+        ));
     }
 
     #[test]

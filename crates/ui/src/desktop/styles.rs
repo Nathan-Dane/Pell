@@ -237,6 +237,13 @@ impl Host {
             && let Some(panel) = &state.panel
             && panel.tile_commands(id).is_empty()
         {
+            // Discard can remove Edited in the preview, before publication
+            // returns. Transfer keyboard focus while the old stops still exist.
+            if live && !state.closing && state.menu_owns_focus(window) {
+                state.focus_panel(window, cx);
+            }
+            state.opener = None;
+            state.anchor = None;
             state.dismiss(window, cx);
         }
         let Some(mut grid) = self.sessions.active_table_mut() else {

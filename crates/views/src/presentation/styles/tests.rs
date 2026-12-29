@@ -1285,3 +1285,41 @@ fn tile_commands_follow_identity_across_reorder_and_reject_retired_choices() {
     assert!(after.tile_action(&custom, Delete).is_none());
     assert!(after.tile_action(&TileId::Edited, Save).is_none());
 }
+
+#[test]
+fn discard_retires_edited_before_delayed_success_or_rollback() {
+    for conflict in [false, true] {
+        let dir = Scratch::new();
+        let file = dir.file("discard.csv", CSV);
+        let mut book = dir.open();
+        let original = apply(
+            &mut book,
+            &file,
+            Intent::Edit(Box::new(Preset::Grid.style()), None),
+        );
+        let Some(TileAction::Apply(intent)) =
+            original.tile_action(&TileId::Edited, TileCommand::Discard)
+        else {
+            panic!("discard")
+        };
+        let mut preview = original.clone();
+        preview.preview_change(&intent);
+        assert!(preview.tile_commands(&TileId::Edited).is_empty());
+        assert_eq!(preview.style, Preset::Plain.style());
+        if conflict {
+            apply(&mut dir.open(), &file, pick("card"));
+        }
+        let result = book.apply(&original, intent);
+        assert_eq!(result, if conflict { Err(Error::Stale) } else { Ok(()) });
+        let returned = show(&book, &file);
+        assert_eq!(returned.edited, conflict);
+        assert_eq!(
+            returned.style,
+            if conflict {
+                original.style
+            } else {
+                preview.style
+            }
+        );
+    }
+}

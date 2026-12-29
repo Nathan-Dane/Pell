@@ -1500,6 +1500,61 @@ mod tests {
         Err(ErrorKind::TimedOut.into())
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "started by the publishing process"]
+    fn document_lock_contender() -> io::Result<()> {
+        let Some(path) = std::env::var_os("PELL_TEST_LOCK_NOTE") else {
+            return Ok(());
+        };
+        let path = PathBuf::from(path);
+        let original = probe(&path)?;
+        replace(&path, &original, "old")?;
+        let draft = Document::new("other");
+        // Even a broken implementation must stop before publishing.
+        FAULT.set(("initial", ""));
+        let error = replace_snapshot(&path, &original, "", draft.content())
+            .expect_err("another process holds the original");
+        assert_eq!(error.kind(), ErrorKind::ResourceBusy);
+        assert!(!error.may_have_published());
+        assert!(STAGE_PATH.take().as_os_str().is_empty());
+        assert!(SaveText::Snapshot("", draft.content()).matches(b"other")?);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn document_lock_refuses_a_second_process_before_staging() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let path = dir.join("note");
+        let original = create(&path, "old")?;
+        let saved = replace_checked(&path, &original, SaveText::Flat("winner"), |stage| {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "save::tests::document_lock_contender",
+                ])
+                .env("PELL_TEST_LOCK_NOTE", &path)
+                .status()?;
+            assert!(status.success());
+            assert_eq!(fs::read(&path)?, b"old");
+            assert_eq!(fs::read(&stage.path)?, b"winner");
+            assert_eq!(dir.read_dir()?.count(), 2);
+            Ok(())
+        })?;
+        replace(&path, &saved, "next")?;
+        assert_eq!(
+            replace(&path, &original, "stale")
+                .expect_err("old version")
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path)?, b"next");
+        Ok(())
+    }
+
     #[test]
     fn save_stage_prefix_for_creation_replacement_and_settings() -> io::Result<()> {
         let temp = tempfile::tempdir()?;

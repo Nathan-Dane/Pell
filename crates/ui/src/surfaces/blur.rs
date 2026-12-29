@@ -605,7 +605,7 @@ impl Filtered {
             .zip(edges.chunks_exact(stride))
         {
             let mut depth = 0_i16;
-            for (pixel, delta) in row.chunks_exact_mut(4).zip(changes) {
+            for (pixel, delta) in row.as_chunks_mut::<4>().0.iter_mut().zip(changes) {
                 depth += delta;
                 if depth >= 4 {
                     pixel.copy_from_slice(&[b, g, r, 255]);

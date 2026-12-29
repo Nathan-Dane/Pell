@@ -8,7 +8,9 @@ use pell_views::{
     },
     surface::{
         Builtin, ContentKey, Display,
-        table::{Accepted, CellKind, Direction, MAX_CELLS, Order, Position, TableError},
+        table::{
+            Accepted, CellKind, Direction, MAX_CELLS, Order, Position, ReadProjection, TableError,
+        },
     },
     window::{Screen, WindowSessions},
 };
@@ -154,6 +156,88 @@ fn shared_punctuation_keeps_registration_and_file_coordinates() {
 }
 
 #[test]
+fn independent_reader_replaces_only_the_accepted_frame_on_the_same_revision() {
+    let file = File::new("independent.ledger", TEXT);
+    let mut p = file.editor();
+    let mut grid = p.table_mut(OpenId::new()).expect("table");
+    grid.set_header(true);
+    let primary = grid
+        .start_order(order())
+        .expect("accept order")
+        .run(|| false)
+        .expect("projection reply");
+    grid.accept_order(primary).expect("accept order");
+    let mut reader = ReadProjection::default();
+    let omitted = Order {
+        filter: Some((1, "omit".into())),
+        sort: None,
+    };
+    let reply = reader
+        .start(&grid, omitted.clone())
+        .expect("projection request")
+        .run(|| false)
+        .expect("projection reply");
+    reader.accept(&grid, reply).expect("accept order");
+    let key = reader.key(&grid).expect("accepted key");
+    let main = grid
+        .visible(grid.surface_key(), 0..4, 2..3)
+        .expect("accepted key");
+    assert_eq!(
+        [0, 1, 2, 3].map(|r| main.file_record(r).expect("file record")),
+        [0, 3, 4, 1]
+    );
+    let frame = reader.visible(&grid, 0..2, 1..3).expect("window");
+    assert_eq!(
+        [0, 1].map(|r| frame.file_record(r).expect("file record")),
+        [0, 2]
+    );
+    grid.set_header(false);
+    let canceled = reader.start(&grid, order()).expect("projection request");
+    assert!(matches!(canceled.run(|| true), Err(TableError::Stale)));
+    assert_eq!(reader.key(&grid), Some(key));
+    let late = reader
+        .start(&grid, Order::default())
+        .expect("projection request")
+        .run(|| false)
+        .expect("projection reply");
+    let first = reader.start(&grid, omitted).expect("projection request");
+    let runner = reader.queue(&grid, first).expect("runner");
+    let last = reader.start(&grid, order()).expect("projection request");
+    assert!(reader.queue(&grid, last).is_none());
+    let latest = runner.run().expect("projection reply");
+    assert!(matches!(reader.accept(&grid, late), Err(TableError::Stale)));
+    let old = reader.visible(&grid, 1..2, 1..3).expect("window");
+    assert_eq!(old.key, key);
+    assert!(old.header());
+    assert_eq!(old.display_rows(), 2);
+    assert!(old.label(0).is_none());
+    assert_eq!(
+        old.label(1).expect("column label").accessible_name(),
+        "Group"
+    );
+    assert_eq!(
+        old.label(2).expect("column label").accessible_name(),
+        "Note"
+    );
+    assert_eq!(old.cell(1, 2).expect("note").value, "hidden");
+    reader.accept(&grid, latest).expect("accept order");
+    let new = reader.visible(&grid, 0..3, 2..3).expect("window");
+    assert_ne!(new.key, key);
+    assert!(!new.header());
+    assert_eq!(new.label(2).expect("column label").accessible_name(), "3");
+    assert_eq!(
+        [0, 1, 2].map(|r| new.file_record(r).expect("file record")),
+        [3, 4, 1]
+    );
+    assert_eq!(
+        [0, 1, 2].map(|r| new.cell(r, 2).expect("note").kind),
+        [CellKind::Missing, CellKind::Empty, CellKind::Multiline]
+    );
+    assert!(!p.file_identity().expect("file").modified);
+    assert_eq!(fs::read(&file.0).expect("original bytes"), TEXT.as_bytes());
+}
+
+#[test]
 fn bounded_reader_has_its_own_viewport_and_inspection_cannot_commit() {
     let text = format!("{TEXT}{}", "A4,omit,more\n".repeat(MAX_CELLS));
     let file = File::new("reader.ledger", &text);
@@ -173,16 +257,23 @@ fn bounded_reader_has_its_own_viewport_and_inspection_cannot_commit() {
 
     // A second consumer only borrows the live grid and retains owned windows.
     let reader = p.table(id).expect("same revision");
-    let batch = reader
-        .visible(key, 0..usize::MAX, 0..usize::MAX)
+    let mut projection = ReadProjection::default();
+    let work = projection
+        .start(&reader, Order::default())
+        .expect("projection request");
+    projection
+        .accept(&reader, work.run(|| false).expect("projection reply"))
+        .expect("projection reply");
+    let batch = projection
+        .visible(&reader, 0..usize::MAX, 0..usize::MAX)
         .expect("bounded");
-    assert_eq!(batch.cells.len(), MAX_CELLS);
-    assert_eq!(batch.records, 0..MAX_CELLS);
-    assert_eq!(batch.columns, 0..1);
-    let tail = reader
-        .visible(key, MAX_CELLS..usize::MAX, 2..3)
+    assert_eq!(batch.display_rows(), MAX_CELLS + 5);
+    assert_eq!(batch.records(), 0..MAX_CELLS);
+    assert_eq!(batch.columns(), 0..1);
+    let tail = projection
+        .visible(&reader, MAX_CELLS..usize::MAX, 2..3)
         .expect("another viewport");
-    assert_eq!(tail.cells.len(), 5);
+    assert_eq!(tail.records().len(), 5);
     assert_eq!(tail.file_record(MAX_CELLS - 1), None);
     assert_eq!(tail.cell(MAX_CELLS, 2).expect("tail").value, "more");
     assert_eq!(tail.key, batch.key);
@@ -272,6 +363,17 @@ fn undo_and_rebinding_retire_windows_and_pending_projection_replies() {
         .expect("order")
         .run(|| false)
         .expect("reply");
+    let mut reader = ReadProjection::default();
+    let work = reader.start(&grid, order()).expect("projection request");
+    reader
+        .accept(&grid, work.run(|| false).expect("projection reply"))
+        .expect("projection reply");
+    assert!(reader.key(&grid).is_some());
+    let pending = reader
+        .start(&grid, Order::default())
+        .expect("projection request")
+        .run(|| false)
+        .expect("projection reply");
     let p = editor(&mut window);
     p.activate(p.present().undo.activation.expect("undo"));
     rebuild(&mut window);
@@ -287,11 +389,30 @@ fn undo_and_rebinding_retire_windows_and_pending_projection_replies() {
         ));
     }
     assert!(grid.order().is_none());
+    assert_eq!(reader.key(&grid), None);
+    assert!(matches!(
+        reader.visible(&grid, 0..1, 0..1),
+        Err(TableError::Stale)
+    ));
+    assert!(matches!(
+        reader.accept(&grid, pending),
+        Err(TableError::Stale)
+    ));
     let late = grid
         .start_order(order())
         .expect("order")
         .run(|| false)
         .expect("reply");
+    let work = reader.start(&grid, order()).expect("projection request");
+    reader
+        .accept(&grid, work.run(|| false).expect("projection reply"))
+        .expect("projection reply");
+    assert!(reader.key(&grid).is_some());
+    let pending = reader
+        .start(&grid, Order::default())
+        .expect("projection request")
+        .run(|| false)
+        .expect("projection reply");
     let p = editor(&mut window);
     for display in [Display::Text, Display::Table] {
         let destination = p.present().view_destination().expect("other view");
@@ -306,6 +427,15 @@ fn undo_and_rebinding_retire_windows_and_pending_projection_replies() {
         Err(TableError::Stale)
     ));
     assert!(grid.order().is_none());
+    assert_eq!(reader.key(&grid), None);
+    assert!(matches!(
+        reader.visible(&grid, 0..1, 0..1),
+        Err(TableError::Stale)
+    ));
+    assert!(matches!(
+        reader.accept(&grid, pending),
+        Err(TableError::Stale)
+    ));
     let p = editor(&mut window);
     assert_eq!(p.draft().expect("restored").text(), TEXT);
     assert!(!p.file_identity().expect("file").modified);

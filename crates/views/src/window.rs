@@ -211,8 +211,9 @@ impl WindowSessions {
     }
     pub fn cancel_open(&mut self, generation: u64) -> bool {
         let cancelled = self.workspace.cancel_open(generation);
-        if cancelled {
-            self.system.settle_first(generation);
+        if cancelled && self.system.retire_open(generation) {
+            let retired = self.workspace.resolve_open(generation, false);
+            debug_assert!(retired.is_none());
         }
         cancelled
     }

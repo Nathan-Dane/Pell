@@ -353,7 +353,7 @@ impl WindowSessions {
 
     /// The worker stopped without a reply, including a failed thread start.
     pub fn fail_open(&mut self, generation: u64, path: std::path::PathBuf) -> OpenResult {
-        self.system.settle_first(generation);
+        self.system.retire_open(generation);
         let result = match self.workspace.resolve_open(generation, false) {
             Some(_) => OpenResult::Failed(path, FileError::Read),
             None => OpenResult::Ignore,
@@ -532,7 +532,22 @@ impl SystemOpens {
         self.retained.clear();
     }
 
-    pub(crate) fn settle_first(&mut self, id: u64) {
+    /// Return whether the worker already delivered its reply. A cancelled
+    /// worker still in flight must release its own slot when it answers.
+    pub(crate) fn retire_open(&mut self, id: u64) -> bool {
+        self.settle_first(id);
+        if self.focus.as_ref().is_some_and(|(key, _)| *key == id) {
+            self.yield_focus();
+        }
+        let Some(index) = self.running.iter().position(|open| open.id == id) else {
+            return false;
+        };
+        self.running
+            .remove(index)
+            .is_some_and(|open| open.reply.is_some())
+    }
+
+    fn settle_first(&mut self, id: u64) {
         if matches!(self.first, Some((generation, _)) if generation == id) {
             self.first = None;
         }
@@ -688,15 +703,7 @@ impl WindowSessions {
         let generation = reply.generation();
         let result = self.finish_open(reply);
         if !matches!(result, OpenResult::Retry(_)) {
-            self.system.running.pop_front();
-            if self
-                .system
-                .focus
-                .as_ref()
-                .is_some_and(|(id, _)| *id == generation)
-            {
-                self.system.yield_focus();
-            }
+            self.system.retire_open(generation);
         }
         Some((generation, result))
     }

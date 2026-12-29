@@ -1,6 +1,8 @@
 //! The host supplies one shared keeper and drives a finite pass on each wake.
 use super::{OpenId, Presenter, Screen, WindowSessions};
 use crate::{CloseStep, operations::CloseCheck, presentation::CloseRequest};
+#[cfg(feature = "test-support")]
+pub use pell_actions::DocumentResources;
 use pell_actions::{
     Rejection,
     draft::{Keeper, Protection, RestoredDraft, SecureRequest, Secured, Unprotected},
@@ -15,6 +17,7 @@ pub(super) struct Recovery {
     keeper: Keeper,
     removals: Removals,
     first: usize,
+    observed: Option<pell_actions::Snapshot>,
     // Only failed restored admissions need metadata beyond file_identity.
     labels: HashMap<OpenId, String>,
 }
@@ -68,6 +71,20 @@ impl DraftWake {
 }
 
 impl WindowSessions {
+    /// Observe the active document before and after switching tabs. Changing
+    /// selection or mounting a different session does not count as an edit.
+    pub fn take_draft_edit(&mut self) -> bool {
+        let Some(recovery) = &mut self.recovery else {
+            return false;
+        };
+        let current = match self.workspace.active() {
+            Some(Screen::Example(p)) => p.document_snapshot(),
+            _ => None,
+        };
+        let previous = std::mem::replace(&mut recovery.observed, current);
+        matches!((previous, current), (Some(old), Some(new)) if old.same_session(new) && old != new)
+    }
+
     /// Activation requests an ordinary settings read, preserving write backoff.
     pub fn check_draft_setting(&self) {
         if !self.is_terminal()
@@ -239,6 +256,7 @@ impl Recovery {
             keeper,
             removals: Removals::default(),
             first: 0,
+            observed: None,
             labels: HashMap::new(),
         }
     }

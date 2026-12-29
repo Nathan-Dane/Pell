@@ -230,6 +230,7 @@ impl Host {
         }
         // Retire input against the outgoing document before it is parked.
         self.end_input(window, cx);
+        self.observe_draft_edit(cx);
         let previous = self.sessions.active_id();
         if previous == Some(id) {
             self.sessions.window_returned();
@@ -239,6 +240,7 @@ impl Host {
         let switched = previous != Some(id) && self.sessions.activate(id);
         self.observe_draft_close(cx);
         if switched {
+            self.observe_draft_edit(cx);
             let native = self.tabs.unpark(id);
             let outgoing = self.exchange(native);
             if let Some(previous) = previous {

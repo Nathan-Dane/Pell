@@ -1347,6 +1347,7 @@ impl Host {
             // Closing the window drops the host and its pending result.
             let _ = host.update(cx, |host, cx| {
                 if host.sessions.finish_recheck(reply) {
+                    host.request_drafts(cx);
                     host.tabs.rechecked = true;
                     let before = host.file_lifecycle.decision().map(|d| d.request());
                     let reviewing = host.file_lifecycle.review().is_some();
@@ -1395,6 +1396,7 @@ impl Host {
             .sessions
             .deliver_write(&mut self.file_lifecycle, delivery);
         self.observe_draft_close(cx);
+        self.request_drafts(cx);
         let Some((owner, result)) = completion else {
             return;
         };

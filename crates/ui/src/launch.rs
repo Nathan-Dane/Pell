@@ -441,7 +441,10 @@ mod tests {
             sessions.window_returned();
             sessions.check_draft_setting();
             schedule.request(false);
-            assert_eq!(schedule.advance(&mut sessions), Some(selected));
+            assert_eq!(
+                schedule.advance(&mut sessions).map(|s| s.open),
+                Some(selected)
+            );
             assert!(schedule.advance(&mut sessions).is_none());
             assert!(sessions.active().is_some());
             assert_eq!(sessions.items().count(), 1);
@@ -456,7 +459,10 @@ mod tests {
             sessions.cancel_close();
             schedule.observe_close(&sessions);
             assert!(schedule.requested, "no Keeper wake needed for Cancel");
-            assert_eq!(schedule.advance(&mut sessions), Some(selected));
+            assert_eq!(
+                schedule.advance(&mut sessions).map(|s| s.open),
+                Some(selected)
+            );
         }
 
         #[test]
@@ -488,6 +494,107 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "fills process-wide document capacity, run this test alone"]
+        fn parked_paste_retries_without_another_edit_or_keeper_wake() {
+            use pell_views::window::recovery::DocumentResources;
+            let resources = DocumentResources::start().expect("document pool");
+            let (folder, prepare) = Folder::fixture("parked-paste");
+            let note = || Screen::Example(Presenter::untitled());
+            let mut sessions = prepare(Some(note()));
+            let front = sessions.active_id().expect("first");
+            edit(&mut sessions);
+            let owner = sessions.add(note());
+            edit(&mut sessions);
+            folder.wait_for_drafts(&mut sessions);
+
+            let mut schedule = crate::DraftSchedule::default();
+            schedule.observe_edit(&mut sessions);
+            let Some(Screen::Example(p)) = sessions.active_mut() else {
+                panic!("editor")
+            };
+            let mut held = Vec::new();
+            while let Ok(reader) = p.draft() {
+                held.push(reader);
+                assert!(held.len() <= 256, "bounded pool");
+            }
+            assert!(!held.is_empty());
+            p.insert_source(&p.source_input().expect("input"), None, &"x".repeat(4097))
+                .expect("paste");
+            schedule.observe_edit(&mut sessions);
+            assert!(schedule.requested);
+            assert!(sessions.activate(front));
+            schedule.observe_edit(&mut sessions);
+
+            // Deliver no callbacks. Only the edit, then the capacity timer,
+            // may request another pass. Disposal returns the slots asynchronously.
+            let pass = |schedule: &mut crate::DraftSchedule, sessions: &mut WindowSessions| {
+                assert!(schedule.requested);
+                let tabs = [(); 2].map(|_| schedule.advance(sessions).expect("tab"));
+                assert!(schedule.advance(sessions).is_none());
+                tabs.into_iter().find(|s| s.open == owner).expect("parked")
+            };
+            let blocked = pass(&mut schedule, &mut sessions);
+            assert_eq!(blocked.wake, Some(crate::DraftWake::Capacity));
+            drop(held);
+            let limit = Instant::now() + WAIT;
+            loop {
+                let due = schedule.due.expect("capacity retry");
+                assert!(schedule.fire(schedule.timer_id, due));
+                let status = pass(&mut schedule, &mut sessions);
+                if status.wake != Some(crate::DraftWake::Capacity) {
+                    let p = status.protection.expect("editable").expect("attached");
+                    assert!(p.pending || (!p.owed && p.lag == 0));
+                    break;
+                }
+                assert!(Instant::now() < limit, "capacity never returned");
+                std::thread::yield_now();
+            }
+            folder.wait_for_drafts(&mut sessions);
+            assert_eq!(sessions.active_id(), Some(front));
+            drop(sessions);
+            resources.shutdown().expect("drain");
+        }
+
+        #[test]
+        fn returning_original_retires_the_clean_draft_without_a_keeper_wake() {
+            let (folder, prepare) = Folder::fixture("returning-original");
+            let original = folder.root.join("note.txt");
+            let away = folder.root.join("away.txt");
+            fs::write(&original, "original").expect("file");
+            let files = Files::native(&[]);
+            let mut sessions = prepare(Some(files.open(original.clone()).expect("open").into()));
+            edit(&mut sessions);
+            folder.wait_for_drafts(&mut sessions);
+            let recheck = |sessions: &mut WindowSessions| {
+                sessions.window_returned();
+                let work = sessions.start_recheck().expect("comparison");
+                assert!(sessions.finish_recheck(work.execute(files)));
+            };
+            fs::rename(&original, &away).expect("move aside");
+            recheck(&mut sessions);
+            let Some(Screen::Example(p)) = sessions.active_mut() else {
+                panic!("editor")
+            };
+            p.source_command(
+                &p.source_input().expect("source"),
+                pell_views::presentation::SourceCommand::Undo,
+            )
+            .expect("undo to baseline");
+            folder.wait_for_drafts(&mut sessions);
+            let mut schedule = crate::DraftSchedule::default();
+            schedule.observe_edit(&mut sessions);
+            fs::rename(&away, &original).expect("restore original");
+            recheck(&mut sessions);
+            schedule.observe_edit(&mut sessions);
+            assert!(!schedule.requested, "the revision did not change");
+            schedule.request(false);
+            let tab = schedule.advance(&mut sessions).expect("clean tab");
+            let p = tab.protection.expect("editable").expect("attached");
+            assert!(p.draft.is_none() && !p.owed && !p.pending);
+            assert!(schedule.advance(&mut sessions).is_none());
+        }
+
+        #[test]
         fn draft_pass_finishes_through_bursts_and_restarts_after_reorder_and_add() {
             let (_folder, prepare) = Folder::fixture("passes");
             let note = || Screen::Example(Presenter::untitled());
@@ -495,24 +602,39 @@ mod tests {
             let first = sessions.active_id().expect("first");
             let parked = sessions.add_background(note());
             let mut schedule = crate::DraftSchedule::default();
+            schedule.observe_edit(&mut sessions);
             schedule.request(true);
-            assert_eq!(schedule.advance(&mut sessions), Some(first));
+            assert_eq!(schedule.advance(&mut sessions).map(|s| s.open), Some(first));
+            schedule.observe_edit(&mut sessions);
+            assert!(!schedule.requested);
+            edit(&mut sessions);
+            schedule.observe_edit(&mut sessions);
+            assert!(schedule.requested && schedule.pass.is_some());
             for _ in 0..100 {
                 schedule.request(false);
             }
-            assert_eq!(schedule.advance(&mut sessions), Some(parked));
+            assert_eq!(
+                schedule.advance(&mut sessions).map(|s| s.open),
+                Some(parked)
+            );
             assert!(schedule.advance(&mut sessions).is_none());
             assert!(schedule.requested);
-            assert_eq!(schedule.advance(&mut sessions), Some(parked));
+            assert_eq!(
+                schedule.advance(&mut sessions).map(|s| s.open),
+                Some(parked)
+            );
             assert!(!schedule.requested);
             assert!(sessions.move_tab(first, parked));
             schedule.request(true);
-            assert_eq!(schedule.advance(&mut sessions), Some(parked));
+            assert_eq!(
+                schedule.advance(&mut sessions).map(|s| s.open),
+                Some(parked)
+            );
             let third = sessions.add_background(note());
             schedule.request(true);
             let mut visited = HashSet::new();
             for _ in 0..3 {
-                assert!(visited.insert(schedule.advance(&mut sessions).expect("one tab")));
+                assert!(visited.insert(schedule.advance(&mut sessions).expect("one tab").open));
             }
             assert!(schedule.advance(&mut sessions).is_none());
             assert_eq!(visited, HashSet::from([first, parked, third]));
@@ -521,14 +643,17 @@ mod tests {
 
             let replacement = sessions.replace_active(note());
             schedule.request(true);
-            assert_ne!(schedule.advance(&mut sessions).expect("live tab"), first);
+            assert_ne!(
+                schedule.advance(&mut sessions).expect("live tab").open,
+                first
+            );
             crate::close::checked_close(&mut sessions, pell_views::operations::CloseScope::Tab);
             assert!(
                 matches!(sessions.finish_close(), pell_views::CloseStep::Removed(id) if id == replacement)
             );
             schedule.request(true);
             let remaining: HashSet<_> = (0..2)
-                .map(|_| schedule.advance(&mut sessions).expect("remaining tab"))
+                .map(|_| schedule.advance(&mut sessions).expect("remaining tab").open)
                 .collect();
             assert_eq!(remaining, HashSet::from([parked, third]));
             assert!(schedule.advance(&mut sessions).is_none());

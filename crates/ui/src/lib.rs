@@ -48,7 +48,7 @@ use controls::{
 };
 use gpui::{Context, Div, FocusHandle, Render, Role, Stateful, Window, div, prelude::*, px, rgb};
 use pell_design::appearance::{BorderPolicy, ColorScheme, Theme};
-use pell_views::window::recovery::{DraftPass, DraftWake};
+use pell_views::window::recovery::{DraftPass, DraftStatus, DraftWake};
 use pell_views::{
     preferences::{Settings, SystemContrast, ThemeChoice},
     presentation::{Content, Control, Inspection, Intent, Presentation, Presenter},
@@ -490,6 +490,12 @@ impl DraftSchedule {
         self.requested = true;
     }
 
+    fn observe_edit(&mut self, sessions: &mut WindowSessions) {
+        if sessions.take_draft_edit() {
+            self.request(false);
+        }
+    }
+
     fn observe_close(&mut self, sessions: &WindowSessions) {
         let current = sessions.draft_close_check();
         if self.attempt.is_some() && self.attempt != current {
@@ -533,7 +539,7 @@ impl DraftSchedule {
         self.timer_id += 1;
     }
 
-    fn advance(&mut self, sessions: &mut WindowSessions) -> Option<pell_views::operations::OpenId> {
+    fn advance(&mut self, sessions: &mut WindowSessions) -> Option<DraftStatus> {
         let pass = self.pass.get_or_insert_with(|| {
             self.requested = false;
             self.retry = None;
@@ -542,7 +548,7 @@ impl DraftSchedule {
         });
         if let Some(status) = sessions.refresh_draft(pass) {
             self.record(status.wake, Instant::now());
-            Some(status.open)
+            Some(status)
         } else {
             self.finish_pass();
             None
@@ -573,10 +579,7 @@ impl Host {
                         {
                             host.poll_close(check, window, cx);
                         }
-                        if let Some(drafts) = &mut host.drafts {
-                            drafts.schedule.request(false);
-                            host.schedule_draft_turn(cx);
-                        }
+                        host.request_drafts(cx);
                     })
                     .is_err()
                 {
@@ -590,11 +593,29 @@ impl Host {
             timer: None,
             schedule: DraftSchedule::default(),
         }));
+        cx.observe_self(Host::observe_draft_edit).detach();
         self.restart_drafts(cx);
+    }
+
+    // A large edit can miss checkpoint admission without sending a message
+    // to the Keeper. Observe revisions independently of its notifications.
+    fn observe_draft_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(drafts) = &mut self.drafts {
+            drafts.schedule.observe_edit(&mut self.sessions);
+            self.schedule_draft_turn(cx);
+        }
+    }
+
+    fn request_drafts(&mut self, cx: &mut Context<Self>) {
+        if let Some(drafts) = &mut self.drafts {
+            drafts.schedule.request(false);
+            self.schedule_draft_turn(cx);
+        }
     }
 
     fn restart_drafts(&mut self, cx: &mut Context<Self>) {
         if let Some(drafts) = &mut self.drafts {
+            self.sessions.take_draft_edit();
             drafts.schedule.request(true);
             drafts.schedule.attempt = self.sessions.draft_close_check();
             self.schedule_draft_turn(cx);

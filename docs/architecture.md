@@ -145,7 +145,8 @@ range's end. An identical replacement leaves both selections alone.
 The [Files client](../crates/mcp/src/files.rs) needs a separate Open grant
 for one visit to a folder. Returning with Back starts a new visit.
 `files.list` checks up to 128 displayed positions from the supplied offset
-and skips rows that a refresh has retired. `files.open_listed` takes the
+and skips rows that a refresh has retired. Follow `next_offset` even on
+an empty page. Only its absence ends the scan. `files.open_listed` takes the
 browser's row token and checks visibility again. Neither command accepts
 a path. The completed request returns a tab ID and whether the file was
 already open. Reading or editing the document still requires its own grant.

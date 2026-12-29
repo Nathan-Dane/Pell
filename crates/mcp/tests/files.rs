@@ -7,7 +7,7 @@ use pell_views::{
     operations::{OpenResult, OpenWork},
     presentation::{Presenter, files::Files, sidebar::Target},
     surface::{Builtin, PLAIN_TEXT},
-    window::{HostInput, Screen, WindowSessions},
+    window::{HostInput, Screen, WindowSessions, browser::Browser},
 };
 use std::{fs, io, path::PathBuf};
 
@@ -48,17 +48,26 @@ fn window() -> WindowSessions {
     WindowSessions::new(Screen::Example(Presenter::untitled()))
 }
 
+fn step(browser: &mut Browser) -> bool {
+    let Some(work) = browser.next_work() else {
+        return false;
+    };
+    let reply = std::thread::spawn(move || work.run())
+        .join()
+        .expect("browser worker");
+    browser.deliver(reply);
+    true
+}
+
 fn settle(window: &mut WindowSessions) {
-    let browser = window.browser_mut();
-    while let Some(work) = browser.next_work() {
-        browser.deliver(work.run());
-    }
+    while step(window.browser_mut()) {}
 }
 
 fn target(w: &mut WindowSessions, grant: &Grant, name: &str) -> Target {
     let row = Client::new(grant, w.files_port())
         .list(0)
         .expect("list")
+        .rows
         .into_iter()
         .find(|row| row.name == name)
         .expect("visible row");
@@ -77,6 +86,7 @@ fn deliver(w: &mut WindowSessions, request: &Request) {
     let work = w.take_listed_work().expect("queued read");
     assert_eq!(work.generation(), request.id());
     assert!(matches!(w.finish_open(execute(work)), OpenResult::Ignore));
+    settle(w);
 }
 
 fn execute(work: OpenWork) -> pell_views::operations::OpenReply {
@@ -172,7 +182,7 @@ fn hidden_rows_and_retired_visits_never_authorize_an_open() -> io::Result<()> {
     w.browser_mut().set_filter("sub");
     settle(&mut w);
     let mut client = Client::new(&grant, w.files_port());
-    let rows = client.list(0).expect("filtered");
+    let rows = client.list(0).expect("filtered").rows;
     assert_eq!(rows.len(), 1);
     assert!(rows[0].folder.is_some());
     assert!(matches!(
@@ -286,6 +296,7 @@ fn retry_keeps_the_pin_and_refuses_a_replacement_inspection() -> io::Result<()> 
         Ok(None)
     );
     assert!(matches!(w.finish_open(execute(retry)), OpenResult::Ignore));
+    settle(&mut w);
     assert_eq!(
         Client::new(&grant, w.files_port()).outcome(&request),
         Err(Refusal::Rejected(OpenFailure::EarlierVersion))
@@ -319,6 +330,7 @@ fn failed_worker_releases_its_slot_and_does_not_consume_a_native_reply() -> io::
         w.finish_open(execute(native)),
         OpenResult::Opened(_, true)
     ));
+    settle(&mut w);
     assert!(!w.opening());
     Ok(())
 }
@@ -326,26 +338,42 @@ fn failed_worker_releases_its_slot_and_does_not_consume_a_native_reply() -> io::
 #[test]
 fn refresh_retires_rows_even_before_the_filter_repaints() -> io::Result<()> {
     let folder = Folder::new("refresh")?;
+    let retired = folder.0.join("retired");
+    fs::create_dir(&retired)?;
+    for i in 0..129 {
+        fs::write(folder.0.join(format!("match-{i:03}.txt")), b"")?;
+    }
     let mut w = window();
     let grant = folder.browse(&mut w);
-    w.browser_mut().set_filter("note");
+    w.browser_mut().set_filter("match");
     settle(&mut w);
-    let note = target(&mut w, &grant, "note.txt");
-    fs::rename(folder.0.join("note.txt"), folder.0.join("gone.txt"))?;
+    let note = target(&mut w, &grant, "match-000.txt");
+    for i in 0..128 {
+        let name = format!("match-{i:03}.txt");
+        fs::rename(folder.0.join(&name), retired.join(name))?;
+    }
     let browser = w.browser_mut();
     browser.refresh();
     while browser.resolve_file(&note).is_some() {
-        let work = browser.next_work().expect("refresh pending");
-        browser.deliver(work.run());
+        assert!(step(browser), "refresh pending");
     }
     assert!(browser.is_filter_pending());
-    assert_eq!(browser.count(), 1);
+    assert_eq!(browser.count(), 129);
     let mut client = Client::new(&grant, w.files_port());
-    assert!(client.list(0).expect("current rows").is_empty());
+    let first = client.list(0).expect("retired page");
+    assert!(first.rows.is_empty());
+    assert_eq!(first.next_offset, Some(128));
+    let last = client
+        .list(first.next_offset.expect("more rows"))
+        .expect("last page");
+    assert_eq!(last.rows.len(), 1);
+    assert_eq!(last.rows[0].name, "match-128.txt");
+    assert_eq!(last.next_offset, None);
     assert!(matches!(
         client.open_listed(note),
         Err(Refusal::Rejected(OpenFailure::Stale))
     ));
     assert!(!w.opening());
+    settle(&mut w);
     Ok(())
 }

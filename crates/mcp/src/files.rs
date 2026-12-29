@@ -1,6 +1,6 @@
 //! An Open grant covers one visit to a folder, never a document or its text.
 use pell_actions::command::{
-    Access, Definition, FILES_LIST, FilesPort, ListedOpen, ListedRow, OPEN_LISTED, OpenFailure,
+    Access, Definition, FILES_LIST, FilesPort, ListedOpen, ListedPage, OPEN_LISTED, OpenFailure,
     OpenRequest,
 };
 use std::sync::Arc;
@@ -41,7 +41,7 @@ impl Request {
     }
 }
 
-pub type Rows<P> = Vec<ListedRow<<P as FilesPort>::Target, <P as FilesPort>::FolderState>>;
+pub type Page<P> = ListedPage<<P as FilesPort>::Target, <P as FilesPort>::FolderState>;
 
 pub struct Client<'a, P> {
     grant: &'a Grant,
@@ -61,8 +61,8 @@ impl<'a, P: FilesPort> Client<'a, P> {
         Ok(())
     }
 
-    /// Return at most 128 displayed rows, starting at the given offset.
-    pub fn list(&self, offset: usize) -> Result<Rows<P>, Refusal> {
+    /// Scan up to 128 positions. Follow next_offset even if no live rows remain.
+    pub fn list(&self, offset: usize) -> Result<Page<P>, Refusal> {
         self.authorize(FILES_LIST)?;
         Ok(self.port.list(offset..offset.saturating_add(128)))
     }

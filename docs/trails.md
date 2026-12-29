@@ -345,7 +345,10 @@ through the [window port](../crates/views/src/window/files.rs). Run jobs from
 `take_listed_work` off the input thread. Deliver through `finish_open`
 and run every `Retry` on a worker. Use `fail_open` if a worker fails.
 `route_listed` settles the client's request and returns `Ignore` so the
-host cannot install a second tab. Run
+host cannot install a second tab. After delivery, drain
+`Browser::next_work` on the host, run each job off-thread and pass replies
+to `Browser::deliver` until idle. This releases pins and runs refreshes.
+Run
 `cargo test --locked -p pell-mcp --test files` for grant isolation,
 stale rows, ownership retries, dirty tabs and close handling.
 

@@ -46,6 +46,12 @@ pub const OPEN_LISTED: Definition = Definition {
     purpose: "Open a displayed file or return its existing tab.",
 };
 
+pub struct ListedPage<T, S> {
+    pub rows: Vec<ListedRow<T, S>>,
+    /// The next displayed position, even if every row in this page retired.
+    pub next_offset: Option<usize>,
+}
+
 /// Only the owner can interpret the row token. The name is never a path input.
 #[derive(Debug)]
 pub struct ListedRow<T, S> {
@@ -108,9 +114,6 @@ pub trait FilesPort {
     type FolderState;
 
     fn visit(&self) -> Option<u32>;
-    fn list(
-        &self,
-        range: std::ops::Range<usize>,
-    ) -> Vec<ListedRow<Self::Target, Self::FolderState>>;
+    fn list(&self, range: std::ops::Range<usize>) -> ListedPage<Self::Target, Self::FolderState>;
     fn start(&mut self, target: Self::Target) -> Result<OpenRequest, OpenFailure>;
 }

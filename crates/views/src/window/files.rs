@@ -3,7 +3,9 @@ use crate::{
     operations::{FileError, OpenResult, OpenWork},
     presentation::sidebar::{FolderState, Target},
 };
-use pell_actions::command::{FilesPort, ListedOpen, ListedRow, OpenFailure, OpenRequest};
+use pell_actions::command::{
+    FilesPort, ListedOpen, ListedPage, ListedRow, OpenFailure, OpenRequest,
+};
 
 /// Each entry occupies a workspace read slot until final delivery.
 pub(super) struct Pending {
@@ -62,9 +64,10 @@ impl FilesPort for Port<'_> {
         self.0.browser().visit_id()
     }
 
-    fn list(&self, range: std::ops::Range<usize>) -> Vec<ListedRow<Target, FolderState>> {
-        self.0
-            .browser()
+    fn list(&self, range: std::ops::Range<usize>) -> ListedPage<Target, FolderState> {
+        let browser = self.0.browser();
+        let next_offset = (range.end < browser.count()).then_some(range.end);
+        let rows = browser
             .current_rows(range)
             .map(|row| ListedRow {
                 id: row.target.key().id(),
@@ -73,7 +76,8 @@ impl FilesPort for Port<'_> {
                 kind: row.kind,
                 folder: row.state,
             })
-            .collect()
+            .collect();
+        ListedPage { rows, next_offset }
     }
 
     fn start(&mut self, target: Target) -> Result<OpenRequest, OpenFailure> {

@@ -91,8 +91,8 @@ impl Host {
                                 p.theme.shape.control_radius * (5. / pell_design::CONTROL_RADIUS)
                             ))
                             .border_1()
-                            .border_color(rgb(p.accent))
-                            .when(done, |el| el.bg(rgb(p.accent)).child(controls::check(p))),
+                            .border_color(rgb(if done { p.accent_solid } else { p.accent }))
+                            .when(done, |el| el.bg(rgb(p.accent_solid)).child(controls::check(p))),
                     )
                     .child(
                         div()

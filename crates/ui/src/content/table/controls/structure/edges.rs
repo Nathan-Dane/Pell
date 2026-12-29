@@ -99,12 +99,12 @@ impl Guide {
 }
 
 fn plus((x, y): Point, p: Palette) -> Div {
-    mark(x - 9., y - 9., 18., 18., p.accent)
+    mark(x - 9., y - 9., 18., 18., p.accent_solid)
         .rounded(px(9.))
         .flex()
         .items_center()
         .justify_center()
-        .child(icon::icon(Icon::Plus, IconSize::Medium, p.on_accent))
+        .child(icon::icon(Icon::Plus, IconSize::Medium, p.on_accent_solid))
 }
 
 pub(super) fn column_edge(l: &Layout<'_>, i: usize) -> Option<f32> {

@@ -61,6 +61,41 @@ fn delivery_focus(sessions: &mut WindowSessions) -> bool {
 }
 
 #[test]
+fn window_close_asks_about_a_missing_parked_file_without_a_prior_comparison() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("pell-parked-{}-{unique}", std::process::id()));
+    fs::create_dir(&dir).expect("new directory");
+    let dir = dir.canonicalize().expect("folder");
+    let front = dir.join("front.txt");
+    let parked = dir.join("parked.txt");
+    fs::write(&front, "front").expect("front note");
+    fs::write(&parked, "parked").expect("parked note");
+    let files = Files::native(&[]);
+    let mut sessions = WindowSessions::new(files.open(front).expect("front").into());
+    let id = sessions.add_background(files.open(parked.clone()).expect("parked").into());
+    fs::remove_file(&parked).expect("remove only the parked file");
+
+    sessions.begin_window_close();
+    assert!(matches!(
+        Decision::start(editor(&mut sessions), Continuation::Close),
+        Transition::Proceed(Continuation::Close)
+    ));
+    let step = sessions.finish_close();
+    fs::remove_dir_all(dir).expect("remove fixtures");
+    assert_eq!(step, CloseStep::Review(id));
+    mount(&mut sessions, &mut Notices::default(), id, Mount::Automatic);
+    let request = prompt(&mut sessions).request();
+    assert!(!request.has_edits());
+    let (_, _, path) = editor(&mut sessions)
+        .close_item(&request)
+        .expect("question");
+    assert_eq!(path, Some(parked.as_path()));
+}
+
+#[test]
 fn cancel_close_preserves_focus_only_for_an_unchanged_automatic_restore() {
     for window in [false, true] {
         for (edit_after, choose_again) in [(false, false), (true, false), (false, true)] {

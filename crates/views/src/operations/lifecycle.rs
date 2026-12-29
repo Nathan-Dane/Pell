@@ -268,7 +268,6 @@ impl FileLifecycle {
 
     fn start_job(&mut self, job: FileJob, kind: FileKind) -> FileJob {
         self.generation = job.id;
-        self.create_only = false;
         self.review = None;
         self.phase = FilePhase::Working {
             kind,
@@ -440,7 +439,10 @@ impl FileLifecycle {
             Err(error) => Err(error),
         };
         match completion {
-            Ok(completion) => completion,
+            Ok(completion) => {
+                self.dismiss();
+                completion
+            }
             Err(error) => {
                 self.phase = FilePhase::Failed {
                     kind,

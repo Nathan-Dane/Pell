@@ -4244,7 +4244,7 @@ fn a_refusal_after_newer_input_ends_the_attempt_but_keeps_the_reason() {
 
 #[test]
 fn canceling_a_picker_releases_create_only_unless_a_question_remains() {
-    for deciding in [false, true] {
+    for (deciding, refused_first) in [(false, false), (true, false), (true, true)] {
         let mut w = WindowSessions::new(Screen::Example(opened()));
         let mut flow = FileLifecycle::default();
         let p = editor(w.active_mut());
@@ -4274,6 +4274,22 @@ fn canceling_a_picker_releases_create_only_unless_a_question_remains() {
         assert_eq!(flow.decision().is_some(), deciding);
         flow.open_menu();
         let p = editor(w.active_mut());
+        if refused_first {
+            // A refusal that offers no retry must not end the restriction
+            // while the same question remains open.
+            let mut files = FILES;
+            let CheckedFiles::Fixture(f) = &mut files.checked else {
+                unreachable!()
+            };
+            f.create = |_, _| Err(ErrorKind::InvalidData.into());
+            let refused = select(&mut flow, p, "invalid");
+            assert!(matches!(
+                flow.deliver_document(refused.execute(files), p),
+                Some(FileCompletion::Failed)
+            ));
+            assert_eq!(failure(&flow), Some(FileError::Invalid));
+            assert!(Document(p).retry().is_none());
+        }
         let job = select(&mut flow, p, "other");
         assert!(matches!(finish(&mut flow, p, job), FileCompletion::Failed));
         assert_eq!(flow.confirm_replace(Document(p)).is_some(), !deciding);

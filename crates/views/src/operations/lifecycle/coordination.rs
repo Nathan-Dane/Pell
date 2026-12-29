@@ -231,6 +231,7 @@ impl WindowSessions {
             .reserve_read(request)
             .map_err(|_| flow.refuse(FileError::Busy))?;
         flow.phase = FilePhase::Idle;
+        flow.create_only = false;
         Ok(work)
     }
 

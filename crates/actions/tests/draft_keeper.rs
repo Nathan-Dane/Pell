@@ -275,18 +275,32 @@ fn controlled(root: &Path) -> io::Result<(Keeper, Gate)> {
     ))
 }
 
+fn seed_before_gate(keeper: &Keeper, text: &str) -> (Session, Protection) {
+    let mut session = Session::bounded(String::new(), 128).expect("empty session");
+    keeper
+        .protect(&mut session, "", "note", false)
+        .expect("protect");
+    replace(&mut session, 0..0, text);
+    let first = current(&mut session);
+    assert_eq!(first.durable, Some(1));
+    // Drain the first-edit setting check. The next read gates a dequeued write.
+    assert_eq!(listed(keeper), [first.draft.expect("initial draft")]);
+    (session, first)
+}
+
 #[test]
 fn a_skipped_edit_poisoning_the_queued_edit_requires_a_full_checkpoint() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("drafts");
     let (keeper, gate) = controlled(&root)?;
-    let mut session = note(&keeper, "ab");
-    current(&mut session);
-    assert_eq!(listed(&keeper).len(), 1);
+    let (mut session, _) = seed_before_gate(&keeper, "ab");
     gate.armed.store(true, Ordering::Release);
     replace(&mut session, 0..1, "x");
-    gate.entered.recv_timeout(WAIT).expect("first edit taken");
+    gate.entered.recv_timeout(WAIT).expect("x dequeued");
     replace(&mut session, 1..2, "y");
+    let queued = session.refresh_protection().expect("recording");
+    assert_eq!(queued.lag, 2);
+    assert!(queued.pending && !queued.owed, "y queued behind x");
     gate.resume.send(Setting::Off).expect("skip x");
     let p = current(&mut session);
     assert_eq!(p.durable, Some(2));
@@ -300,10 +314,8 @@ fn an_old_worker_can_finish_after_a_new_capture_starts() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("drafts");
     let (keeper, gate) = controlled(&root)?;
-    let mut session = note(&keeper, "old");
-    let old = current(&mut session);
+    let (mut session, old) = seed_before_gate(&keeper, "old");
     let stale = session.snapshot();
-    assert_eq!(listed(&keeper).len(), 1);
     gate.armed.store(true, Ordering::Release);
     replace(&mut session, 0..3, "saved");
     gate.entered.recv_timeout(WAIT).expect("write in flight");
@@ -505,9 +517,7 @@ fn secure_queued_behind_a_stalled_checkpoint_or_edit_survives_drop() -> io::Resu
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("drafts");
         let (keeper, gate) = controlled(&root)?;
-        let mut session = note(&keeper, "old");
-        current(&mut session);
-        assert_eq!(listed(&keeper).len(), 1);
+        let (mut session, _) = seed_before_gate(&keeper, "old");
         gate.armed.store(true, Ordering::Release);
         if checkpoint {
             let first = secure(&mut session, OpenId::new());

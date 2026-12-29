@@ -66,6 +66,53 @@ impl FileLaunch {
     }
 }
 
+// A Keeper notification has no payload. Only the window owns the slot.
+pub(super) struct DraftSignals(Arc<Mutex<Signal>>);
+
+#[derive(Default)]
+struct Signal {
+    pending: bool,
+    waiter: Option<Waker>,
+}
+
+impl DraftSignals {
+    #[cfg(test)]
+    pub(super) fn pair() -> (Self, impl Fn() + Send + 'static) {
+        let receiver = Self(Arc::default());
+        let weak = Arc::downgrade(&receiver.0);
+        (receiver, move || {
+            let Some(slot) = weak.upgrade() else { return };
+            let waiter = {
+                let mut signal = slot.lock().expect("draft signal");
+                signal.pending = true;
+                signal.waiter.take()
+            };
+            if let Some(waiter) = waiter {
+                waiter.wake();
+            }
+        })
+    }
+
+    pub(super) async fn receive(&mut self) {
+        let mut first = true;
+        poll_fn(|cx| {
+            let mut signal = self.0.lock().expect("draft signal");
+            // Even a continuously busy producer gets at most one update per turn.
+            if std::mem::take(&mut first) && signal.pending {
+                drop(signal);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else if std::mem::take(&mut signal.pending) {
+                Poll::Ready(())
+            } else {
+                signal.waiter = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
 // A single-use channel. The window owns the buffer, so a failed window
 // releases even a queued document. Never hold the lock during I/O or wake.
 pub(super) struct Delivery<T>(Arc<Mutex<Slot<T>>>);
@@ -159,6 +206,74 @@ mod tests {
     }
 
     #[test]
+    fn draft_signals_coalesce_before_mount_and_release_the_consumer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Waiting(Weak<Mutex<Signal>>, AtomicUsize);
+        impl Wake for Waiting {
+            fn wake(self: Arc<Self>) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                let slot = self.0.upgrade().expect("consumer");
+                assert!(slot.try_lock().expect("unlocked on wake").pending);
+            }
+        }
+        let (mut signals, notify) = DraftSignals::pair();
+        let weak = Arc::downgrade(&signals.0);
+        let waiting = Arc::new(Waiting(weak.clone(), AtomicUsize::new(0)));
+        let waker = Waker::from(waiting.clone());
+        let mut cx = Context::from_waker(&waker);
+        for _ in 0..100 {
+            notify();
+        }
+        {
+            let mut first = std::pin::pin!(signals.receive());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert!(first.poll(&mut cx).is_ready());
+        }
+        {
+            let mut next = std::pin::pin!(signals.receive());
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(waiting.1.load(Ordering::Relaxed), 1);
+            notify();
+            notify();
+            assert_eq!(waiting.1.load(Ordering::Relaxed), 2);
+            assert!(next.poll(&mut cx).is_ready());
+        }
+        assert!(std::pin::pin!(signals.receive()).poll(&mut cx).is_pending());
+        assert_eq!(waiting.1.load(Ordering::Relaxed), 2);
+        drop(signals);
+        notify();
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn draft_deadlines_use_one_earliest_timer_and_ignore_superseded_callbacks() {
+        use crate::{DraftSchedule, DraftWake, Duration};
+        let now = Instant::now();
+        let early = now + Duration::from_millis(100);
+        let later = now + Duration::from_secs(2);
+        let mut schedule = DraftSchedule::default();
+        schedule.record(Some(DraftWake::Keeper), now);
+        assert!(schedule.retry.is_none());
+        schedule.record(Some(DraftWake::RetryAt(later)), now);
+        schedule.record(Some(DraftWake::Capacity), now);
+        schedule.record(Some(DraftWake::Capacity), early);
+        assert_eq!(schedule.retry, Some(now + Duration::from_secs(1)));
+        schedule.record(Some(DraftWake::RetryAt(early)), now);
+        schedule.finish_pass();
+        let old = schedule.timer_id;
+        assert_eq!(schedule.due, Some(early));
+        assert!(!schedule.fire(old, now));
+        schedule.finish_pass();
+        assert!(!schedule.fire(old, later));
+        assert!(!schedule.requested);
+        assert!(schedule.fire(schedule.timer_id, early));
+        assert!(schedule.requested);
+        assert!(!schedule.fire(schedule.timer_id, later));
+        assert!(schedule.advance(&mut WindowSessions::empty()).is_none());
+        assert!(schedule.due.is_none() && schedule.capacity.is_none());
+    }
+
+    #[test]
     fn desktop_defaults_to_no_keeper_with_or_without_a_first_path() {
         let (_, mut untitled, pending) = crate::desktop_start(None);
         assert!(pending.is_none());
@@ -192,6 +307,7 @@ mod tests {
         struct Folder {
             root: PathBuf,
             events: mpsc::Receiver<()>,
+            signals: DraftSignals,
         }
 
         impl Folder {
@@ -203,11 +319,20 @@ mod tests {
                 fs::create_dir(&root).expect("fresh directory");
                 let drafts = root.join("drafts");
                 let (wake, events) = mpsc::channel();
-                (Self { root, events }, move |screen| {
-                    WindowSessions::with_test_keeper(screen, drafts, move || {
-                        let _ = wake.send(());
-                    })
-                })
+                let (signals, notify) = DraftSignals::pair();
+                (
+                    Self {
+                        root,
+                        events,
+                        signals,
+                    },
+                    move |screen| {
+                        WindowSessions::with_test_keeper(screen, drafts, move || {
+                            notify();
+                            let _ = wake.send(());
+                        })
+                    },
+                )
             }
 
             fn wait_for_drafts(&self, sessions: &mut WindowSessions) {
@@ -293,6 +418,120 @@ mod tests {
             };
             assert_eq!(reply.generation(), pending.flow.generation());
             reply
+        }
+
+        #[test]
+        fn draft_activation_wakes_an_empty_window_and_preserves_a_close_check() {
+            use pell_views::operations::{ClosePoll, CloseScope};
+            let (mut folder, prepare) = Folder::fixture("activation");
+            let mut sessions = prepare(None);
+            sessions.check_draft_setting();
+            folder.events.recv_timeout(WAIT).expect("setting read");
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut signal = std::pin::pin!(folder.signals.receive());
+            assert!(signal.as_mut().poll(&mut cx).is_pending());
+            assert!(signal.poll(&mut cx).is_ready());
+
+            let selected = sessions.add(Screen::Example(Presenter::untitled()));
+            let check = sessions
+                .begin_close_check(CloseScope::Tab, Instant::now())
+                .expect("check");
+            let mut schedule = crate::DraftSchedule::default();
+            schedule.observe_close(&sessions);
+            sessions.window_returned();
+            sessions.check_draft_setting();
+            schedule.request(false);
+            assert_eq!(schedule.advance(&mut sessions), Some(selected));
+            assert!(schedule.advance(&mut sessions).is_none());
+            assert!(sessions.active().is_some());
+            assert_eq!(sessions.items().count(), 1);
+            assert_eq!(sessions.active_id(), Some(selected));
+            assert!(sessions.draft_close_check() == Some(check));
+            assert!(matches!(
+                sessions.poll_close_check(check, check.deadline()),
+                ClosePoll::Ready
+            ));
+            schedule.observe_close(&sessions);
+            assert!(!schedule.requested, "Ready continues the same attempt");
+            sessions.cancel_close();
+            schedule.observe_close(&sessions);
+            assert!(schedule.requested, "no Keeper wake needed for Cancel");
+            assert_eq!(schedule.advance(&mut sessions), Some(selected));
+        }
+
+        #[test]
+        fn draft_activation_preserves_write_backoff() {
+            let (folder, prepare) = Folder::fixture("backoff");
+            fs::write(folder.root.join("drafts"), "occupied").expect("block draft store");
+            let mut sessions = prepare(Some(Screen::Example(Presenter::untitled())));
+            edit(&mut sessions);
+            // The raw callback sees admission, the first edit's setting check
+            // and the failed write, before the receiver coalesces them.
+            for _ in 0..3 {
+                folder.events.recv_timeout(WAIT).expect("first edit");
+            }
+            let retry = |sessions: &mut WindowSessions| {
+                let mut pass = sessions.draft_pass();
+                sessions
+                    .refresh_draft(&mut pass)
+                    .expect("tab")
+                    .protection
+                    .expect("editable")
+                    .expect("attached")
+                    .retry_at
+                    .expect("backoff")
+            };
+            let at = retry(&mut sessions);
+            sessions.check_draft_setting();
+            folder.events.recv_timeout(WAIT).expect("activation read");
+            assert_eq!(retry(&mut sessions), at);
+        }
+
+        #[test]
+        fn draft_pass_finishes_through_bursts_and_restarts_after_reorder_and_add() {
+            let (_folder, prepare) = Folder::fixture("passes");
+            let note = || Screen::Example(Presenter::untitled());
+            let mut sessions = prepare(Some(note()));
+            let first = sessions.active_id().expect("first");
+            let parked = sessions.add_background(note());
+            let mut schedule = crate::DraftSchedule::default();
+            schedule.request(true);
+            assert_eq!(schedule.advance(&mut sessions), Some(first));
+            for _ in 0..100 {
+                schedule.request(false);
+            }
+            assert_eq!(schedule.advance(&mut sessions), Some(parked));
+            assert!(schedule.advance(&mut sessions).is_none());
+            assert!(schedule.requested);
+            assert_eq!(schedule.advance(&mut sessions), Some(parked));
+            assert!(!schedule.requested);
+            assert!(sessions.move_tab(first, parked));
+            schedule.request(true);
+            assert_eq!(schedule.advance(&mut sessions), Some(parked));
+            let third = sessions.add_background(note());
+            schedule.request(true);
+            let mut visited = HashSet::new();
+            for _ in 0..3 {
+                assert!(visited.insert(schedule.advance(&mut sessions).expect("one tab")));
+            }
+            assert!(schedule.advance(&mut sessions).is_none());
+            assert_eq!(visited, HashSet::from([first, parked, third]));
+            assert!(!schedule.requested);
+            assert_eq!(sessions.active_id(), Some(first));
+
+            let replacement = sessions.replace_active(note());
+            schedule.request(true);
+            assert_ne!(schedule.advance(&mut sessions).expect("live tab"), first);
+            crate::close::checked_close(&mut sessions, pell_views::operations::CloseScope::Tab);
+            assert!(
+                matches!(sessions.finish_close(), pell_views::CloseStep::Removed(id) if id == replacement)
+            );
+            schedule.request(true);
+            let remaining: HashSet<_> = (0..2)
+                .map(|_| schedule.advance(&mut sessions).expect("remaining tab"))
+                .collect();
+            assert_eq!(remaining, HashSet::from([parked, third]));
+            assert!(schedule.advance(&mut sessions).is_none());
         }
 
         #[test]

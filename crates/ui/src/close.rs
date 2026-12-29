@@ -433,6 +433,7 @@ impl Host {
     pub(super) fn cancel_check(&mut self, cx: &mut Context<Self>) {
         if self.tabs.checking.take().is_some() {
             self.sessions.cancel_close_check();
+            self.restart_drafts(cx);
             self.recheck_file(cx);
             cx.notify();
         }
@@ -488,6 +489,7 @@ impl Host {
             cx.notify();
         }
         self.tabs.checking = Some(pending);
+        self.observe_draft_close(cx);
         self.poll_close(check, window, cx);
     }
 
@@ -498,7 +500,12 @@ impl Host {
             .is_some_and(|c| c.check == check)
     }
 
-    fn poll_close(&mut self, check: CloseCheck, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn poll_close(
+        &mut self,
+        check: CloseCheck,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         loop {
             match self.sessions.poll_close_check(check, Instant::now()) {
                 ClosePoll::Work(work) => {
@@ -764,6 +771,7 @@ impl Host {
                 } else {
                     self.focus_control(&dialog.previous, window, cx);
                 }
+                self.observe_draft_close(cx);
                 cx.notify();
             }
         }

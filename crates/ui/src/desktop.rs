@@ -237,6 +237,7 @@ impl Host {
         // Choosing the visible tab leaves a blank first note replaceable.
         let pristine = self.tabs.pristine && previous == Some(id);
         let switched = previous != Some(id) && self.sessions.activate(id);
+        self.observe_draft_close(cx);
         if switched {
             let native = self.tabs.unpark(id);
             let outgoing = self.exchange(native);
@@ -293,6 +294,7 @@ impl Host {
                 self.tabs.parked.insert(previous, outgoing);
             }
         }
+        self.restart_drafts(cx);
         self.editor.reset_viewport();
         self.mounted(reason, window, cx);
     }
@@ -341,12 +343,16 @@ impl Host {
         // The outgoing document must still be active when its input retires.
         self.end_input(window, cx);
         match self.sessions.finish_close() {
-            CloseStep::Window => pell_platform::close(window),
+            CloseStep::Window => {
+                self.drafts = None;
+                pell_platform::close(window);
+            }
             CloseStep::Review(id) => {
                 self.mount_tab(id, Mount::Automatic, window, cx);
                 self.request_leave(Continuation::Close, None, window, cx);
             }
             CloseStep::Removed(_) => {
+                self.restart_drafts(cx);
                 let Some(id) = self.sessions.active_id() else {
                     self.show_empty_window(window, cx);
                     return;
@@ -361,6 +367,7 @@ impl Host {
             }
             CloseStep::Changed(id) => {
                 self.sessions.end_attempt(&mut self.file_lifecycle);
+                self.restart_drafts(cx);
                 if self.sessions.active_id() == Some(id) {
                     self.focus_screen(window, cx);
                 } else {
@@ -372,6 +379,7 @@ impl Host {
             }
             CloseStep::Stale => {
                 self.sessions.end_attempt(&mut self.file_lifecycle);
+                self.restart_drafts(cx);
                 self.focus_screen(window, cx);
                 self.file_failure = Some(text::CLOSE_CHANGED);
                 self.recheck_file(cx);

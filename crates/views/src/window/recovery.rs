@@ -68,6 +68,20 @@ impl DraftWake {
 }
 
 impl WindowSessions {
+    /// Activation requests an ordinary settings read, preserving write backoff.
+    pub fn check_draft_setting(&self) {
+        if !self.is_terminal()
+            && let Some(recovery) = &self.recovery
+        {
+            recovery.keeper.check_setting();
+        }
+    }
+
+    /// The same attempt owns draft checkpoints through preflight and review.
+    pub fn draft_close_check(&self) -> Option<CloseCheck> {
+        self.close_drafts.as_ref().map(|drafts| drafts.check)
+    }
+
     /// Ask the shared keeper to recheck settings and lift write backoff.
     /// Its notification triggers a fresh pass, including parked sessions.
     pub fn retry_drafts(&self) -> Result<(), pell_actions::Rejection> {

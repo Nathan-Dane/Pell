@@ -1081,6 +1081,7 @@ impl Host {
         // Save, Cancel, close decisions and abandoned reads can all free
         // slots. Resume on state changes, without polling a busy workspace.
         cx.observe_in(&cx.entity(), window, |host, _, window, cx| {
+            host.observe_draft_close(cx);
             host.drain_system_opens(window, cx);
         })
         .detach();
@@ -1249,6 +1250,7 @@ impl Host {
                     self.add_document(opened, Mount::Automatic, window, cx);
                 } else {
                     self.add_background_document(opened);
+                    self.restart_drafts(cx);
                 }
             }
             OpenResult::Activate(id, focus) => {
@@ -1351,6 +1353,7 @@ impl Host {
                     if before.is_some() || reviewing {
                         host.sessions
                             .refresh_file_decision(&mut host.file_lifecycle);
+                        host.observe_draft_close(cx);
                     }
                     if reviewing && host.file_lifecycle.review().is_none() {
                         host.modal_press = None;
@@ -1388,10 +1391,11 @@ impl Host {
                 ..
             }
         );
-        let Some((owner, result)) = self
+        let completion = self
             .sessions
-            .deliver_write(&mut self.file_lifecycle, delivery)
-        else {
+            .deliver_write(&mut self.file_lifecycle, delivery);
+        self.observe_draft_close(cx);
+        let Some((owner, result)) = completion else {
             return;
         };
         self.reset_leave_details();
@@ -1476,6 +1480,7 @@ impl Host {
                 window.focus(&self.focus, cx);
             }
         }
+        self.restart_drafts(cx);
         cx.notify();
     }
 

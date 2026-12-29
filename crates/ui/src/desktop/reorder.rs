@@ -315,6 +315,7 @@ impl Host {
     }
 
     fn tab_moved(&mut self, id: OpenId, cx: &mut Context<Self>) {
+        self.restart_drafts(cx);
         // Pending presses name a position, which may now hold another tab.
         self.tabs.epoch += 1;
         self.modal_press = None;

@@ -48,11 +48,13 @@ use controls::{
 };
 use gpui::{Context, Div, FocusHandle, Render, Role, Stateful, Window, div, prelude::*, px, rgb};
 use pell_design::appearance::{BorderPolicy, ColorScheme, Theme};
+use pell_views::window::recovery::{DraftPass, DraftWake};
 use pell_views::{
     preferences::{Settings, SystemContrast, ThemeChoice},
     presentation::{Content, Control, Inspection, Intent, Presentation, Presenter},
     window::{Screen, WindowSessions},
 };
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
@@ -252,6 +254,16 @@ fn build_host(
     desktop: Option<(Files, Option<launch::Pending>)>,
     scene: Option<GalleryScene>,
 ) -> impl FnOnce(&mut Window, &mut Context<Host>) -> Host {
+    build_host_with_drafts(title, sessions, desktop, scene, None)
+}
+
+fn build_host_with_drafts(
+    title: &'static str,
+    sessions: WindowSessions,
+    desktop: Option<(Files, Option<launch::Pending>)>,
+    scene: Option<GalleryScene>,
+    signals: Option<launch::DraftSignals>,
+) -> impl FnOnce(&mut Window, &mut Context<Host>) -> Host {
     let (files, initial) = desktop.map_or((None, None), |(files, pending)| (Some(files), pending));
     move |window, cx| {
         if guard_close(scene, files.is_some(), &sessions) {
@@ -287,6 +299,7 @@ fn build_host(
                 }
                 host.sessions.window_returned();
                 host.recheck_file(cx);
+                host.sessions.check_draft_setting();
             }
         })
         .detach();
@@ -342,6 +355,7 @@ fn build_host(
             focus,
             grid_focus,
             sessions,
+            drafts: None,
             opening: None,
             native_events: None,
             launch_delivery: None,
@@ -353,6 +367,9 @@ fn build_host(
         // document decisions, source focus, tab bookkeeping and file startup.
         if host.table_gallery {
             return host;
+        }
+        if let Some(signals) = signals {
+            host.listen_for_drafts(signals, window, cx);
         }
         if let Some(Screen::Example(presenter)) = host.sessions.active_mut()
             && let Some(decision) = pell_views::operations::Decision::at_launch(presenter)
@@ -441,8 +458,201 @@ struct Host {
     focus: FocusHandle,
     /// Owns the open documents, their file work and any pending close.
     sessions: WindowSessions,
+    drafts: Option<Box<Drafts>>,
     editor: editor::Editor,
     scroll: gpui::ScrollHandle,
+}
+
+struct Drafts {
+    _listener: gpui::Task<()>,
+    turn: Option<gpui::Task<()>>,
+    timer: Option<gpui::Task<()>>,
+    schedule: DraftSchedule,
+}
+
+#[derive(Default)]
+struct DraftSchedule {
+    attempt: Option<pell_views::operations::CloseCheck>,
+    pass: Option<DraftPass>,
+    requested: bool,
+    retry: Option<Instant>,
+    capacity: Option<Instant>,
+    needs_capacity: bool,
+    timer_id: u64,
+    due: Option<Instant>,
+}
+
+impl DraftSchedule {
+    fn request(&mut self, restart: bool) {
+        if restart {
+            self.pass = None;
+        }
+        self.requested = true;
+    }
+
+    fn observe_close(&mut self, sessions: &WindowSessions) {
+        let current = sessions.draft_close_check();
+        if self.attempt.is_some() && self.attempt != current {
+            self.request(true);
+        }
+        self.attempt = current;
+    }
+
+    // Keep an outstanding capacity deadline across overlapping passes. A
+    // stream of unrelated notifications must not postpone it indefinitely.
+    fn record(&mut self, wake: Option<DraftWake>, now: Instant) {
+        let at = match wake {
+            Some(DraftWake::RetryAt(at)) => at,
+            Some(DraftWake::Capacity) => {
+                self.needs_capacity = true;
+                *self.capacity.get_or_insert(now + Duration::from_secs(1))
+            }
+            Some(DraftWake::Keeper) | None => return,
+        };
+        self.retry = Some(self.retry.map_or(at, |old| old.min(at)));
+    }
+
+    fn fire(&mut self, id: u64, now: Instant) -> bool {
+        if self.timer_id != id || self.due.is_none_or(|at| now < at) {
+            return false;
+        }
+        self.due = None;
+        if self.capacity.is_some_and(|at| at <= now) {
+            self.capacity = None;
+        }
+        self.request(false);
+        true
+    }
+
+    fn finish_pass(&mut self) {
+        self.pass = None;
+        if !self.needs_capacity {
+            self.capacity = None;
+        }
+        self.due = self.retry;
+        self.timer_id += 1;
+    }
+
+    fn advance(&mut self, sessions: &mut WindowSessions) -> Option<pell_views::operations::OpenId> {
+        let pass = self.pass.get_or_insert_with(|| {
+            self.requested = false;
+            self.retry = None;
+            self.needs_capacity = false;
+            sessions.draft_pass()
+        });
+        if let Some(status) = sessions.refresh_draft(pass) {
+            self.record(status.wake, Instant::now());
+            Some(status.open)
+        } else {
+            self.finish_pass();
+            None
+        }
+    }
+}
+
+impl Host {
+    fn listen_for_drafts(
+        &mut self,
+        mut signals: launch::DraftSignals,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let listener = cx.spawn_in(window, async move |host, cx| {
+            loop {
+                signals.receive().await;
+                if host
+                    .update_in(cx, |host, window, cx| {
+                        if host.sessions.is_terminal() {
+                            host.drafts = None;
+                            return;
+                        }
+                        if let Some(check) =
+                            host.tabs.checking.as_ref().map(|pending| pending.check)
+                            && host.checking_close(cx)
+                            && host.sessions.draft_close_check() == Some(check)
+                        {
+                            host.poll_close(check, window, cx);
+                        }
+                        if let Some(drafts) = &mut host.drafts {
+                            drafts.schedule.request(false);
+                            host.schedule_draft_turn(cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.drafts = Some(Box::new(Drafts {
+            _listener: listener,
+            turn: None,
+            timer: None,
+            schedule: DraftSchedule::default(),
+        }));
+        self.restart_drafts(cx);
+    }
+
+    fn restart_drafts(&mut self, cx: &mut Context<Self>) {
+        if let Some(drafts) = &mut self.drafts {
+            drafts.schedule.request(true);
+            drafts.schedule.attempt = self.sessions.draft_close_check();
+            self.schedule_draft_turn(cx);
+        }
+    }
+
+    fn observe_draft_close(&mut self, cx: &mut Context<Self>) {
+        if let Some(drafts) = &mut self.drafts {
+            drafts.schedule.observe_close(&self.sessions);
+            self.schedule_draft_turn(cx);
+        }
+    }
+
+    fn schedule_draft_turn(&mut self, cx: &mut Context<Self>) {
+        if self.sessions.is_terminal() {
+            self.drafts = None;
+            return;
+        }
+        let Some(drafts) = &mut self.drafts else {
+            return;
+        };
+        if drafts.turn.is_none() && (drafts.schedule.pass.is_some() || drafts.schedule.requested) {
+            drafts.turn = Some(cx.spawn(async move |host, cx| {
+                let _ = host.update(cx, |host, cx| host.draft_turn(cx));
+            }));
+        }
+    }
+
+    fn draft_turn(&mut self, cx: &mut Context<Self>) {
+        if self.sessions.is_terminal() {
+            self.drafts = None;
+            return;
+        }
+        let Some(drafts) = &mut self.drafts else {
+            return;
+        };
+        drafts.turn = None;
+        if drafts.schedule.advance(&mut self.sessions).is_none() {
+            let id = drafts.schedule.timer_id;
+            drafts.timer = drafts.schedule.due.map(|at| {
+                let executor = cx.background_executor().clone();
+                cx.spawn(async move |host, cx| {
+                    while let Some(left) = at.checked_duration_since(Instant::now()) {
+                        executor.timer(left.max(Duration::from_millis(1))).await;
+                    }
+                    let _ = host.update(cx, |host, cx| {
+                        if let Some(drafts) = &mut host.drafts
+                            && drafts.schedule.fire(id, Instant::now())
+                        {
+                            drafts.timer = None;
+                            host.schedule_draft_turn(cx);
+                        }
+                    });
+                })
+            });
+        }
+        self.schedule_draft_turn(cx);
+    }
 }
 
 impl Host {
@@ -1179,6 +1389,7 @@ impl Host {
                 window.set_window_title(&self.last_title);
                 // The copy has no disk identity. Retire work for the inspection.
                 self.sessions.replace_active(Screen::Example(presenter));
+                self.restart_drafts(cx);
                 self.focus_editor(window, cx);
             } else if inspection::navigate(session, intent) {
                 // Both navigation buttons are unavailable while the page loads.

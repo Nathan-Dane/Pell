@@ -463,14 +463,21 @@ must still refer to the pane, selection and composition that created it.
    Check [graphemes](../crates/navigation/src/grapheme.rs),
    [line movement](../crates/navigation/src/lines.rs) or
    [UTF-16](../crates/navigation/src/utf16.rs) before changing offsets.
-   [Find](../crates/navigation/src/find.rs) is a cancellable literal search
-   over one snapshot, exact or by Unicode simple case folding through
-   [the fold key](../crates/navigation/src/find/fold.rs). Ranges are always
-   original bytes. [Views](../crates/views/src/presentation/find.rs) owns the
-   query episode, its case and wrap options, and stale-result checks. Check the
-   engine with `cargo test --locked -p pell-navigation --test find` and
-   `cargo test --locked -p pell-navigation --lib find::fold`, and the episode
-   with `cargo test --locked -p pell-views --lib presentation::find` and
+   [Find](../crates/navigation/src/find.rs) reuses a cancellable literal
+   matcher for exact search or Unicode simple case folding through
+   [the fold key](../crates/navigation/src/find/fold.rs). Source ranges use
+   original bytes. [Table](../crates/views/src/surface/table/find.rs) searches
+   decoded cells in display order and counts hidden rows.
+   [Views](../crates/views/src/presentation/find.rs) owns the query episode,
+   automatic selection guard and stepping with optional wrap.
+   [Window sessions](../crates/views/src/window/find.rs) capture a named tab
+   and recheck its surface and table index on delivery. A separate reveal
+   checks the content and coordinates without activating the tab.
+   Check these routes with `cargo test --locked -p pell-views --lib window::find`
+   and `cargo test --locked -p pell-views --lib surface::table::find`.
+   Check the engine with `cargo test --locked -p pell-navigation --test find`
+   and `cargo test --locked -p pell-navigation --lib find::fold`. Check the
+   episode with `cargo test --locked -p pell-views --lib presentation::find` and
    `cargo test --locked -p pell-views --test find_acceptance --test find_busy`.
    A toolchain with a new Unicode version fails the version pin in the fold
    key until its exceptions are checked again.

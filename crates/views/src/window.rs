@@ -19,6 +19,7 @@ use std::{
 
 pub mod browser;
 mod edit;
+pub mod find;
 pub use edit::HostInput;
 mod table_move;
 

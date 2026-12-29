@@ -263,11 +263,24 @@ a scalar crossing a read boundary and a file one byte over the limit.
    coordinates through [order and filtering](../crates/views/src/surface/table/order.rs)
    and [reversible pane changes](../crates/views/src/surface/table/structure.rs).
    Run `cargo test --locked -p pell-views --test table_projection`.
+   For a new format, check matching punctuation with different defaults in
+   `native_save_as_rebinds_table_defaults_only_on_checked_success`. For a new
+   view, follow [mode admission](../crates/views/src/presentation.rs) into
+   [command offers](../crates/views/src/commands.rs). Run
+   `cargo test --locked -p pell-views --lib extra_destination` for ordering
+   and disabled choices.
 2. Compare the [portable offers and stops](../crates/views/src/presentation/table_tools/menu.rs)
    with the [live menu checks](../crates/ui/src/content/table/controls/structure/menu/state.rs)
    and [activation](../crates/ui/src/content/table/controls/structure/menu.rs).
    Run `cargo test --locked -p pell-views --lib table_tools::menu` and
    `cargo test --locked -p pell-ui --lib controls::structure`.
+   For a stale action, compare [window authority](../crates/views/src/window/table_move.rs)
+   at offer and dispatch. Run `cargo test --locked -p pell-views --test table_save`
+   and `cargo test --locked -p pell-ui --lib captured_history`.
+   For Undo or Redo in All actions, follow `allows_command_control` from
+   [Views](../crates/views/src/commands.rs) through `command_rows` and
+   `activate_desktop` in the [desktop menu](../crates/ui/src/desktop.rs).
+   Run `cargo test --locked -p pell-views --lib all_actions_history`.
 3. Follow `record_save` in [file presentation](../crates/views/src/presentation/files.rs)
    to `Target::reconcile` and `Book::panel` in [table styles](../crates/views/src/presentation/styles.rs).
    Check the [desktop directory](../apps/desktop/src/profile.rs), [style library](../crates/actions/src/styles.rs)
@@ -283,7 +296,11 @@ a scalar crossing a read boundary and a file one byte over the limit.
    the [panel and grid stage](../crates/ui/src/desktop/styles/stage.rs),
    [native artwork](../crates/ui/src/content/table/paint/style.rs) and
    [sampled blend](../crates/ui/src/content/table/paint/transition.rs).
-   Run `cargo test --locked -p pell-ui --lib paint::transition` and
+   For a new rule, pin its [wire tag](../crates/views/src/table_style/codec.rs),
+   check the [portable choice](../crates/views/src/presentation/styles/layers.rs)
+   and [control artwork](../crates/ui/src/controls/panel/art.rs), then check
+   the actual grid cadence. Run `cargo test --locked -p pell-views --lib row_rule`,
+   `cargo test --locked -p pell-ui --lib paint::transition` and
    [check the desktop](../CONTRIBUTING.md#check-table-styles).
 
 ## List a folder

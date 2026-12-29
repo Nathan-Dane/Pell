@@ -1294,6 +1294,12 @@ impl WriteJob {
 }
 
 impl FileDelivery {
+    // A successful create can be the first evidence that the bound
+    // original was missing. Recording the receipt clears disk warnings.
+    fn found_missing_original(&self) -> bool {
+        matches!(&self.result, Completed::Write(job, ..) if job.draft.found_missing)
+    }
+
     /// Let host tests inject a publication error into a rejected write.
     #[cfg(feature = "test-support")]
     pub fn with_write_failure(mut self, cause: FileError) -> Self {

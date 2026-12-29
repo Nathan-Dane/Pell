@@ -179,7 +179,8 @@ impl WindowSessions {
             return None;
         };
         let previous = flow.decision().map(Decision::request);
-        let copying_conflict = delivery.kind() == FileKind::SaveAs && presenter.original_conflict();
+        let copying_conflict = delivery.kind() == FileKind::SaveAs
+            && (presenter.original_conflict() || delivery.found_missing_original());
         let result = flow.deliver_document(delivery, presenter)?;
         if matches!(
             result,

@@ -9,7 +9,7 @@ use pell_views::{
     CloseStep,
     operations::{
         CloseCheck, ClosePoll, CloseScope, Continuation, Decision, FileCommand, FileCompletion,
-        FileLifecycle, FileMenu, OpenResult, Transition,
+        FileKind, FileLifecycle, FileMenu, OpenResult, PickerCompletion, Transition,
     },
     presentation::{
         CloseAnswer, CloseRequest, Inspection, Presenter, SourceCommand, SourcePage, SourceSpan,
@@ -52,13 +52,15 @@ const FILES: Files = Files {
         probe: |_| Ok(DiskVersion::fixture(TEXT, 1)),
         create: |_, _| unreachable!(),
         // Both unsupported and failed folder sync arrive as !is_settled().
-        replace: |_, _, (prefix, body)| {
-            let mut text = prefix.to_owned();
-            text.extend(body.chunks(0..body.len_bytes()).expect("body chunks"));
-            Ok(DiskVersion::fixture(text, 1))
-        },
+        replace: |_, _, parts| Ok(unsettled(parts)),
     }),
 };
+
+fn unsettled((prefix, body): (&str, &pell_actions::TextSnapshot)) -> DiskVersion {
+    let mut text = prefix.to_owned();
+    text.extend(body.chunks(0..body.len_bytes()).expect("body chunks"));
+    DiskVersion::fixture(text, 1)
+}
 
 fn note(name: &str) -> Screen {
     FILES.open(name.into()).expect("open note").into()
@@ -384,6 +386,53 @@ fn comparison(kind: &str) -> Files {
         _ => unreachable!(),
     };
     files
+}
+
+#[test]
+fn save_as_discovers_missing_original_before_unsettled_recreation() {
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    for destination in ["a", "new"] {
+        let (store, mut w) = Store::new(|| Ok(Setting::On));
+        edit(&mut w);
+        store.check(&mut w, CloseScope::Tab);
+        let (mut flow, old) = question(&mut w);
+        assert!(old.has_edits());
+        assert!(!old.has_protection());
+        flow.open_menu();
+        let source = w.file_source();
+        let picker = flow.start_picker(FileKind::SaveAs, source).expect("picker");
+        let Some(PickerCompletion::Job(job)) =
+            flow.picked(picker, source, Ok::<_, ()>(Some(destination.into())))
+        else {
+            panic!("save as")
+        };
+        let work = w.start_write(&mut flow, job).expect("write");
+        // Only the worker sees the missing path. Creating a new name is
+        // different from recreating the note's original destination.
+        let mut files = comparison("missing");
+        let CheckedFiles::Fixture(ref mut f) = files.checked else {
+            unreachable!()
+        };
+        f.create = |_, parts| Ok(unsettled(parts));
+        f.replace = |_, _, _| panic!("create only");
+        let reply = work.execute(files);
+        assert!(editor(&mut w).disk_warning().is_none());
+        assert!(matches!(
+            w.deliver_write(&mut flow, reply),
+            Some((_, FileCompletion::Saved))
+        ));
+        let original = destination == "a";
+        assert_eq!(flow.renewal_deadline().is_none(), original);
+        let now = Instant::now();
+        store.wait(|| w.poll_renewal(&mut flow, now).is_none().then_some(()));
+        let fresh = flow.decision().expect("renewed question").request();
+        assert_ne!(fresh.id(), old.id());
+        assert!(fresh.has_protection());
+        assert_eq!(fresh.offers_close_anyway(), !original);
+        assert_eq!(w.close_anyway_enabled(fresh), !original);
+        assert!(w.active().expect("note").needs_confirmation());
+        w.end_attempt(&mut flow);
+    }
 }
 
 fn compare(w: &mut WindowSessions, kind: &str) {

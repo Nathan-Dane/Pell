@@ -378,15 +378,15 @@ fn solid_fallback_uses_the_effective_fills_and_sizes() {
 
     for (role, radius, inset, light, dark) in [
         (Window, 0., 0., 0xfafafa, 0x1b1b1b),
-        (Island, 12., 4., 0xffffff, 0x292929),
+        (Island, 10., 4., 0xffffff, 0x292929),
         (Space, 12., 5., 0xebebeb, 0x202020),
         (SpaceSheet, 12., 5., 0xebebeb, 0x202020),
         (Dock(DockSide::Left), 0., 12., 0xebebeb, 0x202020),
         (Sheet, 0., 12., 0xf7f7f7, 0x252525),
-        (Popup, 12., 12., 0xfdfdfd, 0x2b2b2b),
-        (Menu, 12., 5., 0xfdfdfd, 0x2b2b2b),
-        (Dialog, 20., 18., 0xfafafa, 0x2a2a2a),
-        (SelectedTab, 8., 0., 0xe3f0ef, 0x2a4341),
+        (Popup, 10., 12., 0xfdfdfd, 0x2b2b2b),
+        (Menu, 10., 4., 0xfdfdfd, 0x2b2b2b),
+        (Dialog, 14., 16., 0xfafafa, 0x2a2a2a),
+        (SelectedTab, 7., 0., 0xe3f0ef, 0x2a4341),
     ] {
         for (scheme, rgb) in [(ColorScheme::Light, light), (ColorScheme::Dark, dark)] {
             let face = Theme {

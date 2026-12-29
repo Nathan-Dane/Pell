@@ -3605,7 +3605,7 @@ dependencies = [
 
 [[package]]
 name = "pell-actions"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "pell-document",
  "pell-settings",
@@ -3615,7 +3615,7 @@ dependencies = [
 
 [[package]]
 name = "pell-clipboard"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "cc",
  "x11rb",
@@ -3623,11 +3623,11 @@ dependencies = [
 
 [[package]]
 name = "pell-design"
-version = "0.0.0"
+version = "0.0.1"
 
 [[package]]
 name = "pell-desktop"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "pell-actions",
  "pell-format-core",
@@ -3639,11 +3639,11 @@ dependencies = [
 
 [[package]]
 name = "pell-document"
-version = "0.0.0"
+version = "0.0.1"
 
 [[package]]
 name = "pell-file-metadata"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -3651,11 +3651,11 @@ dependencies = [
 
 [[package]]
 name = "pell-format-core"
-version = "0.0.0"
+version = "0.0.1"
 
 [[package]]
 name = "pell-format-csv"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "pell-format-core",
  "pell-format-tabular",
@@ -3664,14 +3664,14 @@ dependencies = [
 
 [[package]]
 name = "pell-format-tabular"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "pell-format-core",
 ]
 
 [[package]]
 name = "pell-format-tsv"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "pell-format-core",
  "pell-format-tabular",
@@ -3680,7 +3680,7 @@ dependencies = [
 
 [[package]]
 name = "pell-gallery"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "pell-actions",
  "pell-ui",
@@ -3689,21 +3689,21 @@ dependencies = [
 
 [[package]]
 name = "pell-layout"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "pell-settings",
 ]
 
 [[package]]
 name = "pell-mcp"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "pell-actions",
 ]
 
 [[package]]
 name = "pell-navigation"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "pell-document",
  "unicode-segmentation",
@@ -3711,7 +3711,7 @@ dependencies = [
 
 [[package]]
 name = "pell-platform"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -3724,14 +3724,14 @@ dependencies = [
 
 [[package]]
 name = "pell-settings"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
 name = "pell-storage"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
@@ -3745,7 +3745,7 @@ dependencies = [
 
 [[package]]
 name = "pell-ui"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "gpui",
  "image",
@@ -3756,7 +3756,7 @@ dependencies = [
 
 [[package]]
 name = "pell-views"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "pell-actions",
  "pell-format-core",
@@ -3767,7 +3767,7 @@ dependencies = [
 
 [[package]]
 name = "pell-windows-caption"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "cc",
 ]
@@ -6357,7 +6357,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "serde_json",
  "syn 3.0.10",

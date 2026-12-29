@@ -44,16 +44,34 @@ python3 packaging/stage.py target/debug/pell-desktop target/pell-local
 ```
 
 On Windows use `python` and add `.exe` to the input binary name. The first
-command checks temporary fixtures. The second prints both files it stages.
-These names identify local tests only. The script does not install or register
-Pell, change defaults or start the app. Keep the output in place because
-Windows and Linux commands include the resolved executable path.
+command checks temporary fixtures. The second creates the new directory and
+prints the main files in its `ready` folder. If staging stops early, you find
+only an `incomplete` folder. Start again with another new directory.
+The script does not install or register Pell, change defaults or start the app.
 
-| System | Files relative to the new directory | Open With declaration |
+Everything is named `Pell-<version>-<system>-<architecture>`. The version is
+the workspace version in `Cargo.toml`, which the script reads through Cargo.
+Set `CARGO` if Cargo is not on your path. The system and architecture come
+from the executable. The folder and the archive of the same name hold the
+app with its [license notice](LICENSE) and both license texts. `SHA256SUMS`
+covers the archive and the executable inside it. The script cannot tell which
+revision produced the executable. Record that when you build.
+
+The names below identify local tests only. Keep the output in place because
+the Windows and Linux declarations include the resolved executable path.
+They stay outside the archive for the same reason.
+
+| System | App files in the named folder | Open With declaration |
 | --- | --- | --- |
 | macOS | `Pell.app/Contents/MacOS/Pell` and `Pell.app/Contents/Info.plist` | `io.github.nathan-dane.PellLocal` is an alternate editor for existing plain text, CSV and TSV types. |
-| Windows | `PellLocal.exe` and `OpenWith.reg.txt` | Inert registry text under `HKEY_CURRENT_USER\Software\Classes\Applications\PellLocal.exe` only. Inspect the display name, `SupportedTypes`, `shell\open` and its `command`. Leave it unimported. |
-| Linux | `bin/pell-local` and `share/applications/io.github.nathan_dane.PellLocal.desktop` | One desktop entry for X11 and Wayland passes local paths as separate arguments with `%F`. |
+| Windows | `PellLocal.exe` | `OpenWith.reg.txt` in `ready` is inert registry text under `HKEY_CURRENT_USER\Software\Classes\Applications\PellLocal.exe` only. Inspect the display name, `SupportedTypes`, `shell\open` and its `command`. Leave it unimported. |
+| Linux | `bin/pell-local` | `share/applications/io.github.nathan_dane.PellLocal.desktop` in `ready` is one desktop entry for X11 and Wayland. It passes local paths as separate arguments with `%F`. |
+
+The Windows list must match `.txt` plus the extensions in the adapters'
+`format.toml` files. The macOS and Linux types are separate names, so update
+all three when you offer another file type. The macOS minimum version follows
+the shader target in GPUI and does not mean Pell was tested there.
+Release builds on Windows have no console, so startup errors are not visible.
 
 Avoid `%` in the Windows staging path because the Shell interprets command
 placeholders. Linux executable paths cannot contain `=` and staging also

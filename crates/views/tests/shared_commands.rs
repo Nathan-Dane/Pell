@@ -6,9 +6,11 @@ use pell_format_core::Format;
 use pell_format_tabular::Delimited;
 use pell_views::{
     CloseStep, SAMPLE,
-    commands::{Pending, offers},
+    commands::{Command, Pending, offers},
     operations::{FileCompletion, FileLifecycle, OpenResult},
-    presentation::{Inspection, Presenter, ReadError, files::Files},
+    presentation::{
+        Content, Inspection, Presenter, ReadError, SourcePage, SourceSpan, files::Files,
+    },
     surface::{
         Builtin,
         table::{Accepted, Direction, Order},
@@ -16,7 +18,7 @@ use pell_views::{
     tool::Tool,
     window::{HostInput, Screen, WindowSessions},
 };
-use std::{fs, io::Write, path::PathBuf};
+use std::{collections::HashSet, fs, io::Write, path::PathBuf};
 
 const TYPES: &[Builtin] = &[Builtin::Delimited(&Delimited {
     format: Format {
@@ -236,17 +238,49 @@ fn composition_survives_refusal_and_commits_as_one_step() {
 fn held_input_allows_only_committed_reads() {
     let mut w = WindowSessions::new(note());
     let id = w.active_id().expect("tab");
-    let before = read(&mut w, id);
-    {
+    let check_held = |w: &mut WindowSessions, id| {
+        let before = read(w, id);
         let mut port = w.document_port(id, HostInput::Held);
         assert_eq!(
             port.edit(before.snapshot, insert("x")),
             Err(Rejection::Busy)
         );
         assert_eq!(port.read(), Ok(before));
-    }
+    };
+    check_held(&mut w, id);
     assert!(editor(&mut w).present().undo.activation.is_none());
     assert!(!editor(&mut w).present().status_is_refusal);
+
+    edit(&mut w, id, insert("note"));
+    edit(&mut w, id, insert("new "));
+    edit(&mut w, id, Edit::Undo);
+    let p = editor(&mut w);
+    p.select_source_utf16(&p.source_capture().expect("source"), 1..3)
+        .expect("select");
+    let selected = p.source_capture().expect("selection");
+    assert_eq!(
+        p.insert_source(&selected, None, "\0"),
+        Err(Rejection::RawControl)
+    );
+    let refusal = |p: &Presenter| {
+        let view = p.present();
+        assert!(view.status_is_refusal);
+        let Content::Source { status, redo } = view.content else {
+            panic!("source")
+        };
+        assert!(redo.activation.is_some());
+        status.expect("refusal message")
+    };
+    let message = refusal(p);
+    check_held(&mut w, id);
+    let p = editor(&mut w);
+    assert_eq!(
+        p.source_capture().expect("source").selection(),
+        selected.selection()
+    );
+    assert_eq!(refusal(p), message);
+    edit(&mut w, id, Edit::Redo);
+    assert_eq!(read(&mut w, id).text, "new note");
 }
 
 #[test]
@@ -355,6 +389,32 @@ fn rebuild(w: &mut WindowSessions) {
 }
 
 #[test]
+fn pending_close_blocks_the_port_but_preserves_native_table_authority() {
+    let file = File::new("close.csv");
+    let mut w = file.window();
+    let id = w.active_id().expect("tab");
+    let snapshot = edit(&mut w, id, insert("x"));
+    rebuild(&mut w);
+    let mut grid = w.active_table_mut().expect("dirty grid");
+    grid.set_selected(Some((1, 0)));
+    let key = grid.surface_key();
+    assert!(w.capture_table_move(key).is_ok());
+    editor(&mut w).request_close().expect("dirty tab");
+    assert_eq!(w.table_history_authority(key), Ok(()));
+    assert_eq!(w.table_edit_authority(key), Ok(()));
+    assert!(matches!(
+        w.capture_table_move(key),
+        Err(Rejection::Unavailable)
+    ));
+    assert_eq!(
+        w.document_port(id, HostInput::Idle)
+            .edit(snapshot, Edit::Undo),
+        Err(Rejection::Busy)
+    );
+    assert_eq!(read(&mut w, id).snapshot, snapshot);
+}
+
+#[test]
 fn sorted_table_restores_order_after_background_and_native_undo() {
     let file = File::new("order.csv");
     let mut w = file.window();
@@ -412,6 +472,29 @@ fn sorted_table_restores_order_after_background_and_native_undo() {
     undo(editor(&mut w));
     rebuild(&mut w);
     check(&mut w);
+
+    let mut grid = w.active_table_mut().expect("ordered grid");
+    let last = (grid.index().records() - 1, grid.index().columns() - 1);
+    grid.set_selected(Some(last));
+    assert_eq!(grid.selected, Some(last));
+    let body = read(&mut w, id).text;
+    let shortened = body.strip_suffix("A,keep\n").expect("last record");
+    edit(
+        &mut w,
+        id,
+        Edit::Replace {
+            range: shortened.len()..body.len(),
+            value: "",
+        },
+    );
+    rebuild(&mut w);
+    let grid = w.active_table_mut().expect("shorter grid");
+    assert_eq!(grid.index().records(), last.0);
+    let (row, column) = grid.selected.expect("selection after deletion");
+    assert!(row < grid.index().records() && column < grid.index().columns());
+    undo(editor(&mut w));
+    rebuild(&mut w);
+    check(&mut w);
 }
 
 #[test]
@@ -421,27 +504,80 @@ fn menu_history_uses_the_edit_definitions() {
     edit(&mut w, id, insert("x"));
     edit(&mut w, id, insert("y"));
     edit(&mut w, id, Edit::Undo);
-    let mut shared = Vec::new();
-    let mut native = Vec::new();
-    for (_, tool, command) in offers(w.active().expect("tab"), Pending::Nothing, id) {
-        match command.definition() {
-            Some(definition) => shared.push((tool, definition)),
-            None => native.push(tool),
+    let mut shared = HashSet::new();
+    let mut native = HashSet::new();
+    let mut collect = |window: &WindowSessions| {
+        let screen = window.active().expect("tab");
+        let open = window.active_id().expect("id");
+        for (_, tool, command) in offers(screen, Pending::Nothing, open) {
+            if let Some(definition) = command.definition() {
+                let (expected, other_id) = match tool {
+                    Tool::Undo => (Edit::Undo.definition(), "redo"),
+                    Tool::Redo => (Edit::Redo.definition(), "undo"),
+                    _ => panic!("unexpected shared command {tool:?}"),
+                };
+                assert_eq!(definition, expected);
+                let Command::Control(_, intent, surface) = command else {
+                    panic!("history control")
+                };
+                let renamed = Command::Control((other_id, 0), intent, surface);
+                assert_eq!(renamed.definition(), Some(expected));
+                shared.insert(tool);
+            } else {
+                native.insert(tool);
+            }
+        }
+    };
+    collect(&w);
+    collect(&WindowSessions::new(Screen::Example(
+        Presenter::source_fixture(),
+    )));
+    let saved = File::new("menu.txt");
+    collect(&saved.window());
+    let table = File::new("menu.csv");
+    let mut window = table.window();
+    collect(&window);
+    let p = editor(&mut window);
+    p.activate(
+        p.present()
+            .view_destination()
+            .expect("source")
+            .activation
+            .expect("switch"),
+    );
+    collect(&window);
+
+    for more in [false, true] {
+        let mut reader = Inspection::new(move |index| {
+            Ok(SourcePage {
+                offset: index * 4096,
+                editable: Some((b"", "x".into())),
+                spans: vec![SourceSpan::Text("x".into())],
+                more: more && index == 0,
+            })
+        });
+        let page = reader.take_read().expect("first").execute();
+        assert!(reader.deliver(page));
+        let mut window = WindowSessions::new(Screen::Inspection(reader));
+        collect(&window);
+        if more {
+            let Some(Screen::Inspection(reader)) = window.active_mut() else {
+                panic!("inspection")
+            };
+            reader.activate(reader.present().navigation[1].activation.expect("next"));
+            let page = reader.take_read().expect("second").execute();
+            assert!(reader.deliver(page));
+            collect(&window);
         }
     }
-    assert_eq!(
-        shared,
-        [
-            (Tool::Undo, Edit::Undo.definition()),
-            (Tool::Redo, Edit::Redo.definition())
-        ]
-    );
+    assert_eq!(shared, HashSet::from([Tool::Undo, Tool::Redo]));
     assert_eq!(
         native,
-        [
+        HashSet::from([
             Tool::New,
             Tool::Open,
             Tool::Recent,
+            Tool::Save,
             Tool::SaveAs,
             Tool::FileDetails,
             Tool::CloseTab,
@@ -449,7 +585,19 @@ fn menu_history_uses_the_edit_definitions() {
             Tool::UnsavedTabs,
             Tool::Outline,
             Tool::DocumentDetails,
-            Tool::Settings
-        ]
+            Tool::Settings,
+            Tool::ViewSource,
+            Tool::ViewTable,
+            Tool::ViewNote,
+            Tool::HeaderRow,
+            Tool::PinColumns,
+            Tool::TotalRow,
+            Tool::CompactSpacing,
+            Tool::SortRows,
+            Tool::FilterRows,
+            Tool::EditCopy,
+            Tool::NextPage,
+            Tool::PreviousPage,
+        ])
     );
 }

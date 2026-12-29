@@ -109,6 +109,9 @@ accept other sizes.
 command metadata. The [MCP client](../crates/mcp/src/lib.rs) depends only on
 Actions. It lists Read, Replace, Undo and Redo without a grant. A host grants
 read or edit access to one open item and session. Edit includes reading.
+The trusted host builds the `Client` and passes only that client to request
+handlers. A raw port already gives full document editing authority without
+a grant check.
 Revocation, a different target or insufficient access returns `Denied` before
 checking the requested revision. Saving stays outside the grant. Desktop and
 gallery create no client and there is no listener.
@@ -117,9 +120,9 @@ gallery create no client and there is no listener.
 the named tab without changing focus. Reads copy at most 128 KiB of committed
 text, excluding the BOM and preedit. A closed tab or stale snapshot requires
 a fresh target. Inspections and bundled notes without file details cannot
-supply a grant. Edits wait during tab or window close, a pending close
-decision, a parked comparison or composition. A save blocks a table edit
-while Source remains editable.
+supply a grant. During tab or window close, a pending close decision, a
+parked comparison or composition, edits return `Busy` immediately. The port
+does not queue them. A save blocks a table edit while Source remains editable.
 
 A host must report `HostInput::Held` on each request while it holds unfinished
 input for that document, even in a hidden pane. This includes cell, heading,

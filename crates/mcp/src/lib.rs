@@ -306,19 +306,33 @@ mod tests {
     fn denial_precedes_staleness_and_never_redirects_a_grant() {
         let mut a = Port::new(Session::new("A".into()));
         let mut b = Port::new(Session::new("B".into()));
-        let original = a.session.snapshot();
-        let other = b.session.snapshot();
         let edit = || Edit::Replace {
             range: 0..1,
             value: "x",
         };
+        for port in [&mut a, &mut b] {
+            let session = &mut port.session;
+            let written = session
+                .apply(session.snapshot(), edit())
+                .expect("seed edit");
+            session
+                .apply(written.snapshot(), Edit::Undo)
+                .expect("seed redo");
+            assert!(session.document().can_redo());
+        }
+        let original = a.session.snapshot();
+        let other = b.session.snapshot();
         let mut grant = Grant::new(&a, Access::Edit).expect("granted");
         let read = Grant::new(&a, Access::Read).expect("granted");
         let mut reader = Client::new(&read, &mut a);
         assert_eq!(reader.read().expect("granted").text, "A");
-        for request in [edit(), Edit::Undo, Edit::Redo] {
-            assert_eq!(reader.invoke(other, request), Err(Refusal::Denied));
+        for snapshot in [other, original] {
+            for request in [edit(), Edit::Undo, Edit::Redo] {
+                assert_eq!(reader.invoke(snapshot, request), Err(Refusal::Denied));
+            }
         }
+        assert_eq!(a.session.snapshot(), original);
+        assert!(a.session.document().can_redo());
         let open = a.open;
         a.open = OpenId::new();
         let mut client = Client::new(&grant, &mut a);
@@ -352,7 +366,9 @@ mod tests {
         assert_eq!(a.session.snapshot(), original);
         assert_text(&a.session, "A");
         assert!(!a.session.document().can_undo());
+        assert!(a.session.document().can_redo());
         assert!(!b.session.document().can_undo());
+        assert!(b.session.document().can_redo());
     }
 
     #[test]

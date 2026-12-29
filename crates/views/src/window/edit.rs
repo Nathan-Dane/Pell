@@ -28,10 +28,8 @@ impl WindowSessions {
         }
     }
 
-    pub(super) fn edit_blocked(&self, open: OpenId, p: &Presenter, table: bool) -> bool {
-        self.holds_review(open)
-            || p.pending_close().is_some()
-            || (table && self.writer() == Some(open))
+    pub(super) fn edit_blocked(&self, open: OpenId, table: bool) -> bool {
+        self.holds_review(open) || (table && self.writer() == Some(open))
     }
 }
 
@@ -72,7 +70,8 @@ impl DocumentPort for Port<'_> {
             .shown()
             .is_some_and(|shown| shown.display == Display::Table);
         if self.window.workspace.is_closing()
-            || self.window.edit_blocked(self.open, p, table)
+            || self.window.edit_blocked(self.open, table)
+            || p.pending_close().is_some()
             || self.input == HostInput::Held
         {
             return Err(Rejection::Busy);

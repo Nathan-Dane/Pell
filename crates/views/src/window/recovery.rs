@@ -90,7 +90,7 @@ impl WindowSessions {
         )
     }
 
-    fn admit_draft(&mut self, index: usize, label: Option<String>) {
+    pub(super) fn admit_draft(&mut self, index: usize, label: Option<String>) {
         let Some(recovery) = &mut self.recovery else {
             return;
         };

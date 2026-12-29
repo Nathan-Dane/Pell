@@ -377,16 +377,23 @@ fn replace_with_writer<'a>(
                 .map_err(Error);
         }
 
-        let lock = match coordination {
-            Coordination::Process => None,
-            Coordination::Settings => Some(lock::Sibling::acquire(path, dir, &expected.parent)?),
+        let (_document, sibling) = match coordination {
+            Coordination::Process => (lock::Document::acquire(captured.file).map_err(Error)?, None),
+            Coordination::Settings => {
+                drop(captured.file);
+                (
+                    None,
+                    Some(lock::Sibling::acquire(path, dir, &expected.parent)?),
+                )
+            }
         };
+        drop(captured.bytes);
         publish_replacement(
             path,
             expected,
             text,
-            captured,
-            lock.as_ref(),
+            &captured.metadata,
+            sibling.as_ref(),
             write,
             before_publish,
         )
@@ -399,12 +406,11 @@ fn publish_replacement<'a>(
     path: &Path,
     expected: &Version,
     text: SaveText<'a>,
-    captured: Captured,
+    metadata: &Metadata,
     lock: Option<&lock::Sibling>,
     write: impl FnOnce(&mut StageCleanup<'a>, SaveText<'a>) -> io::Result<()>,
     before_publish: impl FnOnce(&StageCleanup<'_>) -> io::Result<()>,
 ) -> io::Result<Version> {
-    drop((captured.bytes, captured.file));
     let dir = parent_path(path)?;
     let original = Expected::original(expected);
     let (stage, mut cleanup) = stage_in(dir, Arc::clone(&expected.parent), text)?;
@@ -418,7 +424,7 @@ fn publish_replacement<'a>(
         dir,
         text,
         &mut cleanup,
-        Some((expected, &captured.metadata)),
+        Some((expected, metadata)),
         File::sync_all,
         before_publish,
     )?;

@@ -3,6 +3,71 @@ use std::fs::{File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+/// Keep the writable capture alive until the replacement has settled.
+pub(super) struct Document(Handle);
+
+impl Document {
+    pub(super) fn acquire(original: Handle) -> io::Result<Option<Self>> {
+        let volume = document_volume(original.as_file());
+        Self::acquire_with(original, volume, File::try_lock)
+    }
+
+    fn acquire_with(
+        original: Handle,
+        volume: io::Result<bool>,
+        try_lock: impl FnOnce(&File) -> Result<(), TryLockError>,
+    ) -> io::Result<Option<Self>> {
+        if !matches!(volume, Ok(true)) {
+            return Ok(None);
+        }
+        match try_lock(original.as_file()) {
+            Ok(()) => Ok(Some(Self(original))),
+            Err(TryLockError::WouldBlock) => Err(ErrorKind::ResourceBusy.into()),
+            Err(TryLockError::Error(error)) if error.kind() == ErrorKind::Unsupported => Ok(None),
+            #[cfg(unix)]
+            Err(TryLockError::Error(error))
+                if error.raw_os_error().is_some_and(|code| {
+                    [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS].contains(&code)
+                }) =>
+            {
+                Ok(None)
+            }
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
+impl Drop for Document {
+    fn drop(&mut self) {
+        let _ = self.0.as_file().unlock();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn document_volume(file: &File) -> io::Result<bool> {
+    Ok(rustix::fs::fstatfs(file)?.f_flags & libc::MNT_LOCAL as u32 != 0)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn document_volume(file: &File) -> io::Result<bool> {
+    // ext2, ext3 and ext4 share a magic number. libc omits XFS on musl.
+    const XFS: u32 = 0x5846_5342;
+    let kind = rustix::fs::fstatfs(file)?.f_type as u32;
+    Ok([
+        libc::EXT4_SUPER_MAGIC as u32,
+        XFS,
+        libc::BTRFS_SUPER_MAGIC as u32,
+        libc::F2FS_SUPER_MAGIC as u32,
+        libc::TMPFS_MAGIC as u32,
+    ]
+    .contains(&kind))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn document_volume(_: &File) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// Never unlink this file. A new inode would admit a second writer.
 pub(super) struct Sibling {
     path: PathBuf,

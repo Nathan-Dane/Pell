@@ -237,6 +237,17 @@ fn quiet_detail(node: &mut Node) {
     node.set_live(Live::Off);
 }
 
+fn save_status(attempt: u64, message: String, failed: bool) -> Stateful<Div> {
+    div()
+        .id(("leave-save-feedback", attempt))
+        .role(if failed { Role::Alert } else { Role::Status })
+        .when(!cfg!(target_os = "macos"), |el| {
+            el.aria_label(message.clone())
+        })
+        .aria_value(message)
+        .a11y_synthetic_children(move |builder| announce_feedback(builder.parent_node(), failed))
+}
+
 fn announce_feedback(node: &mut Node, failed: bool) {
     node.set_live(if failed {
         Live::Assertive
@@ -1075,14 +1086,7 @@ impl Host {
                                         },
                                     );
                                     row.child(
-                                        div()
-                                            .id(("leave-save-feedback", attempt))
-                                            .role(if failed { Role::Alert } else { Role::Status })
-                                            .aria_label(message.clone())
-                                            .aria_value(message)
-                                            .a11y_synthetic_children(move |builder| {
-                                                announce_feedback(builder.parent_node(), failed);
-                                            })
+                                        save_status(attempt, message, failed)
                                             .flex()
                                             .gap(px(FEEDBACK_GAP))
                                             .when(!failed, |el| {
@@ -1603,11 +1607,25 @@ fn only_the_question_and_save_feedback_are_live() {
     assert_eq!(cue.live(), Some(Live::Off));
     assert_eq!(cue.value(), Some(CloseRequest::SCROLL_DETAILS));
 
-    let mut status = Node::new(Role::Status);
-    announce_feedback(&mut status, false);
+    let render = |text: &str, failed| {
+        use gpui::Element;
+        let face = save_status(1, text.into(), failed);
+        let mut node = Node::new(face.a11y_role().expect("save feedback"));
+        face.write_a11y_info(&mut node);
+        announce_feedback(&mut node, failed);
+        assert_eq!(node.value(), Some(text));
+        assert_eq!(node.label(), (!cfg!(target_os = "macos")).then_some(text));
+        (Element::id(&face).expect("save attempt"), node)
+    };
+    let saving = render("Saving", false);
+    assert_eq!(saving, render("Saving", false));
+    let (_, status) = saving;
+    assert_eq!(status.role(), Role::Status);
     assert_eq!(status.live(), Some(Live::Polite));
-    let mut alert = Node::new(Role::Alert);
-    announce_feedback(&mut alert, true);
+    let failure = render("Save failed", true);
+    assert_eq!(failure, render("Save failed", true));
+    let (_, alert) = failure;
+    assert_eq!(alert.role(), Role::Alert);
     assert_eq!(alert.live(), Some(Live::Assertive));
 }
 

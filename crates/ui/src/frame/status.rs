@@ -657,15 +657,7 @@ pub(super) fn layout(
         (None, marked)
     };
     let feedback = feedback.map(|(text, _)| {
-        marked_text(feedback_mark, gpui::text!(id = "status", text))
-            .id("editor-feedback")
-            .when(attention && !sheet_open, |el| {
-                el.role(Role::Status).a11y_synthetic_children(|builder| {
-                    builder
-                        .parent_node()
-                        .set_live(gpui::accesskit::Live::Polite);
-                })
-            })
+        editor_feedback(feedback_mark, text, attention && !sheet_open)
             .when(attention, |el| el.font_weight(FontWeight::MEDIUM))
             .text_color(rgb(if attention { p.ink } else { quiet }))
     });
@@ -826,6 +818,22 @@ fn notice_text(
     )
 }
 
+fn editor_feedback(mark: Option<Div>, text: &'static str, live: bool) -> Stateful<Div> {
+    let value_only = live && cfg!(target_os = "macos");
+    let shown = if value_only {
+        gpui::Text::new_inaccessible(text.into())
+    } else {
+        gpui::text!(id = "status", text)
+    };
+    marked_text(mark, shown)
+        .id("editor-feedback")
+        .when(live, |el| {
+            el.role(Role::Status)
+                .when(value_only, |el| el.aria_value(text))
+                .a11y_synthetic_children(|b| polite_notice(b.parent_node()))
+        })
+}
+
 fn polite_notice(node: &mut gpui::accesskit::Node) {
     node.set_live(gpui::accesskit::Live::Polite);
 }
@@ -842,6 +850,7 @@ fn notice_face(p: Palette, message: Message, shown: SharedString) -> Stateful<Di
             &*message.text,
             labels::CLOSE_STOPPED | labels::CLOSE_COMPOSING
         );
+    let value_only = cfg!(target_os = "macos") || close_message;
     status_shell(p)
         .id(message.id)
         .px(px(ROW_PAD))
@@ -851,10 +860,10 @@ fn notice_face(p: Palette, message: Message, shown: SharedString) -> Stateful<Di
         .whitespace_normal()
         .role(Role::Status)
         // The macOS adapter announces changes to the live value.
-        .when(announces(message.id) || close_message, |face| {
+        .when(value_only || announces(message.id), |face| {
             face.aria_value(message.text.clone())
         })
-        .when(!close_message, |face| face.aria_label(message.text))
+        .when(!value_only, |face| face.aria_label(message.text))
         .a11y_synthetic_children(|b| polite_notice(b.parent_node()))
         .flex()
         .gap(px(LABEL_GAP))
@@ -907,12 +916,44 @@ fn status_shell(p: Palette) -> Div {
 mod tests {
     use super::*;
 
-    #[test]
-    fn stopped_and_unfinished_close_messages_have_one_polite_value() {
+    fn polite_node(face: Stateful<Div>) -> (gpui::ElementId, gpui::accesskit::Node) {
         use gpui::{
             Element,
             accesskit::{Live, Node},
         };
+        assert_eq!(face.a11y_role(), Some(Role::Status));
+        let mut node = Node::new(Role::Status);
+        face.write_a11y_info(&mut node);
+        // GPUI applies the synthetic parent callback after the element.
+        polite_notice(&mut node);
+        assert_eq!(node.live(), Some(Live::Polite));
+        (Element::id(&face).expect("status id"), node)
+    }
+
+    #[test]
+    fn attention_feedback_has_a_stable_polite_status() {
+        use gpui::Element;
+        let text = "Nothing inserted.";
+        assert_eq!(editor_feedback(None, text, false).a11y_role(), None);
+        let feedback = polite_node(editor_feedback(None, text, true));
+        assert_eq!(
+            feedback,
+            polite_node(editor_feedback(Some(div()), text, true))
+        );
+        assert_eq!(feedback.1.label(), None);
+        assert_eq!(
+            feedback.1.value(),
+            cfg!(target_os = "macos").then_some(text)
+        );
+        if cfg!(target_os = "macos") {
+            let changed = polite_node(editor_feedback(None, "Changed.", true));
+            assert_eq!(feedback.0, changed.0);
+            assert_ne!(feedback.1.value(), changed.1.value());
+        }
+    }
+
+    #[test]
+    fn stopped_and_unfinished_close_messages_have_one_polite_value() {
         for text in [
             labels::CLOSE_STOPPED,
             labels::CLOSE_COMPOSING,
@@ -927,27 +968,15 @@ mod tests {
                 },
                 text.into(),
             );
-            let mut node = Node::new(Role::Status);
-            face.write_a11y_info(&mut node);
-            polite_notice(&mut node);
-            assert_eq!(node.live(), Some(Live::Polite));
-            assert_eq!(
-                node.value(),
-                (text != labels::CLOSE_CHANGED).then_some(text)
-            );
-            assert_eq!(
-                node.label(),
-                (text == labels::CLOSE_CHANGED).then_some(text)
-            );
+            let (_, node) = polite_node(face);
+            let value_only = cfg!(target_os = "macos") || text != labels::CLOSE_CHANGED;
+            assert_eq!(node.value(), value_only.then_some(text));
+            assert_eq!(node.label(), (!value_only).then_some(text));
         }
     }
 
     #[test]
-    fn only_failed_background_saves_announce_the_full_unclipped_notice_value() {
-        use gpui::{
-            Element,
-            accesskit::{Live, Node},
-        };
+    fn file_messages_keep_the_full_polite_notice_when_clipped() {
         use pell_views::presentation::styles::labels::REOPEN;
 
         let card = super::super::FileNotice::named("long folder/".repeat(20) + "data.csv", REOPEN);
@@ -955,23 +984,23 @@ mod tests {
         let shown = card.fit(260., |s| s.chars().count() as f32 * 7.);
         assert_ne!(shown, full);
         for id in ["style-save", "settings-issue", "other-file"] {
-            let face = notice_face(
-                Palette::new(Default::default()),
-                Message {
-                    id,
-                    icon: Icon::Warning,
-                    text: full.clone(),
-                },
-                shown.clone(),
-            );
-            assert_eq!(face.a11y_role(), Some(Role::Status));
-            let mut node = Node::new(Role::Status);
-            face.write_a11y_info(&mut node);
-            // GPUI applies the synthetic parent callback after the element.
-            polite_notice(&mut node);
-            assert_eq!(node.live(), Some(Live::Polite));
-            assert_eq!(node.label(), Some(&*full));
-            assert_eq!(node.value(), (id != "other-file").then_some(&*full));
+            let render = |visible| {
+                polite_node(notice_face(
+                    Palette::new(Default::default()),
+                    Message {
+                        id,
+                        icon: Icon::Warning,
+                        text: full.clone(),
+                    },
+                    visible,
+                ))
+            };
+            let clipped = render(shown.clone());
+            assert_eq!(clipped, render(full.clone()));
+            let (_, node) = clipped;
+            let mac = cfg!(target_os = "macos");
+            assert_eq!(node.label(), (!mac).then_some(&*full));
+            assert_eq!(node.value(), (mac || id != "other-file").then_some(&*full));
             assert!(node.children().is_empty());
         }
     }

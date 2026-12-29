@@ -351,17 +351,57 @@ impl Host {
 
     /// Mounted before the first move so that screen readers hear each change.
     pub(super) fn move_status(&self) -> Stateful<Div> {
-        div()
-            .id("tab-move-status")
-            .role(Role::Status)
-            .when_some(self.tabs.moved.clone(), |el, moved| el.aria_label(moved))
-            .a11y_synthetic_children(|b| b.parent_node().set_live(gpui::accesskit::Live::Polite))
+        tab_move_status(self.tabs.moved.clone())
     }
+}
+
+fn tab_move_status(moved: Option<SharedString>) -> Stateful<Div> {
+    div()
+        .id("tab-move-status")
+        .role(Role::Status)
+        .when_some(moved, |el, moved| {
+            if cfg!(target_os = "macos") {
+                el.aria_value(moved)
+            } else {
+                el.aria_label(moved)
+            }
+        })
+        .a11y_synthetic_children(|b| polite_move(b.parent_node()))
+}
+
+fn polite_move(node: &mut gpui::accesskit::Node) {
+    node.set_live(gpui::accesskit::Live::Polite);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_move_status_changes_only_with_the_result() {
+        use gpui::{
+            Element,
+            accesskit::{Live, Node},
+        };
+        let render = |position: Option<usize>| {
+            let moved = position.map(|at| text::moved_tab("Note", at, 3));
+            let face = tab_move_status(moved.clone().map(Into::into));
+            assert_eq!(face.a11y_role(), Some(Role::Status));
+            let mut node = Node::new(Role::Status);
+            face.write_a11y_info(&mut node);
+            polite_move(&mut node);
+            assert_eq!(node.live(), Some(Live::Polite));
+            let mac = cfg!(target_os = "macos");
+            assert_eq!(node.value(), moved.as_deref().filter(|_| mac));
+            assert_eq!(node.label(), moved.as_deref().filter(|_| !mac));
+            (Element::id(&face).expect("tab move status"), node)
+        };
+        let empty = render(None);
+        let moved = render(Some(2));
+        assert_eq!(empty.0, moved.0);
+        assert_eq!(moved, render(Some(2)));
+        assert_ne!(moved.1, render(Some(3)).1);
+    }
 
     #[test]
     fn only_alt_with_a_horizontal_arrow_moves_a_tab() {

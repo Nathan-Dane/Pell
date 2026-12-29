@@ -21,6 +21,8 @@ pub const ROW_RADIUS: f32 = 8.;
 pub const FOCUS_INSIDE: f32 = 2.;
 /// Painted outside the search field while its input has focus.
 pub const SEARCH_FOCUS_OUTSIDE: f32 = 1.;
+/// A row's own height.
+pub const ROW_HEIGHT: f32 = 32.;
 /// From one row to the next, including the gap after each row.
 pub const ROW_PITCH: f32 = ROW_HEIGHT + GAP;
 /// Between the search and whatever rests below it.
@@ -28,7 +30,6 @@ pub const SECTION_GAP: f32 = 8.;
 /// Below the search, where more contrast rules off a scrolled list.
 pub const SCROLL_RULE_TOP: f32 = 3.;
 
-const ROW_HEIGHT: f32 = 32.;
 const GAP: f32 = 2.;
 /// The share of a row's face still in view when it begins to fade out.
 const FADE_FROM: f32 = 0.75;
@@ -372,29 +373,44 @@ pub enum ListEnd {
 
 /// Why a list has to move before it is drawn again. Otherwise it stays where it
 /// was left.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Motion {
+    /// The pitch it was left with, when the window now rounds rows differently.
+    pub pitch: Option<f32>,
     /// It stood at its end, and its viewport became shorter.
     pub at_end: bool,
     /// A row to bring into view.
     pub reveal: Option<usize>,
-    /// A row to bring back if the new viewport no longer shows all of it.
+    /// A row to bring back if the new measures no longer show all of it.
     pub keep: Option<usize>,
 }
 
 /// Rows of one height in a scroll viewport. The space before the first row and
-/// after the last one belongs to the content. `pitch` is [`ROW_PITCH`] as the
-/// window rounds it.
+/// after the last one belongs to the content. The window rounds a row's face
+/// and the way to the next row on their own, so neither follows from the other.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct List {
     pub viewport: f32,
+    /// Where rows begin to show. Above it the viewport stays empty.
+    pub start: f32,
+    /// [`ROW_PITCH`] as the window rounds it.
     pub pitch: f32,
+    /// [`ROW_HEIGHT`] as the window rounds it.
+    pub face: f32,
     pub rows: usize,
 }
 
 impl List {
-    fn face(self) -> f32 {
-        self.pitch - GAP
+    /// Whether any row can show at all.
+    pub fn has_room(self) -> bool {
+        self.viewport > self.start
+    }
+
+    /// Whether both place a row at the same scroll offset alike. Rows can come
+    /// and go without a difference.
+    pub fn measures_like(self, other: Self) -> bool {
+        let rows = other.rows;
+        Self { rows, ..self } == other
     }
 
     /// The furthest this list scrolls.
@@ -413,22 +429,37 @@ impl List {
 
     fn shows(self, row: usize, scrolled: f32) -> bool {
         let top = self.row_top(row, scrolled);
-        top >= 0. && top + self.face() <= self.viewport
+        top >= self.start && top + self.face <= self.viewport
+    }
+
+    /// Whether any of a row whose face starts here is in view.
+    pub fn touches(self, top: f32) -> bool {
+        top + self.face > self.start && top < self.viewport
     }
 
     /// The least scroll that leaves this row clear of both edges. At the very
     /// top and end there is nothing further to clear.
     pub fn reveal(self, row: usize, scrolled: f32) -> f32 {
-        let face = self.face();
+        let face = self.face;
         let top = self.row_top(row.min(self.rows.saturating_sub(1)), 0.);
-        let last = top - CLEAR_ABOVE * face;
+        let last = top - self.start - CLEAR_ABOVE * face;
         let first = top + face + CLEAR_BELOW * face - self.viewport;
         scrolled.max(first).min(last).clamp(0., self.end())
     }
 
+    /// Keep the first row in view where it was when rows had another pitch.
+    fn repitched(self, scrolled: f32, before: f32) -> f32 {
+        let row = ((scrolled - SECTION_GAP) / before).floor().max(0.);
+        (scrolled + row * (self.pitch - before)).clamp(0., self.end())
+    }
+
     /// Where the list stands once it has moved for these reasons.
     pub fn settle(self, scrolled: f32, motion: Motion) -> f32 {
-        let mut at = if motion.at_end { self.end() } else { scrolled };
+        let mut at = match motion.pitch {
+            _ if motion.at_end => self.end(),
+            Some(pitch) => self.repitched(scrolled, pitch),
+            None => scrolled,
+        };
         if let Some(row) = motion.keep.filter(|&row| !self.shows(row, at)) {
             at = self.reveal(row, at);
         }
@@ -438,10 +469,9 @@ impl List {
     /// The opacity of a whole row whose face starts here, from how much of the
     /// face is in view.
     pub fn opacity(self, top: f32, end: ListEnd) -> f32 {
-        let face = self.face();
-        let share = |visible: f32| (visible / face).clamp(0., 1.);
+        let share = |visible: f32| (visible / self.face).clamp(0., 1.);
         let fade = |share: f32| (share / FADE_FROM).min(1.);
-        let above = fade(share(top + face));
+        let above = fade(share(top + self.face - self.start));
         let below = share(self.viewport - top);
         above.min(match end {
             ListEnd::Panel => EDGE_OPACITY + (1. - EDGE_OPACITY) * below,

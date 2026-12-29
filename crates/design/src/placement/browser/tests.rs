@@ -273,16 +273,23 @@ const SCALES: [f32; 5] = [1., 1.1, 1.25, 1.5, 2.];
 fn rows(viewport: f32, rows: usize) -> List {
     List {
         viewport,
+        start: 0.,
         pitch: ROW_PITCH,
+        face: ROW_HEIGHT,
         rows,
     }
 }
 
+/// Rounds as GPUI does, with half a device pixel toward zero.
+fn snapped(length: f32, scale: f32) -> f32 {
+    (length * scale - 0.5).ceil() / scale
+}
+
 fn scaled(viewport: f32, rows: usize) -> impl Iterator<Item = List> {
     SCALES.into_iter().map(move |scale| List {
-        viewport,
-        pitch: (ROW_PITCH * scale).round() / scale,
-        rows,
+        pitch: snapped(ROW_PITCH, scale),
+        face: snapped(ROW_HEIGHT, scale),
+        ..self::rows(viewport, rows)
     })
 }
 
@@ -294,8 +301,9 @@ fn near(a: f32, b: f32) -> bool {
 fn a_list_rests_clear_of_the_search_and_the_panel_edge() {
     for list in scaled(300., 40) {
         assert_eq!(list.row_top(0, 0.), SECTION_GAP);
-        let last = list.row_top(39, list.end()) + list.face();
-        assert!(near(list.viewport - last, PANEL_PADDING + GAP), "{list:?}");
+        let last = list.row_top(39, list.end()) + list.face;
+        let gap = list.pitch - list.face;
+        assert!(near(list.viewport - last, PANEL_PADDING + gap), "{list:?}");
     }
     // Nothing to scroll.
     assert_eq!(rows(300., 3).end(), 0.);
@@ -305,7 +313,7 @@ fn a_list_rests_clear_of_the_search_and_the_panel_edge() {
 #[test]
 fn a_row_fades_with_the_part_of_it_in_view() {
     for list in scaled(300., 40) {
-        let face = list.face();
+        let face = list.face;
         // Leave this much of row 5 below the search.
         let under = |share: f32| {
             let scrolled = list.row_top(5, 0.) + face * (1. - share);
@@ -348,7 +356,7 @@ fn the_first_and_last_rows_are_whole_at_the_top_and_end() {
 #[test]
 fn a_row_brought_into_view_stays_clear_of_both_edges() {
     for list in scaled(300., 40) {
-        let face = list.face();
+        let face = list.face;
         let above = list.reveal(10, list.end());
         assert!(near(list.row_top(10, above), CLEAR_ABOVE * face));
         let below = list.reveal(20, 0.);
@@ -400,6 +408,90 @@ fn a_list_moves_only_when_it_has_to() {
         ..Motion::default()
     };
     assert_eq!(list.settle(0., reveal), list.reveal(12, 0.));
+}
+
+#[test]
+fn a_change_of_scale_keeps_a_deep_row_where_it_was() {
+    let at = |scale| List {
+        pitch: snapped(ROW_PITCH, scale),
+        face: snapped(ROW_HEIGHT, scale),
+        ..rows(300., 2000)
+    };
+    let (one, larger) = (at(1.), at(1.25));
+    assert!(
+        near(larger.pitch, 33.6) && near(larger.face, 32.),
+        "{larger:?}"
+    );
+    for (before, after) in [(one, larger), (larger, one)] {
+        // The first row in view, and a focused one below it.
+        let scrolled = before.row_top(1000, 0.) - 100.;
+        let first = (997..1000)
+            .find(|&row| before.touches(before.row_top(row, scrolled)))
+            .expect("a row above");
+        assert!(!after.shows(1000, scrolled), "the offset alone loses it");
+        let change = Motion {
+            pitch: Some(before.pitch),
+            ..Motion::default()
+        };
+        let moved = after.settle(scrolled, change);
+        let (was, is) = (before.row_top(first, scrolled), after.row_top(first, moved));
+        assert!((was - is).abs() < 0.05, "{was} {is}");
+        assert!(after.shows(1000, moved));
+        // One at the very edge can still be cut by it, and comes back whole.
+        for row in first..first + 10 {
+            let keep = Motion {
+                keep: Some(row),
+                ..change
+            };
+            assert!(after.shows(row, after.settle(scrolled, keep)), "{row}");
+        }
+        // The top stays the top.
+        assert_eq!(after.settle(0., change), 0.);
+    }
+}
+
+#[test]
+fn a_whole_row_is_clear_of_the_line_and_of_the_lower_edge() {
+    for list in scaled(300., 40) {
+        let line = List { start: 4., ..list };
+        let rest = |top: f32| line.row_top(12, 0.) - top;
+        // Just inside the line, on it, and cut by it.
+        assert!(line.shows(12, rest(4.5)));
+        assert!(!line.shows(12, rest(1.)));
+        assert!(list.shows(12, rest(1.)), "nothing is cut without a line");
+        // It comes back clear of the line, not of the search.
+        let keep = Motion {
+            keep: Some(12),
+            ..Motion::default()
+        };
+        let moved = line.settle(rest(1.), keep);
+        assert!(near(line.row_top(12, moved), 4. + CLEAR_ABOVE * line.face));
+        // The face alone counts at the lower edge, not the gap after it.
+        let touching = line.viewport - line.face;
+        assert!(line.shows(12, rest(touching - 0.05)), "{line:?}");
+        assert!(!line.shows(12, rest(touching + 0.05)), "{line:?}");
+    }
+}
+
+#[test]
+fn only_rows_that_show_something_are_in_view() {
+    for list in scaled(300., 40) {
+        let line = List { start: 4., ..list };
+        assert!(line.touches(4.1 - line.face) && line.touches(299.9));
+        assert!(!line.touches(3.99 - line.face) && !line.touches(300.));
+        assert!(line.has_room());
+        assert!(
+            !List {
+                viewport: 4.,
+                ..line
+            }
+            .has_room()
+        );
+        assert!(!rows(0., 40).has_room());
+        // Rows that come or go leave the measures alone.
+        assert!(line.measures_like(List { rows: 3, ..line }));
+        assert!(!line.measures_like(list));
+    }
 }
 
 #[test]

@@ -17,8 +17,8 @@ use gpui::{
 use pell_design::{
     appearance::{BorderPolicy, BorderRole, Color},
     placement::browser::{
-        self, Area, Contents, List, ListEnd, Motion, PANEL_PADDING, ROW_PITCH, ROW_RADIUS, RowKind,
-        SCROLL_RULE_TOP, SECTION_GAP,
+        self, Area, Contents, List, ListEnd, Motion, PANEL_PADDING, ROW_HEIGHT, ROW_PITCH,
+        ROW_RADIUS, RowKind, SCROLL_RULE_TOP, SECTION_GAP,
     },
 };
 use pell_views::{
@@ -63,27 +63,50 @@ impl View {
     }
 }
 
-/// What the next frame needs to place the rows. Their viewport is measured only
-/// then, because messages in a sheet can shorten it.
+/// What the next frame needs to place the rows. They are measured only then,
+/// because messages in a sheet can shorten their viewport.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Placed {
-    /// The height of the viewport in the last frame.
-    viewport: Option<f32>,
-    /// A row to bring into view.
+    /// The list in the last frame.
+    drawn: Option<List>,
+    /// The list when it last had room for rows, which its offset belongs to.
+    settled: Option<List>,
+    /// A row to bring into view, once there is room for one.
     reveal: Option<usize>,
 }
 
 impl Placed {
-    /// Why the list has to move for this viewport. `end` is how far the last
-    /// frame could scroll, and `focused` the row with keyboard focus.
-    fn motion(self, viewport: f32, scrolled: f32, end: f32, focused: Option<usize>) -> Motion {
-        let before = self.viewport.unwrap_or(viewport);
+    /// Why this list has to move. Only a list with other measures needs to know
+    /// which row has keyboard focus, so only then is it looked up.
+    fn motion(self, list: List, scrolled: f32, focused: impl FnOnce() -> Option<usize>) -> Motion {
+        let before = self.settled.filter(|before| !before.measures_like(list));
         Motion {
+            pitch: before
+                .map(|before| before.pitch)
+                .filter(|pitch| *pitch != list.pitch),
             // GPUI rounds the end of a list, so allow for less than a pixel.
-            at_end: viewport < before && end > 0. && scrolled > end - 1.,
+            at_end: before.is_some_and(|before| {
+                let end = before.end();
+                list.viewport < before.viewport && end > 0. && scrolled > end - 1.
+            }),
             reveal: self.reveal,
-            keep: focused.filter(|_| viewport != before),
+            keep: before
+                .filter(|_| self.reveal.is_none())
+                .and_then(|_| focused()),
         }
+    }
+
+    /// Settle this frame's list, and return where it stands. Without any room
+    /// it stays as it was, and a request waits.
+    fn place(&mut self, list: List, scrolled: f32, focused: impl FnOnce() -> Option<usize>) -> f32 {
+        self.drawn = Some(list);
+        if !list.has_room() {
+            return scrolled;
+        }
+        let at = list.settle(scrolled, self.motion(list, scrolled, focused));
+        self.settled = Some(list);
+        self.reveal = None;
+        at
     }
 }
 
@@ -165,6 +188,29 @@ struct Frame {
     end: ListEnd,
     /// More contrast rules off a scrolled list instead of fading its rows.
     contrast: bool,
+}
+
+impl Frame {
+    /// Rows never show above the line that more contrast draws.
+    fn start(self) -> f32 {
+        if self.contrast {
+            SCROLL_RULE_TOP + SCROLL_RULE
+        } else {
+            0.
+        }
+    }
+
+    /// The list as this window rounds it.
+    fn list(self, viewport: f32, rows: usize, window: &Window) -> List {
+        let snap = |length: f32| f32::from(window.pixel_snap(px(length)));
+        List {
+            viewport,
+            start: snap(self.start()),
+            pitch: snap(ROW_PITCH),
+            face: snap(ROW_HEIGHT),
+            rows,
+        }
+    }
 }
 
 /// How far above the panel's edge the scroll thumb stops. It stands beside the
@@ -342,7 +388,7 @@ impl Host {
     }
 
     /// Bring a row into view in the next frame.
-    fn scroll_tree(&self, row: usize) {
+    pub(super) fn scroll_tree(&self, row: usize) {
         if let Some(view) = &self.sidebar.view {
             view.placed.set(Placed {
                 reveal: Some(row),
@@ -749,13 +795,21 @@ impl Host {
         let (name, depth) = (row.label.to_owned(), usize::from(row.depth));
         let count = browser.count();
         let area = self.sidebar_contents(window, cx).list;
+        let frame = Frame {
+            width: area.width,
+            end: ListEnd::Panel,
+            contrast: high_contrast(self.desktop_palette(window)),
+        };
         let Some(view) = &self.sidebar.view else {
             return;
         };
         let list = List {
-            viewport: view.placed.get().viewport.unwrap_or(area.height),
-            pitch: window.pixel_snap(px(ROW_PITCH)).into(),
             rows: count,
+            ..view
+                .placed
+                .get()
+                .drawn
+                .unwrap_or_else(|| frame.list(area.height, count, window))
         };
         let shown = list.row_top(index, list.reveal(index, view.scrolled()));
         let top = area.top + shown.clamp(0., (list.viewport - list.pitch).max(0.));
@@ -792,7 +846,7 @@ impl Host {
         let frame = Frame {
             width: area.width,
             end,
-            contrast: p.theme.borders == BorderPolicy::HighContrast,
+            contrast: high_contrast(p),
         };
         let browser = self.sessions.browser();
         let count = browser.count();
@@ -815,12 +869,17 @@ impl Host {
         let Some(view) = &self.sidebar.view else {
             return div().into_any_element();
         };
-        let focused = view
-            .tree
-            .is_focused(window)
-            .then(|| browser.focused_row())
-            .flatten();
-        let ground = list_ground(view, count, focused, frame, p);
+        let cue = self.tab_navigation && live && view.tree.is_focused(window);
+        // Only the ring around a tree without a focused row asks in every frame.
+        let focused = (cue && message.is_none()).then(|| browser.focused_row());
+        let ground = Ground {
+            host: cx.entity(),
+            view,
+            rows: count,
+            focused,
+            frame,
+            p,
+        };
         // The space at the end belongs to the content. GPUI skips rows that show
         // only in a list's own bottom padding, so an empty row makes that space
         // and the part of it that is too much stays below the viewport.
@@ -835,13 +894,9 @@ impl Host {
         .track_scroll(&view.scroll)
         .size_full()
         .pt(px(SECTION_GAP));
-        // Rows never show above the line that more contrast draws.
-        let clip = if frame.contrast {
-            SCROLL_RULE_TOP + SCROLL_RULE
-        } else {
-            0.
-        };
-        let extra = window.pixel_snap(px(ROW_PITCH)) - px(PANEL_PADDING);
+        let clip = frame.start();
+        // Both rounded as the window lays them out, so the end is exact.
+        let extra = window.pixel_snap(px(ROW_PITCH)) - window.pixel_snap(px(PANEL_PADDING));
         let rows = div()
             .absolute()
             .inset_0()
@@ -857,9 +912,8 @@ impl Host {
             );
         let secondary = p.theme.files_secondary().rgb;
         let stroke = p.theme.focus_ring().stroke;
-        let cue = self.tab_navigation && live && view.tree.is_focused(window);
         // Without a focused row or a message, the ring goes around the tree.
-        let around = (cue && message.is_none() && browser.focused_row().is_none()).then(|| {
+        let around = (focused == Some(None)).then(|| {
             div()
                 .absolute()
                 .inset_0()
@@ -927,7 +981,7 @@ impl Host {
                         });
                     })
             })
-            .child(ground)
+            .child(ground.canvas())
             .child(rows)
             .children(message)
             .children(around)
@@ -1001,21 +1055,27 @@ impl Host {
         };
         let inside = live && view.tree.is_focused(window);
         let browser = self.sessions.browser();
-        // GPUI has already settled the scroll offset for this frame. It also
-        // asks for one row before the first frame, only to measure it.
-        let list = List {
-            viewport: view.placed.get().viewport.unwrap_or(f32::MAX),
-            pitch: window.pixel_snap(px(ROW_PITCH)).into(),
-            rows: browser.count(),
-        };
+        // The list is already settled and measured for this frame. GPUI also asks
+        // for one row before the first frame, only to measure it.
+        let list = view
+            .placed
+            .get()
+            .drawn
+            .unwrap_or_else(|| frame.list(f32::MAX, browser.count(), window));
         let scrolled = view.scrolled();
         let wanted = range.len();
         browser
             .rows(range.clone())
             .zip(range)
             .map(|(row, index)| {
+                let top = list.row_top(index, scrolled);
+                // GPUI also asks for rows beyond the edges, which nothing may
+                // focus or press.
+                if !list.touches(top) {
+                    return div().h(px(ROW_PITCH)).into_any_element();
+                }
                 let focused = inside && row.focused;
-                let mut look = RowLook::new(&row, frame.width, list.row_top(index, scrolled), p);
+                let mut look = RowLook::new(&row, frame.width, top, p);
                 if !frame.contrast {
                     look = look.faded(list, frame.end);
                 }
@@ -1185,6 +1245,10 @@ impl Host {
                 if host.sessions.browser_mut().focus(&entry)
                     && let Some(tree) = host.tree_focus()
                 {
+                    // A tree that has focus already does not report it again.
+                    if let Some(row) = host.sessions.browser().focused_row() {
+                        host.scroll_tree(row);
+                    }
                     host.tab_navigation = true;
                     window.focus(&tree, cx);
                     cx.notify();
@@ -1242,51 +1306,66 @@ impl Host {
     }
 }
 
+fn high_contrast(p: Palette) -> bool {
+    p.theme.borders == BorderPolicy::HighContrast
+}
+
 /// Lies behind the rows. It settles their scroll offset once their viewport is
 /// known and before they are placed, and draws the line that more contrast shows
 /// under the search while the list is scrolled.
-fn list_ground(
-    view: &View,
+struct Ground<'a> {
+    host: Entity<Host>,
+    view: &'a View,
     rows: usize,
-    focused: Option<usize>,
+    /// The row with focus, if this frame has looked for it already.
+    focused: Option<Option<usize>>,
     frame: Frame,
     p: Palette,
-) -> impl IntoElement + use<> {
-    let handle = view.scroll.0.borrow().base_handle.clone();
-    let offset = handle.clone();
-    let placed = view.placed.clone();
-    let rule = p.theme.border(BorderRole::Divider);
-    canvas(
-        move |bounds: Bounds<Pixels>, window, _| {
-            let list = List {
-                viewport: bounds.size.height.into(),
-                pitch: window.pixel_snap(px(ROW_PITCH)).into(),
-                rows,
-            };
-            let at = -f32::from(handle.offset().y);
-            let end = f32::from(handle.max_offset().y);
-            let motion = placed.get().motion(list.viewport, at, end, focused);
-            let settled = list.settle(at, motion);
-            if settled != at {
-                handle.set_offset(point(px(0.), px(-settled)));
-            }
-            placed.set(Placed {
-                viewport: Some(list.viewport),
-                reveal: None,
-            });
-        },
-        move |bounds, (), window, _| {
-            if let Some(rule) = rule.filter(|_| frame.contrast && offset.offset().y < px(0.)) {
-                let line = Bounds::new(
-                    bounds.origin + point(px(0.), px(SCROLL_RULE_TOP)),
-                    size(bounds.size.width, px(SCROLL_RULE)),
-                );
-                window.paint_quad(fill(line, surfaces::color(rule.color)));
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
+}
+
+impl Ground<'_> {
+    fn canvas(self) -> impl IntoElement + use<> {
+        let Self {
+            host,
+            view,
+            rows,
+            focused,
+            frame,
+            p,
+        } = self;
+        let handle = view.scroll.0.borrow().base_handle.clone();
+        let offset = handle.clone();
+        let (placed, tree) = (view.placed.clone(), view.tree.clone());
+        let rule = p.theme.border(BorderRole::Divider);
+        canvas(
+            move |bounds: Bounds<Pixels>, window, cx| {
+                let list = frame.list(bounds.size.height.into(), rows, window);
+                let at = -f32::from(handle.offset().y);
+                let mut next = placed.get();
+                let settled = next.place(list, at, || {
+                    let row = || host.read(cx).sessions.browser().focused_row();
+                    tree.is_focused(window)
+                        .then(|| focused.unwrap_or_else(row))
+                        .flatten()
+                });
+                placed.set(next);
+                if settled != at {
+                    handle.set_offset(point(px(0.), px(-settled)));
+                }
+            },
+            move |bounds, (), window, _| {
+                if let Some(rule) = rule.filter(|_| frame.contrast && offset.offset().y < px(0.)) {
+                    let line = Bounds::new(
+                        bounds.origin + point(px(0.), px(SCROLL_RULE_TOP)),
+                        size(bounds.size.width, px(SCROLL_RULE)),
+                    );
+                    window.paint_quad(fill(line, surfaces::color(rule.color)));
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
 }
 
 #[cfg(test)]
@@ -1297,35 +1376,92 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    #[test]
-    fn a_list_moves_for_a_request_or_a_new_viewport_and_never_by_itself() {
-        let placed = Placed {
-            viewport: Some(300.),
+    fn list(viewport: f32, rows: usize) -> List {
+        List {
+            viewport,
+            start: 0.,
+            pitch: ROW_PITCH,
+            face: ROW_HEIGHT,
+            rows,
+        }
+    }
+
+    fn placed(list: List) -> Placed {
+        Placed {
+            drawn: Some(list),
+            settled: Some(list),
             reveal: None,
-        };
-        // Drawing again, wherever it was left.
-        for at in [0., 13.5, 400.] {
-            assert_eq!(placed.motion(300., at, 400., Some(3)), Motion::default());
+        }
+    }
+
+    #[test]
+    fn a_list_moves_for_a_request_or_new_measures_and_never_by_itself() {
+        let long = list(300., 40);
+        let end = long.end();
+        // Drawing again, wherever it was left and whatever rows came or went.
+        // Nothing asks for the focused row either.
+        for at in [0., 13.5, end] {
+            for rows in [38, 40, 41] {
+                let motion = placed(long).motion(list(300., rows), at, || panic!("looked up"));
+                assert_eq!(motion, Motion::default());
+            }
         }
         // A shorter viewport holds a list that stood at its end there.
-        assert!(placed.motion(200., 400., 400., None).at_end);
-        assert!(placed.motion(200., 399.4, 400., None).at_end);
-        assert!(!placed.motion(200., 390., 400., None).at_end);
-        assert!(!placed.motion(320., 400., 400., None).at_end);
+        let at_end = |viewport, at| {
+            let motion = placed(long).motion(list(viewport, 40), at, || None);
+            motion.at_end
+        };
+        assert!(at_end(200., end) && at_end(200., end - 0.6));
+        assert!(!at_end(200., end - 10.) && !at_end(320., end));
         // One that did not scroll starts at the top, not at its end.
-        assert!(!placed.motion(200., 0., 0., None).at_end);
-        // The focused row stays in view through any change of height.
-        for viewport in [200., 320.] {
-            assert_eq!(placed.motion(viewport, 0., 400., Some(3)).keep, Some(3));
+        let short = placed(list(300., 4)).motion(list(100., 4), 0., || None);
+        assert!(!short.at_end);
+        // The focused row stays in view through any change of its measures.
+        let scaled = List {
+            pitch: 33.6,
+            ..long
+        };
+        let ruled = List { start: 4., ..long };
+        for (list, pitch) in [
+            (list(200., 40), None),
+            (list(320., 40), None),
+            (scaled, Some(ROW_PITCH)),
+            (ruled, None),
+        ] {
+            let motion = placed(long).motion(list, 0., || Some(3));
+            assert_eq!((motion.keep, motion.pitch), (Some(3), pitch));
         }
         // The first frame has nothing to compare with, but can bring a row.
         let first = Placed {
-            viewport: None,
             reveal: Some(7),
+            ..Placed::default()
         };
-        let motion = first.motion(300., 0., 0., Some(3));
-        assert_eq!((motion.at_end, motion.keep), (false, None));
-        assert_eq!(motion.reveal, Some(7));
+        let motion = first.motion(long, 0., || panic!("looked up"));
+        let only = Motion {
+            reveal: Some(7),
+            ..Motion::default()
+        };
+        assert_eq!(motion, only);
+    }
+
+    #[test]
+    fn a_request_waits_for_a_list_with_room_and_is_used_once() {
+        let long = list(300., 40);
+        let mut state = Placed {
+            reveal: Some(30),
+            ..placed(long)
+        };
+        for none in [0., -5.] {
+            assert_eq!(state.place(list(none, 40), 60., || None), 60.);
+            assert_eq!(state.reveal, Some(30));
+        }
+        // It is still the list from before that the offset belongs to.
+        assert_eq!(state.settled, Some(long));
+        assert_eq!(state.drawn, Some(list(-5., 40)));
+        let shown = state.place(long, 60., || None);
+        assert_eq!(shown, long.reveal(30, 60.));
+        assert_eq!(state.reveal, None);
+        assert_eq!(state.place(long, 60., || None), 60.);
     }
 
     #[test]

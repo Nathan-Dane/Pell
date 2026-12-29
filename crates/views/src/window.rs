@@ -21,6 +21,7 @@ pub mod browser;
 mod edit;
 mod files;
 pub mod find;
+pub mod recovery;
 pub use edit::HostInput;
 mod table_move;
 
@@ -86,6 +87,7 @@ pub struct WindowSessions {
     pub(crate) rechecks: Rechecks,
     browser: Browser,
     listed: Vec<files::Pending>,
+    recovery: Option<recovery::Recovery>,
 }
 
 impl WindowSessions {
@@ -105,6 +107,7 @@ impl WindowSessions {
             rechecks: Rechecks::default(),
             browser: Browser::default(),
             listed: Vec::new(),
+            recovery: None,
         }
     }
 
@@ -187,18 +190,28 @@ impl WindowSessions {
         target.is_some_and(|target| self.move_tab(id, target))
     }
     pub fn add(&mut self, screen: Screen) -> OpenId {
+        self.add_labeled(screen, None)
+    }
+
+    fn add_labeled(&mut self, screen: Screen, label: Option<String>) -> OpenId {
         self.cancel_table_move();
-        self.workspace.add(screen)
+        let id = self.workspace.add(screen);
+        self.admit_draft(self.active_index(), label);
+        id
     }
     pub fn add_background(&mut self, screen: Screen) -> OpenId {
-        self.workspace.add_background(screen)
+        let id = self.workspace.add_background(screen);
+        self.admit_draft(self.count() - 1, None);
+        id
     }
     pub fn replace_active(&mut self, screen: Screen) -> OpenId {
         if let Some(id) = self.active_id() {
             self.parked.remove(&id);
             self.browser.forget_open(id);
         }
-        self.workspace.replace_active(screen)
+        let id = self.workspace.replace_active(screen);
+        self.admit_draft(self.active_index(), None);
+        id
     }
 
     /// Only the front pane may request a rebuild. Opening already supplied

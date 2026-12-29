@@ -13,6 +13,7 @@ mod goto;
 mod input;
 mod inspection;
 mod lines;
+mod recovery;
 pub mod shell;
 pub mod sidebar;
 mod status;

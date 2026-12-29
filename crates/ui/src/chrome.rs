@@ -11,6 +11,7 @@ use pell_platform::Caption;
 
 const HEIGHT: f32 = 48.;
 const LIGHTS: f32 = 60.;
+const LIGHT_CENTER_Y: f32 = TOP + GROUP / 2.;
 
 #[derive(Default, Copy, Clone, PartialEq, Eq)]
 pub(super) struct Islands {
@@ -225,12 +226,25 @@ impl Chrome {
         .filter(|(left, top, right, bottom)| left < right && top < bottom)
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn traffic_light_position(width: Pixels) -> gpui::Point<Pixels> {
+        let edge = placement::header(width.into()).edge;
+        let inset = if width <= px(placement::COMPACT_WIDTH) {
+            5.
+        } else {
+            8.
+        };
+        // GPUI takes the inset to the 14 pt AppKit frame. The accessibility
+        // bounds used for the fade extend one point beyond it on each side.
+        gpui::point(px(edge + inset), px(LIGHT_CENTER_Y - 7.))
+    }
+
     /// Where macOS draws its window buttons, or none when they are elsewhere.
     pub(super) fn lights(caption: Caption, width: Pixels) -> Option<Bounds<Pixels>> {
         let edge = px(placement::header(width.into()).edge);
         (caption == Caption::TrafficLights).then(|| {
             Bounds::new(
-                gpui::point(edge, px(HEIGHT / 2. - 8.)),
+                gpui::point(edge, px(LIGHT_CENTER_Y - 8.)),
                 gpui::size(px(LIGHTS), px(16.)),
             )
         })
@@ -349,6 +363,27 @@ fn traffic_light_shield(p: Palette, workspace_gallery: bool) -> Div {
     div().when(workspace_gallery, |shield| {
         surfaces::paint(shield, surfaces::recipe(p, SurfaceRole::Window))
     })
+}
+
+#[test]
+fn traffic_lights_and_fade_follow_the_header_center_across_widths() {
+    for (width, x) in [
+        (430., 9.),
+        (630., 9.),
+        (630.25, 16.),
+        (876., 16.),
+        (930., 16.),
+        (930.25, 16.),
+        (1080., 16.),
+    ] {
+        let width = px(width);
+        let position = Chrome::traffic_light_position(width);
+        let fade = Chrome::lights(Caption::TrafficLights, width).expect("traffic lights");
+        assert_eq!(position, gpui::point(px(x), px(18.)));
+        assert_eq!(fade.size.height, px(16.));
+        assert_eq!(fade.center().y, position.y + px(7.));
+        assert_eq!(fade.center().y, px(TOP + GROUP / 2.));
+    }
 }
 
 #[test]

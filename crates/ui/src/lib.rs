@@ -736,17 +736,10 @@ impl Render for Host {
         }
         #[cfg(target_os = "macos")]
         if !window.is_fullscreen() {
-            let left = self.chrome(window).edge
-                + px(
-                    if window.viewport_size().width <= px(pell_design::placement::COMPACT_WIDTH) {
-                        5.
-                    } else {
-                        8.
-                    },
-                );
-            if self.lights != Some(left) {
-                self.lights = Some(left);
-                window.set_traffic_light_position(gpui::point(left, px(24.)));
+            let position = chrome::Chrome::traffic_light_position(window.viewport_size().width);
+            if self.lights != Some(position.x) {
+                self.lights = Some(position.x);
+                window.set_traffic_light_position(position);
             }
         }
         let workspace_gallery = self.showing_workspace();

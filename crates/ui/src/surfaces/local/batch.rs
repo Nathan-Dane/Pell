@@ -2,6 +2,14 @@
 //! Each later batch sees a longer prefix of the same ordered paint list.
 use super::{Cache, Face, Ink, Output, Request, Reuse, Source};
 
+impl Request {
+    // Include kernel padding and both fractional sampling neighbours.
+    fn reach(&self) -> gpui::Bounds<gpui::Pixels> {
+        self.bounds
+            .dilate(gpui::px(5. * self.backdrop.blur.max(2.)))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Batch {
     stack: usize,
@@ -18,6 +26,10 @@ impl Batch {
             ..Self::default()
         }
     }
+    pub(super) fn regions(&self) -> impl Iterator<Item = gpui::Bounds<gpui::Pixels>> + '_ {
+        self.requests.iter().map(Request::reach)
+    }
+
     pub(super) fn len(&self) -> usize {
         self.requests.len()
     }
@@ -78,11 +90,10 @@ fn render(cache: &mut Cache, stack: usize, source: &Source, requests: &[Request]
         return faces;
     }
     let mut faces = vec![Face::Opaque; requests.len()];
-    // Include kernel padding and both fractional sampling neighbours.
     let mut pending: Vec<_> = requests
         .iter()
         .map(|r| {
-            let reach = r.bounds.dilate(gpui::px(5. * r.backdrop.blur.max(2.)));
+            let reach = r.reach();
             !source
                 .missing
                 .iter()

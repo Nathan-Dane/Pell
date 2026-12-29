@@ -478,6 +478,13 @@ impl Host {
         let root = crate::content_layer("settings-backdrop", p);
         let pane = self.document_pane(window);
         let backdrop = if self.table_surface().is_some() {
+            if p.theme
+                .local_surface(pell_design::appearance::SurfaceRole::Dialog)
+                .is_some()
+                && let Some(materials) = &self.materials
+            {
+                self.local.enable(materials, cx);
+            }
             let top = frame::notices_top(self.chrome(window).depth);
             let files = content::table::tools::FileAvailability {
                 save: false,

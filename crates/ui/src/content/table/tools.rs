@@ -5,7 +5,6 @@ use crate::{
     ButtonKind, Host, Palette, button,
     field::TextField,
     icon::{self, Hint, Icon, IconSize},
-    island,
     modal::filename::measure_at,
     surfaces,
 };
@@ -53,6 +52,7 @@ pub(crate) trait Dispatch:
 impl<F: Fn(&mut Host, Event, &mut Window, &mut Context<Host>) + Copy + 'static> Dispatch for F {}
 
 pub(crate) struct Toolbar<'a, F> {
+    pub layer: surfaces::Layer,
     pub passive: bool,
     pub grid: &'a GridState<'a, &'a mut TablePane>,
     pub files: FileAvailability,
@@ -309,7 +309,7 @@ impl<F: Dispatch> Toolbar<'_, F> {
         // GPUI retains pending presses by element ID. The filter entity lives
         // for exactly one index, so a held Undo cannot cross a rebuild.
         let bar_id = ("table-tools", self.input.entity_id());
-        let mut bar = place(island(self.p).id(bar_id), layout.bar)
+        let mut bar = place(self.layer.island(self.p).id(bar_id), layout.bar)
             .when(!self.passive, |bar| {
                 shield(bar).role(Role::Group).aria_label(copy::GROUP)
             })
@@ -360,20 +360,23 @@ impl<F: Dispatch> Toolbar<'_, F> {
         layer = layer.child(bar);
         if let Some(status) = layout.status {
             let count = if status.show_details { labels.len() } else { 1 };
-            let face = shield(place(island(self.p).id("table-status"), status.bounds))
-                .role(Role::Status)
-                .overflow_hidden()
-                .flex_nowrap()
-                .text_size(px(STATUS_SIZE))
-                .font_weight(gpui::FontWeight::NORMAL)
-                .text_color(rgb(self.p.quiet))
-                .children(labels.into_iter().take(count).map(|(text, width)| {
-                    div()
-                        .flex_none()
-                        .px(px(tools::LABEL_PADDING))
-                        .whitespace_nowrap()
-                        .child(div().w(px(width)).child(text))
-                }));
+            let face = shield(place(
+                self.layer.island(self.p).id("table-status"),
+                status.bounds,
+            ))
+            .role(Role::Status)
+            .overflow_hidden()
+            .flex_nowrap()
+            .text_size(px(STATUS_SIZE))
+            .font_weight(gpui::FontWeight::NORMAL)
+            .text_color(rgb(self.layer.detail(self.p)))
+            .children(labels.into_iter().take(count).map(|(text, width)| {
+                div()
+                    .flex_none()
+                    .px(px(tools::LABEL_PADDING))
+                    .whitespace_nowrap()
+                    .child(div().w(px(width)).child(text))
+            }));
             layer = layer.child(face);
         }
         layer

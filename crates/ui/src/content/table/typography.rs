@@ -1,5 +1,8 @@
 use super::{Cell, CellKind, Deref, Font, FontWeight, GridState, TablePane};
-use gpui::{ContentMask, LineLayout, Pixels, ShapedLine, TextRun, Window, prelude::*, px};
+use gpui::{
+    App, Bounds, ContentMask, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
+    LineLayout, Pixels, ShapedLine, SharedString, TextRun, Window, prelude::*, px,
+};
 use pell_views::table_style::{Font as Family, Places, Role, Scale, Style, Text};
 use std::sync::{Arc, LazyLock};
 
@@ -110,7 +113,151 @@ fn group_positions(
     (show_text.then_some(start), start + advance)
 }
 
-pub(super) fn preview(text: String, tracking: f32, turn_gap: Option<f32>) -> impl IntoElement {
+// Delegate to the same text element a String creates. Observe its final
+// layout during paint without adding a second layout node or shaping again.
+struct Label {
+    text: SharedString,
+    base: crate::surfaces::Layer,
+    opacity: f32,
+}
+
+pub(super) fn label(
+    cell: gpui::Div,
+    text: String,
+    base: &crate::surfaces::Layer,
+    opacity: f32,
+) -> gpui::Div {
+    if !base.enabled() || text.is_empty() {
+        return cell.child(text);
+    }
+    cell.child(Label {
+        text: text.into(),
+        base: base.clone(),
+        opacity,
+    })
+}
+
+impl Element for Label {
+    type RequestLayoutState = <SharedString as Element>::RequestLayoutState;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.text.request_layout(id, inspector, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.text
+            .prepaint(id, inspector, bounds, layout, window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        prepaint: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.text
+            .paint(id, inspector, bounds, layout, prepaint, window, cx);
+        let mask = window.content_mask().bounds;
+        self.base.mark_base(window, mask, |source| {
+            let lines = layout.line_layouts();
+            let [line] = lines.as_slice() else {
+                source.missing(mask);
+                return;
+            };
+            if !line.wrap_boundaries.is_empty() {
+                source.missing(mask);
+                return;
+            }
+            let bounds = layout.bounds();
+            let mut origin = bounds.origin;
+            let width = bounds.size.width;
+            let line = &line.unwrapped_layout;
+            origin.x = match window.text_style().text_align {
+                gpui::TextAlign::Left => origin.x,
+                gpui::TextAlign::Center => (origin.x * 2. + width - line.width) / 2.,
+                gpui::TextAlign::Right => origin.x + width - line.width,
+            };
+            record_line(
+                source,
+                window,
+                origin,
+                layout.line_height(),
+                line,
+                self.opacity,
+            );
+        });
+    }
+}
+
+fn record_line(
+    source: &mut crate::surfaces::Source,
+    window: &Window,
+    origin: gpui::Point<Pixels>,
+    height: Pixels,
+    line: &Arc<LineLayout>,
+    opacity: f32,
+) {
+    let style = window.text_style();
+    let color = |ink: gpui::Hsla| {
+        let rgba = ink.to_rgb();
+        pell_design::appearance::Color {
+            rgb: u32::from(rgba) >> 8,
+            alpha: rgba.a * opacity,
+        }
+    };
+    source.line_color(origin, height, line, color(style.color));
+    if let Some(underline) = style.underline {
+        if line.width <= px(0.) || underline.wavy {
+            source.missing(window.content_mask().bounds);
+            return;
+        }
+        let at = origin
+            + gpui::point(
+                px(0.),
+                gpui::underline_y_offset(height, line.ascent, line.descent),
+            );
+        let bounds = window
+            .underline_bounds(at, line.width, &underline)
+            .map(|p| px(p.0 / window.scale_factor()));
+        let ink = color(underline.color.unwrap_or(style.color));
+        source.rect(bounds, ink.rgb, ink.alpha);
+    }
+}
+
+pub(super) fn preview(
+    text: String,
+    tracking: f32,
+    turn_gap: Option<f32>,
+    base: crate::surfaces::Layer,
+    opacity: f32,
+) -> impl IntoElement {
     gpui::canvas(
         |_, _, _| (),
         move |area, (), window, cx| {
@@ -134,7 +281,15 @@ pub(super) fn preview(text: String, tracking: f32, turn_gap: Option<f32>) -> imp
             window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
                 let mut paint = |line: &ShapedLine, x| {
                     let origin = area.origin + gpui::point(x, px(0.));
-                    let _ = line.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
+                    let painted =
+                        line.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
+                    base.mark_base(window, area, |source| {
+                        if painted.is_ok() {
+                            record_line(source, window, origin, height, line, opacity);
+                        } else {
+                            source.missing(area);
+                        }
+                    });
                 };
                 if let Some(x) = start {
                     paint(&line, x);

@@ -258,3 +258,39 @@ fn unrecorded_foreground_rejects_the_intersecting_halo_even_after_a_cache_hit() 
     ));
     assert!(cache.reuse[1].is_empty());
 }
+
+#[test]
+fn pinned_and_fading_bands_share_a_pass_and_invalidate_on_scroll_or_opacity() {
+    let mut cache = cache();
+    let requests = [request(100., 100.), request(100., 156.)];
+    let viewport = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+    let paint = |split, alpha| {
+        let mut source = Source::new(viewport, 2.);
+        source.regions = Some(requests.iter().map(Request::reach).collect());
+        let pinned = Bounds::from_corners(viewport.origin, point(px(split), px(600.)));
+        let scrolling = Bounds::from_corners(point(px(split), px(0.)), viewport.bottom_right());
+        source.capture(pinned, viewport, |s| s.rect(viewport, 0x0044ff, 1.));
+        source.capture(scrolling, viewport, |s| s.rect(viewport, 0xff0000, alpha));
+        source
+    };
+    for (split, alpha, passes) in [
+        (140., 0.25, 1),
+        (140., 0.25, 0),
+        (144., 0.25, 1),
+        (144., 0.75, 1),
+    ] {
+        cache.blur.begin_frame();
+        cache.images.used = 0;
+        let faces = render(&mut cache, 0, &paint(split, alpha), &requests);
+        assert!(faces.iter().all(|face| matches!(face, Face::Image { .. })));
+        assert_eq!(cache.blur.passes, passes);
+    }
+    let mut source = paint(144., 0.75);
+    let halo = area(110., 265.);
+    source.capture(viewport, halo, |s| s.missing(halo));
+    let faces = render(&mut cache, 0, &source, &requests);
+    assert!(matches!(
+        faces.as_slice(),
+        [Face::Image { .. }, Face::Opaque]
+    ));
+}

@@ -1,9 +1,104 @@
-//! Supply the shared local blur with only the band behind a moving row.
+//! Observe table paint in order. A moving row retains its independent band.
 //! Coordinates follow the current neighbour offsets, including during landing.
 use super::super::motion::Lift;
 use super::{Cells, Layout, Palette, Viewport, clips};
 use crate::surfaces::Layer;
-use gpui::{Canvas, Styled, canvas, point, px};
+use gpui::{Bounds, Canvas, PaintQuad, Pixels, Styled, Window, canvas, point, px};
+use pell_design::appearance::Color;
+
+pub(in crate::content::table) fn missing(base: &Layer) -> Canvas<()> {
+    let base = base.clone();
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            base.mark_base(window, bounds, |source| source.missing(bounds));
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+pub(in crate::content::table) fn rounded_fill(
+    base: &Layer,
+    rgb: u32,
+    alpha: f32,
+    radius: f32,
+) -> Canvas<()> {
+    let base = base.clone();
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let bounds = snapped(window, bounds);
+            base.mark_base(window, bounds, |source| {
+                source.rounded(bounds, radius, Color { rgb, alpha })
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn snapped(window: &Window, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    Bounds::from_corners(
+        window.pixel_snap_point(bounds.origin),
+        window.pixel_snap_point(bounds.bottom_right()),
+    )
+}
+
+pub(super) fn ink(rgba: gpui::Rgba) -> Color {
+    Color {
+        rgb: u32::from(rgba) >> 8,
+        alpha: rgba.a,
+    }
+}
+
+pub(super) fn quad(base: &Layer, window: &Window, q: &PaintQuad) {
+    if !base.enabled() {
+        return;
+    }
+    let b = snapped(window, q.bounds);
+    base.mark_base(window, b, |source| {
+        let Some(fill) = q.background.as_solid() else {
+            source.missing(b);
+            return;
+        };
+        if fill.a > 0. {
+            source.corners(b, q.corner_radii, ink(fill.to_rgb()));
+        }
+        let edges = q.border_widths;
+        if edges != gpui::Edges::default() {
+            if q.corner_radii != gpui::Corners::default() {
+                source.missing(b);
+                return;
+            }
+            let stroke = |w: Pixels| {
+                if w == px(0.) {
+                    w
+                } else {
+                    window.pixel_snap(w).max(px(1. / window.scale_factor()))
+                }
+            };
+            let (l, r, t, d) = (b.left(), b.right(), b.top(), b.bottom());
+            let top = t + stroke(edges.top);
+            let bottom = d - stroke(edges.bottom);
+            let color = ink(q.border_color.to_rgb());
+            for (x, y, right, end) in [
+                (l, t, r, top),
+                (l, bottom, r, d),
+                (l, top, l + stroke(edges.left), bottom),
+                (r - stroke(edges.right), top, r, bottom),
+            ] {
+                if right > x && end > y {
+                    source.rect(
+                        Bounds::from_corners(point(x, y), point(right, end)),
+                        color.rgb,
+                        color.alpha,
+                    );
+                }
+            }
+        }
+    });
+}
 
 struct Label {
     x: f32,

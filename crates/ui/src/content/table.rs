@@ -545,6 +545,7 @@ impl Renderer {
         focused: bool,
         p: Palette,
         window: &Window,
+        base: &crate::surfaces::Layer,
     ) -> Stateful<Div> {
         let mut font = window.text_style().font();
         font.features = TABULAR.clone();
@@ -562,7 +563,7 @@ impl Renderer {
             .font(font.clone());
         let frame = Frame::new(grid, &area, window.scale_factor());
         self.widths = Widths::measure(self.widths.take(), grid, &font, &frame, window);
-        let Some((rows, animate)) = self.draw(grid, area, focused, p, frame) else {
+        let Some((rows, animate)) = self.draw_scene(grid, area, focused, p, frame, base) else {
             return root;
         };
         root.child(rows).when(animate, |table| {
@@ -577,6 +578,7 @@ impl Renderer {
         })
     }
 
+    #[cfg(test)]
     fn draw(
         &mut self,
         grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
@@ -584,6 +586,18 @@ impl Renderer {
         focused: bool,
         p: Palette,
         frame: Frame,
+    ) -> Option<(Div, bool)> {
+        self.draw_scene(grid, area, focused, p, frame, &Default::default())
+    }
+
+    fn draw_scene(
+        &mut self,
+        grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
+        area: Area<'_>,
+        focused: bool,
+        p: Palette,
+        frame: Frame,
+        base: &crate::surfaces::Layer,
     ) -> Option<(Div, bool)> {
         let Area {
             motion,
@@ -611,7 +625,12 @@ impl Renderer {
             Some(focused),
             p,
             &drawing,
-            (&motion.glass.layer, widths, &[]),
+            paint::Artwork {
+                base,
+                lift: &motion.glass.layer,
+                widths,
+                layers: &[],
+            },
         )
         .ok()?;
         let rows = motion.glass.finish(rows);

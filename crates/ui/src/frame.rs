@@ -236,7 +236,7 @@ impl Host {
             self.file_notices(p, pane.width(), chrome.depth, None, window, |bottom| {
                 obstruction = obstruction.max(bottom);
             });
-        // Both live and passive source canvases record their own full-opacity paint.
+        // Both live and passive document painters record their own full-opacity paint.
         // GPUI keeps inherited opacity private, so admit only this known ancestry.
         // The Files sheet and every menu sit above the same path. Other renderers
         // keep opaque shells.
@@ -245,9 +245,10 @@ impl Host {
             !file_notices.is_empty(),
             self.menu_open() || self.tabs.menu.is_some(),
         );
-        if table.is_none()
-            && lines.is_none()
-            && (above.keeps_ink() || self.dialog.is_some())
+        if (table.is_some() || lines.is_none())
+            && (above.keeps_ink()
+                || self.dialog.is_some()
+                || (table.is_some() && self.file_lifecycle.review().is_some()))
             && p.theme.local_surface(SurfaceRole::Island).is_some()
             && let Some(materials) = &self.materials
         {

@@ -14,6 +14,7 @@ pub(super) fn color(p: Paint) -> Rgba {
 }
 
 pub(super) struct Skin<'a> {
+    pub base: crate::surfaces::Layer,
     pub resolved: ts::Resolved,
     previous: Vec<(ts::Resolved, f32)>,
     pub metrics: &'a Metrics,
@@ -53,6 +54,7 @@ impl<'a> Skin<'a> {
         let unit = layout.zoom();
         let radius = resolved.corners().radius(frame.view.compact) * unit;
         Self {
+            base: Default::default(),
             view: frame.view,
             palette: p,
             shadow: f32::from(resolved.surface() == Surface::Raised),
@@ -262,7 +264,7 @@ fn turn(x: f32, y: f32, radius: f32, below: bool, scale: f32) -> gpui::PathBuild
 }
 
 impl Skin<'_> {
-    fn joins(&self, layout: &Layout<'_>) -> Vec<(gpui::PathBuilder, Paint)> {
+    fn joins(&self, layout: &Layout<'_>) -> Vec<(gpui::PathBuilder, Paint, Bounds<Pixels>)> {
         let grid = self.resolved.layout();
         let pieces = self.resolved.pieces();
         if self.radius == 0.
@@ -299,10 +301,18 @@ impl Skin<'_> {
         let mut paths = Vec::new();
         if radius > 0. {
             if head {
-                paths.push((turn(x, 0., radius, true, self.scale), pin));
+                paths.push((
+                    turn(x, 0., radius, true, self.scale),
+                    pin,
+                    bounds(x, 0., x + radius, radius),
+                ));
             }
             if total && let Some(y) = end {
-                paths.push((turn(x, y, radius, false, self.scale), pin));
+                paths.push((
+                    turn(x, y, radius, false, self.scale),
+                    pin,
+                    bounds(x, y - radius, x + radius, y),
+                ));
             }
         }
         paths
@@ -323,6 +333,7 @@ impl Art {
         layout: &Layout<'_>,
         width: f32,
     ) -> impl IntoElement + use<> {
+        let scene = skin.base.clone();
         let clips = clips(layout, width);
         let joins = if self.body {
             skin.joins(layout)
@@ -338,6 +349,14 @@ impl Art {
             move |area, (), window, _| {
                 for (mut b, r) in self.shadows {
                     b.origin += area.origin;
+                    for shadow in &shadows {
+                        let area = (b + shadow.offset).dilate(
+                            shadow.spread_radius
+                                + shadow.blur_radius * 3.
+                                + px(1. / window.scale_factor()),
+                        );
+                        scene.mark_base(window, area, |source| source.missing(area));
+                    }
                     window.paint_drop_shadows(b, r, &shadows);
                 }
                 for (((base, quads), clip), joins) in self
@@ -360,9 +379,12 @@ impl Art {
                     window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
                         for mut q in base {
                             q.bounds.origin += area.origin;
+                            super::glass::quad(&scene, window, &q);
                             window.paint_quad(q);
                         }
-                        for (mut path, paint) in joins {
+                        for (mut path, paint, local) in joins {
+                            let area = local + path_origin;
+                            scene.mark_base(window, area, |source| source.missing(area));
                             path.translate(path_origin);
                             window.paint_path(
                                 path.build().expect("rounded accent join"),
@@ -371,6 +393,7 @@ impl Art {
                         }
                         for mut q in quads {
                             q.bounds.origin += area.origin;
+                            super::glass::quad(&scene, window, &q);
                             window.paint_quad(q);
                         }
                     });
@@ -888,7 +911,8 @@ mod tests {
                 if matches!(preset, Preset::Bold | Preset::Grid) {
                     let joins = skin.joins(layout);
                     assert_eq!(joins.len(), 1);
-                    for (path, ink) in joins {
+                    for (path, ink, area) in joins {
+                        assert_eq!(area.left(), px(layout.boundary()));
                         assert_eq!(Some(ink), skin.cell(None, 0, "h", selection).accent);
                         path.build().expect("inner header turn");
                     }

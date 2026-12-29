@@ -373,12 +373,12 @@ impl Sidebar {
     }
 }
 
-/// What stands above the search. Earlier locations are limited, so a folder
-/// inside the picked one can be left without a way back but keeps its name.
+/// What stands above the search. The folder on show is always named. Earlier
+/// locations are limited, so any folder can be without a way back.
 fn location_parts(browser: &Browser) -> LocationRow {
     if browser.can_go_back() {
         LocationRow::CurrentWithBack
-    } else if browser.is_below_picked() {
+    } else if browser.state().is_some() {
         LocationRow::Current
     } else {
         LocationRow::Hidden
@@ -482,6 +482,7 @@ impl Host {
         self.files.is_some()
             && self.panel.is_none()
             && self.dialog.is_none()
+            && self.opening.is_none()
             && !self.file_locked()
             && self.file_lifecycle.review().is_none()
     }
@@ -535,15 +536,14 @@ impl Host {
 
     /// Match the sidebar to the window before anything is placed.
     pub(super) fn settle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Without a document Files stays hidden. Its form, width, search and
-        // place wait here until the next one arrives.
-        if self.files.is_none() || self.window_empty() {
+        if self.files.is_none() {
             self.sidebar.popup = None;
             return;
         }
-        // A decision or native picker replaces what covers the document. A menu
-        // from the header opens over it.
+        // A decision, a native picker or the progress of a launch replaces what
+        // covers the document. A menu from the header opens over it.
         let replaced = self.dialog.is_some()
+            || self.opening.is_some()
             || (self.file_locked() && !self.settings_open())
             || self.file_lifecycle.review().is_some();
         let mut changed = replaced && self.sidebar.dismiss_sheet();
@@ -1136,7 +1136,7 @@ mod tests {
     use super::*;
     use crate::frame::{Messages, messages};
     use pell_views::{
-        operations::{FileCompletion, FileKind, FileLifecycle, PickerCompletion},
+        operations::{FileCompletion, FileKind, FileLifecycle, OpenResult, PickerCompletion},
         presentation::{
             Affinity, Anchor, Presenter, Selection,
             files::{Files, Opened},
@@ -1200,17 +1200,78 @@ mod tests {
     }
 
     #[test]
-    fn a_dock_returns_with_its_width_after_an_empty_window() {
+    fn a_dock_keeps_its_width_when_the_last_document_closes() {
         let mut sidebar = wide();
         sidebar.show();
         sidebar.width = 300.;
-        // Closing the last tab leaves a dock alone. Nothing settles until
-        // the next document, by which time the window may be narrower.
-        sidebar.dismiss_sheet();
+        // Closing the last tab leaves a dock alone, and it still follows the
+        // window. An idle one folds away and returns with the space.
+        assert!(!sidebar.dismiss_sheet());
+        assert_eq!(sidebar.mode(), Mode::Dock);
         assert!(sidebar.settle(false, false));
         assert_eq!(sidebar.mode(), Mode::Hidden);
         sidebar.settle(true, false);
         assert_eq!((sidebar.mode(), sidebar.width), (Mode::Dock, 300.));
+    }
+
+    #[test]
+    fn files_work_in_an_empty_window_until_the_first_file_opens() -> io::Result<()> {
+        let folder = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-empty-window-{}", std::process::id()));
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("first.txt"), "first")?;
+        for resized in [false, true] {
+            let mut w = WindowSessions::empty();
+            let browser = w.browser_mut();
+            assert_eq!(location_parts(browser), LocationRow::Hidden);
+            let picker = browser.begin_choice();
+            assert!(browser.finish_choice(picker, Some(folder.clone())));
+            while let Some(work) = browser.next_work() {
+                browser.deliver(work.run());
+            }
+            assert_eq!(location_parts(browser), LocationRow::Current);
+
+            // Nothing shows Files but its button. Escape hides it from inside.
+            let mut sidebar = wide();
+            assert_eq!(sidebar.mode(), Mode::Hidden);
+            sidebar.show();
+            assert_eq!(sidebar.mode(), Mode::Dock);
+            let outside = escape(sidebar.covers_narrow(), Focus::Outside);
+            assert_eq!(outside, None, "a dock leaves the buttons alone");
+            let inside = escape(sidebar.covers_narrow(), Focus::Files);
+            assert_eq!(inside, Some(Escape::Close));
+            sidebar.close();
+            assert_eq!(sidebar.mode(), Mode::Hidden);
+            sidebar.show();
+
+            // A narrow window turns a dock in use into a sheet and back.
+            if resized {
+                assert!(sidebar.settle(false, true));
+                assert_eq!(sidebar.mode(), Mode::Sheet);
+                assert!(blocked(false, sidebar.covers(), false), "buttons wait");
+                let outside = escape(sidebar.covers_narrow(), Focus::Outside);
+                assert_eq!(outside, Some(Escape::Close));
+                assert!(sidebar.settle(true, true));
+                assert_eq!(sidebar.mode(), Mode::Dock);
+                sidebar.settle(false, true);
+            }
+
+            assert!(w.active().is_none());
+            let entry = w.browser().row(0).expect("first.txt").target;
+            let work = w.start_listed_open(&entry, true).expect("open");
+            let OpenResult::Opened(opened, true) = w.finish_open(work.execute(native())) else {
+                panic!("an ordinary open that takes focus")
+            };
+            w.add(opened.into());
+            // The document uncovers itself, and a dock stays beside it.
+            sidebar.dismiss_sheet();
+            let after = if resized { Mode::Hidden } else { Mode::Dock };
+            assert_eq!(sidebar.mode(), after);
+            assert_eq!(w.items().count(), 1);
+            assert!(w.active().is_some_and(|screen| !screen.dirty()));
+        }
+        fs::remove_dir_all(folder)
     }
 
     #[test]
@@ -1232,7 +1293,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_inside_the_picked_one_keeps_its_name_without_a_way_back() {
+    fn the_folder_on_show_is_named_with_or_without_a_way_back() {
         let temporary = std::env::temp_dir()
             .canonicalize()
             .expect("temporary folder");
@@ -1248,7 +1309,12 @@ mod tests {
         let picker = browser.begin_choice();
         assert!(browser.finish_choice(picker, Some(root.clone())));
         finish(&mut browser);
-        assert_eq!(location_parts(&browser), LocationRow::Hidden);
+        assert_eq!(location_parts(&browser), LocationRow::Current);
+        let named = |browser: &Browser| browser.location().expect("location").label;
+        assert_eq!(
+            Some(named(&browser).as_str()),
+            root.file_name().and_then(|name| name.to_str())
+        );
         for _ in 0..9 {
             let inner = browser.row(0).expect("inner folder").target;
             assert!(browser.enter(&inner));
@@ -1261,7 +1327,7 @@ mod tests {
             finish(&mut browser);
         }
         assert_eq!(location_parts(&browser), LocationRow::Current);
-        assert_eq!(browser.location().expect("location").label, "1");
+        assert_eq!(named(&browser), "1");
         // The picked folder is one visit away, and Back returns from it.
         let picked = browser.places()[0].target;
         assert!(browser.visit_place(&picked));

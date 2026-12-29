@@ -1,13 +1,18 @@
 //! The window before its first file arrives or after its last tab closes.
 mod launch;
-use super::{ButtonKind, ControlId, Host, Palette, application, button, icon::lead, modal};
+use super::{
+    ButtonKind, ControlId, Host, Palette, application, button, desktop, frame,
+    icon::{IconSize, icon, lead},
+    modal, viewport,
+};
 use gpui::{Context, Div, FocusHandle, Stateful, Window, div, prelude::*, px};
 use launch::Phase;
 pub(super) use launch::{LaunchKeys, Opening};
-use pell_design::{CONTROL_HEIGHT, placement::CLEAR};
+use pell_design::{CONTROL_HEIGHT, ISLAND_INSET, placement::CLEAR};
 use pell_views::{
     operations::FileCommand,
     presentation::files::labels::{EMPTY_WINDOW, RELEASE_KEYS},
+    tool::Tool,
 };
 
 /// The first command takes focus when the last tab closes.
@@ -40,6 +45,34 @@ impl PickerReturn {
     }
 }
 
+/// How the window's own buttons stand while something else is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Commands {
+    Live,
+    /// A menu from the header is open over them.
+    Waiting,
+    /// A sheet or a menu in Files owns input. They only show around it.
+    Covered,
+}
+
+impl Commands {
+    fn new(menu: bool, covered: bool) -> Self {
+        if covered {
+            Self::Covered
+        } else if menu {
+            Self::Waiting
+        } else {
+            Self::Live
+        }
+    }
+}
+
+/// Whether Escape in the empty window clears this message. One about a folder
+/// stays for as long as it is true.
+fn dismissible(message: &frame::Message) -> bool {
+    !matches!(message.id, "folder-choice" | "folder-listing")
+}
+
 /// Center the buttons, moving down only for messages that would cover them.
 pub(super) fn button_top(height: f32, messages: f32) -> f32 {
     let center = (height - CONTROL_HEIGHT) / 2.;
@@ -62,7 +95,14 @@ impl Host {
             window.focus(&self.focus, cx);
             return;
         }
-        let focus = self.empty_focus(FileCommand::Open, cx);
+        // Files keeps the focus it has. Its sheet covers the buttons.
+        if self.sidebar_focused(window, cx) {
+            return;
+        }
+        let focus = match self.cover_focus(cx) {
+            Some(search) => search,
+            None => self.empty_focus(FileCommand::Open, cx),
+        };
         window.focus(&focus, cx);
     }
 
@@ -76,7 +116,10 @@ impl Host {
         let Some(escape) = modal::Escape::from_event(event) else {
             return;
         };
-        if self.file_messages(None).next().is_none() {
+        if !self
+            .file_messages(None)
+            .any(|message| dismissible(&message))
+        {
             return;
         }
         if escape == modal::Escape::Fresh {
@@ -113,11 +156,18 @@ impl Host {
             Some(Phase::Ready) => Some(RELEASE_KEYS),
             _ => self.background_file_feedback(),
         };
+        // Beside a dock, everything here goes in the space that is left.
+        let pane = self.document_pane(window);
         let mut messages = 0_f32;
-        let notices =
-            self.file_notices(p, client.width.into(), depth, progress, window, |bottom| {
+        // A sheet shows them itself.
+        let notices = if self.sheet_open() {
+            Vec::new()
+        } else {
+            self.file_notices(p, pane.width(), depth, progress, window, |bottom| {
                 messages = messages.max(bottom.into())
-            });
+            })
+        };
+        let state = Commands::new(self.tabs.menu.is_some(), self.modal_open());
         let epoch = self.tabs.epoch();
         let cancel = self
             .opening
@@ -134,18 +184,23 @@ impl Host {
             buttons.extend(COMMANDS.map(|command| {
                 let focus = self.empty_focus(command, cx);
                 let id = control_id(command);
-                let covered = self.tabs.menu.is_some();
-                let kind = if covered {
+                let kind = if state == Commands::Waiting {
                     ButtonKind::Disabled
                 } else {
                     ButtonKind::Normal
                 };
                 let face = button(self.tab_navigation, cx, p, id, command.label(), kind)
-                    .aria_keyshortcuts(command.accessible_shortcuts())
+                    .aria_keyshortcuts(command.accessible_shortcuts());
+                let face = if state == Commands::Covered {
+                    desktop::passive_face(face)
+                } else {
+                    face
+                };
+                let face = face
                     .w(px(BUTTON_WIDTH))
                     .child(lead(command.tool().icon(), p.ink))
                     .child(gpui::Text::new_inaccessible(command.label().into()));
-                if covered {
+                if state != Commands::Live {
                     return face;
                 }
                 // The epoch retires a press or held key from the closed document.
@@ -185,7 +240,7 @@ impl Host {
             .child(
                 div()
                     .absolute()
-                    .left_0()
+                    .left(px(pane.start))
                     .right_0()
                     .top(px(button_top(client.height.into(), messages)))
                     .flex()
@@ -193,7 +248,55 @@ impl Host {
                     .gap(px(CLEAR / 2.))
                     .children(buttons),
             )
-            .children(notices)
+            .when(!notices.is_empty(), |root| {
+                root.child(viewport::in_pane(pane).children(notices))
+            })
+    }
+
+    /// Files, where the header has it beside a document. Its button works in
+    /// front of a sheet, so put this over the sheet's backdrop.
+    pub(super) fn empty_files(
+        &mut self,
+        root: Stateful<Div>,
+        p: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        if self.files.is_none() || self.opening.is_some() || self.dialog.is_some() {
+            return root;
+        }
+        let chrome = self.chrome(window);
+        // The native drag region leaves this place to the button.
+        self.islands.new_note = true;
+        let available = !self.file_locked() && self.panel.is_none();
+        let face = self
+            .files_toggle(p, available, false, cx)
+            .min_w(chrome.button)
+            .w(chrome.button)
+            .px_0()
+            .child(icon(Tool::Files.icon(), IconSize::Medium, p.ink));
+        // A press on the edge of either island must not reach the backdrop,
+        // which would close the sheet.
+        let covered = self.sheet_open();
+        root.child(
+            super::island(p)
+                .when(covered, |el| el.occlude())
+                .absolute()
+                .top(px(frame::TOP))
+                .left(chrome.new_left())
+                .child(face),
+        )
+        .when(covered, |root| {
+            root.child(
+                div()
+                    .absolute()
+                    .top(px(frame::TOP))
+                    .right(chrome.trailing)
+                    .w(chrome.button + px(2. * ISLAND_INSET))
+                    .h(px(frame::GROUP))
+                    .occlude(),
+            )
+        })
     }
 }
 
@@ -209,6 +312,27 @@ mod tests {
         for empty in [false, true] {
             assert_eq!(PickerReturn::new(false, empty), PickerReturn::Invoker);
         }
+    }
+
+    #[test]
+    fn a_sheet_takes_all_input_from_the_buttons_beneath_it() {
+        assert_eq!(Commands::new(false, false), Commands::Live);
+        assert_eq!(Commands::new(true, false), Commands::Waiting);
+        for menu in [false, true] {
+            assert_eq!(Commands::new(menu, true), Commands::Covered);
+        }
+    }
+
+    #[test]
+    fn escape_clears_what_happened_but_not_the_state_of_a_folder() {
+        let all = frame::messages(frame::Messages {
+            failure: Some("failure"),
+            hold: Some("hold"),
+            folder: [Some("choice"), Some("listing")],
+            ..Default::default()
+        });
+        let cleared: Vec<_> = all.filter(dismissible).map(|message| message.id).collect();
+        assert_eq!(cleared, ["file-failure", "file-hold"]);
     }
 
     #[test]

@@ -430,7 +430,10 @@ impl Host {
             } else if let Some(first) = self.command_focus() {
                 window.focus(first, cx);
             } else if self.window_empty() {
-                self.focus_screen(window, cx);
+                match self.sidebar_fallback(window, cx) {
+                    Some(focus) => window.focus(&focus, cx),
+                    None => self.focus_screen(window, cx),
+                }
             } else if self.showing_workspace()
                 && let Some(workspace) = &self.workspace
             {
@@ -876,7 +879,17 @@ impl Host {
         }
         let Some((body, p, controls)) = self.screen_content(p, window, cx) else {
             let body = self.empty_window(p, window, cx);
-            return (self.empty_more(body, p, window, cx), p);
+            let body = self.sidebar_backdrop(body, cx);
+            let body = self.empty_files(body, p, window, cx);
+            // More draws its open menu too, which goes in front of Files.
+            let body = if self.tabs.menu.is_some() {
+                let body = self.sidebar_layer(body, p, window, cx);
+                self.empty_more(body, p, window, cx)
+            } else {
+                let body = self.empty_more(body, p, window, cx);
+                self.sidebar_layer(body, p, window, cx)
+            };
+            return (body, p);
         };
         // Decisions keep the header, and with it the title.
         let body = if self.files.is_some() {

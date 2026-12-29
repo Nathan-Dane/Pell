@@ -1047,6 +1047,73 @@ struct StageMetadata {
 }
 
 impl StageMetadata {
+    fn initial(file: &File) -> io::Result<Self> {
+        #[cfg(test)]
+        tests::inject("initial", file)?;
+        Self::read(file)
+    }
+
+    fn preserve(
+        writer: &File,
+        reader: &File,
+        original: &Version,
+        metadata: &Metadata,
+    ) -> io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        preserve_mac_attributes(writer, &original.attributes)?;
+        preserve_permissions(writer, metadata)?;
+        #[cfg(test)]
+        tests::inject("permissions", writer)?;
+        let finished = Self::read(reader)?;
+        if finished.access != original.access {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        #[cfg(windows)]
+        if finished.security != original.security {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        #[cfg(target_os = "macos")]
+        if finished.attributes != original.attributes {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        Ok(finished)
+    }
+
+    // Ownership, flags and mode are separate operations. Attributes are
+    // created one at a time and never replace a value present at creation.
+    fn partial_copy(&self, start: &Self, original: &Version) -> bool {
+        #[cfg(unix)]
+        {
+            let (mode, uid, gid, flags) = self.access;
+            if ![start.access.0, original.access.0].contains(&mode)
+                || ![start.access.1, original.access.1].contains(&uid)
+                || ![start.access.2, original.access.2].contains(&gid)
+                || ![start.access.3, original.access.3].contains(&flags)
+            {
+                return false;
+            }
+        }
+        #[cfg(windows)]
+        if self.security != start.security
+            || (self.access != start.access && self.access != original.access)
+        {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            start
+                .attributes
+                .iter()
+                .all(|pair| self.attributes.binary_search(pair).is_ok())
+                && self.attributes.iter().all(|pair| {
+                    start.attributes.binary_search(pair).is_ok()
+                        || original.attributes.binary_search(pair).is_ok()
+                })
+        }
+        #[cfg(not(target_os = "macos"))]
+        true
+    }
+
     fn read(file: &File) -> io::Result<Self> {
         Ok(Self {
             access: access(&check_file(file)?),
@@ -1086,7 +1153,7 @@ impl Drop for StageCleanup<'_> {
     fn drop(&mut self) {
         if let Some(count) = self.count {
             // Preserve the save error and leave uncertain names alone.
-            let _ = self.remove_owned(count);
+            let _ = self.remove_owned(count, None);
         }
     }
 }
@@ -1108,7 +1175,7 @@ impl StageCleanup<'_> {
         Ok(file)
     }
 
-    fn remove_owned(&self, count: usize) -> io::Result<()> {
+    fn remove_owned(&self, count: usize, original: Option<&Version>) -> io::Result<()> {
         if count > self.text.len_bytes() {
             return Ok(());
         }
@@ -1135,7 +1202,9 @@ impl StageCleanup<'_> {
         }
         check_parent(dir, &self.parent)?;
         let latest = self.open_owned()?;
-        if StageMetadata::read(latest.as_file())? != self.baseline
+        let observed = StageMetadata::read(latest.as_file())?;
+        if (observed != self.baseline
+            && !original.is_some_and(|version| observed.partial_copy(&self.baseline, version)))
             || stamp(&latest.as_file().metadata()?)? != stamp(&current.metadata)?
         {
             return Ok(());
@@ -1166,7 +1235,7 @@ fn stage_in<'a>(
     // TempPath would otherwise remove a substituted file by name, including
     // when dropping the file returned in a persist_noclobber error.
     let mut builder = tempfile::Builder::new();
-    builder.disable_cleanup(true);
+    builder.prefix(".pell-save-").disable_cleanup(true);
     #[cfg(windows)]
     let stage = builder.make_in(dir, pell_file_metadata::create_stage)?;
     #[cfg(unix)]
@@ -1183,9 +1252,9 @@ fn identify_stage<'a>(
     let dir = parent_path(stage.path())?;
     #[cfg(test)]
     tests::STAGE_PATH.set(stage.path().to_owned());
-    #[cfg(test)]
-    tests::inject("initial", stage.as_file())?;
-    let baseline = StageMetadata::read(stage.as_file())?;
+    let baseline = StageMetadata::initial(stage.as_file()).inspect_err(|_| {
+        let _ = discard_empty(&stage, &parent, None);
+    })?;
     #[cfg(test)]
     let clone_file = |file: &File| {
         tests::inject("clone", file)?;
@@ -1194,9 +1263,7 @@ fn identify_stage<'a>(
     let written = clone_file(stage.as_file())
         .and_then(Handle::from_file)
         .inspect_err(|_| {
-            #[cfg(windows)]
-            let _ = discard_empty(&stage, &parent, &baseline);
-            // Without a verified owner Unix must retain the empty file.
+            let _ = discard_empty(&stage, &parent, Some(&baseline));
         })?;
     let cleanup = StageCleanup {
         baseline,
@@ -1214,22 +1281,38 @@ fn identify_stage<'a>(
     Ok((stage, cleanup))
 }
 
-#[cfg(windows)]
+// The initial metadata query can itself be the reason for refusal (for
+// example an inherited ACL). The open creation handle still pins the file.
 fn discard_empty(
     stage: &tempfile::NamedTempFile,
     parent: &Handle,
-    baseline: &StageMetadata,
+    baseline: Option<&StageMetadata>,
 ) -> io::Result<()> {
     let dir = parent_path(stage.path())?;
-    check_parent(dir, parent)?;
+    let name = stage.path().file_name().ok_or(ErrorKind::InvalidInput)?;
     let file = stage.as_file();
-    if StageMetadata::read(file)? != *baseline {
+    if let Some(start) = baseline
+        && StageMetadata::read(file)? != *start
+    {
         return Ok(());
     }
-    let name = dir
-        .canonicalize()?
-        .join(stage.path().file_name().ok_or(ErrorKind::InvalidInput)?);
-    if pell_file_metadata::stage_name(file)? == name && check_file(file)?.len() == 0 {
+    check_parent(dir, parent)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, fstat, statat, unlinkat};
+        let held = fstat(file)?;
+        let entry = statat(parent.as_file(), name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if (held.st_dev, held.st_ino) == (entry.st_dev, entry.st_ino)
+            && entry.st_nlink == 1
+            && entry.st_size == 0
+        {
+            unlinkat(parent.as_file(), name, AtFlags::empty())?;
+        }
+    }
+    #[cfg(windows)]
+    if pell_file_metadata::stage_name(file)? == dir.canonicalize()?.join(name)
+        && check_file(file)?.len() == 0
+    {
         pell_file_metadata::delete_stage(file)?;
     }
     Ok(())
@@ -1247,29 +1330,18 @@ fn staged_version(
     let count = stage.count.take();
     let file = stage.open_owned()?;
     // Never overwrite an outside change and then adopt it as our own.
-    // Failed checks or partial metadata writes leave cleanup disarmed.
+    // A failed baseline check leaves cleanup disarmed.
     if StageMetadata::read(file.as_file())? != stage.baseline {
         return Err(ErrorKind::AlreadyExists.into());
     }
     let writer = stage.written.as_file();
     if let Some((original, metadata)) = original {
-        #[cfg(target_os = "macos")]
-        preserve_mac_attributes(writer, &original.attributes)?;
-        preserve_permissions(writer, metadata)?;
-        #[cfg(test)]
-        tests::inject("permissions", writer)?;
-        let finished = StageMetadata::read(file.as_file())?;
-        if finished.access != original.access {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
-        #[cfg(windows)]
-        if finished.security != original.security {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
-        #[cfg(target_os = "macos")]
-        if finished.attributes != original.attributes {
-            return Err(ErrorKind::Unsupported.into());
-        }
+        let finished = StageMetadata::preserve(writer, file.as_file(), original, metadata)
+            .inspect_err(|_| {
+                if count == Some(text.len_bytes()) {
+                    let _ = stage.remove_owned(text.len_bytes(), Some(original));
+                }
+            })?;
         stage.baseline = finished;
     }
     // A failed sync can still clean up a verified, unchanged stage.
@@ -1325,9 +1397,6 @@ mod tests {
     thread_local! {
         pub(super) static SYNC: Cell<SyncFile> = const { Cell::new(File::sync_all) };
         static FAILURE: Cell<ErrorKind> = const { Cell::new(ErrorKind::Other) };
-    }
-
-    thread_local! {
         pub(super) static STAGE_PATH: Cell<PathBuf> = const { Cell::new(PathBuf::new()) };
         static FAULT: Cell<(&'static str, &'static str)> = const { Cell::new(("", "")) };
     }
@@ -1353,11 +1422,31 @@ mod tests {
                 b"foreign",
                 rustix::fs::XattrFlags::CREATE,
             )?,
+            #[cfg(target_os = "macos")]
+            "value" => rustix::fs::fsetxattr(
+                file,
+                "org.pell.one",
+                b"foreign",
+                rustix::fs::XattrFlags::REPLACE,
+            )?,
+            #[cfg(unix)]
+            "link" => {
+                let name = STAGE_PATH.take();
+                fs::hard_link(&name, name.with_extension("link"))?;
+                STAGE_PATH.set(name);
+            }
             #[cfg(unix)]
             "identity" => {
                 let name = STAGE_PATH.take();
                 fs::rename(&name, name.with_extension("moved"))?;
-                fs::write(&name, "ours")?;
+                fs::write(
+                    &name,
+                    if file.metadata()?.len() == 0 {
+                        ""
+                    } else {
+                        "ours"
+                    },
+                )?;
                 STAGE_PATH.set(name);
             }
             _ => unreachable!(),
@@ -1374,7 +1463,7 @@ mod tests {
                 STAGE_PATH
                     .take()
                     .file_name()
-                    .unwrap()
+                    .expect("stage name")
                     .to_string_lossy()
                     .starts_with(".pell-save-")
             )
@@ -1410,11 +1499,40 @@ mod tests {
                     Some(version) => replace(&path, version, "ours"),
                     None => create(&path, "ours"),
                 };
-                assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+                assert_eq!(
+                    result.expect_err("stage refusal").kind(),
+                    ErrorKind::TimedOut
+                );
                 assert_eq!(dir.read_dir()?.count(), usize::from(replacing), "{step}");
                 if let Some(version) = &original {
                     assert!(version.same_read(&path)?);
                     assert_eq!(fs::read(&path)?, b"old");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_stage_initial_failures_keep_changed_or_linked_entries() -> io::Result<()> {
+        for step in ["initial", "clone"] {
+            for change in ["bytes", "identity", "link"] {
+                let temp = tempfile::tempdir()?;
+                let path = temp.path().canonicalize()?.join("note");
+                FAULT.set((step, change));
+                assert_eq!(
+                    create(&path, "ours").expect_err("stage refusal").kind(),
+                    ErrorKind::TimedOut
+                );
+                assert!(!path.try_exists()?);
+                let name = STAGE_PATH.take();
+                assert_eq!(
+                    fs::read(&name)?,
+                    if change == "bytes" { "x" } else { "" }.as_bytes()
+                );
+                if change == "identity" {
+                    assert!(fs::read(name.with_extension("moved"))?.is_empty());
                 }
             }
         }
@@ -1437,11 +1555,15 @@ mod tests {
         );
         for _ in 0..2 {
             assert_eq!(
-                create(&dir.join("new"), "ours").unwrap_err().kind(),
+                create(&dir.join("new"), "ours")
+                    .expect_err("stage refusal")
+                    .kind(),
                 ErrorKind::Unsupported
             );
             assert_eq!(
-                replace(&path, &original, "ours").unwrap_err().kind(),
+                replace(&path, &original, "ours")
+                    .expect_err("stage refusal")
+                    .kind(),
                 ErrorKind::Unsupported
             );
             assert_eq!(dir.read_dir()?.count(), 1);
@@ -1468,6 +1590,8 @@ mod tests {
                 "identity",
                 #[cfg(target_os = "macos")]
                 "attribute",
+                #[cfg(target_os = "macos")]
+                "value",
                 "",
             ] {
                 let temp = tempfile::tempdir()?;
@@ -1486,11 +1610,17 @@ mod tests {
                 let original = probe(&path)?;
                 FAULT.set((step, change));
                 assert_eq!(
-                    replace(&path, &original, "ours").unwrap_err().kind(),
+                    replace(&path, &original, "ours")
+                        .expect_err("stage refusal")
+                        .kind(),
                     ErrorKind::TimedOut
                 );
                 assert!(original.same_read(&path)?);
                 assert_eq!(fs::read(&path)?, b"old");
+                let unchanged = probe(&path)?;
+                assert_eq!(unchanged.access, original.access);
+                #[cfg(target_os = "macos")]
+                assert_eq!(unchanged.attributes, original.attributes);
                 let name = STAGE_PATH.take();
                 if change.is_empty() {
                     assert!(!name.try_exists()?, "{step}");

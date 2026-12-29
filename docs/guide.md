@@ -616,6 +616,10 @@ system picker offers **Replace**. If the name is taken, choose another one.
 Cancel keeps the draft open. Canceling a close request does not stop a write
 that has already started.
 
+If a save is interrupted, a hidden file whose name starts with .pell-save-
+can stay beside the note. It can contain note text. Pell never removes it
+later. Check it before you delete it.
+
 ### Check before closing
 
 When you close a tab, Pell checks its original file even if you made no edits.

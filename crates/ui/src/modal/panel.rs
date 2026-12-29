@@ -43,10 +43,20 @@ impl Backdrop {
             .then_some((fit, event.position));
     }
 
+    fn motion(&mut self, position: Point<Pixels>) {
+        if self
+            .press
+            .is_some_and(|(_, origin)| (position - origin).magnitude() > 2.)
+        {
+            self.cancel();
+        }
+    }
+
     fn release(&mut self, fit: ModalPanel, position: Point<Pixels>, active: bool) -> bool {
-        self.press.take().is_some_and(|(start, origin)| {
-            active && start == fit && (position - origin).magnitude() <= 2.
-        })
+        self.motion(position);
+        self.press
+            .take()
+            .is_some_and(|(start, _)| active && start == fit)
     }
 }
 
@@ -134,6 +144,29 @@ impl Shell {
         let ready = move |w: &Window| {
             w.is_window_active() && !w.last_input_was_touch() && layout(w, fit.clearance) == fit
         };
+        // Paper and caption hitboxes hide moves from the backdrop. Observe
+        // the whole path without taking pointer capture from those controls.
+        let motion = cx.listener(move |owner, event: &gpui::MouseMoveEvent, _, _| {
+            if let Some(state) = current(owner) {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    state.motion(event.position);
+                } else {
+                    state.cancel();
+                }
+            }
+        });
+        let observer = gpui::canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                    if phase.capture() {
+                        motion(event, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0();
         let backdrop = div()
             .absolute()
             .inset_0()
@@ -185,6 +218,7 @@ impl Shell {
                     state.cancel()
                 }
             }))
+            .child(observer)
             .child(backdrop)
             // Paint through the caption without intercepting native clicks.
             .child(
@@ -202,6 +236,32 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn returning_to_the_backdrop_after_a_drag_requires_a_fresh_click() {
+        let fit = ModalPanel::fit(430., 390.);
+        let at = gpui::point(px(3.), px(90.));
+        let event = gpui::MouseDownEvent {
+            position: at,
+            button: MouseButton::Left,
+            ..Default::default()
+        };
+        let mut guard = Backdrop::default();
+        for away in [
+            gpui::point(px(6.), at.y),   // still on the backdrop
+            gpui::point(px(100.), at.y), // paper
+            gpui::point(at.x, px(20.)),  // caption
+        ] {
+            guard.down(fit, &event, true);
+            guard.motion(away);
+            guard.motion(at);
+            assert!(!guard.release(fit, at, true));
+
+            guard.down(fit, &event, true);
+            guard.motion(gpui::point(px(5.), at.y));
+            assert!(guard.release(fit, at, true));
+        }
+    }
+
     #[test]
     fn only_a_fresh_stationary_backdrop_press_can_dismiss() {
         let fit = ModalPanel::fit(430., 390.);

@@ -899,6 +899,9 @@ Views captures a single-use pane target and computes the paste budget after
 subtracting retained text and the original BOM. The kit retires pending work on
 focus or document changes. Only platform calls the isolated clipboard bridge.
 It uses one by-value native declaration and the existing C/C++ build toolchain.
+The bridge constructs and checks its by-value packets on a scoped thread
+with an 8 MiB stack. The caller joins it before releasing the transfer slot,
+so even a single-cell copy keeps large packets off the scheduler stack.
 The transfer holds at most 128 KiB of UTF-8. External providers and the OS can
 materialize larger data before returning a native handle or data object. Run
 that work off the UI thread and check its length before copying.

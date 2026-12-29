@@ -476,6 +476,8 @@ must still refer to the pane, selection and composition that created it.
    [portable checks](../crates/views/src/presentation/clipboard.rs) and
    [platform bridge](../crates/platform/clipboard/src/lib.rs). A late or
    unverified clipboard write must never delete text.
+   Run `cargo test --locked -p pell-clipboard --lib small_caller_stack` to
+   check packet handling on a small caller stack without native clipboard access.
 
 Check [input](../crates/views/tests/input.rs),
 [input windows](../crates/views/tests/input_window.rs) or

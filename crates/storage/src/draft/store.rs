@@ -344,17 +344,17 @@ impl Store {
     /// holds the root lock from making the folder until it holds the lease,
     /// so sharing that lock here keeps out of that gap.
     fn hold_lease(&self, folder: &Path) -> io::Result<Lock> {
-        let (lease, _starting) = self.open_lease(folder)?;
+        let (lease, _starting) = Self::open_lease(&self.root, folder)?;
         Lock::try_hold(lease)
     }
 
     // Keep the shared root lock until the caller has acquired or compared
     // the lease. A live writer must never lock its own lease a second time.
-    fn open_lease(&self, folder: &Path) -> io::Result<(File, Option<Lock>)> {
-        check_folder(&self.root)?;
+    fn open_lease(root: &Path, folder: &Path) -> io::Result<(File, Option<Lock>)> {
+        check_folder(root)?;
         // `create` makes the lock before any folder and nothing removes it, so
         // without it no draft is starting. Recovery never creates it.
-        let starting = match options().open(self.root.join(LOCK)) {
+        let starting = match options().open(root.join(LOCK)) {
             Ok(lock) => {
                 check_file(&lock)?;
                 Some(Lock::try_share(lock).map_err(root_lock_error)?)
@@ -364,14 +364,7 @@ impl Store {
         };
         check_folder(folder)?;
         let lease = private().open(folder.join(LEASE))?;
-        check_file(&lease)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if lease.metadata()?.mode() & 0o777 != 0o600 {
-                return Err(ErrorKind::PermissionDenied.into());
-            }
-        }
+        check_private_writer(&lease)?;
         Ok((lease, starting))
     }
 
@@ -389,10 +382,15 @@ impl Store {
         if folder != journal.folder {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let (lease, _starting) = self.open_lease(&folder)?;
-        check_identity(&journal._lease.0, &lease.metadata()?)?;
-        check_named(&journal._lease.0, &folder.join(LEASE))?;
-        check_empty(&journal._lease.0)
+        Self::check_writer_lease(&folder, &journal._lease)
+    }
+
+    fn check_writer_lease(folder: &Path, held: &Lock) -> io::Result<()> {
+        let root = folder.parent().ok_or(ErrorKind::InvalidInput)?;
+        let (lease, _starting) = Self::open_lease(root, folder)?;
+        check_identity(&held.0, &lease.metadata()?)?;
+        check_named(&held.0, &folder.join(LEASE))?;
+        check_empty(&held.0)
     }
 
     /// Reopen a writer's durable checkpoint as recovery would. The writer
@@ -407,14 +405,7 @@ impl Store {
             .flatten()
             .collect();
         check_only(folder, &journal._lease.0, &held)?;
-        check_held(folder, &journal._lease, base)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if base.file.metadata()?.mode() & 0o077 != 0 {
-                return Err(ErrorKind::PermissionDenied.into());
-            }
-        }
+        check_base(folder, &journal._lease, base)?;
         let listing = self.list()?;
         if listing.truncated
             || !listing.ids.contains(&journal.id)
@@ -737,6 +728,10 @@ impl Journal {
         if active.records == SUFFIX_RECORDS || active.bytes + frame.len() > SUFFIX_BYTES {
             return Ok(None);
         }
+        // A second name could expose every subsequent edit. Reject before
+        // changing either the replay state or the held file.
+        Store::check_writer_lease(&self.folder, &self._lease)?;
+        check_base(&self.folder, &self._lease, base)?;
         let (_, checksum, _) =
             replay(&frame, self.id, sequence, previous, &mut active.text).map_err(invalid)?;
         self.sequence = sequence;
@@ -764,7 +759,7 @@ impl Journal {
         let base = self.base.as_ref().ok_or(ErrorKind::BrokenPipe)?;
         if self.durable < active.sequence {
             sync_file(&base.file)?;
-            check_held(&self.folder, &self._lease, base)?;
+            check_base(&self.folder, &self._lease, base)?;
             self.durable = active.sequence;
         }
         self.active = Some(active);
@@ -1147,6 +1142,24 @@ fn check_identity(file: &File, named: &Metadata) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     let _ = (file, named);
+    Ok(())
+}
+
+/// A live base must still be private, singly linked, and at its own name.
+fn check_base(folder: &Path, lease: &Lock, base: &Owned) -> io::Result<()> {
+    check_held(folder, lease, base)?;
+    check_private_writer(&base.file)
+}
+
+fn check_private_writer(file: &File) -> io::Result<()> {
+    check_file(file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.mode() & 0o777 != 0o600 {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+    }
     Ok(())
 }
 

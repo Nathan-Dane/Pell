@@ -146,6 +146,51 @@ fn discovery_and_restore_off_are_reads_and_cleanup_waits_for_writing() -> io::Re
 }
 
 #[test]
+fn first_edit_of_a_paused_restored_copy_notices_an_external_enable() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("drafts");
+    let store = Store::open(&root, 128)?;
+    let source = store.create("\u{feff}line\r\n")?.id();
+    let on = Arc::new(AtomicBool::new(false));
+    let enabled = on.clone();
+    let keeper = Keeper::start(
+        root.clone(),
+        move || {
+            Ok(if enabled.load(Ordering::Acquire) {
+                Setting::On
+            } else {
+                Setting::Off
+            })
+        },
+        || {},
+    )?;
+    let id = listed(&keeper)[0];
+    let copy = receive(keeper.restore(id).expect("queued")).expect("restored");
+    let (mut session, prefix) = copy.session.into_parts();
+    keeper
+        .protect(&mut session, prefix, "", true)
+        .expect("attached");
+    eventually(|| {
+        session
+            .refresh_protection()
+            .filter(|p| p.paused && p.owed && !p.pending)
+    });
+    // Drain the attachment trigger while still Off.
+    assert_eq!(listed(&keeper), [id]);
+    on.store(true, Ordering::Release);
+    replace(&mut session, 0..4, "edited");
+    let protected = current(&mut session);
+    assert_ne!(protected.draft, Some(id));
+    drop(session);
+    reopen(&root, protected, "\u{feff}edited\r\n");
+    assert_eq!(
+        store.recover(source)?.prefix.expect("original").text,
+        "\u{feff}line\r\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn missing_explicit_and_unreadable_settings_are_checked_on_the_worker() -> io::Result<()> {
     assert_eq!(Setting::Default.enabled(), !cfg!(debug_assertions));
     assert!(Setting::On.enabled());

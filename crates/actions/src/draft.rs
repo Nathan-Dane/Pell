@@ -128,6 +128,10 @@ pub(crate) struct Capture {
     queue: SyncSender<Message>,
     replies: Mutex<Receiver<Reply>>,
     alignment: Alignment,
+    // Attaching modified text can owe a checkpoint before the first edit.
+    edited: bool,
+    #[cfg(test)]
+    clock: Option<Instant>,
     /// The revision of the last queued checkpoint. Refusals of earlier
     /// changes are already covered by it.
     checkpoint: Option<Revision>,
@@ -174,6 +178,9 @@ pub(crate) fn start(
         queue,
         replies: Mutex::new(replies),
         alignment: Alignment::Idle,
+        edited: false,
+        #[cfg(test)]
+        clock: None,
         checkpoint: None,
         durable: None,
         covered: revision,
@@ -206,10 +213,11 @@ impl Capture {
     pub(crate) fn observe(&mut self, document: &OwnedDocument, delta: &Delta) {
         self.cancel();
         self.poll();
-        if self.alignment == Alignment::Idle
-            && let Some(link) = &self.link
-        {
-            link.first_edit();
+        if !self.edited {
+            self.edited = true;
+            if let Some(link) = &self.link {
+                link.first_edit();
+            }
         }
         if self.alignment == Alignment::Aligned && !self.paused() {
             let revision = document.get().revision();
@@ -267,6 +275,14 @@ impl Capture {
         })
     }
 
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.clock {
+            return now;
+        }
+        Instant::now()
+    }
+
     pub(crate) fn resync(&mut self, document: &OwnedDocument) {
         if self.alignment == Alignment::Disconnected {
             return;
@@ -274,7 +290,7 @@ impl Capture {
         self.alignment = Alignment::Gapped;
         if self.request.is_some()
             || self.paused()
-            || self.retry_at.is_some_and(|at| Instant::now() < at)
+            || self.retry_at.is_some_and(|at| self.now() < at)
         {
             return;
         }
@@ -383,7 +399,7 @@ impl Capture {
             Written::Failed(kind) | Written::VerificationFailed(kind) => {
                 self.failure = Some(kind);
                 if self.link.is_some() {
-                    self.retry_at = Some(Instant::now() + self.delay);
+                    self.retry_at = Some(self.now() + self.delay);
                     self.delay = (self.delay * 2).min(Duration::from_secs(60));
                 }
                 self.unwritten(reply.revision);

@@ -568,10 +568,7 @@ mod tests {
     use super::*;
     use crate::Edit;
 
-    #[test]
-    fn three_edits_cross_two_ticks_without_another_keystroke() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path().join("drafts");
+    fn manual_worker(root: &Path) -> (Service, Session) {
         let (commands, inbox) = mpsc::sync_channel(1);
         let state = Arc::new(State::default());
         let keeper = Keeper {
@@ -580,7 +577,7 @@ mod tests {
             wake: Arc::new(Wake(thread::current())),
         };
         let mut service = Service {
-            root: root.clone(),
+            root: root.to_owned(),
             store: None,
             cleaned: false,
             state,
@@ -593,6 +590,90 @@ mod tests {
             .protect(&mut session, "", "test", false)
             .expect("worker");
         service.command(inbox.try_recv().expect("registered"));
+        (service, session)
+    }
+
+    #[test]
+    fn automatic_retry_caps_then_resets_and_repairs_a_linked_base() -> io::Result<()> {
+        use std::fs;
+
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path().join("missing");
+        let root = parent.join("drafts");
+        let (mut service, mut session) = manual_worker(&root);
+        let mut now = Instant::now();
+        let refresh = |session: &mut Session, at| {
+            session.draft.as_mut().expect("attached").clock = Some(at);
+            session.refresh_protection().expect("protection")
+        };
+        session
+            .apply(
+                session.snapshot(),
+                Edit::Replace {
+                    range: 0..0,
+                    value: "before",
+                },
+            )
+            .expect("first edit");
+        for seconds in [1, 2, 4, 8, 16, 32, 60, 60] {
+            assert!(service.turn(|| now).0);
+            let failure = refresh(&mut session, now);
+            let deadline = now + Duration::from_secs(seconds);
+            assert_eq!(failure.failure, Some(ErrorKind::NotFound));
+            assert_eq!(failure.retry_at, Some(deadline));
+            assert!(!refresh(&mut session, deadline - Duration::from_nanos(1)).pending);
+            now = deadline;
+            assert!(refresh(&mut session, now).pending);
+        }
+        fs::create_dir(parent)?;
+        assert!(service.turn(|| now).0);
+        let first = refresh(&mut session, now);
+        assert_eq!(first.retry_at, None);
+        assert_eq!(first.durable, Some(1));
+        let id = DraftId(*first.draft.expect("draft").as_bytes());
+        let folder = root.join(format!("{:032x}", u128::from_be_bytes(id.0)));
+        let alias = dir.path().join("alias");
+        fs::hard_link(folder.join("0000000000000001.draft"), &alias)?;
+        let before = fs::read(&alias)?;
+        session
+            .apply(
+                session.snapshot(),
+                Edit::Replace {
+                    range: 0..6,
+                    value: "after",
+                },
+            )
+            .expect("small edit");
+        now += INTERVAL;
+        assert!(service.turn(|| now).0);
+        let failed = refresh(&mut session, now);
+        assert_eq!(failed.durable, first.durable);
+        assert_eq!(failed.lag, 1);
+        assert!(failed.owed);
+        assert_eq!(failed.retry_at, Some(now + Duration::from_secs(1)));
+        assert_eq!(fs::read(&alias)?, before);
+        now += Duration::from_secs(1);
+        assert!(refresh(&mut session, now).pending);
+        assert!(service.turn(|| now).0);
+        let repaired = refresh(&mut session, now);
+        assert_eq!(repaired.failure, None);
+        assert_eq!(repaired.lag, 0);
+        assert_eq!(repaired.durable, Some(2));
+        drop(session);
+        assert!(service.turn(|| now).0);
+        let store = Store::open_existing(&root, QUOTA)?.expect("present");
+        let recovered = store.recover(id)?.prefix.expect("new checkpoint");
+        assert_eq!(recovered.text, "after");
+        assert_eq!(recovered.label, "test");
+        assert_eq!(fs::read(alias)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn three_edits_cross_two_ticks_without_another_keystroke() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("drafts");
+        let (mut service, mut session) = manual_worker(&root);
         let edit = |session: &mut Session, pos, value| {
             session
                 .apply(

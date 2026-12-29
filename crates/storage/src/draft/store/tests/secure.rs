@@ -111,3 +111,57 @@ fn a_new_checkpoint_heals_a_lost_base_and_reopens_exactly() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn append_refuses_an_exposed_or_detached_base_before_writing() -> io::Result<()> {
+    for case in ["link", "permissions", "name", "folder", "root", "lease"] {
+        let dir = tempfile::tempdir()?;
+        let store = store(&dir);
+        let mut writer = store.create("one")?;
+        let id = writer.id();
+        let folder = store.folder(id);
+        let base = journal_path(&folder, 1);
+        let before = fs::read(&base)?;
+        let outside = dir.path().join("outside");
+        match case {
+            "link" => fs::hard_link(&base, &outside)?,
+            "permissions" => fs::set_permissions(&base, fs::Permissions::from_mode(0o644))?,
+            "name" => {
+                fs::rename(&base, &outside)?;
+                fs::write(&base, &before)?;
+            }
+            "folder" => fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?,
+            "root" => fs::set_permissions(&store.root, fs::Permissions::from_mode(0o755))?,
+            "lease" => replace_file(&folder.join(LEASE))?,
+            _ => unreachable!(),
+        }
+        assert!(writer.append(3..3, "!").is_err(), "{case}");
+        assert_eq!(writer.durable(), 1);
+        assert_eq!(writer.append(3..3, "?")?, None);
+        assert_eq!(fs::read(&base)?, before, "{case}");
+        if outside.exists() {
+            assert_eq!(fs::read(&outside)?, before, "{case}");
+        }
+        if case == "link" {
+            assert_eq!(writer.checkpoint("one!")?, 2);
+            drop(writer);
+            assert_eq!(text(&store, id), ("one!".into(), 2));
+            assert_eq!(fs::read(outside)?, before);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_alias_added_before_sync_prevents_a_durability_claim() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = store(&dir);
+    let mut writer = store.create("one")?;
+    let base = journal_path(&store.folder(writer.id()), 1);
+    assert_eq!(writer.append(3..3, "!")?, Some(2));
+    fs::hard_link(base, dir.path().join("alias"))?;
+    assert!(writer.sync().is_err());
+    assert_eq!(writer.durable(), 1);
+    assert_eq!(writer.append(4..4, "?")?, None);
+    Ok(())
+}

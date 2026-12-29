@@ -9,9 +9,11 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import zipfile
 import zlib
@@ -20,6 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 NOTICES = ("LICENSE", "LICENSES/AGPL-3.0-only.txt", "LICENSES/CC-BY-SA-4.0.txt")
 # GPUI compiles its Metal shaders for this version. It is not a tested claim.
 MACOS_FLOOR = "12.0"
+SEAL = "Contents/_CodeSignature/CodeResources"
 
 
 # Each layout takes the final app directory and returns the executable's
@@ -144,6 +147,10 @@ def desktop_version():
     return version
 
 
+def file_mode(path, executable):
+    return 0o755 if path == executable else 0o644
+
+
 def pack(archive, files, executable):
     """Write only names, bytes and modes. Omit the builder's account details."""
     now = time.time()
@@ -152,32 +159,86 @@ def pack(archive, files, executable):
             for name, data in files.items():
                 entry = zipfile.ZipInfo(name, time.localtime(now)[:6])
                 entry.compress_type = zipfile.ZIP_DEFLATED
-                entry.external_attr = (0o100755 if name == executable else 0o100644) << 16
+                entry.external_attr = (stat.S_IFREG | file_mode(name, executable)) << 16
                 output.writestr(entry, data)
     else:
         with tarfile.open(archive, "x:gz") as output:
             for name, data in files.items():
                 entry = tarfile.TarInfo(name)
                 entry.size = len(data)
-                entry.mode = 0o755 if name == executable else 0o644
+                entry.mode = file_mode(name, executable)
                 entry.mtime = int(now)
                 output.addfile(entry, io.BytesIO(data))
 
 
-def unpack(archive):
+def unpack(archive, data):
     """List every name, mode and content in a closed archive, to its end."""
     try:
         if archive.suffix == ".zip":
-            with zipfile.ZipFile(archive) as source:
-                return [(entry.filename, entry.external_attr >> 16 & 0o777, source.read(entry))
+            with zipfile.ZipFile(io.BytesIO(data)) as source:
+                if any(not stat.S_ISREG(entry.external_attr >> 16)
+                       or entry.orig_filename != entry.filename for entry in source.infolist()):
+                    raise ValueError("expected regular files in the zip")
+                return [(entry.filename, stat.S_IMODE(entry.external_attr >> 16), source.read(entry))
                         for entry in source.infolist()]
         # tarfile stops before the gzip trailer. Decompress all of it first.
-        content = io.BytesIO(gzip.decompress(archive.read_bytes()))
+        content = io.BytesIO(gzip.decompress(data))
         with tarfile.open(fileobj=content, mode="r:") as source:
             return [(entry.name, entry.mode, source.extractfile(entry).read())
                     for entry in source]
     except (EOFError, tarfile.TarError, zipfile.BadZipFile, zlib.error) as error:
         raise ValueError(f"could not read the archive back: {error}") from error
+
+
+def write_files(root, entries):
+    for path, mode, content in entries:
+        output = root / path
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(content)
+        output.chmod(mode)
+
+
+def check_tree(root, files, executable):
+    """Check the exact package tree. Capture only the two outputs of codesign."""
+    expected = {root / path for path in files}
+    directories = {root / parent for path in files for parent in Path(path).parents}
+    pending = [root]
+    while pending:
+        for path in pending.pop().iterdir():
+            metadata = path.lstat()
+            mode = metadata.st_mode
+            if path in directories and stat.S_ISDIR(mode):
+                pending.append(path)
+                continue
+            if path not in expected or not stat.S_ISREG(mode) or metadata.st_nlink != 1:
+                raise ValueError(f"unexpected package entry: {path}")
+            expected.remove(path)
+            name = path.relative_to(root).as_posix()
+            wanted = file_mode(name, executable)
+            if os.name != "nt" and stat.S_IMODE(mode) != wanted:
+                raise ValueError(f"wrong package permissions: {path}")
+            data = path.read_bytes()
+            if files[name] is None and data:
+                files[name] = data
+            elif data != files[name]:
+                raise ValueError(f"wrong package contents: {path}")
+    if expected:
+        raise ValueError(f"missing package file: {expected.pop()}")
+
+
+def sign(app):
+    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-",
+                    "--preserve-metadata=entitlements", app], check=True)
+    # codesign creates this file under the caller's umask.
+    seal = app / SEAL
+    metadata = seal.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        raise ValueError("expected a regular seal file")
+    seal.chmod(0o644)
+
+
+def verify(app):
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", app], check=True)
 
 
 def stage(data, destination, system, arch, version):
@@ -193,20 +254,45 @@ def stage(data, destination, system, arch, version):
     destination.mkdir(mode=0o700)
     work = ready.with_name("incomplete")
     work.mkdir()
-    for path, content in {**files, **beside}.items():
-        output = work / path
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_bytes(content)
-        output.chmod(0o755 if path == executable else 0o644)
+    write_files(work, ((path, file_mode(path, executable), content)
+                       for path, content in {**files, **beside}.items()))
+    if system == "macos":
+        app = Path(name) / "Pell.app"
+        # Compare the complete copy to the identified input before signing.
+        check_tree(work, files, executable)
+        sign(work / app)
+        verify(work / app)
+        files[executable] = None
+        files[(app / SEAL).as_posix()] = None
+        check_tree(work, files, executable)
+
     archive = work / (name + (".tar.gz" if system == "linux" else ".zip"))
     pack(archive, files, executable)
-    if unpack(archive) != [(path, 0o755 if path == executable else 0o644, content)
-                           for path, content in files.items()]:
+    archive_data = archive.read_bytes()
+    entries = unpack(archive, archive_data)
+    if entries != [(path, file_mode(path, executable), content)
+                   for path, content in files.items()]:
         raise ValueError("the archive does not match the staged files")
-    sums = {archive.name: archive.read_bytes(), executable: data}
-    (work / "SHA256SUMS").write_bytes("".join(
+    if system == "macos":
+        # Only materialize entries after checking every name, mode and byte.
+        with tempfile.TemporaryDirectory(dir=work.parent) as folder:
+            extracted = Path(folder).resolve()
+            write_files(extracted, entries)
+            del entries
+            verify(extracted / app)
+            check_tree(extracted, files, executable)
+        beside["BUILD-SHA256"] = (hashlib.sha256(data).hexdigest() + "\n").encode()
+        (work / "BUILD-SHA256").write_bytes(beside["BUILD-SHA256"])
+    sums = {archive.name: archive_data, executable: files[executable]}
+    checksums = "".join(
         f"{hashlib.sha256(content).hexdigest()}  {path}\n"
-        for path, content in sums.items()).encode())
+        for path, content in sums.items()).encode()
+    (work / "SHA256SUMS").write_bytes(checksums)
+    if system == "macos":
+        for path in (archive, work / "BUILD-SHA256", work / "SHA256SUMS"):
+            path.chmod(0o644)
+        check_tree(work, {**files, **beside, archive.name: archive_data,
+                          "SHA256SUMS": checksums}, executable)
     work.rename(ready)
     return [ready / path for path in (executable, *beside, archive.name, "SHA256SUMS")]
 

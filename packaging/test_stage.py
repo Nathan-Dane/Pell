@@ -2,6 +2,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
+import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import plistlib
 import re
@@ -43,6 +44,16 @@ def pe(machine=0x8664, flags=0x22, magic=0x20B, optional=240):
 
 
 BINARIES = {"macos": mach(), "windows": pe(), "linux": elf()}
+SEAL = "Pell.app/Contents/_CodeSignature/CodeResources"
+
+
+def simulate_sign(app):
+    binary = app / "Contents/MacOS/Pell"
+    binary.write_bytes(binary.read_bytes() + b"signed")
+    seal = app.parent / SEAL
+    seal.parent.mkdir()
+    seal.write_bytes(b"resources")
+    seal.chmod(0o644)
 
 
 def tree(root):
@@ -50,11 +61,20 @@ def tree(root):
             for p in root.rglob("*") if p.is_file()}
 
 
-class LocalPackages(unittest.TestCase):
+class PackageTest(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.base = Path(directory.name).resolve()
+
+
+class LocalPackages(PackageTest):
+    def setUp(self):
+        super().setUp()
+        for name, effect in (("sign", simulate_sign), ("verify", None)):
+            patch = mock.patch.object(stage, name, side_effect=effect)
+            self.addCleanup(patch.stop)
+            setattr(self, name, patch.start())
 
     def stage(self, system, root):
         return stage.stage(BINARIES[system], root, system, "arm64", "1.2.3")
@@ -88,18 +108,24 @@ class LocalPackages(unittest.TestCase):
                 archive = name + (".tar.gz" if system == "linux" else ".zip")
                 inside = {f"{name}/{path}" for path in (executable, bundled, *NOTICES) if path}
                 local = {beside} if beside else set()
+                expected = BINARIES[system]
+                if system == "macos":
+                    inside.add(f"{name}/{SEAL}")
+                    local.add("BUILD-SHA256")
+                    expected += b"signed"
                 files = tree(ready)
                 self.assertEqual([p.name for p in root.iterdir()], ["ready"])
                 self.assertEqual(files.keys(), inside | local | {archive, "SHA256SUMS"})
                 main = f"{name}/{executable}"
                 self.assertEqual(set(printed), {
                     str(ready / path) for path in {main, archive, "SHA256SUMS"} | local})
-                self.assertEqual(files[main], BINARIES[system])
+                self.assertEqual(files[main], expected)
+                self.assertEqual(binary.read_bytes(), BINARIES[system])
                 for notice in NOTICES:
                     self.assertEqual(files[f"{name}/{notice}"],
                                      (stage.ROOT / notice).read_bytes())
 
-                entries = stage.unpack(ready / archive)
+                entries = stage.unpack(ready / archive, files[archive])
                 self.assertEqual(sorted(entries), sorted(
                     (path, 0o755 if path == main else 0o644, files[path]) for path in inside))
                 if system == "linux":
@@ -112,6 +138,9 @@ class LocalPackages(unittest.TestCase):
 
                 path = str(ready / main)
                 if system == "macos":
+                    self.assertEqual(files[f"{name}/{SEAL}"], b"resources")
+                    self.assertEqual(files["BUILD-SHA256"].decode(),
+                                     hashlib.sha256(binary.read_bytes()).hexdigest() + "\n")
                     info = plistlib.loads(files[f"{name}/{bundled}"])
                     self.assertEqual(info["CFBundleShortVersionString"], version)
                     self.assertEqual(info["CFBundleVersion"], version)
@@ -153,7 +182,81 @@ class LocalPackages(unittest.TestCase):
                       during_lookup=lambda: binary.write_bytes(b"replacement"))
         files = tree(root / "ready")
         self.assertEqual(files["Pell-1.2.3-macos-arm64/Pell.app/Contents/MacOS/Pell"],
-                         BINARIES["macos"])
+                         BINARIES["macos"] + b"signed")
+        self.assertEqual(files["BUILD-SHA256"].decode().strip(),
+                         hashlib.sha256(BINARIES["macos"]).hexdigest())
+
+    def test_signing_and_both_verifications_are_required(self):
+        failure = subprocess.CalledProcessError(1, "codesign")
+        for step, sign, verify, error in (
+            ("sign", failure, [], subprocess.CalledProcessError),
+            ("missing seal", lambda app: None, [None], ValueError),
+            ("staged", simulate_sign, [failure], subprocess.CalledProcessError),
+            ("extracted", simulate_sign, [None, failure], subprocess.CalledProcessError),
+        ):
+            with self.subTest(step):
+                self.sign.side_effect = sign
+                self.verify.side_effect = verify
+                self.verify.reset_mock()
+                root = self.base / step
+                with self.assertRaises(error):
+                    self.stage("macos", root)
+                self.assertEqual(self.verify.call_count, len(verify))
+                self.assertEqual(list(root.iterdir()), [root / "incomplete"])
+
+    def test_copy_must_match_before_signing(self):
+        write = stage.write_files
+
+        def corrupt(root, entries):
+            write(root, entries)
+            next(root.rglob("Pell")).write_bytes(b"replacement")
+
+        with mock.patch.object(stage, "write_files", corrupt), self.assertRaises(ValueError):
+            self.stage("macos", self.base / "out")
+        self.sign.assert_not_called()
+        self.assertFalse((self.base / "out/ready").exists())
+
+    def test_recheck_staged_and_extracted_bytes_before_promotion(self):
+        for copy in ("staged", "extracted"):
+            root = self.base / copy
+            verified = []
+
+            def tamper(app):
+                verified.append(app)
+                if len(verified) == 2:
+                    target = verified[0] if copy == "staged" else app
+                    (target / "Contents/MacOS/Pell").write_bytes(b"changed")
+
+            with self.subTest(copy):
+                self.verify.side_effect = tamper
+                with self.assertRaisesRegex(ValueError, "wrong package contents"):
+                    self.stage("macos", root)
+                self.assertEqual(len(verified), 2)
+                self.assertFalse((root / "ready").exists())
+
+    def test_only_expected_signed_files_can_change(self):
+        def changed_info(app):
+            simulate_sign(app)
+            (app / "Contents/Info.plist").write_bytes(b"changed")
+
+        def extra(app):
+            simulate_sign(app)
+            (app / "extra").mkdir()
+
+        def wrong_mode(app):
+            simulate_sign(app)
+            (app.parent / SEAL).chmod(0o1644)
+
+        cases = [changed_info, extra]
+        if os.name != "nt":
+            cases.append(wrong_mode)
+        for change in cases:
+            with self.subTest(change.__name__):
+                self.sign.side_effect = change
+                root = self.base / change.__name__
+                with self.assertRaises(ValueError):
+                    self.stage("macos", root)
+                self.assertFalse((root / "ready").exists())
 
     def test_failure_or_interruption_never_looks_ready(self):
         copy = Path.write_bytes
@@ -188,6 +291,7 @@ class LocalPackages(unittest.TestCase):
 
         for step, system, owner, name, replacement, error in (
             ("copy", "macos", Path, "write_bytes", disk_full_for("Info.plist"), OSError),
+            ("build digest", "macos", Path, "write_bytes", disk_full_for("BUILD-SHA256"), OSError),
             ("checksums", "macos", Path, "write_bytes", disk_full_for("SHA256SUMS"), OSError),
             ("interrupted", "macos", stage, "pack", interrupted, KeyboardInterrupt),
             ("cut zip", "macos", stage, "pack", cut_short, ValueError),
@@ -283,6 +387,43 @@ class LocalPackages(unittest.TestCase):
         for invalid in ("a=b", "line\nExec=other", "line\rbreak", "a\tb"):
             with self.assertRaises(ValueError):
                 stage.linux(root / invalid, "1.2.3")
+
+
+@unittest.skipUnless(sys.platform == "darwin", "requires macOS codesign and clang")
+class NativeSeal(PackageTest):
+    def test_sign_and_reject_tampering(self):
+        binary = self.base / "fixture"
+        subprocess.run(["/usr/bin/clang", "-x", "c", "-", "-o", binary],
+                       input=b"int main(void) { return 0; }", check=True)
+        original = binary.read_bytes()
+        root = self.base / "local"
+        with mock.patch.object(stage, "desktop_version", return_value="1.2.3"), \
+                mock.patch.object(stage, "verify", wraps=stage.verify) as verify, \
+                redirect_stdout(io.StringIO()):
+            stage.main([str(binary), str(root)])
+        self.assertEqual(binary.read_bytes(), original)
+        staged, extracted = [call.args[0] for call in verify.call_args_list]
+        self.assertIn(root / "incomplete", staged.parents)
+        self.assertNotIn(root / "incomplete", extracted.parents)
+        self.assertEqual(staged.name, extracted.name)
+        ready = root / "ready"
+        app = next(ready.glob("*/Pell.app"))
+        stage.verify(app)
+        signed = (app / "Contents/MacOS/Pell").read_bytes()
+        self.assertNotEqual(signed, original)
+        self.assertEqual((ready / "BUILD-SHA256").read_text().strip(),
+                         hashlib.sha256(original).hexdigest())
+        self.assertIn(hashlib.sha256(signed).hexdigest(), (ready / "SHA256SUMS").read_text())
+        info = app / "Contents/Info.plist"
+        info.write_bytes(info.read_bytes() + b"\n")
+        with self.assertRaises(subprocess.CalledProcessError):
+            stage.verify(app)
+
+    def test_invalid_mach_header_cannot_be_packaged(self):
+        root = self.base / "invalid"
+        with self.assertRaises((subprocess.CalledProcessError, ValueError)):
+            stage.stage(mach(), root, "macos", "arm64", "1.2.3")
+        self.assertFalse((root / "ready").exists())
 
 
 if __name__ == "__main__":

@@ -3,10 +3,13 @@
 use crate::{file_type::FileType, icon::Icon};
 use pell_actions::OpenId;
 pub use pell_actions::browse::organize::{
-    Destination, Impact, Operation, Origin, Outcome, PlanId, Preview, Reason, Review, Right,
-    validate_name,
+    AffectedTab, BlockedId, Destination, Impact, ImpactId, ImpactList, Operation, Origin, Outcome,
+    PlanId, Preview, Reason, Review, Right, TrashDecision, TrashImpact, validate_name,
 };
-pub use pell_actions::browse::{BrowseError, EntryKind, ListedFile};
+pub use pell_actions::browse::{
+    BrowseError, EntryKind, FolderPage, FolderRow, FolderToken, FolderWalk, FolderWalkError,
+    ListedFile,
+};
 
 /// One entry in this window's tree. It survives sorting, collapsing and a
 /// refresh that still finds the same native name and kind. Never reused, not even

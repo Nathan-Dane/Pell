@@ -16,6 +16,10 @@ pub(super) struct Item {
 }
 
 impl Item {
+    pub fn listed(&self) -> &ListedEntry {
+        &self.entry
+    }
+
     pub fn name(&self) -> &OsStr {
         self.entry.name()
     }
@@ -93,6 +97,11 @@ impl Listing {
 
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// Loading and failed refreshes can retain an earlier sorted listing.
+    pub fn is_sorted(&self) -> bool {
+        self.order.is_some()
     }
 
     fn display_order(&self) -> Option<&Order> {

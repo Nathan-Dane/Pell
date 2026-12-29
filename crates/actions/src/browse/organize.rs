@@ -9,6 +9,8 @@ pub enum Destination<T> {
     /// The folder currently being browsed, possibly below the root.
     Current,
     Entry(T),
+    /// A Move To destination issued by one scoped walk. Never a source.
+    Folder(super::FolderToken),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +105,10 @@ pub enum Reason {
     Link,
     StyleConflict,
     Unconfirmed,
+    /// Access could not be verified for the new file or saved-byte copy.
+    CopyAccess,
+    /// The copy was made, but its contents or attributes could not be verified.
+    CopyUnverified,
     OpenDescendant,
     ApprovalRequired,
     OpenFailed,
@@ -230,7 +236,9 @@ impl<T> Operation<T> {
         }
         match self {
             Self::Trash { .. } if impact.dirty => Err(Reason::Dirty),
-            Self::Trash { .. } if impact.incomplete => Err(Reason::Incomplete),
+            Self::Trash { .. } | Self::Duplicate { .. } if impact.incomplete => {
+                Err(Reason::Incomplete)
+            }
             Self::Trash { .. } if impact.open || origin == Origin::Client => Ok(Review::Trash),
             Self::Rename { .. } if preview == Preview::ExtensionChange => Ok(Review::Extension),
             Self::Duplicate { .. } if impact.dirty => Ok(Review::SavedBytes),
@@ -356,5 +364,288 @@ impl ReviewHost {
             self.effects += 1;
         }
         result
+    }
+}
+
+/// Private to the native host. A client gets only the authorized outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffectedTab {
+    pub id: crate::OpenId,
+    pub label: String,
+    /// Short disambiguating location below the reviewed item.
+    pub location: String,
+    pub other_window: bool,
+    pub state: Impact,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockedId(u64);
+
+/// Blocked lists can route Show or Save but have no approval token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImpactId {
+    Blocked(BlockedId),
+    Review(PlanId),
+}
+
+#[derive(Clone, Debug)]
+pub struct ImpactList {
+    id: ImpactId,
+    items: std::sync::Arc<[AffectedTab]>,
+    reason: Option<Reason>,
+}
+
+impl ImpactList {
+    pub fn id(&self) -> ImpactId {
+        self.id
+    }
+    pub fn items(&self) -> &[AffectedTab] {
+        &self.items
+    }
+    pub fn reason(&self) -> Option<Reason> {
+        self.reason
+    }
+}
+
+/// The generation covers bindings, edits, decisions and pending work in all
+/// windows. The host must capture it under the same reservation as the rows.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TrashImpact {
+    generation: u64,
+    items: std::sync::Arc<[AffectedTab]>,
+    state: Impact,
+}
+
+impl TrashImpact {
+    /// Include non-tab blockers (e.g. a pending open) in additional.
+    pub fn new(generation: u64, items: Vec<AffectedTab>, additional: Impact) -> Self {
+        let mut state = additional;
+        // An open item without an identified row cannot be detached.
+        state.unresolved |= additional.open;
+        let mut ids = std::collections::HashSet::new();
+        for row in &items {
+            state.open = true;
+            state.dirty |= row.state.dirty;
+            state.busy |= row.state.busy;
+            state.incomplete |= row.state.incomplete;
+            state.unresolved |= row.state.unresolved || !ids.insert(row.id);
+        }
+        Self {
+            generation,
+            items: items.into(),
+            state,
+        }
+    }
+}
+
+/// A host-owned Trash decision. The exact plan T includes the pinned source,
+/// authority and window reservation. No client can confirm by supplying a flag.
+pub struct TrashDecision<T> {
+    impact: TrashImpact,
+    slot: ReviewSlot<T>,
+    id: ImpactId,
+    refusal: Option<Reason>,
+    confirmation: bool,
+}
+
+impl<T> TrashDecision<T> {
+    pub fn prepare(plan: T, impact: TrashImpact, origin: Origin) -> Result<Self, Reason> {
+        let mut slot = ReviewSlot::default();
+        let review = Operation::Trash { entry: () }.review(origin, Preview::Ready, impact.state);
+        let id = match review {
+            Ok(required) => ImpactId::Review(slot.prepare(plan, required)?),
+            Err(_) => {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                let serial = NEXT
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    .map_err(|_| Reason::Busy)?;
+                ImpactId::Blocked(BlockedId(serial))
+            }
+        };
+        Ok(Self {
+            impact,
+            slot,
+            id,
+            refusal: review.err(),
+            confirmation: review == Ok(Review::Trash),
+        })
+    }
+
+    pub fn list(&self) -> ImpactList {
+        ImpactList {
+            id: self.id,
+            items: self.impact.items.clone(),
+            reason: self.refusal,
+        }
+    }
+
+    pub fn needs_confirmation(&self) -> bool {
+        self.confirmation
+    }
+
+    /// Check the current host decision before routing a row action. A dialog
+    /// clone alone never authorizes selecting or saving an open item.
+    pub fn resolve(
+        &self,
+        id: ImpactId,
+        tab: crate::OpenId,
+        current: &TrashImpact,
+    ) -> Result<&AffectedTab, Reason> {
+        if self.id != id || current != &self.impact {
+            return Err(Reason::Stale);
+        }
+        self.impact
+            .items
+            .iter()
+            .find(|row| row.id == tab)
+            .ok_or(Reason::Stale)
+    }
+
+    pub fn approve(&mut self, id: PlanId, current: &TrashImpact) -> Result<(), Reason> {
+        if current != &self.impact {
+            return Err(Reason::Stale);
+        }
+        self.slot.approve(id)
+    }
+
+    /// Consume once on the worker. Recheck grant and pins while the same
+    /// reservation still protects the complete impact snapshot.
+    pub fn consume(
+        mut self,
+        id: PlanId,
+        current: &TrashImpact,
+        recheck: impl FnOnce(&T) -> Result<(), Reason>,
+    ) -> Result<T, Reason> {
+        if let Some(reason) = self.refusal {
+            return Err(reason);
+        }
+        if current != &self.impact {
+            return Err(Reason::Stale);
+        }
+        self.slot.consume(id, recheck)
+    }
+}
+
+/// A worker request cloned from an actual row. The listed spelling is not
+/// proof of identity. Capture the pin before presenting a fresh review.
+#[derive(Clone)]
+pub struct MoveRequest {
+    entry: std::sync::Arc<super::Folder>,
+    leaf: std::ffi::OsString,
+    kind: super::EntryKind,
+    destination: super::ListedFolder,
+    name: std::ffi::OsString,
+}
+
+impl MoveRequest {
+    pub fn rename(entry: &super::ListedEntry, name: &str) -> Result<Self, Reason> {
+        validate_name(name)?;
+        if entry.name().to_str().is_none() {
+            return Err(Reason::InvalidName);
+        }
+        Self::new(
+            entry,
+            super::ListedFolder(entry.folder.clone()),
+            name.into(),
+        )
+    }
+
+    pub fn move_to(
+        entry: &super::ListedEntry,
+        destination: super::ListedFolder,
+    ) -> Result<Self, Reason> {
+        Self::new(entry, destination, entry.name().to_owned())
+    }
+
+    fn new(
+        entry: &super::ListedEntry,
+        destination: super::ListedFolder,
+        name: std::ffi::OsString,
+    ) -> Result<Self, Reason> {
+        if !std::sync::Arc::ptr_eq(&entry.folder.root.0, &destination.0.root.0) {
+            return Err(Reason::Denied);
+        }
+        if !super::is_child_name(entry.name()) {
+            return Err(Reason::InvalidName);
+        }
+        match entry.kind() {
+            super::EntryKind::Link => return Err(Reason::Link),
+            super::EntryKind::Unavailable => return Err(Reason::Unsupported),
+            _ => {}
+        }
+        Ok(Self {
+            entry: entry.folder.clone(),
+            leaf: entry.name().to_owned(),
+            kind: entry.kind(),
+            destination,
+            name,
+        })
+    }
+
+    /// May block. Only after authorizing both parents within this picked root.
+    /// No filesystem change. Do not recapture this evidence after approval.
+    pub fn pin(self) -> Result<MoveEvidence, Reason> {
+        let root = match &self.entry.root.0.source {
+            super::RootSource::Native(root) => root.pin().map_err(storage_reason)?,
+            #[cfg(feature = "test-support")]
+            super::RootSource::Fixture(_) => return Err(Reason::Unsupported),
+        };
+        let parent = super::relative(&self.entry.names()).ok_or(Reason::InvalidName)?;
+        let target = super::relative(&self.destination.components()).ok_or(Reason::InvalidName)?;
+        if parent == target && self.name == self.leaf {
+            return Err(Reason::Stale);
+        }
+        if self.kind == super::EntryKind::Folder && target.starts_with(parent.join(&self.leaf)) {
+            return Err(Reason::Cycle);
+        }
+        let kind = match self.kind {
+            super::EntryKind::File => super::Kind::File,
+            super::EntryKind::Folder => super::Kind::Directory,
+            _ => return Err(Reason::Unsupported),
+        };
+        let source = root
+            .directory(&parent)
+            .and_then(|dir| dir.source(&self.leaf, kind))
+            .map_err(storage_reason)?;
+        let destination = root.directory(&target).map_err(storage_reason)?;
+        Ok(MoveEvidence {
+            source,
+            destination,
+            name: self.name,
+        })
+    }
+}
+
+/// One held source and destination, never a grant or an approval. Keep this
+/// inside the host plan and release on a worker even when cancelled.
+pub struct MoveEvidence {
+    pub(crate) source: pell_storage::listing::SourcePin,
+    pub(crate) destination: pell_storage::listing::DirectoryPin,
+    pub(crate) name: std::ffi::OsString,
+}
+
+impl MoveEvidence {
+    pub fn name(&self) -> &std::ffi::OsStr {
+        &self.name
+    }
+
+    pub fn revalidate(&self) -> Result<(), Reason> {
+        self.destination
+            .revalidate()
+            .and_then(|()| self.source.revalidate())
+            .map_err(storage_reason)
+    }
+}
+
+pub(crate) fn storage_reason(error: std::io::Error) -> Reason {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::AlreadyExists => Reason::Exists,
+        ErrorKind::PermissionDenied => Reason::Denied,
+        ErrorKind::NotFound | ErrorKind::NotADirectory => Reason::Stale,
+        ErrorKind::CrossesDevices => Reason::CrossVolume,
+        ErrorKind::Unsupported => Reason::Unsupported,
+        _ => Reason::Unverified,
     }
 }

@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+pub mod duplicate;
 mod file;
 mod organize;
 pub use file::ListedFile;

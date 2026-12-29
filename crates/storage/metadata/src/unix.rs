@@ -127,6 +127,83 @@ fn require_no_acl(file: &File) -> io::Result<()> {
     Err(unsupported("unsupported macOS extended ACL"))
 }
 
+/// Refuse any ACL entry that could be inherited by a new regular file.
+/// A directory-only rule (including the standard deny-delete rule on macOS
+/// home folders) does not by itself change a clone's permissions.
+#[cfg(target_os = "macos")]
+pub fn check_file_inheritance(parent: &File) -> io::Result<()> {
+    use libc::{c_int, c_uint, c_void};
+    use std::ptr;
+
+    // Darwin sys/acl.h. All entry and flag descriptors borrow the owned list.
+    const FIRST: c_int = 0;
+    const NEXT: c_int = -1;
+    const FILE_INHERIT: c_uint = 1 << 5;
+    const MAX_ENTRIES: usize = 128;
+    unsafe extern "C" {
+        fn acl_get_fd(fd: c_int) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, index: c_int, out: *mut *mut c_void) -> c_int;
+        fn acl_get_flagset_np(entry: *mut c_void, out: *mut *mut c_void) -> c_int;
+        fn acl_get_flag_np(flags: *mut c_void, flag: c_uint) -> c_int;
+        fn acl_free(acl: *mut c_void) -> c_int;
+    }
+    struct List(*mut c_void);
+    impl Drop for List {
+        fn drop(&mut self) {
+            // SAFETY: sole owner of the list returned by acl_get_fd.
+            unsafe { acl_free(self.0) };
+        }
+    }
+
+    if !parent.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    // SAFETY: parent remains open for the entire query.
+    let raw = unsafe { acl_get_fd(parent.as_raw_fd()) };
+    if raw.is_null() {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ENOENT) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    let list = List(raw);
+    for index in 0..=MAX_ENTRIES {
+        let selector = if index == 0 { FIRST } else { NEXT };
+        let mut entry = ptr::null_mut();
+        // SAFETY: the unmodified snapshot owns its cursor and all entries.
+        // The output pointer is writable, and used only on success.
+        if unsafe { acl_get_entry(list.0, selector, &mut entry) } != 0 {
+            let error = io::Error::last_os_error();
+            // Darwin acl_get_entry(3) signals exhaustion with EINVAL after
+            // the last successful retrieval. A failed first lookup is unknown.
+            if selector == NEXT && error.raw_os_error() == Some(libc::EINVAL) {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        if entry.is_null() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut flags = ptr::null_mut();
+        // SAFETY: entry borrows list and the output is a writable pointer.
+        if unsafe { acl_get_flagset_np(entry, &mut flags) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags.is_null() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: flags borrows the live entry. FILE_INHERIT is a Darwin entry flag.
+        match unsafe { acl_get_flag_np(flags, FILE_INHERIT) } {
+            0 => (),
+            -1 => return Err(io::Error::last_os_error()),
+            _ => return Err(unsupported("file-inheritable macOS access list")),
+        }
+    }
+    Err(unsupported("unexpected macOS access list length"))
+}
+
 fn unsupported(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message)
 }

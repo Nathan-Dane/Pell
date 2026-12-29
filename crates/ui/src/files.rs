@@ -293,7 +293,13 @@ pub(super) fn failure(kind: FileKind, error: FileError) -> &'static str {
         FileError::OpenElsewhere => text::OTHER_TAB,
         FileError::Unverified if kind == FileKind::Open => text::OPEN_UNVERIFIED,
         FileError::Unverified => text::TABS_UNCHECKED,
-        FileError::Gone | FileError::EarlierVersion => error.message(),
+        FileError::NoSpace
+        | FileError::Denied
+        | FileError::InUse
+        | FileError::CannotReplace
+        | FileError::Unclear(_)
+        | FileError::Gone
+        | FileError::EarlierVersion => error.message(),
         FileError::Busy if kind == FileKind::Open => text::FILES_BUSY,
         FileError::Busy
         | FileError::Unavailable

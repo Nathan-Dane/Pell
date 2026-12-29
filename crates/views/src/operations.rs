@@ -446,11 +446,14 @@ impl WriteResult {
         }
     }
 
-    fn written(result: std::io::Result<DiskVersion>, draft: &mut Draft) -> Self {
+    fn written(
+        result: Result<DiskVersion, pell_actions::files::SaveError>,
+        draft: &mut Draft,
+    ) -> Self {
         match result {
             Ok(version) if draft.verify_write(&version) => Self::Saved(Some(version)),
-            Ok(_) => Self::Failed(FileError::Write),
-            Err(error) => Self::Failed(FileError::write(error.kind())),
+            Ok(_) => Self::Failed(FileError::Unclear(ErrorKind::InvalidData)),
+            Err(error) => Self::Failed(FileError::publication(error)),
         }
     }
 }
@@ -487,6 +490,12 @@ pub enum FileError {
     Ambiguous,
     Read,
     Write,
+    NoSpace,
+    Denied,
+    InUse,
+    CannotReplace,
+    /// Publication started. Keep the underlying cause even when the outcome is unknown.
+    Unclear(ErrorKind),
     Exists,
     Conflict,
     /// The compared or bound file is no longer at its path.
@@ -514,8 +523,25 @@ impl FileError {
         }
     }
 
+    fn publication(error: pell_actions::files::SaveError) -> Self {
+        if error.may_have_published() {
+            return Self::Unclear(error.kind());
+        }
+        #[cfg(windows)]
+        if matches!(error.cause().raw_os_error(), Some(32 | 33)) {
+            return Self::InUse;
+        }
+        Self::write(error.kind())
+    }
+
     fn write(kind: ErrorKind) -> Self {
         match kind {
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::NoSpace,
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Self::Denied,
+            ErrorKind::ResourceBusy | ErrorKind::ExecutableFileBusy | ErrorKind::WouldBlock => {
+                Self::InUse
+            }
+            ErrorKind::Unsupported => Self::CannotReplace,
             ErrorKind::AlreadyExists => Self::Exists,
             ErrorKind::InvalidData => Self::Invalid,
             _ => Self::Write,
@@ -533,6 +559,12 @@ impl FileError {
             Self::UnsupportedFile => crate::en::UNSUPPORTED,
             Self::ChangedWhileOpening => crate::en::CHANGED,
             Self::Write => labels::WRITE,
+            Self::NoSpace => labels::NO_SPACE,
+            Self::Denied => labels::DENIED,
+            Self::InUse => labels::IN_USE,
+            Self::CannotReplace => labels::UNSAFE_REPLACE,
+            Self::Unclear(ErrorKind::AlreadyExists) => labels::UNCLEAR_COLLISION,
+            Self::Unclear(_) => labels::UNCLEAR_SAVE,
             Self::Exists => labels::EXISTS,
             Self::Conflict => labels::CONFLICT,
             Self::Missing => labels::MISSING,
@@ -1050,7 +1082,7 @@ impl WriteJob {
             let result = checked
                 .publish(path, Some(expected), self.draft.parts())
                 .execute();
-            if matches!(&result, Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound))
+            if matches!(&result, Err(error) if !error.may_have_published() && matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound))
             {
                 return WriteResult::conflict(checked, path, bound);
             }
@@ -1071,7 +1103,9 @@ impl WriteJob {
             }
         }
         match checked.publish(path, None, self.draft.parts()).execute() {
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            Err(error)
+                if !error.may_have_published() && error.kind() == ErrorKind::AlreadyExists =>
+            {
                 match self.is_bound_destination(checked, path) {
                     Ok(bound) => self.review(checked, path, bound),
                     Err(error) => Failed(error),
@@ -1265,5 +1299,26 @@ impl Decision {
         } else {
             Transition::Confirm(self)
         }
+    }
+}
+
+#[test]
+fn save_causes_survive_an_unclear_publication() {
+    use pell_actions::files::SaveError;
+    for (kind, reason) in [
+        (ErrorKind::StorageFull, FileError::NoSpace),
+        (ErrorKind::QuotaExceeded, FileError::NoSpace),
+        (ErrorKind::PermissionDenied, FileError::Denied),
+        (ErrorKind::ReadOnlyFilesystem, FileError::Denied),
+        (ErrorKind::ResourceBusy, FileError::InUse),
+        (ErrorKind::Unsupported, FileError::CannotReplace),
+    ] {
+        assert_eq!(
+            FileError::publication(SaveError::Refused(kind.into())),
+            reason
+        );
+        let unclear = FileError::publication(SaveError::Unclear(kind.into()));
+        assert_eq!(unclear, FileError::Unclear(kind));
+        assert_eq!(unclear.message(), labels::UNCLEAR_SAVE);
     }
 }

@@ -2,6 +2,7 @@
 //! Native handles and version checks stay inside this boundary.
 use crate::{OpenId, TextSnapshot, browse::PinnedFile};
 use pell_storage::save;
+pub use pell_storage::save::SaveError;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -223,7 +224,7 @@ pub struct Publication<'a> {
 }
 
 impl Publication<'_> {
-    pub fn execute(self) -> io::Result<DiskVersion> {
+    pub fn execute(self) -> Result<DiskVersion, SaveError> {
         let Self {
             backend,
             path,
@@ -240,9 +241,10 @@ impl Publication<'_> {
             CheckedFiles::Fixture(f) => match expected {
                 Some(version) => (f.replace)(path, version, parts),
                 None => (f.create)(path, parts),
-            },
+            }
+            .map_err(Into::into),
             #[cfg(feature = "test-support")]
-            CheckedFiles::CreateOnly(_) => Err(io::ErrorKind::Unsupported.into()),
+            CheckedFiles::CreateOnly(_) => Err(io::Error::from(io::ErrorKind::Unsupported).into()),
         }
     }
 }

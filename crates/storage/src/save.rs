@@ -218,15 +218,67 @@ enum Coordination {
     Settings,
 }
 
+/// Preserve the publication boundary even through the shared settings writer
+/// and its io::Error / TryLockError conversions.
+#[derive(Debug)]
+struct Publishing(io::Error);
+
+impl fmt::Display for Publishing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for Publishing {}
+
+#[derive(Debug)]
+pub enum SaveError {
+    Refused(io::Error),
+    Unclear(io::Error),
+}
+
+impl SaveError {
+    pub fn cause(&self) -> &io::Error {
+        match self {
+            Self::Refused(error) | Self::Unclear(error) => error,
+        }
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        self.cause().kind()
+    }
+
+    pub fn may_have_published(&self) -> bool {
+        matches!(self, Self::Unclear(_))
+    }
+}
+
+impl From<io::Error> for SaveError {
+    fn from(error: io::Error) -> Self {
+        match error.downcast::<Publishing>() {
+            Ok(Publishing(error)) => Self::Unclear(error),
+            Err(error) => Self::Refused(error),
+        }
+    }
+}
+
+impl From<SaveError> for io::Error {
+    fn from(error: SaveError) -> Self {
+        match error {
+            SaveError::Refused(error) => error,
+            SaveError::Unclear(error) => io::Error::new(error.kind(), Publishing(error)),
+        }
+    }
+}
+
 /// Like [replace], with an empty or UTF-8 BOM prefix and frozen document chunks.
 pub fn replace_snapshot(
     path: &Path,
     expected: &Version,
     prefix: &str,
     content: &TextSnapshot,
-) -> io::Result<Version> {
+) -> Result<Version, SaveError> {
     let text = SaveText::Snapshot(prefix, content);
-    replace_checked(path, expected, text, |_| Ok(()))
+    replace_checked(path, expected, text, |_| Ok(())).map_err(Into::into)
 }
 
 fn replace_checked(
@@ -362,8 +414,12 @@ pub fn create(path: &Path, text: &str) -> io::Result<Version> {
 }
 
 /// Like [create], with an empty or UTF-8 BOM prefix and frozen document chunks.
-pub fn create_snapshot(path: &Path, prefix: &str, content: &TextSnapshot) -> io::Result<Version> {
-    publish_new(path, SaveText::Snapshot(prefix, content), |_| Ok(()))
+pub fn create_snapshot(
+    path: &Path,
+    prefix: &str,
+    content: &TextSnapshot,
+) -> Result<Version, SaveError> {
+    publish_new(path, SaveText::Snapshot(prefix, content), |_| Ok(())).map_err(Into::into)
 }
 
 /// Create-only Save As for callers that do not need a disk version.
@@ -936,7 +992,7 @@ impl StageCleanup<'_> {
     fn publish(mut self, action: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         // Even a reported failure can leave a published stage.
         self.count = None;
-        action()
+        action().map_err(|error| io::Error::from(SaveError::Unclear(error)))
     }
 
     fn open_owned(&self) -> io::Result<Handle> {
@@ -1429,6 +1485,37 @@ mod tests {
         });
         assert!(matches!(result, Err(e) if e.kind() == ErrorKind::Other));
         assert_eq!(fs::read(name)?, b"ours");
+        Ok(())
+    }
+
+    #[test]
+    fn publication_boundary_preserves_each_save_cause() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let path = dir.join("note");
+        let before = create(&path, "original")?;
+        for kind in [
+            ErrorKind::StorageFull,
+            ErrorKind::QuotaExceeded,
+            ErrorKind::PermissionDenied,
+            ErrorKind::ReadOnlyFilesystem,
+            ErrorKind::ResourceBusy,
+            ErrorKind::Unsupported,
+        ] {
+            let text = SaveText::Flat("ours");
+            for result in [
+                publish_new(&dir.join("new"), text, |_| Err(kind.into())),
+                replace_checked(&path, &before, text, |_| Err(kind.into())),
+            ] {
+                let error = SaveError::from(result.expect_err("before publication"));
+                assert_eq!(error.kind(), kind);
+                assert!(!error.may_have_published());
+            }
+            let (_stage, cleanup) = stage_in(&dir, Arc::new(directory(&dir)?), text)?;
+            let error = SaveError::from(cleanup.publish(|| Err(kind.into())).unwrap_err());
+            assert_eq!(error.kind(), kind);
+            assert!(error.may_have_published());
+        }
         Ok(())
     }
 

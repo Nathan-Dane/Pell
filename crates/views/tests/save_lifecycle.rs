@@ -441,7 +441,7 @@ fn mismatched_write_result_cannot_replace_the_baseline() {
         assert!(matches!(
             flow.phase(),
             FilePhase::Failed {
-                error: FileError::Write,
+                error: FileError::Unclear(ErrorKind::InvalidData),
                 ..
             }
         ));
@@ -750,7 +750,7 @@ fn permission_failure_and_late_success_preserve_decision_and_undo_baseline() {
     assert!(matches!(
         flow.phase(),
         FilePhase::Failed {
-            error: FileError::Write,
+            error: FileError::Denied,
             ..
         }
     ));
@@ -858,7 +858,7 @@ fn uncertain_alias_check_and_inaccessible_same_path_probe_are_retryable() {
     assert!(matches!(
         flow.phase(),
         FilePhase::Failed {
-            error: FileError::Write,
+            error: FileError::Denied,
             ..
         }
     ));
@@ -876,7 +876,7 @@ fn uncertain_alias_check_and_inaccessible_same_path_probe_are_retryable() {
     assert!(matches!(
         flow.phase(),
         FilePhase::Failed {
-            error: FileError::Write,
+            error: FileError::Denied,
             ..
         }
     ));
@@ -914,7 +914,7 @@ fn a_save_reports_what_happened_on_disk_while_typing_continued() {
             Some(FileError::Missing),
             Some(labels::DISK_MISSING),
         ),
-        (Denied, Some(FileError::Write), None),
+        (Denied, Some(FileError::Denied), None),
     ] {
         let mut p = opened();
         insert(&mut p, "first ");
@@ -2078,7 +2078,7 @@ fn workspace_plain_failure_is_consumed_once_without_a_review() {
     );
     assert!(matches!(
         w.take_parked_error(owner),
-        Some((FileKind::Save, FileError::Write))
+        Some((FileKind::Save, FileError::Denied))
     ));
     assert_eq!(w.take_parked_error(owner), None);
     assert_eq!(w.pending_review(), None);

@@ -9,7 +9,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-native-checks = ["pell-views/test-support"]
+native-checks = []
 
 [[example]]
 name = "native-checks"

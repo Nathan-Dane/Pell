@@ -53,7 +53,7 @@ impl Cache {
 
     pub(super) fn pack(&mut self, p: Projection) -> Packed {
         let mut words = Vec::new();
-        let mut ids = p.records.into_iter().peekable();
+        let mut ids = p.records.iter().copied().peekable();
         while let Some(first) = ids.next() {
             let mut end = first + 1;
             while ids.next_if_eq(&end).is_some() {
@@ -95,7 +95,7 @@ impl Packed {
         }
         Projection {
             rows,
-            records,
+            records: Arc::new(records),
             order: self.order,
             stale: self.stale,
         }
@@ -110,7 +110,7 @@ mod tests {
         let mut cache = Cache::default();
         let make = || Projection {
             rows: vec![None; 8],
-            records: vec![6, 2, 3, 4, 0],
+            records: Arc::new(vec![6, 2, 3, 4, 0]),
             order: Arc::new(Order {
                 filter: Some((1, "x".into())),
                 sort: Some((0, super::super::super::Direction::Descending)),
@@ -157,7 +157,7 @@ mod tests {
         pane.projection = Some(Projection {
             order: order.clone(),
             stale: Stale::Data,
-            records: vec![3, 1],
+            records: Arc::new(vec![3, 1]),
             rows: vec![None, Some(1), None, Some(0)],
         });
         history.advance(&mut pane, Some((&TableEdit::DeleteColumn(0), (1, 0))));
@@ -166,7 +166,7 @@ mod tests {
         history.travel(&mut pane, HistoryCommand::Undo);
         let restored = pane.projection.as_ref().expect("retired projection");
         assert_eq!(restored.order, order);
-        assert_eq!(restored.records, [3, 1]);
+        assert_eq!(restored.records.as_slice(), [3, 1]);
         assert_eq!(pane.cursor.selected, Some((3, 1)));
         history.travel(&mut pane, HistoryCommand::Redo);
         assert!(pane.projection.is_none());
@@ -176,7 +176,7 @@ mod tests {
         pane.projection = Some(Projection {
             order,
             stale: Stale::Current,
-            records: vec![1, 3],
+            records: Arc::new(vec![1, 3]),
             rows: vec![None, Some(0), None, Some(1)],
         });
         history.travel(&mut pane, HistoryCommand::Undo);
@@ -196,7 +196,7 @@ mod tests {
             .map(|_| {
                 cache.pack(Projection {
                     rows: vec![None; 120_000],
-                    records: (0..120_000).collect(),
+                    records: Arc::new((0..120_000).collect()),
                     order: Arc::default(),
                     stale: Stale::Current,
                 })

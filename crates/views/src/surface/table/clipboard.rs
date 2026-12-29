@@ -32,7 +32,7 @@ pub struct Clipboard {
     key: super::IndexKey,
     bytes: Arc<[u8]>,
     offsets: Arc<Offsets>,
-    records: Vec<usize>,
+    records: super::order::DisplayRecords<Arc<Vec<usize>>>,
     first: usize,
 }
 
@@ -48,13 +48,19 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
         {
             return Err(Failure::InvalidRange);
         }
-        Ok(Clipboard {
+        Ok(self.clipboard_snapshot())
+    }
+
+    /// Constant-time capture. Retain the delivery key and selection generation
+    /// at the call site, and perform all range processing off the input thread.
+    pub fn clipboard_snapshot(&self) -> Clipboard {
+        Clipboard {
             key: self.index.key,
             bytes: Arc::clone(&self.index.bytes),
             offsets: self.index.offsets.clone(),
-            records,
+            records: self.shared_records(),
             first: usize::from(self.header()),
-        })
+        }
     }
 }
 
@@ -62,6 +68,10 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
 pub type Interval = (usize, Range<usize>);
 
 impl Clipboard {
+    fn record(&self, row: usize) -> Result<usize, Failure> {
+        self.records.file_record(row).ok_or(Failure::InvalidRange)
+    }
+
     fn index(&self) -> TableIndex<'_> {
         TableIndex {
             key: self.key,
@@ -126,7 +136,7 @@ impl Clipboard {
                 text.push('\n');
             }
             let (body, at) = index
-                .record(self.records[group[0].0], &mut fields)
+                .record(self.record(group[0].0)?, &mut fields)
                 .map_err(|_| Failure::InvalidText)?;
             let mut selected = group.iter().peekable();
             for (j, &c) in columns.iter().enumerate() {
@@ -185,7 +195,7 @@ impl Clipboard {
             if canceled() {
                 return Err(Failure::Canceled);
             }
-            let record = self.records[group[0].0];
+            let record = self.record(group[0].0)?;
             let (body, at) = index
                 .record(record, &mut fields)
                 .map_err(|_| Failure::InvalidText)?;
@@ -266,7 +276,7 @@ impl Clipboard {
             }
             for (j, text) in row.into_iter().enumerate() {
                 cells.push(CellValue {
-                    record: self.records[top + i],
+                    record: self.record(top + i)?,
                     column: left + j,
                     text,
                 });
@@ -284,13 +294,13 @@ fn replacements(mut cells: Vec<CellValue>) -> TableEdit {
     TableEdit::ReplaceCells(cells)
 }
 
-// Validate raw TableEdit callers too. Copy only a filtered projection and
+// Validate raw TableEdit callers too. Share only a filtered projection and
 // build its membership map off-thread, after window admission.
 pub(crate) struct Targets {
     first: usize,
     rows: usize,
     columns: usize,
-    filtered: Option<Vec<usize>>,
+    filtered: Option<Arc<Vec<usize>>>,
 }
 
 impl<S: Deref<Target = TablePane>> GridState<'_, S> {
@@ -314,7 +324,7 @@ impl Targets {
         use pell_actions::Rejection;
         let visible = self.filtered.map(|records| {
             let mut selected = vec![false; self.rows];
-            for record in records {
+            for &record in records.iter() {
                 selected[record] = true;
             }
             selected
@@ -375,4 +385,66 @@ fn range_edit_sparse_expansion_is_bounded_and_missing_clears_are_empty() {
         parse_tsv(&text).expect("round trip"),
         vec![vec![""], vec![""]]
     );
+}
+
+#[test]
+fn clipboard_snapshot_shares_ranks_and_freezes_the_display_mapping() {
+    use super::{Direction, Order, order::DisplayRecords};
+    use crate::presentation::gallery_table::{COMMA, synthetic};
+    let mut grid = synthetic(b"Item,Group\nZ,keep\nC,omit\nA,keep", COMMA).expect("fixture");
+    grid.set_header(false);
+    let raw = grid.clipboard_snapshot();
+    assert!(matches!(raw.records, DisplayRecords::Identity(4)));
+    assert!(Arc::ptr_eq(&raw.bytes, &grid.index.bytes));
+    assert!(Arc::ptr_eq(&raw.offsets, &grid.index.offsets));
+    grid.set_header(true);
+    for filter in [Some((1, "keep".into())), None] {
+        let filtered = filter.is_some();
+        let order = Order {
+            sort: Some((0, Direction::Ascending)),
+            filter,
+        };
+        let reply = grid
+            .start_order(order)
+            .expect("start")
+            .run(|| false)
+            .expect("sort");
+        grid.accept_order(reply).expect("accept");
+        let captured = grid.clipboard_snapshot();
+        let DisplayRecords::Projected { records, .. } = &captured.records else {
+            panic!("expected projection")
+        };
+        assert!(Arc::ptr_eq(
+            records,
+            &grid.state.projection.as_ref().expect("active").records
+        ));
+        for row in 0..=grid.display_rows() {
+            assert_eq!(captured.records.file_record(row), grid.file_record(row));
+        }
+        assert_eq!(
+            captured.copy(&[(0, 0..1)], || false),
+            Err(Failure::InvalidRange)
+        );
+        grid.set_header(false);
+        assert_eq!(captured.copy(&[(1, 0..1)], || false).expect("frozen"), "A");
+        assert_eq!(captured.record(0), Ok(0));
+        assert_eq!(captured.record(1), Ok(3));
+        let expected = if filtered {
+            vec![0, 3, 1]
+        } else {
+            vec![0, 3, 2, 1]
+        };
+        assert_eq!(captured.records.len(), expected.len());
+        for (row, record) in expected.into_iter().enumerate() {
+            assert_eq!(captured.record(row), Ok(record));
+        }
+        let ordinary = grid.clipboard_snapshot();
+        assert_eq!(ordinary.record(0), Ok(3));
+        if !filtered {
+            assert_eq!(ordinary.record(2), Ok(0));
+        }
+        assert!(grid.clipboard(vec![0]).is_err());
+        grid.set_header(true);
+    }
+    assert_eq!(raw.copy(&[(0, 0..1)], || false).expect("identity"), "Item");
 }

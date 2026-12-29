@@ -99,7 +99,7 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
             if let Some(records) = projected {
                 let mut seen = vec![false; index.records()];
                 let visible = (0..usize::from(header && !seen.is_empty()))
-                    .chain(records.into_iter().filter(|&id| !header || id != 0));
+                    .chain(records.iter().copied().filter(|&id| !header || id != 0));
                 for (rank, id) in visible.enumerate() {
                     seen[id] = true;
                     visit(id, Some(rank))?;

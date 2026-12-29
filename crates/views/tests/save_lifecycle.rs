@@ -2758,12 +2758,13 @@ fn parked_copy(first: &str, saved: &str) {
         flow.answer_leave(&mut w, request, CloseAnswer::Discard)
             .is_none()
     );
+    assert_eq!(w.close_origin(), Some(origin));
     assert!(matches!(
         flow.answer_leave(&mut w, request, CloseAnswer::Cancel),
         Some(Transition::Stay)
     ));
     insert(editor(w.active_mut()), "later ");
-    assert_eq!(w.cancel_close(), Some(origin));
+    assert_eq!(w.cancel_close(), None);
     assert!(w.activate(origin));
     assert!(
         matches!(w.deliver_write(&mut flow, work.execute(FILES)), Some((id, FileCompletion::Saved)) if id == owner)
@@ -4179,5 +4180,120 @@ fn a_protected_tab_changes_its_spoken_state_even_when_the_dot_stays() {
         assert_eq!(row.status, strip[0].status);
         assert_eq!(row.status.label("bound"), format!("bound · {state}"));
         assert!(row.modified && strip[0].modified);
+    }
+}
+
+#[test]
+fn a_refusal_after_newer_input_ends_the_attempt_but_keeps_the_reason() {
+    for composition in [false, true] {
+        for next in [
+            Continuation::Close,
+            Continuation::New,
+            Continuation::Open(Opened::Editable(Presenter::untitled())),
+        ] {
+            let mut w = WindowSessions::new(Screen::Example(opened()));
+            insert(editor(w.active_mut()), "first");
+            if matches!(next, Continuation::Close) {
+                w.begin_window_close();
+            }
+            let mut flow = FileLifecycle::default();
+            let d = ask(editor(w.active_mut()), next);
+            let request = d.request();
+            flow.set_decision(d);
+            let job = flow.start_save(w.file_source()).expect("save");
+            let work = w.start_write(&mut flow, job).expect("writer");
+            DISK.with_borrow_mut(|disk| disk.deny = true);
+            let p = editor(w.active_mut());
+            if composition {
+                p.mark_source(&p.source_capture().expect("target"), Some(0..1), "日", None)
+                    .expect("compose");
+            } else {
+                insert(p, "later");
+            }
+            let before = p.source_input().expect("input").text;
+            assert!(matches!(
+                w.deliver_write(&mut flow, work.execute(FILES)),
+                Some((_, FileCompletion::Failed))
+            ));
+            assert!(flow.decision().is_none());
+            assert_eq!(failure(&flow), Some(FileError::Denied));
+            assert_eq!(w.cancel_close(), None);
+            let p = editor(w.active_mut());
+            assert!(p.pending_close().is_none());
+            assert!(!p.answer_close(&request, CloseAnswer::Discard));
+            assert_eq!(
+                flow.save_feedback(p, None).expect("reason").message(),
+                FileError::Denied.message()
+            );
+            assert_eq!(p.source_input().expect("input").text, before);
+            if composition {
+                p.unmark_source(&p.source_capture().expect("mark"))
+                    .expect("commit");
+            }
+            assert!(p.draft().is_ok());
+            assert!(p.request_new().is_some());
+        }
+    }
+}
+
+#[test]
+fn canceling_a_picker_releases_create_only_unless_a_question_remains() {
+    for deciding in [false, true] {
+        let mut w = WindowSessions::new(Screen::Example(opened()));
+        let mut flow = FileLifecycle::default();
+        let p = editor(w.active_mut());
+        insert(p, "edit");
+        if deciding {
+            flow.set_decision(ask(p, Continuation::New));
+        }
+        install("other", "theirs");
+        flow.open_menu();
+        let job = select(&mut flow, p, "other");
+        assert!(matches!(finish(&mut flow, p, job), FileCompletion::Failed));
+        assert!(flow.review().expect("replace").can_replace());
+        let picker = flow
+            .start_picker(FileKind::SaveAs, w.file_source())
+            .expect("picker");
+        let original = take_file("bound");
+        assert!(recheck(&mut w));
+        w.refresh_file_decision(&mut flow);
+        assert!(
+            flow.picked(picker, w.file_source(), Ok::<_, ()>(None))
+                .is_none()
+        );
+        assert!(matches!(flow.phase(), FilePhase::Idle));
+        put_file("bound", original);
+        assert!(recheck(&mut w));
+        w.refresh_file_decision(&mut flow);
+        assert_eq!(flow.decision().is_some(), deciding);
+        flow.open_menu();
+        let p = editor(w.active_mut());
+        let job = select(&mut flow, p, "other");
+        assert!(matches!(finish(&mut flow, p, job), FileCompletion::Failed));
+        assert_eq!(flow.confirm_replace(Document(p)).is_some(), !deciding);
+        assert_eq!(on_disk("other").as_deref(), Some("theirs"));
+    }
+}
+
+#[test]
+fn cancel_without_files_allows_discard_after_another_edit() {
+    let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    let mut flow = FileLifecycle::default();
+    for answer in [CloseAnswer::Cancel, CloseAnswer::Discard] {
+        insert(editor(w.active_mut()), "more");
+        w.begin_window_close();
+        let decision = ask(editor(w.active_mut()), Continuation::Close);
+        let request = decision.request();
+        flow.set_decision(decision);
+        let result = flow.answer_leave(&mut w, request, answer);
+        if matches!(answer, CloseAnswer::Cancel) {
+            assert!(matches!(result, Some(Transition::Stay)));
+        } else {
+            assert!(matches!(
+                result,
+                Some(Transition::Proceed(Continuation::Close))
+            ));
+            assert_eq!(w.finish_close(), pell_views::CloseStep::Window);
+        }
     }
 }

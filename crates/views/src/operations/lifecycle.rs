@@ -152,6 +152,9 @@ impl FileLifecycle {
             return None;
         }
         let transition = sessions.answer_decision(self.take_decision()?, request, answer);
+        if matches!(transition, Transition::Stay) {
+            sessions.end_attempt(self);
+        }
         if !matches!(transition, Transition::Confirm(_)) {
             self.dismiss();
         }
@@ -179,8 +182,12 @@ impl FileLifecycle {
         if let Some(request) = presenter.refresh_close(decision.request) {
             decision.request = request;
         } else {
+            let late_result = presenter.newer_input(decision.request)
+                && matches!(self.phase, FilePhase::Failed { .. });
             self.decision = None;
-            self.dismiss();
+            if !late_result {
+                self.dismiss();
+            }
         }
     }
 
@@ -208,7 +215,9 @@ impl FileLifecycle {
     /// Retire the menu or native attempt while leaving any decision in place.
     pub fn dismiss(&mut self) {
         if !self.phase.is_busy() {
-            self.create_only = false;
+            if self.decision.is_none() {
+                self.create_only = false;
+            }
             self.review = None;
             self.phase = FilePhase::Idle;
         }
@@ -352,7 +361,7 @@ impl FileLifecycle {
                         path: None,
                         error,
                     },
-                    None => FilePhase::Idle,
+                    None => return self.dismiss(),
                 }
             }
         };
@@ -472,13 +481,21 @@ impl FileLifecycle {
 }
 
 impl WindowSessions {
+    /// Drop the entire leave attempt. An admitted write still belongs to
+    /// its tab, as does a result that must be shown over newer input.
+    pub fn end_attempt(&mut self, flow: &mut FileLifecycle) {
+        self.cancel_close();
+        flow.decision = None;
+        flow.create_only = false;
+    }
+
     /// A recheck can end the question without authorizing the old intention.
     pub fn refresh_file_decision(&mut self, flow: &mut FileLifecycle) {
         if let Some(Screen::Example(p)) = self.active_mut() {
             let deciding = flow.decision.is_some();
             flow.refresh_decision(p);
             if deciding && flow.decision.is_none() {
-                self.workspace.cancel_close();
+                self.end_attempt(flow);
             }
         }
     }

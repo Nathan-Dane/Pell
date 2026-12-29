@@ -346,6 +346,7 @@ impl Host {
             .file_lifecycle
             .decision()
             .is_some_and(Decision::is_replacement);
+        let origin = self.sessions.close_origin();
         let Some(transition) =
             self.file_lifecycle
                 .answer_leave(&mut self.sessions, *request, answer)
@@ -368,7 +369,7 @@ impl Host {
                 self.file_failure = None;
                 self.tab_navigation = window.last_input_was_keyboard();
                 if self.files.is_some() && !replacement {
-                    self.cancel_window_close(window, cx);
+                    self.restore_close_focus(origin, window, cx);
                 } else if replacement
                     && matches!(self.sessions.active(), Some(Screen::Example(p)) if p.source_input().is_some())
                 {

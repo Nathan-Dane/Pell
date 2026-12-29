@@ -335,17 +335,19 @@ impl Presenter {
     /// Keep a live question tied to its evidence, even when a recheck
     /// changed only protection behind an unchanged disk warning.
     pub(crate) fn refresh_close(&mut self, request: CloseRequest) -> Option<CloseRequest> {
+        let newer = self.newer_input(request);
         let Model::Editor(editor) = &mut self.0 else {
             return None;
         };
         if editor.close != Some(request) {
             return None;
         }
-        if editor.evidence() != request.evidence {
-            editor.close = (editor.session.actions.snapshot() == request.snapshot
-                && editor.pane.composition.is_none()
-                && editor.needs_confirmation())
-            .then(|| CloseRequest::new(editor, request.destination));
+        if newer {
+            editor.close = None;
+        } else if editor.evidence() != request.evidence {
+            editor.close = editor
+                .needs_confirmation()
+                .then(|| CloseRequest::new(editor, request.destination));
         }
         editor.close
     }

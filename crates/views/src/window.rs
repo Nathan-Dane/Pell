@@ -354,6 +354,11 @@ impl WindowSessions {
         }
     }
 
+    /// Capture the return tab before an answer ends the walk.
+    pub fn close_origin(&self) -> Option<OpenId> {
+        self.workspace.close_origin()
+    }
+
     pub fn cancel_close(&mut self) -> Option<OpenId> {
         self.retire_question();
         self.workspace.cancel_close()

@@ -212,6 +212,11 @@ impl<T> Workspace<T> {
         });
     }
 
+    /// Capture the return tab before an answer ends the walk.
+    pub fn close_origin(&self) -> Option<OpenId> {
+        self.closing.as_ref()?.origin
+    }
+
     pub fn cancel_close(&mut self) -> Option<OpenId> {
         self.closing.take()?.origin
     }

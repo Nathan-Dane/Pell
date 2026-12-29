@@ -374,8 +374,13 @@ impl Host {
         self.mounted(Mount::Automatic, window, cx);
     }
 
-    pub(super) fn cancel_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.sessions.cancel_close() {
+    pub(super) fn restore_close_focus(
+        &mut self,
+        origin: Option<OpenId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = origin {
             self.mount_tab(id, Mount::CancelClose, window, cx);
         } else {
             self.focus_screen(window, cx);

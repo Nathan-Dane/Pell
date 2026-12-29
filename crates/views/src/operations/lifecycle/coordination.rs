@@ -184,8 +184,9 @@ impl WindowSessions {
         ) && let Some((snapshot, evidence, _)) = presenter.close_state()
         {
             self.workspace.accept_close(snapshot, evidence, false);
-        } else if deciding && flow.decision().is_none() {
-            self.workspace.cancel_close();
+        } else if deciding && flow.decision().is_none() && matches!(result, FileCompletion::Failed)
+        {
+            self.end_attempt(flow);
         }
         if Some(owner) != active && matches!(result, FileCompletion::Failed) {
             self.parked.insert(owner, std::mem::take(flow));

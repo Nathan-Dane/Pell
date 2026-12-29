@@ -249,7 +249,7 @@ impl WindowSessions {
         job: FileJob,
     ) -> Result<OpenWork, FileError> {
         let work = self.start_open(flow, job)?;
-        self.system.first = Some((work.request.id, None));
+        self.system.first = Some((work.request.id, work.request.path.clone()));
         Ok(work)
     }
 
@@ -513,8 +513,8 @@ struct RunningOpen {
 /// ownership retries even if the last worker finishes first.
 #[derive(Default)]
 pub(crate) struct SystemOpens {
-    // Only a handoff from this queue has a path to restore.
-    first: Option<(u64, Option<PathBuf>)>,
+    // The launch worker or a queued file handed off to the opening screen.
+    first: Option<(u64, PathBuf)>,
     retained: Vec<PathBuf>,
     waiting: VecDeque<Request>,
     focus: Option<(u64, ReadSource)>,
@@ -651,7 +651,7 @@ impl WindowSessions {
     pub(crate) fn retire_system_reads(&mut self) {
         let system = &mut self.system;
         system.yield_focus();
-        if let Some((_, Some(path))) = system.first.take() {
+        if let Some((_, path)) = system.first.take() {
             system.retained.push(path);
         }
         for running in system.running.drain(..) {
@@ -690,7 +690,7 @@ impl WindowSessions {
         let running = self.system.running.front_mut()?;
         let reply = running.reply.take_if(|reply| reply.succeeded())?;
         let running = self.system.running.pop_front()?;
-        self.system.first = Some((running.id, Some(running.path)));
+        self.system.first = Some((running.id, running.path));
         self.system.yield_focus();
         Some(reply)
     }

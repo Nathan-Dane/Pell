@@ -5186,7 +5186,7 @@ fn retired_system_open_failed_without_reply() {
 }
 
 #[test]
-fn only_an_unresolved_system_handoff_returns_to_the_queue() {
+fn window_close_cancel_restores_launch_or_handoff_first_without_focus() {
     let _guard = CLOSE_READERS.lock().expect("close readers");
     for handoff in [true, false] {
         let mut w = WindowSessions::empty();
@@ -5213,13 +5213,34 @@ fn only_an_unresolved_system_handoff_returns_to_the_queue() {
         assert!(w.next_system_result().is_none());
         checked_close(&mut w, CloseScope::Window, 0);
         w.cancel_close();
-        if handoff {
-            assert_system_path(&mut w, "first", false);
-        }
+        assert_system_path(&mut w, "first", false);
         assert!(matches!(w.finish_open(first), OpenResult::Ignore));
         assert_system_path(&mut w, "second", false);
         assert!(w.start_system_open().is_none());
     }
+}
+
+#[test]
+fn explicit_opening_cancel_excludes_launch_from_window_close_recovery() {
+    let mut w = WindowSessions::empty();
+    install("launch", INITIAL);
+    install("later", INITIAL);
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let job = flow
+        .open_path(w.file_source(), "launch".into())
+        .expect("launch");
+    let launch = w.start_launch(&mut flow, job).expect("launch read");
+    assert!(w.queue_system_open("later".into()));
+    assert!(w.cancel_open(launch.generation()));
+    checked_close(&mut w, CloseScope::Window, 0);
+    w.cancel_close();
+    assert_system_path(&mut w, "later", false);
+    assert!(matches!(
+        w.finish_open(launch.execute(FILES)),
+        OpenResult::Ignore
+    ));
+    assert!(w.start_system_open().is_none());
 }
 
 #[test]

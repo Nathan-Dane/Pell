@@ -214,6 +214,13 @@ pub fn desktop(
 fn desktop_start(
     initial: Option<FileLaunch>,
 ) -> (&'static str, WindowSessions, Option<launch::Pending>) {
+    desktop_start_with(initial, WindowSessions::new)
+}
+
+fn desktop_start_with(
+    initial: Option<FileLaunch>,
+    untitled: impl FnOnce(Screen) -> WindowSessions,
+) -> (&'static str, WindowSessions, Option<launch::Pending>) {
     if let Some(initial) = initial {
         return (
             pell_views::presentation::files::labels::EMPTY_WINDOW,
@@ -224,7 +231,7 @@ fn desktop_start(
     let presenter = Presenter::untitled();
     (
         presenter.title(),
-        WindowSessions::new(Screen::Example(presenter)),
+        untitled(Screen::Example(presenter)),
         None,
     )
 }

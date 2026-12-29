@@ -36,8 +36,15 @@ impl FileLaunch {
 
     /// Run the returned work once on a file thread before entering the platform.
     pub fn prepare(path: PathBuf) -> (Self, impl FnOnce(Files) + Send + 'static) {
+        Self::prepare_with(path, WindowSessions::empty)
+    }
+
+    fn prepare_with(
+        path: PathBuf,
+        empty: impl FnOnce() -> WindowSessions,
+    ) -> (Self, impl FnOnce(Files) + Send + 'static) {
         let started = Instant::now();
-        let mut sessions = WindowSessions::empty();
+        let mut sessions = empty();
         let mut flow = FileLifecycle::default();
         flow.open_menu();
         let job = flow
@@ -130,7 +137,8 @@ mod tests {
     use super::*;
     use pell_views::{
         operations::{FileError, OpenResult},
-        presentation::{Inspection, SourcePage},
+        presentation::{Inspection, Presenter, SourcePage},
+        window::Screen,
     };
     use std::task::{Context, Wake};
 
@@ -151,8 +159,206 @@ mod tests {
     }
 
     #[test]
+    fn desktop_defaults_to_no_keeper_with_or_without_a_first_path() {
+        let (_, mut untitled, pending) = crate::desktop_start(None);
+        assert!(pending.is_none());
+        assert_eq!(untitled.count(), 1);
+        let mut pass = untitled.draft_pass();
+        assert!(untitled.refresh_draft(&mut pass).is_none());
+
+        let (launch, read) = FileLaunch::prepare("first".into());
+        let (_, mut sessions, pending) = crate::desktop_start(Some(launch));
+        drop(read);
+        let pending = pending.expect("launch");
+        assert!(matches!(
+            sessions.fail_open(pending.flow.generation(), pending.path),
+            OpenResult::Failed(..)
+        ));
+        sessions.add(Screen::Example(Presenter::untitled()));
+        let mut pass = sessions.draft_pass();
+        assert!(sessions.refresh_draft(&mut pass).is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod recovery {
+        use super::*;
+        use std::{collections::HashSet, fs, sync::mpsc, time::Duration};
+
+        const WAIT: Duration = Duration::from_secs(10);
+
+        struct Folder {
+            root: PathBuf,
+            events: mpsc::Receiver<()>,
+        }
+
+        impl Folder {
+            fn fixture(name: &str) -> (Self, impl FnOnce(Option<Screen>) -> WindowSessions) {
+                let root = std::env::temp_dir()
+                    .canonicalize()
+                    .expect("temp")
+                    .join(format!("pell-launch-{name}-{}", std::process::id()));
+                fs::create_dir(&root).expect("fresh directory");
+                let drafts = root.join("drafts");
+                let (wake, events) = mpsc::channel();
+                (Self { root, events }, move |screen| {
+                    WindowSessions::with_test_keeper(screen, drafts, move || {
+                        let _ = wake.send(());
+                    })
+                })
+            }
+
+            fn wait_for_drafts(&self, sessions: &mut WindowSessions) {
+                let deadline = Instant::now() + WAIT;
+                assert_ne!(sessions.count(), 0);
+                loop {
+                    let mut pass = sessions.draft_pass();
+                    let mut complete = true;
+                    let mut tabs: HashSet<_> = sessions.items().map(|(id, _)| id).collect();
+                    while !tabs.is_empty() {
+                        let status = sessions.refresh_draft(&mut pass).expect("tab");
+                        assert!(tabs.remove(&status.open), "expected an unvisited tab");
+                        let p = status.protection.expect("editable").expect("attached");
+                        assert_eq!(p.failure, None);
+                        complete &= p.draft.is_some()
+                            && p.durable.is_some()
+                            && !p.owed
+                            && !p.pending
+                            && !p.paused
+                            && p.lag == 0;
+                    }
+                    assert!(sessions.refresh_draft(&mut pass).is_none());
+                    if complete {
+                        return;
+                    }
+                    self.events
+                        .recv_timeout(
+                            deadline
+                                .checked_duration_since(Instant::now())
+                                .expect("draft timeout"),
+                        )
+                        .expect("keeper notification");
+                }
+            }
+        }
+
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                // The notification sender lives on the disk thread until shutdown.
+                let deadline = Instant::now() + WAIT;
+                let stopped = loop {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break false;
+                    };
+                    if let Err(error) = self.events.recv_timeout(remaining) {
+                        break error == mpsc::RecvTimeoutError::Disconnected;
+                    }
+                };
+                let cleanup = fs::remove_dir_all(&self.root);
+                if !std::thread::panicking() {
+                    assert!(stopped, "keeper shutdown timeout");
+                    cleanup.expect("remove test directory");
+                }
+            }
+        }
+
+        fn edit(sessions: &mut WindowSessions) {
+            let Some(Screen::Example(note)) = sessions.active_mut() else {
+                panic!("expected editor")
+            };
+            note.insert_source(&note.source_input().expect("input"), None, "change")
+                .expect("edit");
+        }
+
+        fn delivered(pending: Pending) -> OpenReply {
+            let mut delivery = std::pin::pin!(pending.delivery.receive());
+            let Poll::Ready(Some(reply)) = delivery
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("read already completed")
+            };
+            assert_eq!(reply.generation(), pending.flow.generation());
+            reply
+        }
+
+        #[test]
+        fn untitled_start_protects_the_first_edit() {
+            let (folder, prepare) = Folder::fixture("untitled");
+            let (_, mut sessions, pending) =
+                crate::desktop_start_with(None, |screen| prepare(Some(screen)));
+            assert!(pending.is_none());
+            edit(&mut sessions);
+            folder.wait_for_drafts(&mut sessions);
+        }
+
+        #[test]
+        fn first_and_background_opens_share_draft_progress() {
+            let (folder, prepare) = Folder::fixture("opened");
+            let first = folder.root.join("first.txt");
+            let later = folder.root.join("later.txt");
+            fs::write(&first, "first").expect("first file");
+            fs::write(&later, "later").expect("later file");
+            let (launch, read) = FileLaunch::prepare_with(first, || prepare(None));
+            read(Files::native(&[]));
+            let (_, mut sessions, pending) = crate::desktop_start(Some(launch));
+            let OpenResult::Opened(opened, true) =
+                sessions.finish_open(delivered(pending.expect("launch")))
+            else {
+                panic!("first open")
+            };
+            let first = sessions.add(opened.into());
+            assert!(sessions.queue_system_open(later));
+            let work = sessions.start_system_open().expect("later read");
+            edit(&mut sessions);
+            sessions.yield_focus();
+            assert!(
+                sessions
+                    .stage_system_reply(work.execute(Files::native(&[])))
+                    .is_none()
+            );
+            let Some((_, OpenResult::Opened(opened, false))) = sessions.next_system_result() else {
+                panic!("background open")
+            };
+            let later = sessions.add_background(opened.into());
+            assert_eq!(sessions.active_id(), Some(first));
+            assert!(sessions.activate(later));
+            edit(&mut sessions);
+            assert!(sessions.activate(first));
+            folder.wait_for_drafts(&mut sessions);
+            assert_eq!(sessions.active_id(), Some(first));
+        }
+
+        #[test]
+        fn failed_or_cancelled_launch_keeps_recovery_for_new() {
+            for cancel in [false, true] {
+                let (folder, prepare) = Folder::fixture(if cancel { "cancel" } else { "missing" });
+                let path = folder.root.join("note.txt");
+                if cancel {
+                    fs::write(&path, "late").expect("file");
+                }
+                let (launch, read) = FileLaunch::prepare_with(path, || prepare(None));
+                let (_, mut sessions, pending) = crate::desktop_start(Some(launch));
+                let pending = pending.expect("launch");
+                if cancel {
+                    assert!(sessions.cancel_open(pending.flow.generation()));
+                }
+                read(Files::native(&[]));
+                let result = sessions.finish_open(delivered(pending));
+                if cancel {
+                    assert!(matches!(result, OpenResult::Ignore));
+                } else {
+                    assert!(matches!(result, OpenResult::Failed(..)));
+                }
+                assert!(sessions.active().is_none());
+                sessions.add(Screen::Example(Presenter::untitled()));
+                edit(&mut sessions);
+                folder.wait_for_drafts(&mut sessions);
+            }
+        }
+    }
+
+    #[test]
     fn new_during_launch_keeps_the_first_generation_ahead_through_retry() {
-        use pell_views::{presentation::Presenter, window::Screen};
         let (launch, read) = FileLaunch::prepare("first".into());
         let (_, mut sessions, pending) = crate::desktop_start(Some(launch));
         assert!(sessions.queue_system_open("second".into()));

@@ -81,6 +81,20 @@ impl WindowSessions {
             .retry()
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn with_test_keeper(
+        screen: Option<Screen>,
+        drafts: std::path::PathBuf,
+        notify: impl Fn() + Send + 'static,
+    ) -> Self {
+        let keeper = Keeper::start(drafts, || Ok(pell_actions::draft::Setting::On), notify)
+            .expect("test keeper");
+        match screen {
+            Some(screen) => Self::new_with_keeper(screen, keeper),
+            None => Self::empty_with_keeper(keeper),
+        }
+    }
+
     pub fn new_with_keeper(screen: Screen, keeper: Keeper) -> Self {
         let mut window = Self::new(screen);
         window.recovery = Some(Recovery::new(keeper));

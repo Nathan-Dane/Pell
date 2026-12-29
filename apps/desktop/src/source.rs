@@ -24,8 +24,15 @@ fn register(formats: &'static [Builtin]) -> Option<Files> {
         if matches!(entry, Builtin::Delimited(_)) {
             pell_actions::styles::Key::new(format.id).ok()?;
         }
+        if format.extensions.is_empty() {
+            return None;
+        }
         for ext in format.extensions {
-            if ext.is_empty() || !extensions.insert(ext.to_ascii_lowercase()) {
+            // No filename has a final extension with any of these characters.
+            if ext.is_empty()
+                || ext.contains(['.', '/', '\0'])
+                || !extensions.insert(ext.to_ascii_lowercase())
+            {
                 return None;
             }
         }
@@ -83,6 +90,31 @@ mod tests {
             table
         });
         assert!(register(&[INVALID]).is_none());
+    }
+
+    #[test]
+    fn desktop_registration_accepts_only_reachable_unique_extensions() {
+        use pell_format_core::Format;
+        const fn plain(id: &'static str, extensions: &'static [&'static str]) -> Format {
+            Format { id, extensions }
+        }
+        const CSV: Builtin = Builtin::Delimited(&pell_format_csv::DEFAULT);
+        const ALIASES: Builtin = Builtin::Plain(&plain("ledger", &["book", "ledger"]));
+        const SHARED: Builtin = Builtin::Plain(&plain("ledger", &["book", "CSV"]));
+        assert!(register(&[CSV, ALIASES]).is_some());
+        assert!(register(&[CSV, SHARED]).is_none());
+        const UNREACHABLE: [&[Builtin]; 7] = [
+            &[Builtin::Plain(&plain("ledger", &[]))],
+            &[Builtin::Plain(&plain("ledger", &["book", ""]))],
+            &[Builtin::Plain(&plain("ledger", &["book", ".ledger"]))],
+            &[Builtin::Plain(&plain("ledger", &["book", "tar.gz"]))],
+            &[Builtin::Plain(&plain("ledger", &["book", "a/b"]))],
+            &[Builtin::Plain(&plain("ledger", &["book", "a\0b"]))],
+            &[Builtin::Plain(&plain("ledger", &["book", "BOOK"]))],
+        ];
+        for formats in UNREACHABLE {
+            assert!(register(formats).is_none(), "{formats:?}");
+        }
     }
 
     /// A folder that removes itself, so no test needs another dependency.
@@ -917,6 +949,15 @@ mod tests {
     #[test]
     fn desktop_registration_preserves_filename_icons() {
         use pell_views::{file_type::FileType, icon::Icon};
+        assert!(FORMATS.contains(&Builtin::Plain(&PLAIN_TEXT)));
+        for entry in FORMATS {
+            if let Builtin::Plain(format) = entry {
+                for extension in format.extensions {
+                    let name = format!("note.{extension}");
+                    assert_eq!(FileType::of(&name).icon(), Icon::File, "{name}");
+                }
+            }
+        }
         let mut extensions: Vec<_> = FORMATS
             .iter()
             .filter(|entry| matches!(entry, Builtin::Delimited(_)))

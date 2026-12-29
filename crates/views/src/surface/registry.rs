@@ -1,5 +1,5 @@
 use super::{Display, DisplayReason};
-use pell_format_core::{Format, extension_hint};
+use pell_format_core::Format;
 use std::path::Path;
 
 pub static PLAIN_TEXT: Format = Format {
@@ -32,9 +32,11 @@ impl Builtin {
 
 /// Match only a unique final extension, without decoding the filename.
 pub fn resolve(path: &Path, formats: &[Builtin]) -> Option<Builtin> {
-    let mut matches = formats.iter().copied().filter(|entry| {
-        extension_hint(path.extension(), std::slice::from_ref(entry.format())).is_some()
-    });
+    let extension = path.extension();
+    let mut matches = formats
+        .iter()
+        .copied()
+        .filter(|entry| entry.format().matches(extension));
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
 }
@@ -66,12 +68,17 @@ impl Shown {
 }
 
 #[test]
-fn ambiguous_names_have_no_preferred_entry() {
+fn only_a_unique_final_extension_resolves() {
     static OTHER: Format = Format {
         id: "other",
         extensions: &["TXT"],
     };
-    let mut entries = [Builtin::Plain(&PLAIN_TEXT), Builtin::Plain(&OTHER)];
+    let plain = Builtin::Plain(&PLAIN_TEXT);
+    assert_eq!(resolve(Path::new("notes.old.TxT"), &[plain]), Some(plain));
+    for name in ["notes", ".txt", "notes.", "notes.txt.unknown"] {
+        assert_eq!(resolve(Path::new(name), &[plain]), None, "{name}");
+    }
+    let mut entries = [plain, Builtin::Plain(&OTHER)];
     assert_eq!(resolve(Path::new("notes.txt"), &entries), None);
     entries.reverse();
     assert_eq!(resolve(Path::new("notes.txt"), &entries), None);

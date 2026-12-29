@@ -6,10 +6,13 @@ fn metadata_matches_defaults() {
         .parse::<toml::Table>()
         .expect("valid format manifest");
     assert_eq!(manifest["id"].as_str(), Some(DEFAULT.format.id));
-    assert_eq!(
-        manifest["extensions"][0].as_str(),
-        Some(DEFAULT.format.extensions[0])
-    );
+    let extensions: Vec<_> = manifest["extensions"]
+        .as_array()
+        .expect("extension list")
+        .iter()
+        .map(|extension| extension.as_str().expect("extension text"))
+        .collect();
+    assert_eq!(extensions, DEFAULT.format.extensions);
     let sample = include_bytes!("../fixtures/sample.csv");
     assert_eq!(sample[2], DEFAULT.delimiter);
 }

@@ -14,12 +14,45 @@ use std::{
     sync::Arc,
 };
 
+/// The dot is shared by edited documents and clean ones that need checking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabStatus {
+    #[default]
+    Clean,
+    Modified,
+    CheckSave,
+}
+
+impl TabStatus {
+    fn new(modified: bool, marked: bool) -> Self {
+        if modified {
+            Self::Modified
+        } else if marked {
+            Self::CheckSave
+        } else {
+            Self::Clean
+        }
+    }
+
+    fn from_details(details: &FileDetails<'_>) -> Self {
+        Self::new(details.identity.modified, details.needs_confirmation())
+    }
+
+    pub fn label(self, title: &str) -> String {
+        match self {
+            Self::CheckSave => labels::save_reason(title, labels::CHECK_SAVE),
+            _ => labels::tab_name(title, self == Self::Modified),
+        }
+    }
+}
+
 /// One open document, addressed by its identity and never by its position.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tab {
     pub id: OpenId,
     pub active: bool,
     pub modified: bool,
+    pub status: TabStatus,
     name: String,
     /// The nearest folder. A duplicate adds the outer ones it needs.
     parent: Option<String>,
@@ -34,7 +67,7 @@ pub struct OpenState(Vec<SeenDocument>);
 struct SeenDocument {
     id: OpenId,
     active: bool,
-    modified: bool,
+    status: TabStatus,
     untitled: bool,
     path: Option<PathBuf>,
 }
@@ -51,21 +84,21 @@ impl OpenState {
         for (id, screen) in items {
             let active = id == active;
             // An inspection keeps its path for as long as its identity.
-            let (path, modified, untitled) = match screen {
+            let (path, status, untitled) = match screen {
                 Screen::Example(presenter) => match &presenter.0 {
                     Model::Editor(e) => (
                         presenter.destination(),
-                        e.needs_confirmation(),
+                        TabStatus::new(e.modified(), e.needs_confirmation()),
                         e.session.is_untitled(),
                     ),
-                    Model::Gallery(_) => (None, false, false),
+                    Model::Gallery(_) => (None, TabStatus::Clean, false),
                 },
-                Screen::Inspection(_) => (None, false, false),
+                Screen::Inspection(_) => (None, TabStatus::Clean, false),
             };
             let same = self.0.get(count).is_some_and(|seen| {
                 seen.id == id
                     && seen.active == active
-                    && seen.modified == modified
+                    && seen.status == status
                     && seen.untitled == untitled
                     && seen.path.as_deref() == path
             });
@@ -74,7 +107,7 @@ impl OpenState {
                 self.0.push(SeenDocument {
                     id,
                     active,
-                    modified,
+                    status,
                     untitled,
                     path: path.map(Path::to_owned),
                 });
@@ -103,6 +136,10 @@ pub fn tabs<'a>(
             modified: details
                 .as_ref()
                 .is_some_and(FileDetails::needs_confirmation),
+            status: details
+                .as_ref()
+                .map(TabStatus::from_details)
+                .unwrap_or_default(),
             parent: details.as_ref().and_then(FileDetails::origin),
             name: details
                 .as_ref()

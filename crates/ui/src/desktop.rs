@@ -1706,14 +1706,7 @@ impl Host {
                     let fitted = fit_title(name, folder, tabs[index].shared, room, |text| {
                         title_width(window, text)
                     });
-                    let label = if tab.modified
-                        && let Some((_, screen)) = self.sessions.at(index)
-                        && !screen.dirty()
-                    {
-                        text::save_reason(title, text::CHECK_SAVE)
-                    } else {
-                        text::tab_name(title, tab.modified)
-                    };
+                    let label = tab.status.label(title);
                     let ink = if tab.active {
                         tab_ink(p, true)
                     } else {

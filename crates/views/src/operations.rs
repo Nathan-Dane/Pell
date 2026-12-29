@@ -329,7 +329,7 @@ pub struct FileDelivery {
 
 enum JobOperation {
     Read(ReadSource),
-    Write(WriteJob),
+    Write(Box<WriteJob>),
 }
 
 struct WriteJob {
@@ -734,7 +734,7 @@ impl Picker {
             path,
             operation: match self.operation {
                 Operation::Read(source) => JobOperation::Read(source),
-                Operation::Create(_) => JobOperation::Write(WriteJob {
+                Operation::Create(_) => JobOperation::Write(Box::new(WriteJob {
                     kind: FileKind::SaveAs,
                     draft: match current.document()?.draft() {
                         Ok(mut draft) => {
@@ -744,7 +744,7 @@ impl Picker {
                         Err(error) => return Some(Err(FileError::capture(error))),
                     },
                     replace: None,
-                }),
+                })),
             },
         }))
     }
@@ -1053,11 +1053,11 @@ impl FileJob {
         Self {
             id,
             path,
-            operation: JobOperation::Write(WriteJob {
+            operation: JobOperation::Write(Box::new(WriteJob {
                 kind,
                 draft,
                 replace: Some(version),
-            }),
+            })),
         }
     }
 
@@ -1110,7 +1110,7 @@ impl FileJob {
                     // Failure to prepare display text cannot undo a comparison.
                     let _ = worker_step(|| job.draft.text());
                 }
-                Completed::Write(job, result, lease)
+                Completed::Write(*job, result, lease)
             }
         };
         let suggestion = match &result {

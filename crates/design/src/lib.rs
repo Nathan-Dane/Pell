@@ -3,9 +3,9 @@ pub mod appearance;
 pub mod placement;
 pub mod table;
 
-pub const CONTROL_HEIGHT: f32 = 32.;
+pub const CONTROL_HEIGHT: f32 = 28.;
 pub const CONTROL_RADIUS: f32 = 7.;
-pub const ISLAND_INSET: f32 = 4.;
+pub const ISLAND_INSET: f32 = 3.;
 pub const ISLAND_RADIUS: f32 = 10.;
 pub const LABEL_SIZE: f32 = 13.;
 pub const NOTE_SIZE: f32 = 17.;

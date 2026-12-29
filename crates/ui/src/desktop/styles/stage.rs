@@ -245,7 +245,8 @@ impl Host {
             },
             None,
         );
-        face.w(width)
+        face.min_h(px(pell_design::CONTROL_HEIGHT))
+            .w(width)
             .min_w(width)
             .px_0()
             .child(crate::controls::panel::art::brush(if enabled {

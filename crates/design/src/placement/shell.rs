@@ -263,12 +263,12 @@ mod tests {
     fn one_document_is_centered_with_plus_after_its_tab() {
         let header = fit(1080., 100., 14., &[120.]);
         let bounds = |start, end| Bounds { start, end };
-        assert_eq!(header.files, bounds(100., 140.));
-        assert_eq!(header.strip, bounds(459., 621.));
-        assert_eq!(header.plus, Some(bounds(585., 617.)));
-        assert_eq!(header.trailing, bounds(992., 1066.));
-        assert_eq!(header.file, Some(bounds(996., 1028.)));
-        assert_eq!(header.more, bounds(1030., 1062.));
+        assert_eq!(header.files, bounds(100., 134.));
+        assert_eq!(header.strip, bounds(462., 618.));
+        assert_eq!(header.plus, Some(bounds(587., 615.)));
+        assert_eq!(header.trailing, bounds(1002., 1066.));
+        assert_eq!(header.file, Some(bounds(1005., 1033.)));
+        assert_eq!(header.more, bounds(1035., 1063.));
         assert_eq!(
             header.tabs,
             Fit::Visible {
@@ -283,16 +283,16 @@ mod tests {
     fn compact_native_buttons_shift_the_strip_before_the_title_shortens() {
         // Caption buttons and their gap occupy 141.25 px.
         let short = fit(430., 4., 141.25, &[110.]);
-        assert_eq!(short.strip.end, 210.75);
-        assert_eq!(short.strip.width(), 146.);
+        assert_eq!(short.strip.end, 212.75);
+        assert_eq!(short.strip.width(), 144.);
         let long = fit(430., 4., 141.25, &[300.]);
-        assert_eq!((long.strip.start, long.strip.end), (54., 210.75));
+        assert_eq!((long.strip.start, long.strip.end), (52., 212.75));
         assert!(short.file.is_some() && long.file.is_some());
         assert_eq!(
             long.tabs,
             Fit::Visible {
                 tabs: 0..1,
-                active_width: 120.75,
+                active_width: 126.75,
                 overflow: false,
             }
         );
@@ -300,12 +300,12 @@ mod tests {
         let crowded = fit(430., 4., 141.25, &[180., 180.]);
         assert_eq!(crowded.file, None);
         assert!(crowded.plus.is_some());
-        assert_eq!(crowded.strip.end, 238.75);
+        assert_eq!(crowded.strip.end, 240.75);
         assert_eq!(
             crowded.tabs,
             Fit::Visible {
                 tabs: 0..1,
-                active_width: 120.75,
+                active_width: 126.75,
                 overflow: true,
             }
         );
@@ -315,9 +315,9 @@ mod tests {
     fn file_then_plus_fold_before_the_overflow_loses_its_count() {
         // Wider native buttons leave less room than any supported caption.
         for (trailing, width, active, expected, counted, plus) in [
-            (141.25, 42., 104.75, 42., true, true),
-            (141.25, 43., 131.75, 43., true, false),
-            (180., 43., 110., 26., false, false),
+            (141.25, 42., 110.75, 42., true, true),
+            (141.25, 49., 131.75, 49., true, false),
+            (180., 43., 116., 26., false, false),
         ] {
             let header = fit_counted(430., 4., trailing, &[180.; 12], width);
             assert_eq!(header.file, None);
@@ -340,10 +340,10 @@ mod tests {
                     counted,
                 })
             );
-            let end = 430. - trailing - 34. - DRAG_GAP;
-            assert_eq!((header.strip.start, header.strip.end), (54., end));
+            let end = 430. - trailing - 32. - DRAG_GAP;
+            assert_eq!((header.strip.start, header.strip.end), (52., end));
             // Its menu starts under the control, after the active tab.
-            let after_tab = 54. + ISLAND_INSET + active + GAP;
+            let after_tab = 52. + ISLAND_INSET + active + GAP;
             assert_eq!(header.overflow_start(), Some(after_tab));
         }
         let wide = fit_counted(1080., 100., 14., &[180., 180.], 42.);
@@ -383,11 +383,11 @@ mod tests {
 
         for (client, title, strip) in [
             // Centered on the pane from 252 to 1080.
-            (1080., 120., (585., 747.)),
+            (1080., 120., (588., 744.)),
             // The pane from 252 to 735 is centered at 493.5. File stops the strip.
-            (735., 300., (299., 639.)),
+            (735., 300., (311., 647.)),
             // The title takes all the room between Files and File.
-            (735., 900., (154., 639.)),
+            (735., 900., (150., 647.)),
         ] {
             let docked = panels::fit(
                 client,
@@ -484,7 +484,7 @@ mod tests {
             )
         };
         let tabs = [212.; 12];
-        for (client, visible) in [(416.75, false), (417., true), (430., true), (1080., true)] {
+        for (client, visible) in [(410.75, false), (411., true), (430., true), (1080., true)] {
             let layout = fit(client, &tabs, true);
             let brush = layout.brush.expect("Styles stays beside More");
             assert_eq!(brush.end + GAP, layout.more.start);

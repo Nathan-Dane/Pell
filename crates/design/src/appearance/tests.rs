@@ -173,7 +173,7 @@ fn default_geometry_matches_the_kit_scale() {
     let window = theme.surface(SurfaceRole::Window);
     assert_eq!(
         (island.radius, island.inset, island.inner_radius()),
-        (10., 4., 6.)
+        (10., 3., 7.)
     );
     assert_eq!(
         (menu.radius, menu.inset, menu.inner_radius()),
@@ -378,7 +378,7 @@ fn solid_fallback_uses_the_effective_fills_and_sizes() {
 
     for (role, radius, inset, light, dark) in [
         (Window, 0., 0., 0xfafafa, 0x1b1b1b),
-        (Island, 10., 4., 0xffffff, 0x292929),
+        (Island, 10., 3., 0xffffff, 0x292929),
         (Space, 12., 5., 0xebebeb, 0x202020),
         (SpaceSheet, 12., 5., 0xebebeb, 0x202020),
         (Dock(DockSide::Left), 0., 12., 0xebebeb, 0x202020),

@@ -95,7 +95,7 @@ fn modal_sizes_preserve_the_rail_and_touch_thresholds() {
 }
 
 pub const EDGE: f32 = 14.;
-pub const TOP: f32 = 11.;
+pub const TOP: f32 = 8.;
 pub const GROUP: f32 = CONTROL_HEIGHT + 2. * ISLAND_INSET;
 pub const CLEAR: f32 = 16.;
 pub const COMPACT_WIDTH: f32 = 630.;
@@ -113,9 +113,9 @@ pub fn header(width: f32) -> Header {
     let (edge, gap, button) = if width <= COMPACT_WIDTH {
         (4., 3., 26.)
     } else if width <= MEDIUM_WIDTH {
-        (10., 7., 30.)
+        (8., 7., CONTROL_HEIGHT)
     } else {
-        (EDGE, GAP, CONTROL_HEIGHT)
+        (8., GAP, CONTROL_HEIGHT)
     };
     Header { edge, gap, button }
 }
@@ -230,9 +230,9 @@ mod tests {
     fn fractional_widths_keep_inclusive_header_breakpoints() {
         for (width, expected) in [
             (630., (4., 3., 26.)),
-            (630.25, (10., 7., 30.)),
-            (930., (10., 7., 30.)),
-            (930.25, (14., 10., 32.)),
+            (630.25, (8., 7., CONTROL_HEIGHT)),
+            (930., (8., 7., CONTROL_HEIGHT)),
+            (930.25, (8., 10., 28.)),
         ] {
             let h = header(width);
             assert_eq!((h.edge, h.gap, h.button), expected);
@@ -254,8 +254,8 @@ mod tests {
             (stacked.history_left, stacked.history_bottom),
             (178.25, 88.5)
         );
-        assert_eq!(stacked.insets.below, 144.5);
-        assert_eq!(stacked.insets.end, 144.5);
+        assert_eq!(stacked.insets.below, 138.5);
+        assert_eq!(stacked.insets.end, 138.5);
     }
 
     fn assert_endpoints(insets: Insets, height: f32, row: f32) {
@@ -298,15 +298,15 @@ mod tests {
             }),
             sheet_open: false,
         });
-        assert_eq!(layout.clearance, 137.);
+        assert_eq!(layout.clearance, 121.);
         let mut insets = document(420.25, true, 74., 100., 32.).insets;
         let original = insets;
         layout.apply_clearance(&mut insets);
         assert_eq!(
             insets,
             Insets {
-                below: 137.,
-                end: 137.,
+                below: 121.,
+                end: 132.,
                 ..original
             }
         );

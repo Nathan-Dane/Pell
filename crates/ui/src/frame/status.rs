@@ -1119,7 +1119,7 @@ mod tests {
         assert_eq!(fit_metrics(quiet, additions, fits), 2);
         let mut idle = place(quiet + additions.iter().sum::<f32>());
         grow_document(&mut idle, LINE_HEIGHT);
-        assert_eq!(idle.status.expect("idle status").shell.height, 32.);
+        assert_eq!(idle.status.expect("idle status").shell.height, 28.);
 
         // A size warning may drop counts, but history stays where it was.
         let warned = required_width(Some(150.), notice, separator);
@@ -1299,7 +1299,7 @@ mod tests {
             idle.status.expect("idle status is visible").document
         );
         let width = status.selection.expect("selection has an upper row").width;
-        assert_eq!(width, 146.);
+        assert_eq!(width, 153.);
         assert_eq!(
             SelectionFit::measure(width, 102., true),
             SelectionFit {
@@ -1309,7 +1309,7 @@ mod tests {
             }
         );
         assert_eq!(
-            SelectionFit::measure(width, 134., true),
+            SelectionFit::measure(width, 141., true),
             SelectionFit {
                 glyph: false,
                 gap: 6.,
@@ -1317,7 +1317,7 @@ mod tests {
             }
         );
         assert_eq!(
-            SelectionFit::measure(width, 142., true),
+            SelectionFit::measure(width, 149., true),
             SelectionFit {
                 glyph: false,
                 gap: 2.,
@@ -1339,6 +1339,6 @@ mod tests {
         assert_eq!(wrapped.height, 35.);
         assert_eq!(wrapped.bottom, upper.bottom);
         assert_eq!(status.document, document);
-        assert_eq!(status.shell.height, 68.);
+        assert_eq!(status.shell.height, 64.);
     }
 }

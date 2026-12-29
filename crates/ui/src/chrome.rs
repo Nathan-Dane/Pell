@@ -460,9 +460,9 @@ fn header_buttons_follow_window_width_without_affecting_the_document() {
     for (width, edge, gap, button) in [
         (430., 4., 3., 26.),
         (630., 4., 3., 26.),
-        (631., 10., 7., 30.),
-        (930., 10., 7., 30.),
-        (931., 14., 10., 32.),
+        (631., 8., 7., 28.),
+        (930., 8., 7., 28.),
+        (931., 8., 10., 28.),
     ] {
         for caption in [Caption::TrafficLights, Caption::System] {
             let frame = Chrome::layout(caption, px(width));
@@ -599,8 +599,8 @@ fn drag_clears_whole_islands_and_reclaims_absent_controls() {
                     view: !identity,
                     workspace: None,
                 });
-                assert_eq!(band.top, px(11.));
-                assert_eq!(band.bottom, px(51.));
+                assert_eq!(band.top, px(8.));
+                assert_eq!(band.bottom, px(42.));
                 assert_eq!(band.leading_start, frame.new_left());
                 assert_eq!(band.leading_end, frame.new_left() + single);
                 assert_eq!(band.trailing_start + offset, frame.trailing);
@@ -647,19 +647,19 @@ fn empty_space_above_and_beside_islands_drags_without_covering_controls() {
         };
         for x in [
             frame.new_left(),
-            frame.new_left() + px(33.),
+            frame.new_left() + px(31.),
             px(430.) - frame.trailing - frame.file_island_width(),
             px(430.) - frame.trailing - px(1.),
         ] {
-            assert!(drag(x, 9.));
-            assert!(!drag(x, 11.));
-            assert!(!drag(x, 50.));
+            assert!(drag(x, 7.));
+            assert!(!drag(x, 8.));
+            assert!(!drag(x, 41.));
         }
         let buttons = px(if win { 410. } else { 22. });
         assert!(!drag(buttons, 18.));
-        assert!(drag(buttons, 49.));
+        assert_eq!(drag(buttons, 41.), win);
         assert!(drag(px(175.), 31.));
-        assert!(!drag(px(175.), 51.));
+        assert!(!drag(px(175.), 42.));
     }
 }
 

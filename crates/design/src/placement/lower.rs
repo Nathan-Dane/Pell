@@ -2,7 +2,8 @@ use super::{CLEAR, EDGE, GAP, Insets};
 use crate::ISLAND_INSET;
 
 const STACK_GAP: f32 = 8.;
-const DOCUMENT_HEIGHT: f32 = 24.;
+const BOTTOM: f32 = 8.;
+const DOCUMENT_HEIGHT: f32 = 22.;
 const SELECTION_HEIGHT: f32 = 26.;
 const ROW_GAP: f32 = 1.;
 const STATUS_PADDING: f32 = 2. * ISLAND_INSET;
@@ -146,7 +147,7 @@ pub fn lower(input: LowerInput) -> LowerLayout {
     let centered = left + (width - tools_width) / 2.;
     let mut tools = (tools_width > 0.).then_some(LowerBounds {
         left: centered,
-        bottom: EDGE,
+        bottom: BOTTOM,
         width: tools_width,
         height: input.tools_height,
     });
@@ -169,7 +170,7 @@ pub fn lower(input: LowerInput) -> LowerLayout {
         let document_shell_width = document_width + 2. * padding;
 
         let (bottom, selection_width_limit) = match &mut tools {
-            Some(tools) if stacked => (EDGE + tools.height + STACK_GAP, width),
+            Some(tools) if stacked => (BOTTOM + tools.height + STACK_GAP, width),
             Some(tools) => {
                 let occupied = document_shell_width + gap;
                 let room = match status.side {
@@ -182,9 +183,9 @@ pub fn lower(input: LowerInput) -> LowerLayout {
                         right - (tools.left + tools_width) - gap
                     }
                 };
-                (EDGE, room.max(0.))
+                (BOTTOM, room.max(0.))
             }
-            None => (EDGE, width),
+            None => (BOTTOM, width),
         };
         let aligned_left = |row_width| match status.side {
             StatusSide::Left => left,
@@ -276,8 +277,8 @@ mod tests {
                 let idle = lower(input);
                 let status = idle.status.expect("fixture has room for status");
                 assert_eq!(status.stacked, stacked);
-                assert_eq!(status.shell.height, 32.);
-                assert_eq!(status.shell.bottom, if stacked { 62. } else { 14. });
+                assert_eq!(status.shell.height, 28.);
+                assert_eq!(status.shell.bottom, if stacked { 56. } else { 8. });
                 assert_eq!(status.selection, None);
 
                 for measured in [80., 900.] {
@@ -292,10 +293,10 @@ mod tests {
                     assert_eq!(active.tools, idle.tools);
                     assert_eq!(selected.document, status.document);
                     assert_eq!(selected.shell.bottom, status.shell.bottom);
-                    assert_eq!(selected.shell.height, 59.);
-                    assert_eq!(row.bottom, status.document.bottom + 25.);
+                    assert_eq!(selected.shell.height, 55.);
+                    assert_eq!(row.bottom, status.document.bottom + 23.);
                     assert_eq!(row.height, 26.);
-                    assert_eq!(row.left + row.width, width - 18.);
+                    assert_eq!(row.left + row.width, width - 17.);
                     assert!(row.width <= measured);
                     if !stacked {
                         let tools = active.tools.expect("fixture has room for tools");
@@ -335,7 +336,7 @@ mod tests {
 
     #[test]
     fn panel_insets_shift_tools_only_when_the_document_row_needs_space() {
-        for (side, expected) in [(StatusSide::Left, 282.25), (StatusSide::Right, 189.75)] {
+        for (side, expected) in [(StatusSide::Left, 280.25), (StatusSide::Right, 191.75)] {
             let mut input = input(600.5, side, SelectionKind::Text);
             input.left_inset = 100.25;
             input.right_inset = 40.25;
@@ -371,7 +372,7 @@ mod tests {
                     .selection
                     .expect("fixture shows selection details")
                     .width,
-                203.75
+                205.75
             );
         }
     }
@@ -399,7 +400,7 @@ mod tests {
             // The pane's center, not the client's.
             assert_eq!(centered + 37., (100.25 + 720.25) / 2.);
             let limit = status.centered_width_limit;
-            assert_eq!(limit, 241.);
+            assert_eq!(limit, 243.);
             assert_eq!(place(limit).0, centered);
             assert_eq!((place(limit + 1.).0 - centered).abs(), 1.);
         }
@@ -429,7 +430,7 @@ mod tests {
         let status = lower(input).status.expect("fixture has room for status");
         assert!(!status.stacked);
         assert_eq!(status.selection, None);
-        assert_eq!(status.shell.height, 32.);
+        assert_eq!(status.shell.height, 28.);
 
         input.status = None;
         input.tools_width = 500.;
@@ -459,7 +460,7 @@ mod tests {
             assert!(!status.stacked);
             assert_eq!(status.selection, None);
             assert_eq!(status.shell.width, 34.);
-            assert_eq!(status.document.width, 26.);
+            assert_eq!(status.document.width, 28.);
             assert_eq!(tools.width, 358.);
             match side {
                 StatusSide::Left => {

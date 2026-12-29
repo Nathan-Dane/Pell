@@ -11,7 +11,7 @@ pub use controls::{ControlRecipe, ControlRole};
 pub use highlight::{HighlightRecipe, HighlightTone};
 
 pub const SPACING: [f32; 7] = [2., 4., 6., 8., 12., 16., 20.];
-pub const CONTROL_HEIGHTS: [f32; 4] = [24., 28., crate::CONTROL_HEIGHT, 36.];
+pub const CONTROL_HEIGHTS: [f32; 4] = [24., crate::CONTROL_HEIGHT, 32., 36.];
 /// Each size has its own drawing. Never scale an icon to another size.
 pub const ICON_SIZES: [f32; 3] = [16., 18., 24.];
 /// Chevrons, close, checks and other small controls.

@@ -463,18 +463,18 @@ mod tests {
         assert!(place(&grid, 1080.).layout.status.is_none());
         grid.set_selected(Some((0, 0)));
         assert!(place(&grid, 430.).layout.status.is_none());
-        for width in [630., 631., 760., 762., 763., 1080.] {
+        for width in [630., 631., 754., 756., 757., 1080.] {
             let placement = place(&grid, width);
             let status = placement.layout.status.expect("visible position");
             assert_eq!(
                 placement.labels,
                 [("Row 0 · Col 1".into(), 72.), ("11 × 3".into(), 72.)]
             );
-            assert_eq!(status.show_details, width >= 763.);
+            assert_eq!(status.show_details, width >= 757.);
             let count = if status.show_details { 2. } else { 1. };
             assert_eq!(
                 status.bounds.right - status.bounds.left,
-                8. + count * (72. + 12.) + (count - 1.) * 2.
+                6. + count * (72. + 12.) + (count - 1.) * 2.
             );
         }
     }

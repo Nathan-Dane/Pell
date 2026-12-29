@@ -569,11 +569,11 @@ mod tests {
 
     #[test]
     fn selection_keeps_the_document_row_and_history_anchored() {
-        // Two 14 px margins, 74 px history, a 10 px gap, and a 224 px text budget.
+        // Two 14 px margins, 64 px history, a 10 px gap, and a 224 px text budget.
         for (width, stacked) in [
-            (335.75, true),
-            (336., false),
-            (336.25, false),
+            (325.75, true),
+            (326., false),
+            (326.25, false),
             (740.25, false),
         ] {
             let mut idle = status::lower(width, 180., None, true, false);
@@ -589,7 +589,7 @@ mod tests {
                     .expect("idle document status is visible")
                     .shell
                     .height,
-                32.
+                28.
             );
             assert_eq!(
                 active
@@ -597,7 +597,7 @@ mod tests {
                     .expect("selection status is visible")
                     .shell
                     .height,
-                59.
+                55.
             );
             // A wrapped disclosure grows both layouts by the same amount.
             status::grow_document(&mut idle, 40.);
@@ -630,6 +630,6 @@ mod tests {
             .expect("document status remains visible behind the sheet");
         assert_eq!(status.document.width, 180.);
         assert_eq!(status.selection, None);
-        assert_eq!(status.shell.height, 32.);
+        assert_eq!(status.shell.height, 28.);
     }
 }

@@ -99,14 +99,14 @@ mod tests {
                 file + 2. * ISLAND_INSET,
             );
             assert!(plus.right < identity.left && identity.right < trailing);
-            assert_eq!((identity.top, identity.bottom), (15., 47.));
+            assert_eq!((identity.top, identity.bottom), (11., 39.));
             assert_eq!(
                 identity.right - identity.left,
                 if width <= 630. { 26. } else { 120. }
             );
             let client = (width, 390.);
-            assert_eq!(Fit::new(client, plus, false, None).origin(80.).1, 53.);
-            assert_eq!(Fit::new(client, identity, true, None).origin(80.).1, 53.);
+            assert_eq!(Fit::new(client, plus, false, None).origin(80.).1, 45.);
+            assert_eq!(Fit::new(client, identity, true, None).origin(80.).1, 45.);
         }
     }
 

@@ -39,9 +39,10 @@ use std::{cell::Cell, ops::Range, path::Path, rc::Rc};
 
 const SEARCH_BYTES: usize = 256;
 const LABEL_LINE: f32 = 16.;
-/// A folder's name and the note below it share the height of one row.
-const NOTED_LABEL_TOP: f32 = 1.;
-const NOTE_TOP: f32 = 16.;
+/// A folder's name and the note below it share the height of one row. Their lines
+/// overlap by less than the room that each leaves around its letters.
+const NOTED_LABEL_TOP: f32 = 0.;
+const NOTE_TOP: f32 = 14.;
 const NOTE_LINE: f32 = 14.;
 const FOLDER_WEIGHT: FontWeight = FontWeight::MEDIUM;
 /// The line under the search in more contrast.
@@ -1035,7 +1036,7 @@ impl Host {
                 .top(px(SECTION_GAP))
                 .left_0()
                 .w_full()
-                .h(px(ROW_PITCH - 2.))
+                .h(px(ROW_HEIGHT))
                 .px(px(9.))
                 .flex()
                 .items_center()
@@ -1129,6 +1130,7 @@ impl Host {
         .relative()
         .flex_none()
         .p_0()
+        .min_h_0()
         .w(px(place.face.width))
         .h(px(place.face.height));
         // Children start inside the border that a button reserves for focus.
@@ -1550,7 +1552,7 @@ mod tests {
         assert!(!short.at_end);
         // The focused row stays in view through any change of its measures.
         let scaled = List {
-            pitch: 33.6,
+            pitch: 28.8,
             ..long
         };
         let ruled = List { start: 4., ..long };
@@ -1614,7 +1616,7 @@ mod tests {
         assert!(stand.moved(shorter, at));
         // Its row moves with a scroll, or when too few rows are left below it.
         let at = long.reveal(20, 0.);
-        assert!(stand.moved(long, at + 34.));
+        assert!(stand.moved(long, at + ROW_PITCH));
         assert!(stand.moved(list(300., 21), at));
     }
 
@@ -2290,6 +2292,9 @@ mod tests {
     #[test]
     fn a_folder_note_fits_below_the_name_in_its_row() {
         let row = browser::row(180., 9, RowKind::Folder);
-        assert!(NOTE_TOP + NOTE_LINE <= row.face.height);
+        assert!(NOTED_LABEL_TOP >= 0. && NOTE_TOP + NOTE_LINE <= row.face.height);
+        // The letters of both stay apart, though their lines overlap.
+        let room = row.label.height - pell_design::LABEL_SIZE;
+        assert!(NOTED_LABEL_TOP + LABEL_LINE - NOTE_TOP < room);
     }
 }

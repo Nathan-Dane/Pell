@@ -51,7 +51,7 @@ const SPLITTER: usize = 5;
 const FIRST_ITEM: usize = 6;
 const CONTROLS: usize = FIRST_ITEM + popup::MAX_ITEMS;
 /// The narrowest place for file messages beside a sheet. The default width
-/// leaves this much in the smallest window. A wider sheet lists them inside.
+/// leaves more in the smallest window. A wider sheet lists them inside.
 const NOTICE_LANE: f32 = 156.;
 
 fn control_id(slot: usize) -> ControlId {
@@ -1558,7 +1558,7 @@ mod tests {
             end: client,
         };
         let mut sidebar = Sidebar::default();
-        for (client, start) in [(734., None), (735., Some(274.)), (1080., Some(274.))] {
+        for (client, start) in [(734., None), (735., Some(266.)), (1080., Some(266.))] {
             let place = sidebar.place(gpui::size(px(client), px(720.)), px(0.));
             let fits = place.docked;
             assert_eq!(fits, start.is_some());
@@ -1582,6 +1582,7 @@ mod tests {
         use pell_design::placement::panels::MAX_WIDTH;
         for (client, saved, beside) in [
             (430., DEFAULT_WIDTH, true),
+            (430., 274., true),
             (430., 275., false),
             (430., MAX_WIDTH, false),
             (575., MAX_WIDTH, false),

@@ -7,12 +7,12 @@ use super::{
 };
 
 /// The width to save on reset. The visible panel is [`EDGE`] narrower.
-pub const DEFAULT_WIDTH: f32 = 274.;
+pub const DEFAULT_WIDTH: f32 = 266.;
 /// One keyboard resize.
 pub const RESIZE_STEP: f32 = 12.;
-pub const PANEL_RADIUS: f32 = 16.;
+pub const PANEL_RADIUS: f32 = 12.;
 /// Between the panel's edge and everything inside it.
-pub const PANEL_PADDING: f32 = 10.;
+pub const PANEL_PADDING: f32 = 8.;
 /// Search and the tool beside it.
 pub const TOOL_RADIUS: f32 = 7.;
 /// Rows, their context controls and the location buttons.
@@ -22,15 +22,17 @@ pub const FOCUS_INSIDE: f32 = 2.;
 /// Painted outside the search field while its input has focus.
 pub const SEARCH_FOCUS_OUTSIDE: f32 = 1.;
 /// A row's own height.
-pub const ROW_HEIGHT: f32 = 32.;
+pub const ROW_HEIGHT: f32 = 28.;
 /// From one row to the next, including the gap after each row.
-pub const ROW_PITCH: f32 = ROW_HEIGHT + GAP;
+pub const ROW_PITCH: f32 = ROW_HEIGHT + ROW_GAP;
 /// Between the search and whatever rests below it.
 pub const SECTION_GAP: f32 = 8.;
 /// Below the search, where more contrast rules off a scrolled list.
 pub const SCROLL_RULE_TOP: f32 = 3.;
 
+/// Between controls that stand side by side.
 const GAP: f32 = 2.;
+const ROW_GAP: f32 = 1.;
 /// The share of a row's face still in view when it begins to fade out.
 const FADE_FROM: f32 = 0.75;
 /// The opacity of the last sliver of a row at the panel's edge.
@@ -44,7 +46,7 @@ const SORT_WIDTH: f32 = 28.;
 const ICON: f32 = 16.;
 /// The width of Back and of a row's options.
 const NARROW_BUTTON: f32 = 26.;
-const INDENT: f32 = 17.;
+const INDENT: f32 = 16.;
 const MAX_DEPTH: usize = 4;
 /// Deep rows keep most of a narrow tree for their names.
 const MAX_INDENT: f32 = 0.23;
@@ -509,12 +511,8 @@ pub struct Row {
 pub fn row(tree_width: f32, depth: usize, kind: RowKind) -> Row {
     let indent = (INDENT * depth.min(MAX_DEPTH) as f32).min(tree_width * MAX_INDENT);
     let face = Area::new(indent, 0., tree_width - indent, ROW_HEIGHT);
-    let context = Area::new(
-        tree_width - NARROW_BUTTON,
-        (ROW_HEIGHT - TOOL_HEIGHT) / 2.,
-        NARROW_BUTTON,
-        TOOL_HEIGHT,
-    );
+    // As high as the row, so it never reaches into the next one.
+    let context = Area::new(tree_width - NARROW_BUTTON, 0., NARROW_BUTTON, ROW_HEIGHT);
     let target = Area::new(indent, 0., context.left - GAP - indent, ROW_HEIGHT);
     let icon = target.icon(22., ICON);
     let label = icon.right() + 6.;

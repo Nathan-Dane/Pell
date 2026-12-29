@@ -29,8 +29,8 @@ fn the_panel_keeps_one_inset_at_every_size() {
         (WIDE, true, 641.),
     ] {
         let place = open(client);
-        assert_eq!(place.panel, area(14., 65., 260., height));
-        assert_eq!(place.splitter, Some(area(270., 77., 8., height - 24.)));
+        assert_eq!(place.panel, area(14., 65., 252., height));
+        assert_eq!(place.splitter, Some(area(262., 77., 8., height - 24.)));
         assert_eq!(place.docked, docked);
         let start = if docked { DEFAULT_WIDTH } else { 0. };
         assert_eq!((place.pane.start, place.pane.end), (start, client.0));
@@ -74,19 +74,19 @@ fn a_full_panel_covers_the_document_without_moving_it() {
 #[test]
 fn a_saved_width_is_capped_by_the_room_beside_a_dock_or_sheet() {
     for (client, docked, saved, reserved) in [
-        (430., false, DEFAULT_WIDTH, 274.),
+        (430., false, DEFAULT_WIDTH, 266.),
         (430., false, MAX_WIDTH, 365.),
         (484., false, MAX_WIDTH, 419.),
         (485., false, MAX_WIDTH, 420.),
         (734., false, MAX_WIDTH, 420.),
-        (734.75, false, DEFAULT_WIDTH, 274.),
-        (735., true, DEFAULT_WIDTH, 274.),
+        (734.75, false, DEFAULT_WIDTH, 266.),
+        (735., true, DEFAULT_WIDTH, 266.),
         (735., true, MAX_WIDTH, 330.),
         (824., true, MAX_WIDTH, 419.),
         (825., true, MAX_WIDTH, 420.),
         (5120., true, MAX_WIDTH, 420.),
         (1080., true, 0., 210.),
-        (1080., true, f32::NAN, 274.),
+        (1080., true, f32::NAN, 266.),
     ] {
         let place = place((client, 510.), 0., saved);
         assert_eq!(place.docked, docked, "{client}");
@@ -109,7 +109,7 @@ fn panel_widths_are_whole_pixels() {
         assert_eq!(limits(client, saved).width, reserved, "{client}");
     }
     assert_eq!(resize(DEFAULT_WIDTH, 300.5), Some(301.));
-    assert_eq!(resize(DEFAULT_WIDTH, 274.4), None);
+    assert_eq!(resize(DEFAULT_WIDTH, 266.4), None);
 }
 
 #[test]
@@ -188,13 +188,13 @@ fn the_toolbar_keeps_its_place_while_filtering() {
     let place = open(DEFAULT);
     let empty = place.contents(LocationRow::Hidden, false);
     assert_eq!(empty.location, None);
-    assert_eq!(empty.search.field, area(24., 75., 210., 30.));
-    assert_eq!(empty.search.icon, area(32., 82., 16., 16.));
-    assert_eq!(empty.search.input, area(54., 75., 172., 30.));
+    assert_eq!(empty.search.field, area(22., 73., 206., 30.));
+    assert_eq!(empty.search.icon, area(30., 80., 16., 16.));
+    assert_eq!(empty.search.input, area(52., 73., 168., 30.));
     assert_eq!(empty.search.clear, None);
     assert_eq!(
         empty.sort,
-        button(area(236., 75., 28., 30.), area(242., 82., 16., 16.))
+        button(area(230., 73., 28., 30.), area(236., 80., 16., 16.))
     );
     // The row is full: only the usual gap separates search from Sort, and Sort
     // ends level with the tree.
@@ -202,10 +202,10 @@ fn the_toolbar_keeps_its_place_while_filtering() {
     assert_eq!(empty.sort.target.right(), empty.tree.right());
 
     let filtered = place.contents(LocationRow::Hidden, true);
-    assert_eq!(filtered.search.input, area(54., 75., 138., 30.));
+    assert_eq!(filtered.search.input, area(52., 73., 134., 30.));
     assert_eq!(
         filtered.search.clear,
-        Some(button(area(198., 78., 28., 24.), area(204., 82., 16., 16.)))
+        Some(button(area(192., 76., 28., 24.), area(198., 80., 16., 16.)))
     );
     assert_eq!(filtered.search.field, empty.search.field);
     assert_eq!(filtered.sort, empty.sort);
@@ -220,22 +220,22 @@ fn a_location_row_moves_the_toolbar_and_tree_together() {
     let location = away.location.expect("location row");
     assert_eq!(
         location.back,
-        Some(button(area(24., 74., 26., 30.), area(32., 81., 16., 16.)))
+        Some(button(area(22., 72., 26., 30.), area(30., 79., 16., 16.)))
     );
     assert_eq!(
         location.browse,
-        button(area(52., 74., 212., 30.), area(58., 81., 16., 16.))
+        button(area(50., 72., 208., 30.), area(56., 79., 16., 16.))
     );
-    assert_eq!(location.label, area(82., 74., 176., 30.));
+    assert_eq!(location.label, area(80., 72., 172., 30.));
     assert_eq!(away.search.field.top, root.search.field.top + 36.);
-    assert_eq!(away.sort.target.top, 111.);
-    assert_eq!(away.tree.top, 149.);
+    assert_eq!(away.sort.target.top, 109.);
+    assert_eq!(away.tree.top, 147.);
 
     // Without history the location uses the whole row.
     let current = place.contents(LocationRow::Current, false);
     let location = current.location.expect("location row");
     assert_eq!(location.back, None);
-    assert_eq!(location.browse.target, area(24., 74., 240., 30.));
+    assert_eq!(location.browse.target, area(22., 72., 236., 30.));
     assert_eq!(current.tree, away.tree);
 }
 
@@ -437,13 +437,13 @@ fn a_change_of_scale_keeps_a_deep_row_where_it_was() {
     let at = |scale| at_scale(300., 2000, scale);
     let (one, larger) = (at(1.), at(1.25));
     assert!(
-        near(larger.pitch, 33.6) && near(larger.face, 32.),
+        near(larger.pitch, 28.8) && near(larger.face, 28.),
         "{larger:?}"
     );
     for (before, after) in [(one, larger), (larger, one)] {
         // The first row in view, and a focused one below it.
         let scrolled = before.row_top(1000, 0.) - 100.;
-        let first = (997..1000)
+        let first = (990..1000)
             .find(|&row| before.touches(before.row_top(row, scrolled)))
             .expect("a row above");
         assert!(!after.shows(1000, scrolled), "the offset alone loses it");
@@ -530,12 +530,12 @@ fn a_corner_rises_from_nothing_to_its_radius() {
 #[test]
 fn files_align_with_folders_at_each_depth() {
     let folder = row(240., 0, RowKind::Folder);
-    assert_eq!(folder.face, area(0., 0., 240., 32.));
-    assert_eq!(folder.target, area(0., 0., 212., 32.));
-    assert_eq!(folder.disclosure, Some(area(4., 8., 12., 16.)));
-    assert_eq!(folder.icon, area(22., 8., 16., 16.));
-    assert_eq!(folder.label, area(44., 8., 168., 16.));
-    assert_eq!(folder.context, area(214., 1., 26., 30.));
+    assert_eq!(folder.face, area(0., 0., 240., 28.));
+    assert_eq!(folder.target, area(0., 0., 212., 28.));
+    assert_eq!(folder.disclosure, Some(area(4., 6., 12., 16.)));
+    assert_eq!(folder.icon, area(22., 6., 16., 16.));
+    assert_eq!(folder.label, area(44., 6., 168., 16.));
+    assert_eq!(folder.context, area(214., 0., 26., 28.));
 
     let file = row(240., 0, RowKind::File);
     assert_eq!(file.disclosure, None);
@@ -548,10 +548,10 @@ fn files_align_with_folders_at_each_depth() {
     );
 
     let child = row(240., 1, RowKind::File);
-    assert_eq!(child.face, area(17., 0., 223., 32.));
-    assert_eq!(child.target, area(17., 0., 195., 32.));
-    assert_eq!((child.icon.left, child.label.left), (39., 61.));
-    assert_eq!(child.label.width, 151.);
+    assert_eq!(child.face, area(16., 0., 224., 28.));
+    assert_eq!(child.target, area(16., 0., 196., 28.));
+    assert_eq!((child.icon.left, child.label.left), (38., 60.));
+    assert_eq!(child.label.width, 152.);
     assert_eq!(child.context, folder.context);
 }
 
@@ -561,7 +561,7 @@ fn deep_rows_keep_room_for_a_name_at_the_narrowest_width() {
         let contents = place(WIDE, 0., saved).contents(LocationRow::Hidden, true);
         assert!(contents.search.input.width >= 40.);
         let width = contents.tree.width;
-        for (depth, indent) in [(3, 51_f32), (4, 68.), (400, 68.)] {
+        for (depth, indent) in [(3, 48_f32), (4, 64.), (400, 64.)] {
             let row = row(width, depth, RowKind::Folder);
             assert_eq!(row.face.left, indent.min(width * 0.23));
             assert!((row.face.right() - width).abs() < 0.01);
@@ -580,7 +580,7 @@ fn a_popup_starts_with_its_trigger_and_stays_in_the_window() {
         .sort
         .target;
     let placed = popup(DEFAULT, sort, 120.);
-    assert_eq!((placed.left, placed.top), (236., 111.));
+    assert_eq!((placed.left, placed.top), (230., 109.));
     assert_eq!((placed.width, placed.max_height), (294., 430.));
 
     // In the smallest window the same control is past the middle. Its menu would

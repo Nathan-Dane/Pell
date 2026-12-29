@@ -798,7 +798,7 @@ mod tests {
             !sidebar.end_drag(),
             "a later Escape belongs to the document"
         );
-        assert_eq!(sidebar.width, 314.);
+        assert_eq!(sidebar.width, DEFAULT_WIDTH + 40.);
     }
 
     #[test]
@@ -920,7 +920,7 @@ mod tests {
                 let change = Change::from_key(key).expect("resize key");
                 (sidebar.resize(change, client), sidebar.width)
             };
-            assert_eq!(press("right"), (true, 286.));
+            assert_eq!(press("right"), (true, DEFAULT_WIDTH + RESIZE_STEP));
             assert_eq!(press("left"), (true, DEFAULT_WIDTH));
             assert_eq!(press("home"), (true, MIN_WIDTH));
             assert_eq!(press("left"), (false, MIN_WIDTH));

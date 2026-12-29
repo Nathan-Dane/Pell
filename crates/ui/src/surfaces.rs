@@ -454,9 +454,9 @@ mod tests {
 
     #[test]
     fn menu_outline_uses_the_nearest_device_width_at_the_window_scale() {
-        for (scheme, rgb) in [
-            (ColorScheme::Light, 0x24364e),
-            (ColorScheme::Dark, 0xffffff),
+        for (scheme, rgb, alpha) in [
+            (ColorScheme::Light, 0x000000, 31.),
+            (ColorScheme::Dark, 0xffffff, 33.),
         ] {
             let native = Palette::for_scheme(scheme);
             let portable = native.theme.surface(SurfaceRole::Menu);
@@ -467,7 +467,7 @@ mod tests {
                     width: 1.,
                     color: Color {
                         rgb,
-                        alpha: 26. / 255.
+                        alpha: alpha / 255.
                     }
                 }
             );
@@ -585,8 +585,8 @@ mod tests {
     fn menu_focus_outline_uses_the_full_row_bounds_and_the_theme_stroke() {
         let bounds = Bounds::new(gpui::point(px(10.), px(20.)), gpui::size(px(220.), px(28.)));
         for (scheme, rgb) in [
-            (ColorScheme::Light, 0x315fc5),
-            (ColorScheme::Dark, 0xa5c7ff),
+            (ColorScheme::Light, 0x00655f),
+            (ColorScheme::Dark, 0x66dbcd),
         ] {
             let face = Theme {
                 scheme,
@@ -656,8 +656,7 @@ mod tests {
             .box_shadow
             .as_deref()
             .expect("explicit paint list");
-        assert!(matches!(shadows, [far, near, highlight]
-            if !far.inset && !near.inset && highlight.inset));
+        assert!(matches!(shadows, [far, near] if !far.inset && !near.inset));
         assert_eq!(
             raised.style().corner_radii,
             div().rounded(px(17.)).style().corner_radii

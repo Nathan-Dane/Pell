@@ -169,6 +169,9 @@ impl Cache {
         if distance > (256. / scale).max(4. * em) {
             return Some(());
         }
+        // Unwrapped rows can extend far beyond the last surface. Reject
+        // distant glyphs once before testing the individual padded clips.
+        let (left, right) = horizontal_extent(&grid.clips);
         let dilation = self.text.glyph_dilation_for_color(super::super::color(ink));
         // Paint order need not be monotonic, so look at each position instead of
         // searching. Reject oversized runs in constant time before the scan.
@@ -185,6 +188,9 @@ impl Cache {
             budget.scan = budget.scan.checked_sub(run.glyphs.len())?;
             for glyph in &run.glyphs {
                 let x = f32::from(origin.x + glyph.position.x);
+                if x + reach.width < left || x - reach.width > right {
+                    continue;
+                }
                 let y = f32::from(baseline + glyph.position.y);
                 if !grid.clips.iter().any(|clip| {
                     !clip.is_empty()
@@ -214,6 +220,15 @@ impl Cache {
         }
         Some(())
     }
+}
+
+fn horizontal_extent(clips: &[Bounds<f32>]) -> (f32, f32) {
+    clips
+        .iter()
+        .filter(|clip| !clip.is_empty())
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(left, right), clip| {
+            (left.min(clip.left()), right.max(clip.right()))
+        })
 }
 
 // Match Window::paint_glyph and paint_emoji, including ties towards zero.
@@ -302,6 +317,16 @@ impl Mask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn horizontal_extent_includes_disjoint_halos_in_any_paint_order() {
+        let clips = [
+            Bounds::new(point(90., 25.), size(10., 20.)),
+            Bounds::new(point(-500., 0.), size(60., 0.)),
+            Bounds::new(point(-3.5, 0.), size(9., 7.)),
+        ];
+        assert_eq!(horizontal_extent(&clips), (-3.5, 100.));
+    }
 
     #[test]
     fn coverage_is_clipped_and_recolored_without_rasterizing_again() {

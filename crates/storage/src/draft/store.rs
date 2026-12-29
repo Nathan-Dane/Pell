@@ -651,7 +651,7 @@ impl Recovery {
                 .chain(remaining.as_slice().iter().map(|next| &next.journal))
                 .collect();
             check_only(&self.folder, lease, &held)?;
-            remove_journals(&self.folder, [seen.journal])?;
+            remove_journal(&self.folder, seen.journal)?;
         }
         remove_lease_and_folder(&self.folder, lease)
     }
@@ -859,8 +859,8 @@ impl Journal {
     /// Before changing anything this checks that the folder holds only the
     /// lease, still empty, and the journals this writer made, as the same
     /// files, even after a failed write. Otherwise it refuses and every file
-    /// stays. The same check comes again before the lease is removed. Nothing
-    /// is removed recursively.
+    /// stays. The same check covers the remaining names before each later
+    /// unlink, including the lease. Nothing is removed recursively.
     ///
     /// An error after removal began leaves one of these, all held by the lease
     /// until it returns:
@@ -883,8 +883,17 @@ impl Journal {
         // From here the journal takes no edits and claims nothing new.
         self.active = None;
         // A stale journal can be older than the base, so it goes first.
-        let journals = [self.stale.take(), self.base.take()].into_iter().flatten();
-        remove_journals(&self.folder, journals)?;
+        if let Some(stale) = self.stale.take() {
+            remove_journal(&self.folder, stale)?;
+            // The sync can outlast our ownership of the draft. A new owner
+            // or a new entry at the stale name must stop retirement here.
+            if let Some(base) = &self.base {
+                check_only(&self.folder, &self._lease.0, &[base])?;
+            }
+        }
+        if let Some(base) = self.base.take() {
+            remove_journal(&self.folder, base)?;
+        }
         remove_lease_and_folder(&self.folder, &self._lease.0)
     }
 
@@ -1008,14 +1017,11 @@ fn check_only(folder: &Path, lease: &File, journals: &[&Owned]) -> io::Result<()
     Ok(())
 }
 
-/// Remove each journal in order and sync, so a power loss cannot bring back
-/// an earlier one without the ones after it.
-fn remove_journals(folder: &Path, journals: impl IntoIterator<Item = Owned>) -> io::Result<()> {
-    for owned in journals {
-        remove_held(&owned.file, &journal_path(folder, owned.start))?;
-        sync_folder(folder)?;
-    }
-    Ok(())
+/// Sync each unlink before checking ownership for the next one, so a power
+/// loss cannot bring back an earlier journal without the ones after it.
+fn remove_journal(folder: &Path, owned: Owned) -> io::Result<()> {
+    remove_held(&owned.file, &journal_path(folder, owned.start))?;
+    sync_folder(folder)
 }
 
 /// Pell never writes to a lease, so content there is unknown.

@@ -1122,6 +1122,56 @@ fn a_failed_start_keeps_a_replaced_journal_or_lease() -> io::Result<()> {
 }
 
 #[test]
+#[cfg(unix)]
+fn retirement_rechecks_ownership_after_the_stale_unlink() -> io::Result<()> {
+    for replace_lease in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let store = store(&dir);
+        let writer = with_stale(&store)?;
+        let id = writer.id();
+        let folder = store.folder(id);
+        let base = journal_path(&folder, 2);
+        let bytes = fs::read(&base)?;
+        let other = Store::open_existing(&store.root, 8)?.expect("second store");
+        let replacement = Rc::new(RefCell::new(None));
+        let held = replacement.clone();
+        let stale = journal_path(&folder, 1);
+        let lease = folder.join(LEASE);
+        PROBE.set(Some(Box::new(move || {
+            // The folder sync is the first step after the stale unlink.
+            if !stale.exists() && held.borrow().is_none() {
+                if replace_lease {
+                    replace_file(&lease).expect("replace lease");
+                    held.replace(Some(other.recover(id).expect("new owner")));
+                } else {
+                    fs::write(&stale, "foreign").expect("reuse stale name");
+                }
+            }
+        })));
+        let result = writer.retire();
+        PROBE.set(None);
+        let error = result.expect_err("ownership changed during retirement");
+        assert_eq!(fs::read(&base)?, bytes);
+        if replace_lease {
+            let owner = replacement.take().expect("replacement lease held");
+            assert_eq!(owner.prefix.as_ref().expect("current").text, "b!");
+            assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+            assert!(!journal_path(&folder, 1).exists());
+            assert_eq!(
+                store.recover(id).err().expect("still leased").kind(),
+                ErrorKind::WouldBlock
+            );
+            drop(owner);
+        } else {
+            assert_eq!(error.kind(), ErrorKind::DirectoryNotEmpty);
+            assert_eq!(fs::read(journal_path(&folder, 1))?, b"foreign");
+        }
+        assert_eq!(text(&store, id), ("b!".into(), 3));
+    }
+    Ok(())
+}
+
+#[test]
 fn retirement_succeeds_when_a_stale_journal_is_already_gone() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = store(&dir);

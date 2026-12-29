@@ -16,7 +16,7 @@
 //! the draft unless the host explicitly requests retirement.
 
 use crate::resources::{OwnedDocument, SavedText};
-use crate::{Delta, EDITABLE_LIMIT, OpenId, Session, Snapshot};
+use crate::{Delta, EDITABLE_LIMIT, OpenId, Rejection, Session, Snapshot};
 use pell_document::Revision;
 use pell_storage::draft::store::{Journal, Store};
 use std::io::{self, ErrorKind};

@@ -45,6 +45,12 @@ const _: () = assert!(align_of::<Buffer>() >= align_of::<FILE_FULL_DIR_INFO>());
 /// finished with its buffers when it returns.
 pub struct Folder(File);
 
+impl From<Folder> for File {
+    fn from(folder: Folder) -> Self {
+        folder.0
+    }
+}
+
 impl Folder {
     /// Open the folder at `path`, following links.
     pub fn open(path: &Path) -> io::Result<Self> {

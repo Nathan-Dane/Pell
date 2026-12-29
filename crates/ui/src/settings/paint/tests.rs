@@ -1,0 +1,375 @@
+//! The checked fixture runs through the real panel projection and the real
+//! control composition. Only the owner's callbacks are replaced, so this
+//! covers faces and targets, not mounted layout or native events.
+use super::{scene::Block, *};
+use gpui::accesskit::{Action, Node};
+use pell_views::preferences::{LineSpacing, ProfileIssue, StatusCounts, ThemeChoice, fixture};
+use std::time::Duration;
+
+#[derive(Default)]
+struct Recorder(RefCell<Vec<(Target, Node)>>);
+
+impl Ports for Recorder {
+    fn mount(&self, target: Target, face: Stateful<Div>) -> Stateful<Div> {
+        let mut node = Node::new(face.a11y_role().unwrap_or(Role::Unknown));
+        face.write_a11y_info(&mut node);
+        self.0.borrow_mut().push((target, node));
+        face
+    }
+    fn explain(&self, _: RowId, icon: Stateful<Div>) -> Stateful<Div> {
+        icon
+    }
+}
+
+fn style(touch: bool) -> Appearance {
+    Appearance {
+        palette: Palette::new(Default::default()),
+        caption: 0.,
+        increased_contrast: false,
+        reduced_motion: false,
+        reduced_transparency: false,
+        touch,
+    }
+}
+
+/// Compose every visible row and the open list, as the panel does.
+fn compose(panel: &Panel, touch: bool) -> Vec<(Target, Node)> {
+    let view = panel.present();
+    let fit = Layout::fit(if view.narrow { 430. } else { 820. }, 660.);
+    let widths = layout::Widths::measure(visible_rows(&view), |label| label.len() as f32 * 7.);
+    let mut motion = motion::rows::Rows::default();
+    motion.advance(&view, &widths, &motion::Clock::new(Instant::now(), false));
+    let ports = Recorder::default();
+    let scene = Scene {
+        view: &view,
+        fit,
+        style: style(touch),
+        values: Settings::default(),
+        cue: true,
+        hint: None,
+        widths: &widths,
+        motion: &motion,
+        grouped: 0.,
+        anchors: &Default::default(),
+        ports: &ports,
+    };
+    for row in visible_rows(&view) {
+        scene.row(row);
+    }
+    for entry in menu::entries(&view) {
+        scene.entry(&entry);
+    }
+    ports.0.into_inner()
+}
+
+/// Every target the visible content could offer.
+fn candidates(view: &Presentation<'_>) -> Vec<Target> {
+    let mut targets = Vec::new();
+    for row in visible_rows(view) {
+        let id = row.id;
+        targets.extend([
+            Target::Reset(id),
+            Target::Control(id),
+            Target::Decrease(id),
+            Target::Increase(id),
+        ]);
+        if let Control::Choice(options) | Control::Menu(options) = &row.control {
+            targets.extend(options.iter().map(|o| Target::Choice(id, o.id)));
+        }
+    }
+    if view.popup == Some(Target::Selector) {
+        targets.extend(view.navigation.iter().map(|n| Target::Page(n.destination)));
+    }
+    targets
+}
+
+fn check(panel: &Panel) {
+    for touch in [false, true] {
+        let view = panel.present();
+        let faces = compose(panel, touch);
+        for target in candidates(&view) {
+            let mounted: Vec<_> = faces.iter().filter(|(t, _)| *t == target).collect();
+            if view.offer(target).is_some() {
+                let [(_, node)] = mounted[..] else {
+                    panic!("{target:?} has {} faces", mounted.len())
+                };
+                assert_eq!(node.label(), view.label(target), "{target:?}");
+                assert_ne!(node.role(), Role::Unknown);
+            }
+            // The owner alone adds input, and only to a current offer.
+            for (_, node) in mounted {
+                for action in [Action::Click, Action::Focus] {
+                    assert!(!node.supports_action(action));
+                }
+            }
+        }
+    }
+}
+
+fn act(panel: &mut Panel, target: Target, input: Input) {
+    let offer = panel.present().offer(target).expect("offered");
+    assert!(panel.dispatch(&offer, input).is_some());
+}
+
+#[test]
+fn every_offer_has_exactly_one_face_in_every_state() {
+    for line_spacing in [
+        LineSpacing::Compact,
+        LineSpacing::Standard,
+        LineSpacing::Relaxed,
+    ] {
+        for (narrow, folded) in [(false, false), (false, true), (true, true)] {
+            let values = Settings {
+                line_spacing,
+                theme: ThemeChoice::Dark,
+                status_counts: StatusCounts::Hidden,
+                folders_first: true,
+                ..Settings::default()
+            };
+            let mut panel = Panel::new(fixture::catalog_for(values));
+            panel.set_layout(narrow, folded);
+            let pages: Vec<_> = panel
+                .present()
+                .navigation
+                .iter()
+                .map(|n| n.destination)
+                .collect();
+            for page in pages {
+                if narrow {
+                    act(&mut panel, Target::Selector, Input::Activate);
+                    check(&panel);
+                }
+                act(&mut panel, Target::Page(page), Input::Activate);
+                check(&panel);
+                let menus: Vec<_> = {
+                    let view = panel.present();
+                    visible_rows(&view)
+                        .map(|row| Target::Control(row.id))
+                        .filter(|t| trigger(&view, *t) && view.offer(*t).is_some())
+                        .collect()
+                };
+                for menu in menus {
+                    act(&mut panel, menu, Input::Activate);
+                    check(&panel);
+                    let focus = panel.present().focus;
+                    act(&mut panel, focus, Input::Escape);
+                }
+            }
+            act(&mut panel, Target::Search, Input::Search("e".into()));
+            check(&panel);
+        }
+    }
+}
+
+#[test]
+fn stepper_limits_and_plain_descriptions_offer_nothing() {
+    for (line_spacing, less, more) in [
+        (LineSpacing::Compact, false, true),
+        (LineSpacing::Standard, true, true),
+        (LineSpacing::Relaxed, true, false),
+    ] {
+        let panel = Panel::new(fixture::catalog_for(Settings {
+            line_spacing,
+            ..Settings::default()
+        }));
+        let view = panel.present();
+        let faces = compose(&panel, false);
+        let stepper = visible_rows(&view).next().expect("first row");
+        assert!(matches!(stepper.control, Control::Stepper { .. }));
+        for (target, enabled) in [
+            (Target::Decrease(stepper.id), less),
+            (Target::Increase(stepper.id), more),
+        ] {
+            let (_, node) = faces.iter().find(|(t, _)| *t == target).expect("both ends");
+            assert_eq!(view.offer(target).is_some(), enabled);
+            assert_eq!(node.role() == Role::Button, enabled);
+            assert_eq!(node.label().is_some(), enabled);
+        }
+        for row in visible_rows(&view) {
+            if let Control::Description { action, .. } = &row.control {
+                let shown = faces.iter().any(|(t, _)| *t == Target::Control(row.id));
+                assert_eq!(shown, action.is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn unavailable_options_keep_their_name_role_and_reason() {
+    let mut panel = Panel::new(fixture::catalog());
+    let mut seen = 0;
+    for folded in [false, true] {
+        panel.set_layout(false, folded);
+        let rows: Vec<_> = visible_rows(&panel.present()).cloned().collect();
+        for row in rows {
+            let (Control::Choice(options) | Control::Menu(options)) = &row.control else {
+                continue;
+            };
+            let option = options
+                .iter()
+                .find(|o| o.unavailable.is_some())
+                .expect("fixture has an unavailable option");
+            let menu = panel.present().is_menu(&row);
+            if menu {
+                act(&mut panel, Target::Control(row.id), Input::Activate);
+            }
+            let target = Target::Choice(row.id, option.id);
+            assert!(panel.present().offer(target).is_none());
+            let faces = compose(&panel, false);
+            let (_, node) = faces.iter().find(|(t, _)| *t == target).expect("visible");
+            assert_eq!(
+                node.role(),
+                if menu {
+                    Role::ListBoxOption
+                } else {
+                    Role::RadioButton
+                }
+            );
+            let name = labels::select(row.name, option.label);
+            assert_eq!(node.label(), Some(name.as_str()));
+            assert_eq!(node.description(), option.unavailable);
+            assert_eq!(
+                rows::explanations(&row),
+                [option.unavailable.expect("reason")]
+            );
+            if menu {
+                let focus = panel.present().focus;
+                act(&mut panel, focus, Input::Escape);
+            }
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 4);
+}
+
+#[test]
+fn groups_are_blocks_and_reveal_counts_them() {
+    let mut panel = Panel::new(fixture::catalog());
+    let fit = Layout::fit(820., 660.);
+    let view = panel.present();
+    let list = scene::blocks(&view, fit);
+    assert!(matches!(
+        list[..3],
+        [Block::Heading(..), Block::Explanation(_), Block::Row(_)]
+    ));
+    let headings = list.iter().filter(|b| matches!(b, Block::Heading(..)));
+    assert_eq!(headings.count(), 2);
+    for row in visible_rows(&view) {
+        let index = scene::focused(&list, Target::Control(row.id)).expect("row");
+        assert!(matches!(list[index], Block::Row(found) if found.id == row.id));
+    }
+    assert_eq!(
+        scene::focused(
+            &list,
+            Target::Increase(visible_rows(&view).next().expect("row").id)
+        ),
+        Some(2)
+    );
+    assert_eq!(scene::focused(&list, Target::Reload), None);
+
+    // Production pages declare no headings, so nothing is added to them.
+    let pages: Vec<_> = view.navigation[1..4]
+        .iter()
+        .map(|n| n.destination)
+        .collect();
+    for page in pages {
+        act(&mut panel, Target::Page(page), Input::Activate);
+        let view = panel.present();
+        let list = scene::blocks(&view, fit);
+        assert!(matches!(list[0], Block::Preview(..)));
+        assert!(list[1..].iter().all(|b| matches!(b, Block::Row(_))));
+    }
+}
+
+#[test]
+fn page_icons_follow_their_role_after_a_page_is_inserted() {
+    let icons = |panel: &Panel| -> Vec<_> {
+        let view = panel.present();
+        view.navigation
+            .iter()
+            .map(|n| menu::page_icon(n.icon))
+            .collect()
+    };
+    let shipped = [Icon::Light, Icon::TextDetails, Icon::Folder, Icon::Reset];
+    let production = Catalog::new(Settings::default(), Access::Editable);
+    assert_eq!(icons(&Panel::new(production)), shipped);
+    let inserted = icons(&Panel::new(fixture::catalog()));
+    assert_eq!(inserted[0], Icon::Settings);
+    assert_eq!(inserted[1..], shipped);
+}
+
+#[test]
+fn settled_rows_request_no_frames_for_small_and_large_lists() {
+    let panel = Panel::new(fixture::catalog());
+    let view = panel.present();
+    let sample: Vec<&Row> = visible_rows(&view).collect();
+    for count in [6, 100] {
+        // Repeated labels are measured once, whatever the number of rows.
+        let rows = || sample.iter().copied().cycle().take(count);
+        let mut shaped = 0;
+        layout::Widths::measure(rows(), |_| {
+            shaped += 1;
+            1.
+        });
+        let mut labels: Vec<_> = rows()
+            .flat_map(|row| {
+                let options = match &row.control {
+                    Control::Choice(options) | Control::Menu(options) => options.as_slice(),
+                    _ => &[],
+                };
+                options.iter().map(|o| o.label).chain([row.name])
+            })
+            .collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(shaped, labels.len());
+    }
+    let widths = layout::Widths::measure(visible_rows(&view), |_| 10.);
+    let mut motion = motion::rows::Rows::default();
+    let start = Instant::now();
+    for ms in [0, 16, 400] {
+        let clock = motion::Clock::new(start + Duration::from_millis(ms), false);
+        motion.advance(&view, &widths, &clock);
+        assert!(!clock.needs_frame());
+    }
+}
+
+#[test]
+fn recovery_offers_reload_for_every_settled_issue() {
+    for issue in [
+        ProfileIssue::Startup,
+        ProfileIssue::Retained,
+        ProfileIssue::Protected,
+        ProfileIssue::Stale,
+        ProfileIssue::Busy,
+        ProfileIssue::Save,
+    ] {
+        let state = Snapshot {
+            revision: 1,
+            values: Settings::default(),
+            access: Access::ReadOnly,
+            issue: Some(issue),
+            pending: false,
+        };
+        let panel = Panel::new(state.catalog(style(false)));
+        assert!(panel.present().offer(Target::Reload).is_some());
+        check(&panel);
+        let pending = Snapshot {
+            pending: true,
+            ..state
+        };
+        let panel = Panel::new(pending.catalog(style(false)));
+        assert!(panel.present().offer(Target::Reload).is_none());
+    }
+}
+
+#[test]
+fn rail_highlight_separates_from_both_card_colors() {
+    for scheme in [crate::ColorScheme::Light, crate::ColorScheme::Dark] {
+        let p = Palette::for_scheme(scheme);
+        let card = rgb(p.card);
+        let highlight = rail_fill(p);
+        let luma = |c: gpui::Rgba| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        assert!((luma(card) - luma(highlight)).abs() > 0.075);
+    }
+}

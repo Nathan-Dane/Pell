@@ -13,7 +13,7 @@ use gpui::{
 use pell_views::{
     preferences::{
         Access, Catalog, Control, Destination, Effect, Event as Input, Offer, Panel, Presentation,
-        Row, RowId, Settings, Target, Travel, labels,
+        ProfileIssue, Row, RowId, Settings, Target, Travel, labels,
     },
     presentation::field::Field,
 };
@@ -33,7 +33,7 @@ pub(crate) struct Snapshot {
     pub revision: u64,
     pub values: Settings,
     pub access: Access,
-    pub failure: Option<&'static str>,
+    pub issue: Option<ProfileIssue>,
     pub pending: bool,
 }
 
@@ -57,12 +57,13 @@ pub(crate) enum Event {
 
 impl Snapshot {
     fn catalog(self, style: Appearance) -> Catalog {
-        let access = if self.pending || self.failure.is_some() {
+        let access = if self.pending || self.issue.is_some() {
             Access::ReadOnly
         } else {
             self.access
         };
         Catalog::with_contrast(self.values, access, style.increased_contrast)
+            .with_reload(self.issue.is_some() && !self.pending)
     }
 }
 
@@ -74,8 +75,6 @@ pub(crate) struct SettingsPanel {
     style: Appearance,
     search: Entity<TextField>,
     handles: RefCell<Vec<(Target, FocusHandle)>>,
-    reload: FocusHandle,
-    on_reload: bool,
     finder: bool,
     cue: bool,
     armed: bool,
@@ -85,8 +84,8 @@ pub(crate) struct SettingsPanel {
     layout: Option<Layout>,
     hint: Option<RowId>,
     anchors: Rc<RefCell<Vec<Anchor>>>,
-    opened: Instant,
-    closing: Option<Instant>,
+    presence: Option<motion::Transition<1>>,
+    closing: bool,
     dismissed: bool,
     page: Option<motion::Motion>,
     backdrop: Backdrop,
@@ -94,10 +93,10 @@ pub(crate) struct SettingsPanel {
     watched: usize,
     retired_list: Option<paint::RetiredList>,
     rail_scroll: ScrollHandle,
-    list: Option<Instant>,
-    list_frame: std::cell::Cell<Option<paint::ListFrame>>,
-    previous: Option<(Instant, Settings)>,
-    resetting: Option<(Instant, RowId)>,
+    list: Option<motion::Transition<1>>,
+    list_frame: Option<paint::ListFrame>,
+    rows: motion::rows::Rows,
+    files: motion::Files,
 }
 
 impl EventEmitter<Event> for SettingsPanel {}
@@ -112,13 +111,14 @@ impl SettingsPanel {
         let search =
             cx.new(|cx| search::input(Field::new("", 4096).expect("empty query"), window, cx));
         cx.subscribe_in(&search, window, Self::field_event).detach();
-        let reload = cx.focus_handle();
         let search_focus = search.read(cx).focus().clone();
         cx.on_focus(&search_focus, window, Self::native_focus)
             .detach();
-        cx.on_focus(&reload, window, Self::native_focus).detach();
-        cx.observe_window_activation(window, |ui, _, _| ui.cancel_press())
-            .detach();
+        cx.observe_window_activation(window, |ui, _, cx| {
+            ui.cancel_press();
+            ui.disarm(cx);
+        })
+        .detach();
         cx.on_focus_lost(window, |ui, _, _| ui.cancel_press())
             .detach();
         let mut panel = Panel::new(state.catalog(style));
@@ -137,8 +137,6 @@ impl SettingsPanel {
             panel,
             search,
             handles: Default::default(),
-            reload,
-            on_reload: false,
             finder: false,
             cue: false,
             armed: false,
@@ -148,8 +146,8 @@ impl SettingsPanel {
             layout: None,
             hint: None,
             anchors: Default::default(),
-            opened: Instant::now(),
-            closing: None,
+            presence: None,
+            closing: false,
             dismissed: false,
             page: None,
             backdrop: Default::default(),
@@ -158,30 +156,41 @@ impl SettingsPanel {
             retired_list: None,
             rail_scroll: ScrollHandle::new(),
             list: None,
-            list_frame: Default::default(),
-            previous: None,
-            resetting: None,
+            list_frame: None,
+            rows: Default::default(),
+            files: Default::default(),
         }
     }
 
     /// Use for job results and system appearance changes, never every frame.
     pub(crate) fn replace(&mut self, state: Snapshot, style: Appearance, cx: &mut Context<Self>) {
-        if self.state.values != state.values {
-            self.previous = Some((Instant::now(), self.state.values));
-        }
-        if state.failure.is_some() {
-            self.resetting = None;
+        if state.issue.is_some() {
+            self.rows.cancel_resets();
         }
         self.state = state;
         self.style = style;
         self.invalidate();
-        self.on_reload = false;
         if state.pending {
             self.panel.replace_pending(state.catalog(style));
         } else {
             self.panel.replace(state.catalog(style));
         }
         cx.notify();
+    }
+
+    /// Exit is underway, including the last frame before the host unmounts.
+    pub(crate) fn closing(&self) -> bool {
+        self.closing
+    }
+
+    /// A confirmation lasts only while its button and window stay in use.
+    /// Retire the offer that was displayed with it.
+    fn disarm(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.armed) {
+            self.panel.resized();
+            self.pointer.clear();
+            cx.notify()
+        }
     }
 
     fn cancel_press(&mut self) {
@@ -192,13 +201,13 @@ impl SettingsPanel {
     fn invalidate(&mut self) {
         self.armed = false;
         self.cancel_press();
-        self.retired_list = None;
         self.hint = None;
         self.focus_due = true;
     }
 
     fn handle(&self, target: Target, cx: &Context<Self>) -> FocusHandle {
-        if target == Target::Search && (!self.panel.present().narrow || self.finder) {
+        let narrow = self.layout.is_some_and(Layout::narrow);
+        if target == Target::Search && (!narrow || self.finder) {
             return self.search.read(cx).focus().clone();
         }
         let mut handles = self.handles.borrow_mut();
@@ -233,13 +242,13 @@ impl SettingsPanel {
     }
 
     fn begin_job(&mut self, event: Event, cx: &mut Context<Self>) {
-        if self.state.pending || self.closing.is_some() {
+        if self.state.pending || self.closing {
             return;
         }
         self.replace(
             Snapshot {
                 pending: true,
-                failure: None,
+                issue: None,
                 ..self.state
             },
             self.style,
@@ -249,9 +258,7 @@ impl SettingsPanel {
     }
 
     fn send(&mut self, o: &Offer, input: Input, w: &mut Window, cx: &mut Context<Self>) {
-        if self.closing.is_some()
-            || (self.search.read(cx).composing() && matches!(input, Input::Activate))
-        {
+        if self.closing || (self.search.read(cx).composing() && matches!(input, Input::Activate)) {
             return;
         }
         let before = self.panel.present();
@@ -272,15 +279,17 @@ impl SettingsPanel {
         self.armed = false;
         self.hint = None;
         self.focus_due = true;
-        self.on_reload = false;
         let revision = self.state.revision;
         match effect {
             Effect::Propose(values) => {
                 let values = *values;
                 self.begin_job(Event::Propose { revision, values }, cx);
-                self.retired_list = leaving;
+                if leaving.is_some() {
+                    self.retired_list = leaving;
+                }
                 if let Target::Reset(id) = o.target() {
-                    self.resetting = Some((Instant::now(), id));
+                    let ms = if self.style.reduced_motion { 60. } else { 240. };
+                    self.rows.reset(id, ms);
                 }
                 return;
             }
@@ -288,6 +297,10 @@ impl SettingsPanel {
                 if let Some(values) = self.panel.reset_proposal() {
                     self.begin_job(Event::Propose { revision, values }, cx)
                 }
+                return;
+            }
+            Effect::Reload => {
+                self.begin_job(Event::Reload { revision }, cx);
                 return;
             }
             Effect::ResetAll => self.armed = true,
@@ -299,11 +312,8 @@ impl SettingsPanel {
         let view = self.panel.present();
         if view.popup.is_some() && popup.is_none() {
             self.retired_list = None;
-            self.list_frame.set(None);
-            self.list = Some(Instant::now());
         }
-        if view.popup.is_none() {
-            self.list = None;
+        if view.popup.is_none() && leaving.is_some() {
             self.retired_list = leaving;
         }
         if search || !view.query.is_empty() {
@@ -319,12 +329,13 @@ impl SettingsPanel {
     }
 
     pub(crate) fn dismiss(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.closing.is_some() {
+        if self.closing {
             return;
         }
-        self.closing = Some(Instant::now());
+        self.closing = true;
         self.search.update(cx, |field, cx| field.retire(w, cx));
         self.invalidate();
+        self.retired_list = None;
         cx.notify();
     }
 
@@ -346,11 +357,10 @@ impl SettingsPanel {
             }
         }
         let view = self.panel.present();
-        let target = view.focus;
         let typing = self.search.read(cx).focus().is_focused(w);
         let tab = controls::is_traversal(k);
         let reverse = m.shift;
-        if self.closing.is_some() {
+        if self.closing {
             cx.stop_propagation();
             return;
         }
@@ -376,48 +386,17 @@ impl SettingsPanel {
         if tab {
             self.cue = true;
         }
-        if self.on_reload {
-            if tab || k.key == "escape" {
-                self.on_reload = false;
-                let t = if reverse || !tab {
-                    Target::Close
-                } else {
-                    Target::Search
-                };
-                if let Some(o) = view.offer(t) {
-                    self.send(&o, Input::Focus, w, cx);
-                }
-            } else if matches!(k.key.as_str(), "enter" | "space") && !e.is_held {
-                self.begin_job(
-                    Event::Reload {
-                        revision: self.state.revision,
-                    },
-                    cx,
-                )
-            }
-            w.prevent_default();
-            cx.stop_propagation();
-            return;
-        }
-        if tab
-            && self.state.failure.is_some()
-            && view.popup.is_none()
-            && ((target == Target::Close && !reverse) || (target == Target::Search && reverse))
-        {
-            self.armed = false;
-            self.on_reload = true;
-            self.reload.focus(w, cx);
-            cx.notify();
-            w.prevent_default();
-            cx.stop_propagation();
-            return;
-        }
         if m.alt || m.control || m.platform {
             return;
         }
-        let Some(action) =
+        // Every control activates on the bare key only. Shift reverses travel.
+        let modified = reverse && matches!(k.key.as_str(), "enter" | "space");
+        let action = if modified && !typing {
+            Some(interaction::KeyAction::Consume)
+        } else {
             interaction::key_action(&view, k.key.as_str(), typing, reverse, e.is_held)
-        else {
+        };
+        let Some(action) = action else {
             return;
         };
         w.prevent_default();
@@ -449,7 +428,7 @@ mod tests {
                 ..Settings::default()
             },
             access: Access::Editable,
-            failure: None,
+            issue: None,
             pending: false,
         };
         for blocked in [
@@ -458,7 +437,7 @@ mod tests {
                 ..state
             },
             Snapshot {
-                failure: Some(labels::STALE),
+                issue: Some(ProfileIssue::Stale),
                 ..state
             },
             Snapshot {
@@ -483,9 +462,61 @@ mod tests {
             let confirmation = panel.present().offer(Target::ResetAll).expect("confirm");
             panel.replace(blocked.catalog(style));
             assert!(panel.reset_proposal().is_none());
+            assert_eq!(
+                panel.present().offer(Target::Reload).is_some(),
+                blocked.issue.is_some()
+            );
             assert_eq!(panel.present().count, 2);
             panel.replace(state.catalog(style));
             assert_eq!(panel.dispatch(&confirmation, Input::Activate), None);
         }
+    }
+
+    #[test]
+    fn reload_follows_the_same_offer_rules_as_other_controls() {
+        let style = Appearance {
+            palette: Palette::new(Default::default()),
+            caption: 0.,
+            increased_contrast: false,
+            reduced_motion: false,
+            reduced_transparency: false,
+            touch: false,
+        };
+        let failed = Snapshot {
+            revision: 3,
+            values: Settings::default(),
+            access: Access::ReadOnly,
+            issue: Some(ProfileIssue::Protected),
+            pending: false,
+        };
+        let mut panel = Panel::new(failed.catalog(style));
+        let stale = panel.present().offer(Target::Reload).expect("reload");
+        // Resizing or deactivation retires the displayed frame.
+        panel.resized();
+        assert_eq!(panel.dispatch(&stale, Input::Activate), None);
+        let covered = panel.present().offer(Target::Reload).expect("reload");
+        panel.set_layout(true, false);
+        let selector = panel.present().offer(Target::Selector).expect("selector");
+        panel.dispatch(&selector, Input::Activate);
+        assert!(panel.present().offer(Target::Reload).is_none());
+        assert_eq!(panel.dispatch(&covered, Input::Activate), None);
+        let page = panel.present().focus;
+        let entry = panel.present().offer(page).expect("open list");
+        panel.dispatch(&entry, Input::Escape);
+
+        let fresh = panel.present().offer(Target::Reload).expect("reload");
+        assert_eq!(
+            panel.dispatch(&fresh, Input::Activate),
+            Some(Effect::Reload)
+        );
+        // Double delivery and a click during the job cannot start another.
+        assert_eq!(panel.dispatch(&fresh, Input::Activate), None);
+        let pending = Snapshot {
+            pending: true,
+            issue: None,
+            ..failed
+        };
+        panel.replace_pending(pending.catalog(style));
+        assert!(panel.present().offer(Target::Reload).is_none());
     }
 }

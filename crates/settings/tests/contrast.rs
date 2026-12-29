@@ -10,6 +10,7 @@ const ALWAYS_ON: Settings = Settings {
     line_spacing: pell_settings::LineSpacing::Standard,
     status_counts: pell_settings::StatusCounts::WordsAndCharacters,
     folders_first: false,
+    draft_recovery: pell_settings::DraftRecovery::Default,
 };
 
 fn parse(text: &str) -> Result<SettingsDocument, SettingsError> {

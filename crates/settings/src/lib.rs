@@ -7,7 +7,9 @@
 mod choices;
 mod contrast;
 use choices::Wire;
-pub use choices::{ContrastChoice, LineSpacing, StatusCounts, ThemeChoice, TransparencyChoice};
+pub use choices::{
+    ContrastChoice, DraftRecovery, LineSpacing, StatusCounts, ThemeChoice, TransparencyChoice,
+};
 
 use std::fmt;
 use std::ops::Range;
@@ -44,8 +46,13 @@ macro_rules! schema {
 
             fn decode(&mut self, key: &str, value: &DeValue<'_>) -> Result<(), RewriteRefusal> {
                 match key {
-                    $($key => self.$field = <$ty>::read(value)
-                        .ok_or(RewriteRefusal::UnknownValue($key))?,)+
+                    $($key => {
+                        let Some(decoded) = <$ty>::read(value) else {
+                            self.$field = <$ty>::unknown();
+                            return Err(RewriteRefusal::UnknownValue($key));
+                        };
+                        self.$field = decoded;
+                    },)+
                     other => return Err(RewriteRefusal::UnknownKey(other.to_owned())),
                 }
                 Ok(())
@@ -68,6 +75,7 @@ schema! {
     line_spacing: LineSpacing => "line_spacing",
     status_counts: StatusCounts => "status_counts",
     folders_first: bool => "folders_first",
+    draft_recovery: DraftRecovery => "draft_recovery",
 }
 
 /// A settings document that was read successfully, with what this build may
@@ -94,8 +102,9 @@ impl SettingsDocument {
     ///
     /// Malformed, duplicate-key, oversized or unversioned documents are
     /// refused as a whole. Within an accepted document, an unknown value acts
-    /// as its default and an unknown key is ignored. Both are kept by refusing
-    /// any rewrite, as is a document from a newer schema or one with comments.
+    /// as its default except for draft recovery, which turns off. Unknown keys
+    /// are ignored. Unknown keys or values, a newer schema or comments
+    /// prevent rewriting the document.
     pub fn parse(bytes: &[u8]) -> Result<Self, SettingsError> {
         if bytes.len() > MAX_BYTES {
             return Err(SettingsError::TooLarge { len: bytes.len() });
@@ -139,7 +148,7 @@ impl SettingsDocument {
         Ok(document)
     }
 
-    /// The effective preferences. Unknown values read as their defaults.
+    /// The effective preferences. Unknown draft recovery values read as Off.
     pub fn settings(&self) -> Settings {
         self.settings
     }
@@ -169,8 +178,8 @@ impl SettingsDocument {
     }
 }
 
-/// Why a settings file could not be read. Callers fall back to the defaults
-/// and must not overwrite the file.
+/// Why a settings file could not be read. Callers must pause draft
+/// writes and must not overwrite the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsError {
     TooLarge {

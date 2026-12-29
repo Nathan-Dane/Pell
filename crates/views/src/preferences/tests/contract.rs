@@ -1,5 +1,6 @@
 use super::super::fixture as examples;
 use super::*;
+use pell_actions::draft::Setting;
 
 #[test]
 fn reload_uses_the_current_layer_and_expires_on_every_accepted_activation() {
@@ -231,7 +232,7 @@ fn disabled_choices_are_skipped_even_when_folded_reordered_or_named_alike() {
 }
 
 #[test]
-fn every_stored_choice_projects_once_and_resets_only_its_field() {
+fn every_visible_choice_projects_once_and_resets_only_its_field() {
     let settings = Settings {
         theme: ThemeChoice::Dark,
         contrast: ContrastChoice::FollowSystem,
@@ -239,6 +240,7 @@ fn every_stored_choice_projects_once_and_resets_only_its_field() {
         line_spacing: LineSpacing::Compact,
         status_counts: StatusCounts::Hidden,
         folders_first: true,
+        draft_recovery: Setting::Off,
     };
     macro_rules! verify {
         ($field:ident, $ty:ty) => {
@@ -295,4 +297,34 @@ fn every_stored_choice_projects_once_and_resets_only_its_field() {
     verify!(transparency, TransparencyChoice);
     verify!(line_spacing, LineSpacing);
     verify!(status_counts, StatusCounts);
+}
+
+#[test]
+fn hidden_recovery_is_neither_counted_nor_reset_by_the_panel() {
+    for draft_recovery in [Setting::On, Setting::Off] {
+        let hidden = Settings {
+            draft_recovery,
+            ..Settings::default()
+        };
+        let catalog = Catalog::new(
+            Settings {
+                theme: ThemeChoice::Dark,
+                ..hidden
+            },
+            Access::Editable,
+        );
+        assert!(
+            catalog
+                .pages()
+                .iter()
+                .flat_map(|p| &p.groups)
+                .flat_map(|g| &g.rows)
+                .all(|row| row.id != RowId(Settings::KEYS.draft_recovery))
+        );
+        let mut panel = Panel::new(catalog);
+        activate(&mut panel, CHANGED);
+        assert_eq!(panel.present().count, 1);
+        assert_eq!(activate(&mut panel, Target::ResetAll), Effect::ResetAll);
+        assert_eq!(panel.reset_proposal(), Some(hidden));
+    }
 }

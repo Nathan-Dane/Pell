@@ -12,22 +12,7 @@ const INTERVAL: Duration = Duration::from_secs(1);
 
 /// Supplied by the host's settings reader. Missing file or no choice is
 /// Default. A parse or read error must be returned as an error.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Setting {
-    Default,
-    On,
-    Off,
-}
-
-impl Setting {
-    pub fn enabled(self) -> bool {
-        match self {
-            Self::Default => !cfg!(debug_assertions),
-            Self::On => true,
-            Self::Off => false,
-        }
-    }
-}
+pub use pell_settings::DraftRecovery as Setting;
 
 #[derive(Default, Debug)]
 pub struct DraftList {

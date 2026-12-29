@@ -46,7 +46,9 @@ impl Catalog {
         // Destructuring checks that each field is declared exactly once.
         macro_rules! rows {
             ($($field:ident: $spec:expr),+ $(,)?) => {
-                let Settings { $($field),+ } = settings;
+                // Preserve recovery in every proposal, including Reset all,
+                // until the panel can explain the implications of enabling it.
+                let Settings { draft_recovery: _, $($field),+ } = settings;
                 $(let $field = {
                     let spec = $spec;
                     spec.supported.then(|| {

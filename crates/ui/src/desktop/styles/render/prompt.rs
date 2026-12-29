@@ -46,13 +46,7 @@ impl Builder<'_, '_> {
         let state = &self.host.tabs.styles;
         let (heading, answer, action, control) = match q {
             Question::Default => {
-                let mut row = kit::choice(p)
-                    .bg(rgb(if kit::dark(p) {
-                        kit::preview_ground(p)
-                    } else {
-                        kit::secondary(p)
-                    }))
-                    .h(px(32.));
+                let mut row = kit::choice(p).h(px(32.));
                 for (i, name) in [l::files(panel.target.kind()), l::ALL.to_owned()]
                     .into_iter()
                     .enumerate()
@@ -206,7 +200,7 @@ impl Builder<'_, '_> {
                 let mark = if let Some(&v) = Ink::ALL.get(i) {
                     layers::ink_dot(self.p, v).into_any_element()
                 } else {
-                    art::picture(GroupId::Link, 0, self.p.quiet, self.p.card).into_any_element()
+                    art::picture(GroupId::Link, 0, self.p.quiet).into_any_element()
                 };
                 let selected = o.selected && (o.id == OptionId::Link || !group.follows_parent());
                 line = line.child(
@@ -314,9 +308,7 @@ impl Builder<'_, '_> {
             let sample = font
                 .as_ref()
                 .map(|font| layers::sample(self.window, font, None).into_any_element())
-                .unwrap_or_else(|| {
-                    art::picture(GroupId::Link, 0, self.p.quiet, self.p.card).into_any_element()
-                });
+                .unwrap_or_else(|| art::picture(GroupId::Link, 0, self.p.quiet).into_any_element());
             let item = self
                 .keyed(
                     Key::FontEntry(role, font.clone()),

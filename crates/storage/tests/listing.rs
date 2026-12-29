@@ -188,6 +188,8 @@ fn windows_path(path: &Path) -> std::path::PathBuf {
 
 #[path = "listing/activation.rs"]
 mod activation;
+#[path = "listing/organize.rs"]
+mod organize;
 
 mod expansion {
     use super::*;

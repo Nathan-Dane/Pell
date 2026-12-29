@@ -1,14 +1,15 @@
-//! Repeat the last frame's faces while everything that shaped them is the same.
-//!
-//! The filter is a pure function of the recorded ink, the ordered requests and
-//! the work left in the frame. A frame therefore repeats a prefix of the last
-//! one. At the first difference the earlier requests run again, so the shared
-//! limits admit exactly what they would have admitted without reuse.
-use super::{Blur, Images, Ink, Output, Source};
+//! Reuse only a complete source and its entire ordered request list.
+use super::{Clip, Images, Ink, Source};
 use crate::surfaces::blur::Limits;
 use gpui::{Bounds, LineLayout, Pixels, Point, RenderImage};
 use pell_design::appearance::{Backdrop, Color};
 use std::sync::{Arc, Weak};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MissingPolicy {
+    Reject,
+    Settings,
+}
 
 /// Everything besides the source that one filtered face depends on.
 #[derive(Clone, Copy, PartialEq)]
@@ -19,21 +20,7 @@ pub(super) struct Request {
     pub fill: Color,
     pub backdrop: Backdrop,
     pub limits: Limits,
-}
-
-impl Request {
-    fn render(self, blur: &mut Blur, source: &Source) -> Output {
-        blur.render(
-            self.bounds,
-            source.clip,
-            self.scale,
-            self.paper,
-            self.fill,
-            self.backdrop,
-            self.limits,
-            source.ink.iter().map(Ink::primitive),
-        )
-    }
+    pub missing: MissingPolicy,
 }
 
 #[derive(Clone)]
@@ -50,6 +37,8 @@ pub(super) enum Face {
 // A shaped row never changes while shared. The weak reference reserves its
 // address, so an equal pointer is the same row, but lets its text go.
 enum Mark {
+    Clip(Clip),
+    Panel(Bounds<Pixels>, f32, Color, Option<Weak<RenderImage>>),
     Rect(Bounds<Pixels>, Color),
     Line(Point<Pixels>, Pixels, Weak<LineLayout>, Color),
 }
@@ -57,6 +46,10 @@ enum Mark {
 impl Mark {
     fn new(ink: &Ink) -> Self {
         match ink {
+            Ink::Clip(bounds) => Self::Clip(*bounds),
+            Ink::Panel(bounds, radius, color, image) => {
+                Self::Panel(*bounds, *radius, *color, image.as_ref().map(Arc::downgrade))
+            }
             Ink::Rect(bounds, color) => Self::Rect(*bounds, *color),
             Ink::Line(origin, height, layout, color) => {
                 Self::Line(*origin, *height, Arc::downgrade(layout), *color)
@@ -66,6 +59,13 @@ impl Mark {
 
     fn matches(&self, ink: &Ink) -> bool {
         match (self, ink) {
+            (Self::Clip(a), Ink::Clip(b)) => a == b,
+            (Self::Panel(a, r, c, image), Ink::Panel(b, s, d, other)) => {
+                a == b
+                    && r == s
+                    && c == d
+                    && image.as_ref().map(Weak::as_ptr) == other.as_ref().map(Arc::as_ptr)
+            }
             (Self::Rect(bounds, color), Ink::Rect(b, c)) => bounds == b && color == c,
             (Self::Line(origin, height, layout, color), Ink::Line(o, h, l, c)) => {
                 origin == o
@@ -82,19 +82,22 @@ struct Identity {
     clip: Bounds<Pixels>,
     scale: f32,
     marks: Vec<Mark>,
+    missing: Vec<Bounds<Pixels>>,
 }
 
 impl Identity {
     fn new(source: &Source) -> Self {
         Self {
-            clip: source.clip,
+            clip: source.viewport.unwrap_or(source.clip),
+            missing: source.missing.clone(),
             scale: source.scale,
             marks: source.ink.iter().map(Mark::new).collect(),
         }
     }
 
     fn matches(&self, source: &Source) -> bool {
-        self.clip == source.clip
+        self.clip == source.viewport.unwrap_or(source.clip)
+            && self.missing == source.missing
             && self.scale == source.scale
             && self.marks.len() == source.ink.len()
             && self
@@ -110,79 +113,48 @@ impl Identity {
 pub(super) struct Reuse {
     source: Option<Identity>,
     faces: Vec<(Request, Face)>,
-    used: usize,
-    // Set once this frame filters for itself.
-    diverged: bool,
 }
 
 impl Reuse {
-    /// Start a frame whose complete source was just published.
-    pub(super) fn begin(&mut self, source: &Source) {
-        if !self.source.as_ref().is_some_and(|s| s.matches(source)) {
-            self.faces.clear();
-            self.source = Some(Identity::new(source));
-        }
-        self.used = 0;
-        self.diverged = false;
-    }
-
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.source.is_none() && self.faces.is_empty()
     }
 
-    /// Drop faces that the finished frame did not paint.
-    pub(super) fn end(&mut self) {
-        self.faces.truncate(self.used);
-    }
-
-    pub(super) fn face(
-        &mut self,
-        blur: &mut Blur,
+    pub(super) fn repeat(
+        &self,
         images: &mut Images,
         source: &Source,
-        request: Request,
-    ) -> Face {
-        if !self.diverged {
-            if let Some((last, face)) = self.faces.get(self.used)
-                && *last == request
-            {
-                self.used += 1;
-                if let Face::Image { image, .. } = face {
-                    images.keep(image);
-                }
-                return face.clone();
-            }
-            self.diverged = true;
-            self.faces.truncate(self.used);
-            // Charge the frame for what it reused, including resident glyphs.
-            for (earlier, _) in &self.faces {
-                earlier.render(blur, source);
-            }
+        requests: &[Request],
+    ) -> Option<Vec<Face>> {
+        if !self.source.as_ref()?.matches(source) || !self.faces.iter().map(|(r, _)| r).eq(requests)
+        {
+            return None;
         }
-        let face = match request.render(blur, source) {
-            Output::Clear => Face::Clear,
-            Output::Opaque => Face::Opaque,
-            Output::Image {
-                width,
-                height,
-                bgra,
-            } => images
-                .image(width, height, bgra)
-                .map_or(Face::Opaque, |image| Face::Image {
-                    width,
-                    height,
-                    image,
-                }),
-        };
-        if matches!(face, Face::Opaque) {
-            // The next frame may have room or warm glyphs. Try all of it again.
-            self.source = None;
-        } else if self.source.is_some() {
-            self.faces.push((request, face.clone()));
-            self.used += 1;
+        Some(
+            self.faces
+                .iter()
+                .map(|(_, face)| {
+                    if let Face::Image { image, .. } = face {
+                        images.keep(image);
+                    }
+                    face.clone()
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn remember(&mut self, source: &Source, requests: &[Request], faces: &[Face]) {
+        if requests.is_empty() || faces.iter().any(|face| matches!(face, Face::Opaque)) {
+            *self = Self::default();
+            return;
         }
-        face
+        self.source = Some(Identity::new(source));
+        self.faces = requests
+            .iter()
+            .copied()
+            .zip(faces.iter().cloned())
+            .collect();
     }
 }
 

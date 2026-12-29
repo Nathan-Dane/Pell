@@ -1,9 +1,11 @@
 //! Ease only appearance. Geometry, text and hit testing use the live table.
 use pell_views::table_style::{
-    CellPaint, ColumnLines, Decoration, Edge, HeaderLine, Paint, Resolved, RowLines, Rule, Style,
-    TotalLine,
+    CellPaint, ColumnLines, Decoration, Edge, HeaderLine, Numbers, Paint, Resolved, RowLines, Rule,
+    Style, TotalLine,
 };
 use std::time::Instant;
+
+const MAX_SOURCES: usize = 8;
 
 #[derive(Default)]
 pub(in crate::content::table) struct Transition {
@@ -41,29 +43,8 @@ impl Transition {
                     }
                 }
                 // Bound work even for sustained keyboard auto-repeat.
-                if self.layers.len() > 8 {
-                    // Merge the smallest contribution into its newer neighbour,
-                    // retaining the other fractions even at high refresh rates.
-                    let mut weight = 1.;
-                    let mut least = (0, 1.);
-                    for i in (0..self.layers.len()).rev() {
-                        weight *= 1. - self.layers[i].1;
-                        let contribution = if i == 0 {
-                            weight
-                        } else {
-                            weight * self.layers[i - 1].1
-                        };
-                        if i + 1 < self.layers.len() && contribution < least.1 {
-                            least = (i, contribution);
-                        }
-                    }
-                    let (i, _) = least;
-                    let (_, next) = self.layers.remove(i);
-                    if i > 0 {
-                        // Preserve the remaining weight of all older layers.
-                        let prior = &mut self.layers[i - 1].1;
-                        *prior += (1. - *prior) * next;
-                    }
+                if self.layers.len() > MAX_SOURCES {
+                    retire(&mut self.layers);
                 }
             }
             if split {
@@ -96,6 +77,102 @@ impl Transition {
             };
         }
         true
+    }
+}
+
+// A mark can survive many blends below halfway, even when its source
+// contributes almost nothing to linear paint. Fold unit-opacity marks with
+// the cell painter's policy, independent of the palette and numeric value.
+fn folded_mark(layers: &[(Style, f32)], incoming: &[f32]) -> (Numbers, f32) {
+    let paint = Paint { rgb: 0, alpha: 1. };
+    let mut mark = None;
+    for ((style, _), &t) in layers.iter().zip(incoming) {
+        if t == 0. {
+            continue;
+        }
+        let next = match style.numbers {
+            Numbers::Plain => None,
+            Numbers::Heat => Some(Decoration::Heat(paint)),
+            Numbers::Bars => Some(Decoration::Bar {
+                from: 0.,
+                to: 1.,
+                paint,
+            }),
+        };
+        mark = decoration(mark, next, t);
+    }
+    match mark {
+        None => (Numbers::Plain, 0.),
+        Some(Decoration::Heat(p)) => (Numbers::Heat, p.alpha),
+        Some(Decoration::Bar { paint, .. }) => (Numbers::Bars, paint.alpha),
+    }
+}
+
+fn retire(layers: &mut Vec<(Style, f32)>) {
+    debug_assert_eq!(layers.len(), MAX_SOURCES + 1);
+    let mut incoming = [1.; MAX_SOURCES + 1];
+    let mut weights = [0.; MAX_SOURCES + 1];
+    let mut remaining = 1.;
+    for i in (0..layers.len()).rev() {
+        if i > 0 {
+            incoming[i] = layers[i - 1].1;
+        }
+        weights[i] = remaining * incoming[i];
+        remaining *= 1. - incoming[i];
+    }
+
+    let (kind, opacity) = folded_mark(layers, &incoming);
+    if kind == Numbers::Plain {
+        // With no marks, merge the lightest source into its neighbour.
+        let i = (0..MAX_SOURCES)
+            .rev()
+            .min_by(|&a, &b| weights[a].total_cmp(&weights[b]))
+            .expect("older source");
+        let (_, next) = layers.remove(i);
+        if i > 0 {
+            let prior = &mut layers[i - 1].1;
+            *prior += (1. - *prior) * next;
+        }
+        return;
+    }
+
+    // Only move weight forward so that old sources continue to decay.
+    // Moving to an identical style preserves linear paint, but changing
+    // the order can still affect decoration. Score both possibilities.
+    let mut best = (true, f32::INFINITY);
+    let mut removed = 0;
+    for i in 0..MAX_SOURCES {
+        for j in i + 1..layers.len() {
+            let identical = layers[i].0 == layers[j].0;
+            if !identical && j != i + 1 {
+                continue;
+            }
+            let mut candidate = weights;
+            candidate[j] += candidate[i];
+            candidate[i] = 0.;
+            // Each incoming fraction is relative to the inclusive prefix.
+            let mut prefix = 0.;
+            for weight in &mut candidate {
+                prefix += *weight;
+                if *weight > 0. {
+                    *weight /= prefix;
+                }
+            }
+            let (new_kind, new_opacity) = folded_mark(layers, &candidate);
+            let loss = (opacity - new_opacity).abs() + if identical { 0. } else { weights[i] };
+            let score = (kind != new_kind, loss);
+            if score < best {
+                best = score;
+                removed = i;
+                incoming = candidate;
+            }
+        }
+    }
+    layers.remove(removed);
+    incoming.copy_within(removed + 1.., removed);
+    // Store each fraction on its predecessor. The newest stays at zero.
+    for ((_, outgoing), &t) in layers.iter_mut().zip(&incoming[1..MAX_SOURCES]) {
+        *outgoing = t;
     }
 }
 
@@ -164,7 +241,12 @@ pub(super) fn blend<'a>(a: CellPaint<'a>, mut b: CellPaint<'a>, t: f32) -> CellP
     b.ink = paint(a.ink, b.ink, t);
     b.below = rule(a.below, b.below, t);
     b.right = rule(a.right, b.right, t);
-    b.decoration = match (a.decoration, b.decoration) {
+    b.decoration = decoration(a.decoration, b.decoration, t);
+    b
+}
+
+fn decoration(a: Option<Decoration>, b: Option<Decoration>, t: f32) -> Option<Decoration> {
+    match (a, b) {
         (Some(Decoration::Heat(a)), Some(Decoration::Heat(b))) => {
             Some(Decoration::Heat(paint(a, b, t)))
         }
@@ -183,8 +265,7 @@ pub(super) fn blend<'a>(a: CellPaint<'a>, mut b: CellPaint<'a>, t: f32) -> CellP
         (Some(old), None) => Some(fade(old, 1. - t)),
         (None, Some(new)) => Some(fade(new, t)),
         _ => None,
-    };
-    b
+    }
 }
 
 #[cfg(test)]
@@ -423,6 +504,41 @@ mod tests {
                 .iter()
                 .all(|(s, _)| *s != Preset::Bold.style())
         );
+    }
+
+    #[test]
+    fn interrupted_marks_keep_the_presented_kind_until_old_sources_decay() {
+        for (old, next) in [(Preset::Heat, Preset::Bars), (Preset::Bars, Preset::Heat)] {
+            let mut transition = Transition::default();
+            let mut at = Instant::now();
+            let first = old.style();
+            transition.sample(&first, false, at);
+            for i in 0..50 {
+                let target = if i % 2 == 0 { next } else { Preset::Plain }.style();
+                assert!(transition.sample(&target, false, at));
+                let layers = transition.layers();
+                assert!(layers.len() <= 8);
+                assert_eq!(layers.last().expect("source").1, 0.);
+                if i == 8 {
+                    let mut incoming = vec![1.];
+                    incoming.extend(layers.iter().take(layers.len() - 1).map(|s| s.1));
+                    let (kind, opacity) = folded_mark(layers, &incoming);
+                    assert_eq!(kind, first.numbers);
+                    assert!(opacity > 0.);
+                }
+                at += Duration::from_millis(8);
+                transition.sample(&target, false, at);
+            }
+            assert!(
+                transition
+                    .layers()
+                    .iter()
+                    .all(|(s, _)| s.numbers != first.numbers)
+            );
+            assert!(!transition.sample(&first, true, at));
+            assert!(transition.layers().is_empty());
+            assert!(!transition.sample(&first, false, at));
+        }
     }
 
     #[test]

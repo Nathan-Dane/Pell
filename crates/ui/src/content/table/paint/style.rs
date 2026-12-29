@@ -13,14 +13,29 @@ pub(super) fn color(p: Paint) -> Rgba {
     rgb(p.rgb).opacity(p.alpha)
 }
 
+impl Palette {
+    pub(crate) fn table_palette(self) -> ts::TablePalette {
+        ts::TablePalette {
+            theme: ts::Theme {
+                dark: range::dark(self),
+                contrast: contrast(self),
+            },
+            tint: self.accent,
+            solid: self.accent_solid,
+            on_solid: self.on_accent_solid,
+        }
+    }
+}
+
 pub(super) struct Skin<'a> {
+    pub base: crate::surfaces::Layer,
     pub resolved: ts::Resolved,
     previous: Vec<(ts::Resolved, f32)>,
     pub metrics: &'a Metrics,
     pub fonts: RoleMap<Font>,
     pub view: super::Viewport,
     pub palette: Palette,
-    theme: ts::Theme,
+    colors: ts::TablePalette,
     pub unit: f32,
     scale: f32,
     radius: f32,
@@ -42,17 +57,15 @@ impl<'a> Skin<'a> {
         layout: &Layout<'_>,
         frame: &super::super::Frame,
     ) -> Self {
-        let theme = ts::Theme {
-            dark: range::dark(p),
-            contrast: contrast(p),
-        };
+        let colors = p.table_palette();
         let view = frame.view;
         let style = grid.style();
         let geometry = super::style_layout(grid, view, layout);
-        let resolved = style.resolve(geometry, theme);
+        let resolved = style.resolve_with_palette(geometry, colors);
         let unit = layout.zoom();
         let radius = resolved.corners().radius(frame.view.compact) * unit;
         Self {
+            base: Default::default(),
             view: frame.view,
             palette: p,
             shadow: f32::from(resolved.surface() == Surface::Raised),
@@ -62,7 +75,7 @@ impl<'a> Skin<'a> {
             previous: Vec::new(),
             metrics,
             fonts: fonts.clone(),
-            theme,
+            colors,
             unit,
             scale: frame.scale,
             radius,
@@ -86,7 +99,7 @@ impl<'a> Skin<'a> {
         }
         use super::transition::{mix, rule};
         for (style, t) in layers {
-            let from = style.resolve(self.resolved.layout(), self.theme);
+            let from = style.resolve_with_palette(self.resolved.layout(), self.colors);
             self.previous.push((from, *t));
         }
         self.shadow = mix(
@@ -193,7 +206,7 @@ impl<'a> Skin<'a> {
             let ink = if !self.previous.is_empty() {
                 cell.ink
             } else {
-                self.theme.ink(
+                self.colors.ink(
                     cell.text.ink,
                     if cell.accent.is_some_and(|p| p.alpha == 1.) {
                         ts::Ground::Solid
@@ -262,7 +275,7 @@ fn turn(x: f32, y: f32, radius: f32, below: bool, scale: f32) -> gpui::PathBuild
 }
 
 impl Skin<'_> {
-    fn joins(&self, layout: &Layout<'_>) -> Vec<(gpui::PathBuilder, Paint)> {
+    fn joins(&self, layout: &Layout<'_>) -> Vec<(gpui::PathBuilder, Paint, Bounds<Pixels>)> {
         let grid = self.resolved.layout();
         let pieces = self.resolved.pieces();
         if self.radius == 0.
@@ -299,10 +312,18 @@ impl Skin<'_> {
         let mut paths = Vec::new();
         if radius > 0. {
             if head {
-                paths.push((turn(x, 0., radius, true, self.scale), pin));
+                paths.push((
+                    turn(x, 0., radius, true, self.scale),
+                    pin,
+                    bounds(x, 0., x + radius, radius),
+                ));
             }
             if total && let Some(y) = end {
-                paths.push((turn(x, y, radius, false, self.scale), pin));
+                paths.push((
+                    turn(x, y, radius, false, self.scale),
+                    pin,
+                    bounds(x, y - radius, x + radius, y),
+                ));
             }
         }
         paths
@@ -323,13 +344,14 @@ impl Art {
         layout: &Layout<'_>,
         width: f32,
     ) -> impl IntoElement + use<> {
+        let scene = skin.base.clone();
         let clips = clips(layout, width);
         let joins = if self.body {
             skin.joins(layout)
         } else {
             Vec::new()
         };
-        let shadows = skin.theme.shadows().map(|(offset, blur, mut p)| {
+        let shadows = skin.colors.theme.shadows().map(|(offset, blur, mut p)| {
             p.alpha *= skin.shadow;
             BoxShadow::new(px(0.), px(offset), color(p).into()).blur_radius(px(blur))
         });
@@ -338,6 +360,16 @@ impl Art {
             move |area, (), window, _| {
                 for (mut b, r) in self.shadows {
                     b.origin += area.origin;
+                    for shadow in &shadows {
+                        let shape = super::Layer::cover(
+                            (b + shadow.offset).dilate(shadow.spread_radius),
+                            window.scale_factor(),
+                        );
+                        if !shape.is_empty() {
+                            let area = shape.dilate(shadow.blur_radius * 3.);
+                            scene.mark_device(window, area, |source| source.missing(area));
+                        }
+                    }
                     window.paint_drop_shadows(b, r, &shadows);
                 }
                 for (((base, quads), clip), joins) in self
@@ -360,9 +392,12 @@ impl Art {
                     window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
                         for mut q in base {
                             q.bounds.origin += area.origin;
+                            super::glass::quad(&scene, window, &q);
                             window.paint_quad(q);
                         }
-                        for (mut path, paint) in joins {
+                        for (mut path, paint, local) in joins {
+                            let area = local + path_origin;
+                            scene.mark_path(window, area, |source| source.missing(area));
                             path.translate(path_origin);
                             window.paint_path(
                                 path.build().expect("rounded accent join"),
@@ -371,6 +406,7 @@ impl Art {
                         }
                         for mut q in quads {
                             q.bounds.origin += area.origin;
+                            super::glass::quad(&scene, window, &q);
                             window.paint_quad(q);
                         }
                     });
@@ -759,6 +795,86 @@ mod tests {
     }
 
     #[test]
+    fn grid_and_style_previews_share_live_accents_through_transitions() {
+        with_sample(|grid, layout, frame, font, selection| {
+            let style = ts::Style::default();
+            grid.set_style(style.clone());
+            let metrics = Metrics::new(grid);
+            let fonts = metrics
+                .text
+                .map(|t| crate::content::table::typography::native_font(font, t));
+            for p in crate::controls::panel::test_palettes() {
+                let mut skin = Skin::new(grid, &metrics, &fonts, p, layout, frame);
+                let header = skin.cell(None, 1, "value", selection);
+                assert!(header.accent.is_none());
+                assert_eq!(header.below.expect("plain rule").paint.rgb, p.accent);
+
+                let preview = style.preview_with_palette(p.table_palette());
+                let (header, _) = preview.cell(0, 1, p.paper).expect("preview");
+                assert_eq!(header.below.expect("miniature rule").paint.rgb, p.accent);
+
+                let mut from = style.clone();
+                from.header = ts::Header::Tint;
+                skin.transition(&[(from, 0.5)]);
+                let header = skin.cell(None, 1, "value", selection);
+                assert_eq!(header.accent.expect("fading tint").rgb, p.accent);
+
+                let bold = Preset::Bold.style().preview_with_palette(p.table_palette());
+                let (header, glyph) = bold.cell(0, 1, p.paper).expect("solid header");
+                assert_eq!(header.accent.expect("fill").rgb, p.accent_solid);
+                assert_eq!(glyph.expect("glyph").paint.rgb, p.on_accent_solid);
+            }
+        });
+    }
+
+    #[test]
+    fn surface_composites_follow_each_accent_in_grid_preview_and_transition() {
+        use pell_design::appearance::BorderPolicy;
+        with_sample(|grid, layout, frame, font, selection| {
+            for surface in [Surface::Pale, Surface::Raised] {
+                let style = ts::Style {
+                    surface,
+                    ..Default::default()
+                };
+                grid.set_style(style.clone());
+                let metrics = Metrics::new(grid);
+                let fonts = metrics
+                    .text
+                    .map(|t| crate::content::table::typography::native_font(font, t));
+                for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+                    let mut composites = std::collections::BTreeSet::new();
+                    for p in crate::controls::panel::test_palettes().filter(|p| {
+                        p.theme.scheme == scheme && p.theme.borders == BorderPolicy::Subtle
+                    }) {
+                        let mut skin = Skin::new(grid, &metrics, &fonts, p, layout, frame);
+                        let cell = skin.cell(Some(1), 1, "0", selection);
+                        let face = cell.face.expect("surface");
+                        assert!(face.alpha > 0. && face.alpha <= 1.);
+                        assert_eq!(face.alpha == 1., surface == Surface::Raised);
+                        assert_eq!(skin.shadow, f32::from(surface == Surface::Raised));
+                        let bg = face.over(p.paper);
+                        assert_ne!(bg, p.paper);
+                        assert!(composites.insert(bg));
+                        assert!(
+                            crate::controls::panel::contrast_ratio(cell.ink.over(bg), bg) >= 4.5
+                        );
+                        let preview = style.preview_with_palette(p.table_palette());
+                        let (mini, _) = preview.cell(1, 1, p.paper).expect("miniature");
+                        assert_eq!(mini.face, Some(face));
+
+                        skin.transition(&[(ts::Style::default(), 0.5)]);
+                        let halfway = skin.cell(Some(1), 1, "0", selection).face.expect("fade");
+                        assert_eq!(halfway.rgb, face.rgb);
+                        assert_eq!(halfway.alpha, face.alpha * 0.5);
+                        assert_eq!(skin.shadow, 0.5 * f32::from(surface == Surface::Raised));
+                    }
+                    assert_eq!(composites.len(), 5);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn animated_cells_keep_contrast_after_selection_and_marks() {
         with_sample(|grid, layout, frame, font, selection| {
             assert!(selection.ranges.contains(2, 1));
@@ -820,7 +936,18 @@ mod tests {
                         let render = |layers: &[(ts::Style, f32)]| {
                             let mut skin = Skin::new(grid, &metrics, &fonts, p, layout, frame);
                             skin.transition(layers);
-                            pixels(&skin, selection)
+                            let sample = pixels(&skin, selection);
+                            // At zero-based pick 13 the Heat wash still covers
+                            // the margin, even though Bars is the live target.
+                            if step == 16 && reference.len() == 14 {
+                                let cell = skin.cell(Some(2), 1, "12", selection);
+                                assert!(
+                                    matches!(cell.decoration, Some(Decoration::Heat(p)) if p.alpha > 0.)
+                                );
+                                // Fourth sample, background at margin and center.
+                                assert_eq!(sample[12], sample[14]);
+                            }
+                            sample
                         };
                         for (i, (a, b)) in render(motion.layers())
                             .into_iter()
@@ -877,7 +1004,8 @@ mod tests {
                 if matches!(preset, Preset::Bold | Preset::Grid) {
                     let joins = skin.joins(layout);
                     assert_eq!(joins.len(), 1);
-                    for (path, ink) in joins {
+                    for (path, ink, area) in joins {
+                        assert_eq!(area.left(), px(layout.boundary()));
                         assert_eq!(Some(ink), skin.cell(None, 0, "h", selection).accent);
                         path.build().expect("inner header turn");
                     }

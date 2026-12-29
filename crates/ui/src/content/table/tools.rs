@@ -5,7 +5,6 @@ use crate::{
     ButtonKind, Host, Palette, button,
     field::TextField,
     icon::{self, Hint, Icon, IconSize},
-    island,
     modal::filename::measure_at,
     surfaces,
 };
@@ -53,6 +52,7 @@ pub(crate) trait Dispatch:
 impl<F: Fn(&mut Host, Event, &mut Window, &mut Context<Host>) + Copy + 'static> Dispatch for F {}
 
 pub(crate) struct Toolbar<'a, F> {
+    pub layer: surfaces::Layer,
     pub passive: bool,
     pub grid: &'a GridState<'a, &'a mut TablePane>,
     pub files: FileAvailability,
@@ -250,7 +250,12 @@ impl Item {
         } else {
             control(kind)
         };
-        face.child(icon::icon(self.icon, IconSize::Medium, ink))
+        face.child(icon::weighted_icon(
+            self.icon,
+            IconSize::Small,
+            p.theme.icon_weight(),
+            ink,
+        ))
     }
 }
 
@@ -309,7 +314,7 @@ impl<F: Dispatch> Toolbar<'_, F> {
         // GPUI retains pending presses by element ID. The filter entity lives
         // for exactly one index, so a held Undo cannot cross a rebuild.
         let bar_id = ("table-tools", self.input.entity_id());
-        let mut bar = place(island(self.p).id(bar_id), layout.bar)
+        let mut bar = place(self.layer.island(self.p).id(bar_id), layout.bar)
             .when(!self.passive, |bar| {
                 shield(bar).role(Role::Group).aria_label(copy::GROUP)
             })
@@ -360,20 +365,23 @@ impl<F: Dispatch> Toolbar<'_, F> {
         layer = layer.child(bar);
         if let Some(status) = layout.status {
             let count = if status.show_details { labels.len() } else { 1 };
-            let face = shield(place(island(self.p).id("table-status"), status.bounds))
-                .role(Role::Status)
-                .overflow_hidden()
-                .flex_nowrap()
-                .text_size(px(STATUS_SIZE))
-                .font_weight(gpui::FontWeight::NORMAL)
-                .text_color(rgb(self.p.quiet))
-                .children(labels.into_iter().take(count).map(|(text, width)| {
-                    div()
-                        .flex_none()
-                        .px(px(tools::LABEL_PADDING))
-                        .whitespace_nowrap()
-                        .child(div().w(px(width)).child(text))
-                }));
+            let face = shield(place(
+                self.layer.island(self.p).id("table-status"),
+                status.bounds,
+            ))
+            .role(Role::Status)
+            .overflow_hidden()
+            .flex_nowrap()
+            .text_size(px(STATUS_SIZE))
+            .font_weight(gpui::FontWeight::NORMAL)
+            .text_color(rgb(self.layer.detail(self.p)))
+            .children(labels.into_iter().take(count).map(|(text, width)| {
+                div()
+                    .flex_none()
+                    .px(px(tools::LABEL_PADDING))
+                    .whitespace_nowrap()
+                    .child(div().w(px(width)).child(text))
+            }));
             layer = layer.child(face);
         }
         layer
@@ -460,18 +468,18 @@ mod tests {
         assert!(place(&grid, 1080.).layout.status.is_none());
         grid.set_selected(Some((0, 0)));
         assert!(place(&grid, 430.).layout.status.is_none());
-        for width in [630., 631., 760., 762., 763., 1080.] {
+        for width in [630., 631., 754., 756., 757., 1080.] {
             let placement = place(&grid, width);
             let status = placement.layout.status.expect("visible position");
             assert_eq!(
                 placement.labels,
                 [("Row 0 · Col 1".into(), 72.), ("11 × 3".into(), 72.)]
             );
-            assert_eq!(status.show_details, width >= 763.);
+            assert_eq!(status.show_details, width >= 757.);
             let count = if status.show_details { 2. } else { 1. };
             assert_eq!(
                 status.bounds.right - status.bounds.left,
-                8. + count * (72. + 12.) + (count - 1.) * 2.
+                6. + count * (72. + 12.) + (count - 1.) * 2.
             );
         }
     }

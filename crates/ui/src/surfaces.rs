@@ -1,7 +1,7 @@
 //! Paint portable surface recipes onto existing GPUI elements.
 mod blur;
 mod local;
-pub(crate) use local::{Layer, Local, Source};
+pub(crate) use local::{DialogBackdrop, Layer, Local, Source};
 
 use super::Palette;
 use gpui::{
@@ -20,36 +20,6 @@ pub(super) fn window_recipe(p: Palette, capabilities: MaterialCapabilities) -> S
     } else {
         recipe(p, SurfaceRole::Window)
     }
-}
-
-/// The docked sidebar's face over the window tint, or none when the window is
-/// opaque. [`Layer::dock`] chooses between it and the filtered text.
-fn docked_face(
-    p: Palette,
-    capabilities: MaterialCapabilities,
-    radius: f32,
-) -> Option<SurfaceRecipe> {
-    let mut face = capabilities
-        .window_blur
-        .then(|| p.theme.blurred_surface(SurfaceRole::Space))
-        .filter(|face| face.backdrop.is_some())?;
-    face.geometry.radius = radius;
-    Some(face)
-}
-
-fn paint_glass(face: SurfaceRecipe, bounds: Bounds<Pixels>, window: &mut Window) {
-    let corners = Corners::from(px(face.geometry.radius));
-    let shadows = layers(face, false);
-    paint_outside(bounds, face.geometry.radius, &shadows, window);
-    window.paint_quad(quad(
-        bounds,
-        corners,
-        color(face.fill),
-        px(0.),
-        transparent_black(),
-        BorderStyle::default(),
-    ));
-    window.paint_inset_shadows(bounds, corners, &shadows);
 }
 
 /// The drop shadows that every floating surface casts, for an opaque face with
@@ -369,17 +339,17 @@ mod tests {
             };
             for (role, radius) in [
                 (SurfaceRole::Window, 0.),
-                (SurfaceRole::Island, 12.),
+                (SurfaceRole::Island, 10.),
                 (SurfaceRole::Space, 12.),
                 (SurfaceRole::SpaceSheet, 12.),
-                (SurfaceRole::Popup, 12.),
-                (SurfaceRole::Menu, 12.),
-                (SurfaceRole::Dialog, 20.),
+                (SurfaceRole::Popup, 10.),
+                (SurfaceRole::Menu, 10.),
+                (SurfaceRole::Dialog, 14.),
                 (SurfaceRole::Sheet, 0.),
                 (SurfaceRole::Card, 12.),
                 (SurfaceRole::FileRow { active: true }, 9.),
                 (SurfaceRole::FileRow { active: false }, 9.),
-                (SurfaceRole::SelectedTab, 8.),
+                (SurfaceRole::SelectedTab, 7.),
             ] {
                 let expected = theme.surface(role);
                 let recipe = recipe(Palette::for_scheme(scheme), role);
@@ -454,23 +424,17 @@ mod tests {
 
     #[test]
     fn menu_outline_uses_the_nearest_device_width_at_the_window_scale() {
-        for (scheme, rgb) in [
-            (ColorScheme::Light, 0x24364e),
-            (ColorScheme::Dark, 0xffffff),
-        ] {
-            let native = Palette::for_scheme(scheme);
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let native = Palette::new(Theme {
+                scheme,
+                borders: BorderPolicy::Defined,
+                ..Theme::default()
+            });
             let portable = native.theme.surface(SurfaceRole::Menu);
-            let border = portable.border.expect("portable menu outline");
-            assert_eq!(
-                border,
-                Stroke {
-                    width: 1.,
-                    color: Color {
-                        rgb,
-                        alpha: 26. / 255.
-                    }
-                }
-            );
+            let border = portable.border.expect("defined menu outline");
+            assert_eq!(border.width, 1.);
+            assert_eq!(border.color.rgb, native.ink);
+            assert_eq!(border.color.alpha, 0.52);
 
             for (scale_factor, pixels) in DEVICE_WIDTHS {
                 let p = Palette {
@@ -585,8 +549,8 @@ mod tests {
     fn menu_focus_outline_uses_the_full_row_bounds_and_the_theme_stroke() {
         let bounds = Bounds::new(gpui::point(px(10.), px(20.)), gpui::size(px(220.), px(28.)));
         for (scheme, rgb) in [
-            (ColorScheme::Light, 0x315fc5),
-            (ColorScheme::Dark, 0xa5c7ff),
+            (ColorScheme::Light, 0x00655f),
+            (ColorScheme::Dark, 0x66dbcd),
         ] {
             let face = Theme {
                 scheme,
@@ -596,7 +560,7 @@ mod tests {
             let stroke = face.focus.expect("enabled menu focus");
             let outline = focus_quad(bounds, face.radius, stroke);
             assert_eq!(outline.bounds, bounds);
-            assert_eq!(outline.corner_radii, gpui::Corners::from(px(7.)));
+            assert_eq!(outline.corner_radii, gpui::Corners::from(px(6.)));
             assert_eq!(outline.border_widths, gpui::Edges::from(px(2.)));
             assert_eq!(outline.border_color, Hsla::from(gpui::rgb(rgb)));
             assert_eq!(
@@ -656,8 +620,7 @@ mod tests {
             .box_shadow
             .as_deref()
             .expect("explicit paint list");
-        assert!(matches!(shadows, [far, near, highlight]
-            if !far.inset && !near.inset && highlight.inset));
+        assert!(matches!(shadows, [far, near] if !far.inset && !near.inset));
         assert_eq!(
             raised.style().corner_radii,
             div().rounded(px(17.)).style().corner_radii
@@ -680,6 +643,7 @@ mod tests {
     #[test]
     fn translucent_contours_leave_the_center_clear_without_changing_elevation() {
         let theme = Theme {
+            borders: BorderPolicy::Defined,
             material: Material::Translucent(Underlay::Light { min_channel: 192 }),
             ..Theme::default()
         };
@@ -814,22 +778,8 @@ mod tests {
     }
 
     #[test]
-    fn a_docked_face_needs_window_blur_and_keeps_its_shadow_outside() {
-        let blurred = MaterialCapabilities {
-            window_blur: true,
-            local_blur: false,
-        };
-        let p = Palette::for_scheme(ColorScheme::Light);
+    fn translucent_shadows_stay_outside_the_rounded_face() {
         let radius = pell_design::placement::browser::PANEL_RADIUS;
-        let face = docked_face(p, blurred, radius).expect("translucent dock");
-        assert_eq!(face.geometry.radius, radius);
-        assert!(docked_face(p, MaterialCapabilities::default(), radius).is_none());
-        let high = Palette::new(Theme {
-            borders: BorderPolicy::HighContrast,
-            ..Theme::default()
-        });
-        assert!(docked_face(high, blurred, radius).is_none());
-
         let client = Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(300.), px(200.)));
         let face = Bounds::new(gpui::point(px(8.), px(48.)), gpui::size(px(244.), px(144.)));
         for (scale, radius) in [(1., radius), (1.25, radius), (2., radius), (2., 12.)] {

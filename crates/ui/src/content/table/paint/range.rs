@@ -47,11 +47,7 @@ pub(super) fn overlays(
 }
 
 fn wash(p: Palette, light: u32, night: u32) -> Rgba {
-    rgba(if dark(p) {
-        0x76a4ff00 | night
-    } else {
-        0x2f6bea00 | light
-    })
+    rgba((p.accent << 8) | if dark(p) { night } else { light })
 }
 
 fn fill(p: Palette, many: bool, focused: bool) -> Rgba {
@@ -93,14 +89,63 @@ fn append(path: &mut PathBuilder, contours: &[Vec<RangeArc>]) {
     }
 }
 
-fn layer(paths: Vec<(PathBuilder, Rgba)>, top: f32) -> impl IntoElement {
+struct Wash {
+    ink: Rgba,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    radius: Option<f32>,
+}
+
+// A contiguous rectangular range has four equal, outward turns. Never
+// substitute its bounding box for a hole or an irregular selection.
+fn footprint(contours: &[Vec<RangeArc>]) -> (gpui::Bounds<gpui::Pixels>, Option<f32>) {
+    let mut left = f32::INFINITY;
+    let mut top = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for arc in contours.iter().flatten() {
+        for [x, y] in [arc.start, arc.end] {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x);
+            bottom = bottom.max(y);
+        }
+    }
+    let radius = match contours {
+        [one]
+            if one.len() == 4
+                && one
+                    .iter()
+                    .all(|arc| arc.clockwise && arc.radius == one[0].radius) =>
+        {
+            Some(one[0].radius)
+        }
+        _ => None,
+    };
+    (super::style::bounds(left, top, right, bottom), radius)
+}
+
+fn layer(
+    paths: Vec<(PathBuilder, Wash)>,
+    top: f32,
+    base: &super::Layer,
+) -> impl IntoElement + use<> {
+    let base = base.clone();
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
-            for (mut builder, ink) in paths {
-                builder.translate(bounds.origin - point(px(0.), px(top)));
+            let origin = bounds.origin - point(px(0.), px(top));
+            for (mut builder, wash) in paths {
+                builder.translate(origin);
                 if let Ok(path) = builder.build() {
-                    window.paint_path(path, ink);
+                    let area = wash.bounds + origin;
+                    base.mark_path(window, area, |source| {
+                        if let Some(radius) = wash.radius {
+                            source.rounded(area, radius, super::glass::ink(wash.ink));
+                        } else {
+                            source.missing(area);
+                        }
+                    });
+                    window.paint_path(path, wash.ink);
                 }
             }
         },
@@ -110,7 +155,7 @@ fn layer(paths: Vec<(PathBuilder, Rgba)>, top: f32) -> impl IntoElement {
 }
 
 fn tint(
-    paths: &mut Vec<(PathBuilder, Rgba)>,
+    paths: &mut Vec<(PathBuilder, Wash)>,
     contours: &[Vec<RangeArc>],
     color: Rgba,
     outline: Option<(f32, u32)>,
@@ -120,17 +165,32 @@ fn tint(
     }
     let mut path = PathBuilder::fill();
     append(&mut path, contours);
-    paths.push((path, color));
+    let (bounds, radius) = footprint(contours);
+    paths.push((
+        path,
+        Wash {
+            ink: color,
+            bounds,
+            radius,
+        },
+    ));
     if let Some((width, ink)) = outline {
         let mut path = PathBuilder::stroke(px(width));
         append(&mut path, contours);
-        paths.push((path, rgb(ink)));
+        paths.push((
+            path,
+            Wash {
+                ink: rgb(ink),
+                bounds: bounds.dilate(px(width / 2.)),
+                radius: None,
+            },
+        ));
     }
 }
 
 pub(super) struct Background {
     contours: Contours,
-    paths: Vec<(PathBuilder, Rgba)>,
+    paths: Vec<(PathBuilder, Wash)>,
 }
 
 impl Background {
@@ -177,12 +237,12 @@ impl Background {
         Self { contours, paths }
     }
 
-    pub(super) fn paint(self, top: f32) -> Div {
+    pub(super) fn paint(self, top: f32, base: &super::Layer) -> Div {
         div()
             .absolute()
             .inset_0()
             .when(!self.paths.is_empty(), |el| {
-                el.child(layer(self.paths, top))
+                el.child(layer(self.paths, top, base))
             })
     }
 
@@ -195,6 +255,7 @@ impl Background {
         row: usize,
         s: Selection<'_>,
         p: Palette,
+        base: &super::Layer,
     ) -> Div {
         let (left, right) = (span.start, span.end);
         let y = l.row(row).expect("visible row");
@@ -221,7 +282,18 @@ impl Background {
         let active = !s.many() && s.cell.is_some_and(|c| c.row == row);
         rect(0.0..right, top - l.body_top()..bottom - l.body_top())
             .overflow_hidden()
-            .child(layer(vec![(path, row_tint(p, active))], top))
+            .child(layer(
+                vec![(
+                    path,
+                    Wash {
+                        ink: row_tint(p, active),
+                        bounds: super::style::bounds(left, top, right, bottom),
+                        radius: (!s.many() || self.contours.is_empty()).then_some(r),
+                    },
+                )],
+                top,
+                base,
+            ))
     }
 }
 
@@ -286,6 +358,12 @@ mod tests {
             assert_eq!(rules_hidden(None), [false; 4]);
             let background = Background::new(&layout, false, s, p);
             assert_eq!(background.contours.len(), 2);
+            assert!(footprint(&background.contours).1.is_none());
+            let single = layout.range_contours(false, false, |r, c| (r, c) == (0, 0));
+            let (area, radius) = footprint(&single);
+            assert_eq!(radius, Some(if compact { 4. } else { 7. }));
+            assert!(area.left() >= px(layout.gutter().end));
+            assert!(area.right() <= px(layout.boundary()));
             assert_eq!(background.paths.len(), 6);
             for (builder, _) in background.paths {
                 builder.build().expect("rounded compound path");
@@ -296,6 +374,21 @@ mod tests {
                     .paths
                     .is_empty()
             );
+        }
+    }
+
+    #[test]
+    fn selection_and_hover_keep_the_live_accent_over_cell_paint() {
+        for p in crate::controls::panel::test_palettes() {
+            for wash in [
+                fill(p, true, true),
+                fill(p, false, false),
+                hover(p, true, false),
+                row_tint(p, true),
+            ] {
+                assert_eq!(u32::from(wash) >> 8, p.accent);
+                assert!(wash.a > 0. && wash.a < 1.);
+            }
         }
     }
 

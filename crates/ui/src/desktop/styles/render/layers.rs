@@ -55,7 +55,7 @@ pub(super) fn sample(window: &Window, font: &Font, text: Option<&Text>) -> Div {
         .child(name)
 }
 fn chain(p: Palette) -> impl IntoElement {
-    art::picture(GroupId::Link, 0, p.quiet, p.card)
+    art::picture(GroupId::Link, 0, p.quiet)
 }
 fn faded(e: Stateful<Div>, yes: bool, p: Palette) -> Stateful<Div> {
     e.when(yes, |e| e.opacity(kit::linked_opacity(p)))
@@ -74,7 +74,7 @@ fn picture(p: Palette, style: &Style, label: GroupId, i: usize, ink: u32) -> Any
             .child("12")
             .into_any_element();
     }
-    art::picture(label, i, ink, kit::raised(p)).into_any_element()
+    art::picture(label, i, ink).into_any_element()
 }
 impl Builder<'_, '_> {
     fn set(&mut self, panel: &Panel, label: GroupId, value: String, control: impl IntoElement) {
@@ -245,9 +245,7 @@ impl Builder<'_, '_> {
             } else {
                 face = face
                     .child(match id {
-                        OptionId::RowsLine(rows) => {
-                            art::row_art(rows, ink, kit::raised(p)).into_any_element()
-                        }
+                        OptionId::RowsLine(rows) => art::row_art(rows, ink).into_any_element(),
                         _ => picture(p, &opt.style, label, i, ink),
                     })
                     .on_hover(self.cx.listener(move |host, on: &bool, _, cx| {
@@ -342,7 +340,7 @@ impl Builder<'_, '_> {
                             e.opacity(kit::linked_opacity(p))
                                 .group_hover("font", |s| s.opacity(1.))
                         })
-                        .child(art::picture(GroupId::Font, 0, p.quiet, p.card)),
+                        .child(art::picture(GroupId::Font, 0, p.quiet)),
                 ),
         );
         face.group("font")
@@ -504,6 +502,7 @@ impl Builder<'_, '_> {
         }
         if part == Part::Pinned && facts.pins == 0 && facts.columns > 1 {
             let on = self.host.tabs.styles.preview;
+            let (background, knob) = kit::switch_colors(p, on);
             let switch = self
                 .keyed(Key::Preview, l::CHOICE, Kind::Quiet, Action::Preview(!on))
                 .aria_label(l::PREVIEW)
@@ -512,7 +511,7 @@ impl Builder<'_, '_> {
                 .gap(px(4.))
                 .h(px(32.))
                 .flex_none()
-                .child(art::picture(GroupId::Preview, 0, p.quiet, p.card))
+                .child(art::picture(GroupId::Preview, 0, p.quiet))
                 .child(l::PREVIEW)
                 .child(div().flex_1())
                 .child(
@@ -522,9 +521,9 @@ impl Builder<'_, '_> {
                         .h(px(20.))
                         .rounded(px(10.))
                         .p(px(2.))
-                        .bg(rgb(if on { p.accent } else { p.disabled }))
+                        .bg(rgb(background))
                         .when(on, |e| e.justify_end())
-                        .child(div().size(px(16.)).rounded(px(8.)).bg(rgb(0xffffff))),
+                        .child(div().size(px(16.)).rounded(px(8.)).bg(rgb(knob))),
                 );
             // Four points from the top of the scroll area and twelve
             // before Fill, within the standard eight and sixteen insets.
@@ -579,7 +578,6 @@ impl Builder<'_, '_> {
                                 } else {
                                     kit::picture_ink(p)
                                 },
-                                p.card,
                             )),
                         );
                     }

@@ -1,18 +1,20 @@
 //! The Files browser in logical pixels: its inset panel, the controls above the
-//! tree and the parts of each row. A saved width is measured from the window
-//! edge, so it includes the inset before the visible panel.
+//! tree and the parts of each row. Saved widths include a fixed offset
+//! independent of the window inset.
 use super::{
-    EDGE, GROUP, TOP,
+    GROUP, TOP, header,
     panels::{Bounds, MAX_WIDTH, MIN_WIDTH},
 };
 
-/// The width to save on reset. The visible panel is [`EDGE`] narrower.
-pub const DEFAULT_WIDTH: f32 = 274.;
+/// Added to the visible panel width to preserve the original saved widths.
+pub const SAVED_WIDTH_OFFSET: f32 = 14.;
+/// The width to save on reset, including [`SAVED_WIDTH_OFFSET`].
+pub const DEFAULT_WIDTH: f32 = 266.;
 /// One keyboard resize.
 pub const RESIZE_STEP: f32 = 12.;
-pub const PANEL_RADIUS: f32 = 16.;
+pub const PANEL_RADIUS: f32 = 12.;
 /// Between the panel's edge and everything inside it.
-pub const PANEL_PADDING: f32 = 10.;
+pub const PANEL_PADDING: f32 = 8.;
 /// Search and the tool beside it.
 pub const TOOL_RADIUS: f32 = 7.;
 /// Rows, their context controls and the location buttons.
@@ -21,19 +23,32 @@ pub const ROW_RADIUS: f32 = 8.;
 pub const FOCUS_INSIDE: f32 = 2.;
 /// Painted outside the search field while its input has focus.
 pub const SEARCH_FOCUS_OUTSIDE: f32 = 1.;
+/// A row's own height.
+pub const ROW_HEIGHT: f32 = 28.;
 /// From one row to the next, including the gap after each row.
-pub const ROW_PITCH: f32 = ROW_HEIGHT + GAP;
+pub const ROW_PITCH: f32 = ROW_HEIGHT + ROW_GAP;
+/// Between the search and whatever rests below it.
+pub const SECTION_GAP: f32 = 8.;
+/// Below the search, where more contrast rules off a scrolled list.
+pub const SCROLL_RULE_TOP: f32 = 3.;
 
-const ROW_HEIGHT: f32 = 32.;
+/// Between controls that stand side by side.
 const GAP: f32 = 2.;
-const SECTION_GAP: f32 = 8.;
+const ROW_GAP: f32 = 1.;
+/// The share of a row's face still in view when it begins to fade out.
+const FADE_FROM: f32 = 0.75;
+/// The opacity of the last sliver of a row at the panel's edge.
+const EDGE_OPACITY: f32 = 0.55;
+/// The space kept around a row brought into view, in row faces.
+const CLEAR_ABOVE: f32 = 0.5;
+const CLEAR_BELOW: f32 = 0.625;
 const LOCATION_HEIGHT: f32 = 28.;
 const TOOL_HEIGHT: f32 = 30.;
 const SORT_WIDTH: f32 = 28.;
 const ICON: f32 = 16.;
 /// The width of Back and of a row's options.
 const NARROW_BUTTON: f32 = 26.;
-const INDENT: f32 = 17.;
+const INDENT: f32 = 16.;
 const MAX_DEPTH: usize = 4;
 /// Deep rows keep most of a narrow tree for their names.
 const MAX_INDENT: f32 = 0.23;
@@ -47,8 +62,8 @@ const SPLITTER_WIDTH: f32 = 8.;
 const SPLITTER_INSET: f32 = 12.;
 /// The browser docks from this client width and is a sheet below it.
 const DOCK_MIN_CLIENT: f32 = 735.;
-/// Room kept beside a dock and beside a sheet, measured from the saved width's
-/// edge. [`MIN_WIDTH`] takes priority.
+/// Room kept beside a dock and beside a sheet, in saved width units.
+/// [`MIN_WIDTH`] takes priority.
 const DOCK_REVEAL: f32 = 405.;
 const SHEET_REVEAL: f32 = 65.;
 
@@ -110,14 +125,14 @@ pub fn place(client: (f32, f32), caption_depth: f32, saved: f32) -> Placement {
     let (width, height) = client;
     let width = width.max(0.);
     let docked = docks(width);
-    let reserved = fit(width, saved);
-    let top = (TOP + GROUP + EDGE).max(caption_depth);
-    let visible = (reserved - EDGE).min(width - 2. * EDGE);
-    let panel = Area::new(EDGE, top, visible, height - EDGE - top);
+    let edge = header(width).edge;
+    let top = (TOP + GROUP + edge).max(caption_depth);
+    let visible = (fit(width, saved) - SAVED_WIDTH_OFFSET).min(width - 2. * edge);
+    let panel = Area::new(edge, top, visible, height - edge - top);
     Placement {
         panel,
         pane: Bounds {
-            start: if docked { reserved } else { 0. },
+            start: if docked { panel.right() } else { 0. },
             end: width,
         },
         docked,
@@ -130,8 +145,8 @@ pub fn place(client: (f32, f32), caption_depth: f32, saved: f32) -> Placement {
     }
 }
 
-/// The width a dock or sheet shows and the widest it can show, both measured
-/// from the window edge like the saved width.
+/// The width a dock or sheet shows and the widest it can show, both in saved
+/// width units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
     pub width: f32,
@@ -146,7 +161,7 @@ pub fn limits(client_width: f32, saved: f32) -> Limits {
 }
 
 /// The width to save for a drag, key or reset, or none if it is already saved.
-/// Measure a drag or key step from the visible [`Limits::width`] and a drag's
+/// Measure a drag or key step from the fitted [`Limits::width`] and a drag's
 /// movement from where it began. The result can exceed [`Limits::max`], and a
 /// wider window then shows the rest. A window that narrows on its own never
 /// calls this, so the saved width returns with the space.
@@ -177,8 +192,8 @@ fn whole_width(width: f32) -> f32 {
     }
 }
 
-/// The row above search. It appears away from the opened folder, or while there
-/// is a previous location to return to.
+/// The row above search. It names the folder on show, with the way back while
+/// there is one. There is no row before a folder is picked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocationRow {
     Hidden,
@@ -209,18 +224,20 @@ pub struct Contents {
     pub search: Search,
     /// Sort and browse.
     pub sort: Button,
-    /// The tree's scroll viewport, a whole number of rows high.
+    /// The list's scroll viewport, from the bottom of the search to the bottom
+    /// of the panel.
+    pub list: Area,
+    /// Where the rows rest inside it, clear of the search and the panel's edge.
     pub tree: Area,
-    pub visible_rows: usize,
 }
 
 impl Placement {
     /// Widen the panel to the window's insets, over a document that stays where
-    /// it is. The height is the same, so the tree keeps its rows.
+    /// it is. The height is the same, so the list keeps its place.
     pub fn full(self) -> Self {
         Self {
             panel: Area {
-                width: (self.pane.end - 2. * EDGE).max(0.),
+                width: (self.pane.end - 2. * self.panel.left).max(0.),
                 ..self.panel
             },
             splitter: None,
@@ -241,9 +258,8 @@ impl Placement {
         let sort = Area::new(left + width - SORT_WIDTH, top, SORT_WIDTH, TOOL_HEIGHT);
         let field = Area::new(left, top, sort.left - GAP - left, TOOL_HEIGHT);
 
-        let tree_top = field.bottom() + SECTION_GAP;
-        let room = (self.panel.bottom() - PANEL_PADDING - tree_top).max(0.);
-        let visible_rows = (room / ROW_PITCH) as usize;
+        let list_top = field.bottom();
+        let tree_top = list_top + SECTION_GAP;
         Contents {
             location,
             search: place_search(field, has_filter),
@@ -251,8 +267,13 @@ impl Placement {
                 target: sort,
                 icon: sort.icon(6., ICON),
             },
-            tree: Area::new(left, tree_top, width, visible_rows as f32 * ROW_PITCH),
-            visible_rows,
+            list: Area::new(left, list_top, width, self.panel.bottom() - list_top),
+            tree: Area::new(
+                left,
+                tree_top,
+                width,
+                self.panel.bottom() - PANEL_PADDING - tree_top,
+            ),
         }
     }
 }
@@ -339,11 +360,131 @@ pub fn popup(client: (f32, f32), trigger: Area, height: f32) -> Popup {
     }
 }
 
-/// The nearest scroll offset that starts at a row and stays inside the content.
-pub fn snap(scroll: f32, visible_rows: usize, rows: usize) -> f32 {
-    let last = rows.saturating_sub(visible_rows);
-    let row = (scroll / ROW_PITCH).round().max(0.) as usize;
-    row.min(last) as f32 * ROW_PITCH
+/// How far the panel's round corner rises above its bottom edge, this far in
+/// from its side.
+pub fn corner_rise(from_side: f32) -> f32 {
+    let across = (PANEL_RADIUS - from_side).clamp(0., PANEL_RADIUS);
+    PANEL_RADIUS - (PANEL_RADIUS * PANEL_RADIUS - across * across).sqrt()
+}
+
+/// What the list's viewport ends at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListEnd {
+    Panel,
+    /// Messages in the same panel, which rows must not run into.
+    Messages,
+}
+
+/// Why a list has to move before it is drawn again. Otherwise it stays where it
+/// was left.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Motion {
+    /// The pitch it was left with, when the window now rounds rows differently.
+    pub pitch: Option<f32>,
+    /// It stood at its end, and its viewport became shorter.
+    pub at_end: bool,
+    /// A row to bring into view.
+    pub reveal: Option<usize>,
+    /// A row to bring back if the new measures no longer show all of it.
+    pub keep: Option<usize>,
+}
+
+/// Rows of one height in a scroll viewport. The space before the first row and
+/// after the last one belongs to the content. The window rounds a row's face
+/// and the way to the next row on their own, so neither follows from the other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct List {
+    pub viewport: f32,
+    /// Where rows begin to show. Above it the viewport stays empty.
+    pub start: f32,
+    /// [`ROW_PITCH`] as the window rounds it.
+    pub pitch: f32,
+    /// [`ROW_HEIGHT`] as the window rounds it.
+    pub face: f32,
+    /// [`PANEL_PADDING`] as the window rounds it, which follows the last row.
+    pub bottom: f32,
+    pub rows: usize,
+}
+
+impl List {
+    /// Whether any row can show at all.
+    pub fn has_room(self) -> bool {
+        self.viewport > self.start
+    }
+
+    /// Whether both place a row at the same scroll offset alike. Rows can come
+    /// and go without a difference.
+    pub fn measures_like(self, other: Self) -> bool {
+        let rows = other.rows;
+        Self { rows, ..self } == other
+    }
+
+    /// The furthest this list scrolls.
+    pub fn end(self) -> f32 {
+        if self.rows == 0 {
+            return 0.;
+        }
+        let content = SECTION_GAP + self.rows as f32 * self.pitch + self.bottom;
+        (content - self.viewport).max(0.)
+    }
+
+    /// The top of a row's face, measured from the top of the viewport.
+    pub fn row_top(self, row: usize, scrolled: f32) -> f32 {
+        SECTION_GAP + row as f32 * self.pitch - scrolled
+    }
+
+    fn shows(self, row: usize, scrolled: f32) -> bool {
+        let top = self.row_top(row, scrolled);
+        top >= self.start && top + self.face <= self.viewport
+    }
+
+    /// Whether any of a row whose face starts here is in view. A row can lie
+    /// across a list with no height, which still shows none of it.
+    pub fn touches(self, top: f32) -> bool {
+        self.has_room() && top + self.face > self.start && top < self.viewport
+    }
+
+    /// The least scroll that leaves this row clear of both edges. At the very
+    /// top and end there is nothing further to clear.
+    pub fn reveal(self, row: usize, scrolled: f32) -> f32 {
+        let face = self.face;
+        let top = self.row_top(row.min(self.rows.saturating_sub(1)), 0.);
+        let last = top - self.start - CLEAR_ABOVE * face;
+        let first = top + face + CLEAR_BELOW * face - self.viewport;
+        scrolled.max(first).min(last).clamp(0., self.end())
+    }
+
+    /// Keep the first row in view where it was when rows had another pitch.
+    fn repitched(self, scrolled: f32, before: f32) -> f32 {
+        let row = ((scrolled - SECTION_GAP) / before).floor().max(0.);
+        (scrolled + row * (self.pitch - before)).clamp(0., self.end())
+    }
+
+    /// Where the list stands once it has moved for these reasons.
+    pub fn settle(self, scrolled: f32, motion: Motion) -> f32 {
+        let mut at = match motion.pitch {
+            _ if motion.at_end => self.end(),
+            Some(pitch) => self.repitched(scrolled, pitch),
+            None => scrolled,
+        };
+        if let Some(row) = motion.keep.filter(|&row| !self.shows(row, at)) {
+            at = self.reveal(row, at);
+        }
+        motion.reveal.map_or(at, |row| self.reveal(row, at))
+    }
+
+    /// The opacity of a whole row whose face starts here, from how much of the
+    /// face is in view.
+    pub fn opacity(self, top: f32, end: ListEnd) -> f32 {
+        let share = |visible: f32| (visible / self.face).clamp(0., 1.);
+        let fade = |share: f32| (share / FADE_FROM).min(1.);
+        let above = fade(share(top + self.face - self.start));
+        let below = share(self.viewport - top);
+        above.min(match end {
+            ListEnd::Panel => EDGE_OPACITY + (1. - EDGE_OPACITY) * below,
+            ListEnd::Messages => fade(below),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,12 +513,8 @@ pub struct Row {
 pub fn row(tree_width: f32, depth: usize, kind: RowKind) -> Row {
     let indent = (INDENT * depth.min(MAX_DEPTH) as f32).min(tree_width * MAX_INDENT);
     let face = Area::new(indent, 0., tree_width - indent, ROW_HEIGHT);
-    let context = Area::new(
-        tree_width - NARROW_BUTTON,
-        (ROW_HEIGHT - TOOL_HEIGHT) / 2.,
-        NARROW_BUTTON,
-        TOOL_HEIGHT,
-    );
+    // As high as the row, so it never reaches into the next one.
+    let context = Area::new(tree_width - NARROW_BUTTON, 0., NARROW_BUTTON, ROW_HEIGHT);
     let target = Area::new(indent, 0., context.left - GAP - indent, ROW_HEIGHT);
     let icon = target.icon(22., ICON);
     let label = icon.right() + 6.;

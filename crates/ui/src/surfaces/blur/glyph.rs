@@ -85,14 +85,27 @@ impl Cache {
     ) -> Option<()> {
         budget.filter = budget
             .filter
-            .checked_sub(grid.pixels.len() * (grid.x.weights.len() + grid.y.weights.len()))?;
+            .checked_sub(grid.pixels.len() * 2 * grid.weights.len())?;
         let mut draws = Vec::new();
+        // Keep mask admission atomic. A panel reserves the same cell work
+        // as a solid quad and substitutes its tile only during replay.
+        let mut clips = Vec::new();
+        let mut glyph_mask = None;
+        let mut panels = Vec::new();
         for (i, primitive) in source.into_iter().enumerate() {
             if i >= 512 {
                 return None;
             }
             budget.primitives = budget.primitives.checked_sub(1)?;
             match primitive {
+                Primitive::Clip(clip, raw) => {
+                    glyph_mask = raw;
+                    clips.push((draws.len(), clip.map(f32::from)));
+                }
+                Primitive::Panel(bounds, radius, color, image) => {
+                    panels.push((draws.len(), radius, image));
+                    draws.push(Draw::Rect(bounds.map(f32::from), color));
+                }
                 Primitive::Rect(bounds, color) => {
                     draws.push(Draw::Rect(bounds.map(f32::from), color))
                 }
@@ -101,7 +114,9 @@ impl Cache {
                     height,
                     layout,
                     ink,
-                } => self.line(grid, budget, scale, origin, height, layout, ink, &mut draws)?,
+                } => self.line(
+                    grid, budget, scale, origin, height, layout, ink, glyph_mask, &mut draws,
+                )?,
             }
         }
         let text = &self.text;
@@ -112,9 +127,21 @@ impl Cache {
             |key| text.glyph_raster_bounds(key).ok(),
             |key, bounds| text.rasterize_glyph(key, bounds).ok(),
         )?;
-        for draw in draws {
+        let viewport = grid.viewport;
+        let mut clips = clips.into_iter().peekable();
+        let mut panels = panels.into_iter().peekable();
+        for (i, draw) in draws.into_iter().enumerate() {
+            while let Some((_, clip)) = clips.next_if(|(at, _)| *at == i) {
+                grid.viewport = viewport.intersect(&clip);
+            }
             match draw {
-                Draw::Rect(bounds, color) => grid.rect(bounds, color)?,
+                Draw::Rect(bounds, color) => {
+                    if let Some((_, radius, image)) = panels.next_if(|(at, _, _)| *at == i) {
+                        grid.panel(bounds, radius, color, image)?;
+                    } else {
+                        grid.rect(bounds, color)?;
+                    }
+                }
                 Draw::Glyph(key, origin, ink) => {
                     let mask = self.masks.get(&key)?;
                     let start = origin + mask.offset;
@@ -131,6 +158,7 @@ impl Cache {
                 }
             }
         }
+        grid.viewport = viewport;
         Some(())
     }
 
@@ -144,6 +172,7 @@ impl Cache {
         height: Pixels,
         layout: &LineLayout,
         ink: Color,
+        glyph_mask: Option<Bounds<Pixels>>,
         draws: &mut Vec<Draw>,
     ) -> Option<()> {
         let baseline = origin.y + ((height - layout.ascent - layout.descent) / 2. + layout.ascent);
@@ -155,13 +184,23 @@ impl Cache {
         // Leave out rows that cannot reach this one before charging for them.
         // Allow a line of vertical offset within the row, plus the glyph itself.
         let line = f32::from(height.max(layout.ascent + layout.descent)).max(em);
-        let above = f32::from(baseline) - line - grid.clip.bottom();
-        let below = grid.clip.top() - f32::from(baseline) - line;
-        let distance = above.max(below);
+        let distance = grid
+            .clips
+            .iter()
+            .filter(|clip| !clip.is_empty())
+            .map(|clip| {
+                let above = f32::from(baseline) - line - clip.bottom();
+                let below = clip.top() - f32::from(baseline) - line;
+                above.max(below)
+            })
+            .fold(f32::INFINITY, f32::min);
         // Masks stop at 256 device pixels, so nothing taller is ever sampled.
         if distance > (256. / scale).max(4. * em) {
             return Some(());
         }
+        // Unwrapped rows can extend far beyond the last surface. Reject
+        // distant glyphs once before testing the individual padded clips.
+        let (left, right) = horizontal_extent(&grid.clips);
         let dilation = self.text.glyph_dilation_for_color(super::super::color(ink));
         // Paint order need not be monotonic, so look at each position instead of
         // searching. Reject oversized runs in constant time before the scan.
@@ -177,13 +216,26 @@ impl Cache {
             }
             budget.scan = budget.scan.checked_sub(run.glyphs.len())?;
             for glyph in &run.glyphs {
-                let x = f32::from(origin.x + glyph.position.x);
+                let left_edge = origin.x + glyph.position.x;
+                // GPUI paint_line tests the run's maximum box before applying
+                // the baseline offset and the sprite's device-pixel clip.
+                if glyph_mask.is_some_and(|mask| {
+                    !Bounds::new(point(left_edge, origin.y), bbox.size).intersects(&mask)
+                }) {
+                    continue;
+                }
+                let x = f32::from(left_edge);
+                if x + reach.width < left || x - reach.width > right {
+                    continue;
+                }
                 let y = f32::from(baseline + glyph.position.y);
-                if x + reach.width < grid.clip.left()
-                    || x - reach.width > grid.clip.right()
-                    || y + reach.height < grid.clip.top()
-                    || y - reach.height > grid.clip.bottom()
-                {
+                if !grid.clips.iter().any(|clip| {
+                    !clip.is_empty()
+                        && x + reach.width >= clip.left()
+                        && x - reach.width <= clip.right()
+                        && y + reach.height >= clip.top()
+                        && y - reach.height <= clip.bottom()
+                }) {
                     continue;
                 }
                 budget.visits = budget.visits.checked_sub(1)?;
@@ -205,6 +257,15 @@ impl Cache {
         }
         Some(())
     }
+}
+
+fn horizontal_extent(clips: &[Bounds<f32>]) -> (f32, f32) {
+    clips
+        .iter()
+        .filter(|clip| !clip.is_empty())
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(left, right), clip| {
+            (left.min(clip.left()), right.max(clip.right()))
+        })
 }
 
 // Match Window::paint_glyph and paint_emoji, including ties towards zero.
@@ -283,7 +344,10 @@ impl Mask {
         let alpha = sum(3);
         let coverage = alpha / (255. * scale * scale);
         if emoji && alpha > 0. {
-            (std::array::from_fn(|i| sum(i) * 255. / alpha), coverage)
+            (
+                std::array::from_fn(|i| sum(i) * 255. / alpha),
+                coverage * ink.alpha,
+            )
         } else {
             (channels(ink.rgb), coverage * ink.alpha)
         }
@@ -293,6 +357,16 @@ impl Mask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn horizontal_extent_includes_disjoint_halos_in_any_paint_order() {
+        let clips = [
+            Bounds::new(point(90., 25.), size(10., 20.)),
+            Bounds::new(point(-500., 0.), size(60., 0.)),
+            Bounds::new(point(-3.5, 0.), size(9., 7.)),
+        ];
+        assert_eq!(horizontal_extent(&clips), (-3.5, 100.));
+    }
 
     #[test]
     fn coverage_is_clipped_and_recolored_without_rasterizing_again() {

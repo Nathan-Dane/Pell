@@ -98,7 +98,8 @@ impl Sample {
             } else if slim {
                 104.
             } else {
-                134.
+                // Leave room for the paragraph at the first two-column width.
+                122.
             },
             gap: if slim { 8. } else { 14. },
             text_pad: if slim { 1. } else { 5. },
@@ -287,7 +288,7 @@ mod tests {
             (600., 0., 158.),
             (600., 1., 156.),
             (740., 0., 246.),
-            (820., 0., 238.),
+            (820., 0., 260.),
         ] {
             assert_eq!(sample(width, border, Standard).text_width(), expected);
         }

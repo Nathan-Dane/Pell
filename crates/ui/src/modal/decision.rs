@@ -43,15 +43,32 @@ impl DecisionLayout {
                 window.request_animation_frame();
             }
         });
-        surfaces::paint(card.id(id), recipe)
-            .w_full()
-            .max_w(px(DECISION_WIDTH))
-            .max_h_full()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .p(px(inset))
-            .gap(px(15.))
+        // The layout outlives each paint. Resolve this window's current
+        // passive layer at prepaint, after the host has built its backdrop.
+        surfaces::Layer::dialog(
+            card.id(id),
+            p,
+            surfaces::DialogBackdrop::Question(p.theme.decision_scrim()),
+            1.,
+            |window, cx| {
+                window
+                    .root::<crate::Host>()
+                    .flatten()
+                    .and_then(|host| {
+                        let host = host.read(cx);
+                        host.dialog.as_ref().map(|_| host.local.layer.above())
+                    })
+                    .unwrap_or_default()
+            },
+        )
+        .w_full()
+        .max_w(px(DECISION_WIDTH))
+        .max_h_full()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .p(px(inset))
+        .gap(px(15.))
     }
 }
 
@@ -93,7 +110,7 @@ pub(crate) fn attention_heading(
                 .whitespace_normal()
                 .child(
                     heading(title)
-                        .text_size(px(19.))
+                        .text_size(px(17.))
                         .line_height(px(23.37))
                         .font_weight(FontWeight::SEMIBOLD),
                 )

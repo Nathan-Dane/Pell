@@ -37,9 +37,9 @@ impl ModalPanel {
         let (margin, rail, cap, pad) = if width < 600. {
             (8., 0., 404., 18.)
         } else if width < 820. {
-            (16., 172., 470., 22.)
+            (16., 184., 470., 22.)
         } else {
-            (28., 210., 470., 34.)
+            (28., 184., 470., 34.)
         };
         let w = (width - 2. * margin).clamp(0., 780.);
         let h = (height - clearance - margin).clamp(0., cap);
@@ -76,10 +76,10 @@ fn modal_sizes_preserve_the_rail_and_touch_thresholds() {
     for (width, card, rail, pad, height) in [
         (430., 414., 0., 18., 404.),
         (599., 583., 0., 18., 404.),
-        (600., 568., 172., 22., 470.),
-        (819., 780., 172., 22., 470.),
-        (820., 764., 210., 34., 470.),
-        (1200., 780., 210., 34., 470.),
+        (600., 568., 184., 22., 470.),
+        (819., 780., 184., 22., 470.),
+        (820., 764., 184., 34., 470.),
+        (1200., 780., 184., 34., 470.),
     ] {
         let panel = ModalPanel::fit(width, 900.);
         assert_eq!(
@@ -95,7 +95,7 @@ fn modal_sizes_preserve_the_rail_and_touch_thresholds() {
 }
 
 pub const EDGE: f32 = 14.;
-pub const TOP: f32 = 11.;
+pub const TOP: f32 = 8.;
 pub const GROUP: f32 = CONTROL_HEIGHT + 2. * ISLAND_INSET;
 pub const CLEAR: f32 = 16.;
 pub const COMPACT_WIDTH: f32 = 630.;
@@ -113,9 +113,9 @@ pub fn header(width: f32) -> Header {
     let (edge, gap, button) = if width <= COMPACT_WIDTH {
         (4., 3., 26.)
     } else if width <= MEDIUM_WIDTH {
-        (10., 7., 30.)
+        (8., 7., CONTROL_HEIGHT)
     } else {
-        (EDGE, GAP, CONTROL_HEIGHT)
+        (8., GAP, CONTROL_HEIGHT)
     };
     Header { edge, gap, button }
 }
@@ -230,9 +230,9 @@ mod tests {
     fn fractional_widths_keep_inclusive_header_breakpoints() {
         for (width, expected) in [
             (630., (4., 3., 26.)),
-            (630.25, (10., 7., 30.)),
-            (930., (10., 7., 30.)),
-            (930.25, (14., 10., 32.)),
+            (630.25, (8., 7., CONTROL_HEIGHT)),
+            (930., (8., 7., CONTROL_HEIGHT)),
+            (930.25, (8., 10., 28.)),
         ] {
             let h = header(width);
             assert_eq!((h.edge, h.gap, h.button), expected);
@@ -254,8 +254,8 @@ mod tests {
             (stacked.history_left, stacked.history_bottom),
             (178.25, 88.5)
         );
-        assert_eq!(stacked.insets.below, 144.5);
-        assert_eq!(stacked.insets.end, 144.5);
+        assert_eq!(stacked.insets.below, 138.5);
+        assert_eq!(stacked.insets.end, 138.5);
     }
 
     fn assert_endpoints(insets: Insets, height: f32, row: f32) {
@@ -298,15 +298,15 @@ mod tests {
             }),
             sheet_open: false,
         });
-        assert_eq!(layout.clearance, 137.);
+        assert_eq!(layout.clearance, 121.);
         let mut insets = document(420.25, true, 74., 100., 32.).insets;
         let original = insets;
         layout.apply_clearance(&mut insets);
         assert_eq!(
             insets,
             Insets {
-                below: 137.,
-                end: 137.,
+                below: 121.,
+                end: 132.,
                 ..original
             }
         );

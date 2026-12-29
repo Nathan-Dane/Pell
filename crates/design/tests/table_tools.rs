@@ -1,6 +1,6 @@
+use pell_design::ISLAND_INSET;
 use pell_design::placement::{self, EDGE, GROUP, LowerInput};
 use pell_design::table::{Automatic, Bounds, Scroll, Viewport, tools};
-use pell_design::{CONTROL_HEIGHT, ISLAND_INSET};
 
 fn place(width: f32, sidebar: f32) -> tools::Layout {
     tools::layout(width, 420., sidebar, 2., [70., 42.]).expect("controls fit")
@@ -50,7 +50,7 @@ fn tools_follow_shared_placement_across_pane_widths() {
                     rect(
                         x,
                         bar.top + ISLAND_INSET,
-                        x + CONTROL_HEIGHT,
+                        x + tools::TARGET_WIDTH,
                         bar.bottom - ISLAND_INSET
                     )
                 );
@@ -80,14 +80,14 @@ fn save_as_remains_reachable_at_every_spacing_step() {
 fn status_drops_details_then_position_before_displacing_tools() {
     for (width, expected) in [
         (430., None),
-        (586.75, None),
-        (587., Some((90., false))),
-        (630., Some((90., false))),
-        (631., Some((90., false))),
-        (698.75, Some((90., false))),
-        (699., Some((146., true))),
-        (759., Some((146., true))),
-        (760., Some((146., true))),
+        (580.75, None),
+        (581., Some((88., false))),
+        (630., Some((88., false))),
+        (631., Some((88., false))),
+        (692.75, Some((88., false))),
+        (693., Some((144., true))),
+        (759., Some((144., true))),
+        (760., Some((144., true))),
     ] {
         let layout = place(width, 0.);
         assert_eq!(layout.bar.left + layout.bar.right, width);
@@ -110,21 +110,21 @@ fn status_drops_details_then_position_before_displacing_tools() {
 #[test]
 fn overlays_center_on_the_target_and_stay_inside_the_client() {
     let layout = place(396., 0.);
-    assert_eq!(layout.popover(0, 100.), Some(rect(8., 258., 276., 358.)));
-    assert_eq!(layout.popover(9, 100.), Some(rect(120., 258., 388., 358.)));
+    assert_eq!(layout.popover(0, 100.), Some(rect(8., 270., 276., 370.)));
+    assert_eq!(layout.popover(9, 100.), Some(rect(120., 270., 388., 370.)));
     assert_eq!(
         layout.tip(1, 71.5, 24.5),
-        Some(rect(36.75, 333.5, 108.25, 358.))
+        Some(rect(36.75, 345.5, 108.25, 370.))
     );
-    assert_eq!(layout.tip(9, 800., 500.), Some(rect(8., 8., 388., 358.)));
+    assert_eq!(layout.tip(9, 800., 500.), Some(rect(8., 8., 388., 370.)));
     assert!(layout.popover(10, 20.).is_none());
     let short = tools::layout(353., 80.5, 0., 2., [0.; 2]).expect("bar");
-    assert_eq!(short.popover(0, 100.), Some(rect(8., 8., 276., 18.5)));
-    let minimum = tools::layout(353., 40., 0., 2., [0.; 2]).expect("bar");
-    assert_eq!(minimum.bar, rect(14., 0., 339., 40.));
+    assert_eq!(short.popover(0, 100.), Some(rect(8., 8., 276., 30.5)));
+    let minimum = tools::layout(351., 34., 0., 2., [0.; 2]).expect("bar");
+    assert_eq!(minimum.bar, rect(14., 0., 337., 34.));
     assert!(minimum.tip(0, 50., 20.).is_none());
-    assert!(tools::layout(352., 40., 0., 2., [0.; 2]).is_none());
-    assert!(tools::layout(430., 39., 0., 2., [0.; 2]).is_none());
+    assert!(tools::layout(350., 34., 0., 2., [0.; 2]).is_none());
+    assert!(tools::layout(430., 33., 0., 2., [0.; 2]).is_none());
 }
 
 #[test]

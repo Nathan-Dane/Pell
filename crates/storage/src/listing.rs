@@ -5,7 +5,9 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 mod file;
+mod organize;
 pub use file::ListedFile;
+pub use organize::{CreateResult, DirectoryPin, RootPin, SourcePin};
 
 #[cfg(unix)]
 use unix as native;

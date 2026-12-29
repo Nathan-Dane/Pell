@@ -8,7 +8,8 @@ mod choices;
 mod contrast;
 use choices::Wire;
 pub use choices::{
-    ContrastChoice, DraftRecovery, LineSpacing, StatusCounts, ThemeChoice, TransparencyChoice,
+    AccentChoice, ContrastChoice, DraftRecovery, LineSpacing, StatusCounts, ThemeChoice,
+    TransparencyChoice,
 };
 
 use std::fmt;
@@ -70,6 +71,7 @@ macro_rules! schema {
 
 schema! {
     theme: ThemeChoice => "theme",
+    accent: AccentChoice => "accent",
     contrast: ContrastChoice => "contrast",
     transparency: TransparencyChoice => "transparency",
     line_spacing: LineSpacing => "line_spacing",

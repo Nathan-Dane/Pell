@@ -70,6 +70,7 @@ impl Snapshot {
 type Anchor = (Target, gpui::Bounds<Pixels>);
 
 pub(crate) struct SettingsPanel {
+    pub(crate) layer: surfaces::Layer,
     panel: Panel,
     state: Snapshot,
     style: Appearance,
@@ -150,6 +151,7 @@ impl SettingsPanel {
             closing: false,
             dismissed: false,
             page: None,
+            layer: Default::default(),
             backdrop: Default::default(),
             pointer: Default::default(),
             watched: 0,

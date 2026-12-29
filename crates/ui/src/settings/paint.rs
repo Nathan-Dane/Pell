@@ -406,7 +406,11 @@ impl Frame<'_> {
             .opacity(self.visual.opacity)
             .relative()
             .top(px(self.visual.lift))
-            .children(blocks.into_iter().map(|block| scene.block(block, w)))
+            .children(
+                blocks
+                    .into_iter()
+                    .map(|block| scene.block(block, |kind, height| scene.example(kind, height, w))),
+            )
     }
 
     /// Reload stays outside the announced message.

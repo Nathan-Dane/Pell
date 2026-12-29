@@ -318,16 +318,13 @@ fn publish_replacement<'a>(
         return Err(ErrorKind::Unsupported.into());
     }
     write(&mut cleanup, text)?;
-    #[cfg(target_os = "macos")]
-    preserve_mac_attributes(stage.as_file(), &captured.attributes)?;
-    preserve_permissions(stage.as_file(), &captured.metadata)?;
-    stage.as_file().sync_all()?;
     let version = staged_version(
         path,
         dir,
         text,
         &mut cleanup,
-        Some(expected),
+        Some((expected, &captured.metadata)),
+        File::sync_all,
         before_publish,
     )?;
     capture(
@@ -384,8 +381,15 @@ fn publish_new(
     let parent = Arc::new(directory(dir)?);
     let (stage, mut cleanup) = stage_in(dir, parent, text)?;
     write_stage(&mut cleanup, text)?;
-    stage.as_file().sync_all()?;
-    let version = staged_version(path, dir, text, &mut cleanup, None, before_publish)?;
+    let version = staged_version(
+        path,
+        dir,
+        text,
+        &mut cleanup,
+        None,
+        File::sync_all,
+        before_publish,
+    )?;
     // Refuse a known collision while cleanup is still safe. Once publication
     // starts even a failure may have installed a link to the stage.
     match fs::symlink_metadata(path) {
@@ -727,7 +731,7 @@ fn preserve_mac_attributes(file: &File, original: &MacAttributes) -> io::Result<
         {
             continue;
         }
-        fsetxattr(file, name.as_c_str(), value, XattrFlags::empty())?;
+        fsetxattr(file, name.as_c_str(), value, XattrFlags::CREATE)?;
     }
     Ok(())
 }
@@ -768,7 +772,7 @@ impl<'a> Expected<'a> {
 
 #[derive(Clone, Copy)]
 enum Expectation<'a> {
-    Identity(&'a Handle),
+    Identity { file: &'a Handle, editable: bool },
     Complete(&'a Expected<'a>),
     Stage(&'a Expected<'a>),
 }
@@ -789,10 +793,13 @@ fn capture(
     };
     // Only originals and probes need proof of write access. A stage is
     // already held for writing and Windows excludes a second writer.
-    let write = matches!(expectation, None | Some(Expectation::Complete(_)));
+    let write = matches!(
+        expectation,
+        None | Some(Expectation::Complete(_) | Expectation::Identity { editable: true, .. })
+    );
     let source = Handle::from_file(open(write)?)?;
     let expected = match expectation {
-        Some(Expectation::Identity(file)) => {
+        Some(Expectation::Identity { file, .. }) => {
             if !source.same(file)? {
                 return Err(ErrorKind::AlreadyExists.into());
             }
@@ -948,7 +955,10 @@ impl StageCleanup<'_> {
             &self.path,
             dir,
             &self.parent,
-            Some(Expectation::Identity(&self.written)),
+            Some(Expectation::Identity {
+                file: &self.written,
+                editable: false,
+            }),
             count,
         )?;
         if current.bytes.len() != count
@@ -1059,16 +1069,23 @@ fn staged_version(
     dir: &Path,
     text: SaveText<'_>,
     stage: &mut StageCleanup<'_>,
-    original: Option<&Version>,
+    original: Option<(&Version, &Metadata)>,
+    sync: impl FnOnce(&File) -> io::Result<()>,
     before_publish: impl FnOnce(&StageCleanup<'_>) -> io::Result<()>,
 ) -> io::Result<Version> {
     let count = stage.count.take();
     let file = stage.open_owned()?;
-    // Before permissions and attributes are applied, only the original
-    // empty-stage metadata is ours. Adopt the finished state only after
-    // checking it against the intended replacement or creation metadata.
-    let finished = StageMetadata::read(file.as_file())?;
-    if let Some(original) = original {
+    // Never overwrite an outside change and then adopt it as our own.
+    // Failed checks or partial metadata writes leave cleanup disarmed.
+    if StageMetadata::read(file.as_file())? != stage.baseline {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    let writer = stage.written.as_file();
+    if let Some((original, metadata)) = original {
+        #[cfg(target_os = "macos")]
+        preserve_mac_attributes(writer, &original.attributes)?;
+        preserve_permissions(writer, metadata)?;
+        let finished = StageMetadata::read(file.as_file())?;
         if finished.access != original.access {
             return Err(ErrorKind::PermissionDenied.into());
         }
@@ -1080,11 +1097,11 @@ fn staged_version(
         if finished.attributes != original.attributes {
             return Err(ErrorKind::Unsupported.into());
         }
-    } else if finished != stage.baseline {
-        return Err(ErrorKind::AlreadyExists.into());
+        stage.baseline = finished;
     }
-    stage.baseline = finished;
+    // A failed sync can still clean up a verified, unchanged stage.
     stage.count = count;
+    sync(writer)?;
     let baseline = &stage.baseline;
     let expected = Expected {
         file: &file,
@@ -1145,7 +1162,10 @@ mod tests {
                 path,
                 &root,
                 &before.parent,
-                Some(Expectation::Identity(&before.file)),
+                Some(Expectation::Identity {
+                    file: &before.file,
+                    editable: true,
+                }),
                 EDITABLE_LIMIT,
             )
         };
@@ -1465,6 +1485,17 @@ mod tests {
                 .expect_err("second writer");
             assert_eq!(error.raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
             assert!(File::open(&stage.path).is_ok());
+            let editable = capture(
+                &stage.path,
+                parent_path(&stage.path)?,
+                &stage.parent,
+                Some(Expectation::Identity {
+                    file: &stage.written,
+                    editable: true,
+                }),
+                EDITABLE_LIMIT,
+            );
+            assert!(matches!(editable, Err(e) if e.raw_os_error() == Some(32)));
             Ok(())
         };
         let version = publish_new(&path, SaveText::Flat("first"), check)?;
@@ -1994,6 +2025,113 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             self.stage.flush()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_refuses_stage_mode_changes_during_write() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?.join("note");
+        let before = create(&path, "original")?;
+        let mut name = PathBuf::new();
+        let result = replace_with_writer(
+            &path,
+            &before,
+            SaveText::Flat("ours"),
+            Coordination::Process,
+            |stage, text| {
+                write_stage(stage, text)?;
+                name = stage.path.clone();
+                let mut permissions = fs::metadata(&name)?.permissions();
+                permissions.set_mode(permissions.mode() ^ 0o100);
+                fs::set_permissions(&name, permissions)
+            },
+            |_| panic!("unexpected mode was overwritten"),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(path)?, b"original");
+        assert_eq!(fs::read(&name)?, b"ours");
+        assert_ne!(fs::metadata(name)?.permissions().mode() & 0o100, 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replacement_keeps_competing_attribute_with_the_same_name() -> io::Result<()> {
+        use rustix::fs::{XattrFlags, fsetxattr};
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?.join("note");
+        create(&path, "original")?;
+        let key = "org.pell.synthetic";
+        fsetxattr(
+            &open_regular(&path, true)?,
+            key,
+            b"source",
+            XattrFlags::CREATE,
+        )?;
+        let before = probe(&path)?;
+        let mut name = PathBuf::new();
+        let result = replace_with_writer(
+            &path,
+            &before,
+            SaveText::Flat("ours"),
+            Coordination::Process,
+            |stage, text| {
+                write_stage(stage, text)?;
+                name = stage.path.clone();
+                fsetxattr(stage.written.as_file(), key, b"outside", XattrFlags::CREATE)?;
+                Ok(())
+            },
+            |_| panic!("competing attribute was overwritten"),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(path)?, b"original");
+        assert_eq!(fs::read(&name)?, b"ours");
+        let attributes = mac_attributes(&File::open(name)?)?;
+        assert!(
+            attributes
+                .iter()
+                .any(|(k, v)| k.to_bytes() == key.as_bytes() && v == b"outside")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_sync_removes_only_the_verified_finished_stage() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let path = dir.join("note");
+        fs::write(&path, "original")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let original = probe(&path)?;
+        let text = SaveText::Flat("ours");
+        for changed in [false, true] {
+            let (stage, mut cleanup) = stage_in(&dir, Arc::clone(&original.parent), text)?;
+            write_stage(&mut cleanup, text)?;
+            let result = staged_version(
+                &path,
+                &dir,
+                text,
+                &mut cleanup,
+                Some((&original, &fs::metadata(&path)?)),
+                |file| {
+                    assert_eq!(access(&file.metadata()?), original.access);
+                    if changed {
+                        file.set_permissions(fs::Permissions::from_mode(0o640))?;
+                    }
+                    Err(ErrorKind::StorageFull.into())
+                },
+                |_| panic!("sync failed"),
+            );
+            assert!(matches!(result, Err(e) if e.kind() == ErrorKind::StorageFull));
+            drop(cleanup);
+            assert_eq!(stage.path().try_exists()?, changed);
+            assert_eq!(fs::read(&path)?, b"original");
+        }
+        Ok(())
     }
 
     #[test]

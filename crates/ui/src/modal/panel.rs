@@ -15,13 +15,18 @@ pub(crate) fn layout(window: &Window, caption: f32) -> ModalPanel {
 }
 
 fn scrim(p: Palette) -> gpui::Hsla {
+    surfaces::color(scrim_color(p))
+}
+
+fn scrim_color(p: Palette) -> pell_design::appearance::Color {
+    // Keep Settings deeper than a question even after 8-bit compositing.
+    // On dark window paper (27), the question leaves 18 and Settings 17.
     let mut scrim = p.theme.decision_scrim();
-    // The decision tint is brighter than dark window paper in green and blue.
-    if p.theme.scheme == crate::ColorScheme::Dark {
-        scrim.rgb = 0;
-    }
-    scrim.alpha = 0.30;
-    surfaces::color(scrim)
+    scrim.alpha = match p.theme.scheme {
+        crate::ColorScheme::Light => 0.30,
+        crate::ColorScheme::Dark => 0.36,
+    };
+    scrim
 }
 
 #[derive(Default)]
@@ -79,8 +84,7 @@ impl Shell {
             .ml(px(self.fit.inset()))
             .my(px(self.fit.inset()))
             .rounded(px(12.))
-            .bg(rgb(p.card))
-            .shadow_sm()
+            .bg(surfaces::color(p.theme.rail_overlay()))
             .when(p.theme.borders == BorderPolicy::HighContrast, |b| {
                 b.border_1().border_color(rgb(p.ink))
             })
@@ -99,16 +103,37 @@ impl Shell {
         rail: Option<Stateful<Div>>,
         main: Div,
     ) -> Stateful<Div> {
+        self.card_over(Default::default(), label, covered, rail, main)
+    }
+
+    pub(crate) fn card_over(
+        self,
+        layer: surfaces::Layer,
+        label: &'static str,
+        covered: bool,
+        rail: Option<Stateful<Div>>,
+        main: Div,
+    ) -> Stateful<Div> {
         let fit = self.fit;
         let inset = if self.reduced_motion {
             0.
         } else {
             4. * (1. - self.alpha)
         };
-        let mut face = surfaces::recipe(self.palette, SurfaceRole::Dialog);
-        face.geometry.radius = 20.;
-        surfaces::paint(div().id("panel-card"), face)
-            .absolute()
+        let face = surfaces::recipe(self.palette, SurfaceRole::Dialog);
+        let card = div().id("panel-card");
+        let card = if layer.enabled() {
+            surfaces::Layer::dialog(
+                card,
+                self.palette,
+                surfaces::DialogBackdrop::Settings(scrim_color(self.palette)),
+                self.alpha,
+                move |_, _| layer,
+            )
+        } else {
+            surfaces::paint(card, face)
+        };
+        card.absolute()
             .left(px(fit.left + inset))
             .top(px(fit.top - fit.clearance + inset))
             .w(px((fit.width - 2. * inset).max(0.)))
@@ -307,6 +332,10 @@ mod tests {
             let window = rgb(p.theme.surface(SurfaceRole::Window).fill.rgb);
             let decision = window.blend(surfaces::color(p.theme.decision_scrim()).to_rgb());
             let settings = window.blend(scrim(p).to_rgb());
+            let channel = |value: f32| (value * 255.).round() as u8;
+            assert!(channel(settings.r) < channel(decision.r));
+            assert!(channel(settings.g) < channel(decision.g));
+            assert!(channel(settings.b) < channel(decision.b));
             for base in [window, decision] {
                 assert!(
                     settings.r < base.r && settings.g < base.g && settings.b < base.b,

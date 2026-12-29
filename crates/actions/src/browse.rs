@@ -16,6 +16,7 @@ pub use fixture::{FixtureEntry, FixtureFolder};
 mod folder;
 use folder::Folder;
 pub use folder::ListedFolder;
+pub mod organize;
 mod pinned;
 pub use pinned::PinnedFile;
 
@@ -192,6 +193,14 @@ pub struct ListedFile {
 }
 
 impl ListedFile {
+    /// Display only, including when activation fails before a pin exists.
+    pub fn label(&self) -> PathBuf {
+        self.folder
+            .root
+            .path()
+            .join(self.components().into_iter().collect::<PathBuf>())
+    }
+
     /// Original names from the root down to the file, one per level. They
     /// describe the file and cannot be used to open one. The cost grows with the
     /// depth.

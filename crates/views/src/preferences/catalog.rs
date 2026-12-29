@@ -46,7 +46,9 @@ impl Catalog {
         // Destructuring checks that each field is declared exactly once.
         macro_rules! rows {
             ($($field:ident: $spec:expr),+ $(,)?) => {
-                let Settings { $($field),+ } = settings;
+                // Preserve recovery in every proposal, including Reset all,
+                // until the panel can explain the implications of enabling it.
+                let Settings { draft_recovery: _, $($field),+ } = settings;
                 $(let $field = {
                     let spec = $spec;
                     spec.supported.then(|| {
@@ -69,6 +71,14 @@ impl Catalog {
                     ThemeChoice::FollowSystem => en::SYSTEM,
                     ThemeChoice::Light => en::LIGHT,
                     ThemeChoice::Dark => en::DARK,
+                }),
+            accent: options(en::ACCENT, Preview::appearance, Control::Menu,
+                AccentChoice::ALL, AccentChoice::id, |value| match value {
+                    AccentChoice::Lagoon => en::LAGOON,
+                    AccentChoice::Ember => en::EMBER,
+                    AccentChoice::Rose => en::ROSE,
+                    AccentChoice::Fern => en::FERN,
+                    AccentChoice::Nether => en::NETHER,
                 }),
             contrast: options(en::CONTRAST, Preview::appearance, Control::Choice,
                 ContrastChoice::ALL, ContrastChoice::id, |value| match value {
@@ -109,7 +119,7 @@ impl Catalog {
                     en::APPEARANCE,
                     None,
                     None,
-                    [theme, contrast, transparency],
+                    [theme, accent, contrast, transparency],
                 )],
             ),
             page(

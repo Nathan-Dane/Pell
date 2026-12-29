@@ -25,6 +25,44 @@ mod fixture;
 #[cfg(feature = "test-support")]
 pub use fixture::Fixture;
 
+/// A failed write retains whether publication may have begun.
+#[derive(Debug)]
+pub struct SaveError(save::SaveError);
+
+impl SaveError {
+    pub fn refused(error: io::Error) -> Self {
+        Self(save::SaveError::Refused(error))
+    }
+
+    pub fn unclear(error: io::Error) -> Self {
+        Self(save::SaveError::Unclear(error))
+    }
+
+    pub fn kind(&self) -> io::ErrorKind {
+        self.0.kind()
+    }
+
+    pub fn may_have_published(&self) -> bool {
+        self.0.may_have_published()
+    }
+}
+
+impl From<io::Error> for SaveError {
+    fn from(error: io::Error) -> Self {
+        Self(error.into())
+    }
+}
+
+impl From<SaveError> for io::Error {
+    fn from(error: SaveError) -> Self {
+        error.0.into()
+    }
+}
+
+pub fn suggest_copy(path: &Path) -> Option<(PathBuf, Option<String>)> {
+    save::suggest_copy(path)
+}
+
 /// A clone shares the exact capture, including its held file identity.
 #[derive(Clone)]
 pub struct DiskVersion(Arc<Evidence>);
@@ -32,10 +70,15 @@ pub struct DiskVersion(Arc<Evidence>);
 enum Evidence {
     Native(save::Version),
     #[cfg(feature = "test-support")]
-    Fixture(Arc<str>, u64),
+    Fixture(Arc<str>, u64, bool),
 }
 
 impl DiskVersion {
+    /// Bind an editable version only through the pin's checked descent.
+    pub fn bind(pin: &PinnedFile) -> io::Result<Self> {
+        pin.listed().bind().map(Self::native)
+    }
+
     fn native(version: save::Version) -> Self {
         Self(Arc::new(Evidence::Native(version)))
     }
@@ -50,9 +93,29 @@ impl DiskVersion {
         match &*self.0 {
             Evidence::Native(version) => version.text(),
             #[cfg(feature = "test-support")]
-            Evidence::Fixture(text, _) => text,
+            Evidence::Fixture(text, ..) => text,
         }
     }
+
+    /// True only when this save verified the bytes and its syncs succeeded.
+    /// On Windows this confirms a file flush, without a power-loss guarantee.
+    pub fn is_settled(&self) -> bool {
+        match &*self.0 {
+            Evidence::Native(version) => version.is_settled(),
+            #[cfg(feature = "test-support")]
+            Evidence::Fixture(_, _, settled) => *settled,
+        }
+    }
+    fn same_held(&self, other: &Self) -> io::Result<bool> {
+        #[cfg(feature = "test-support")]
+        if self.generation().is_some() && other.generation().is_some() {
+            // Fixture generations are local to a path. The backend decides
+            // aliases in Resolution. Only a shared capture proves more here.
+            return Ok(self.same_capture(other));
+        }
+        self.version()?.same_held(other.version()?)
+    }
+
     pub fn same_capture(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -66,11 +129,14 @@ impl DiskVersion {
 #[cfg(feature = "test-support")]
 impl DiskVersion {
     pub fn fixture(text: impl Into<Arc<str>>, generation: u64) -> Self {
-        Self(Arc::new(Evidence::Fixture(text.into(), generation)))
+        Self(Arc::new(Evidence::Fixture(text.into(), generation, false)))
+    }
+    pub fn settled_fixture(text: impl Into<Arc<str>>, generation: u64) -> Self {
+        Self(Arc::new(Evidence::Fixture(text.into(), generation, true)))
     }
     pub fn generation(&self) -> Option<&u64> {
         match &*self.0 {
-            Evidence::Fixture(_, id) => Some(id),
+            Evidence::Fixture(_, id, _) => Some(id),
             Evidence::Native(_) => None,
         }
     }
@@ -155,9 +221,9 @@ impl CheckedFiles {
     }
 
     /// Whether a new destination can be compared at all, apart from any tab.
-    fn check_target(self, path: &Path) -> io::Result<()> {
+    fn check_target(self, path: &Path) -> Result<(), SaveError> {
         match self {
-            Self::Native => save::check_target(path),
+            Self::Native => save::check_target(path).map_err(SaveError::refused),
             #[cfg(feature = "test-support")]
             Self::Fixture(_) | Self::CreateOnly(_) => Ok(()),
         }
@@ -208,7 +274,7 @@ pub struct Publication<'a> {
 }
 
 impl Publication<'_> {
-    pub fn execute(self) -> io::Result<DiskVersion> {
+    pub fn execute(self) -> Result<DiskVersion, SaveError> {
         let Self {
             backend,
             path,
@@ -220,14 +286,16 @@ impl Publication<'_> {
                 Some(version) => save::replace_snapshot(path, version.version()?, parts.0, parts.1),
                 None => save::create_snapshot(path, parts.0, parts.1),
             }
-            .map(DiskVersion::native),
+            .map(DiskVersion::native)
+            .map_err(SaveError),
             #[cfg(feature = "test-support")]
             CheckedFiles::Fixture(f) => match expected {
                 Some(version) => (f.replace)(path, version, parts),
                 None => (f.create)(path, parts),
-            },
+            }
+            .map_err(Into::into),
             #[cfg(feature = "test-support")]
-            CheckedFiles::CreateOnly(_) => Err(io::ErrorKind::Unsupported.into()),
+            CheckedFiles::CreateOnly(_) => Err(io::Error::from(io::ErrorKind::Unsupported).into()),
         }
     }
 }
@@ -235,6 +303,18 @@ impl Publication<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn only_a_settled_fixture_confirms_a_save() {
+        let ordinary = DiskVersion::fixture("body", 1);
+        let saved = DiskVersion::settled_fixture("body", 1);
+        assert!(!ordinary.is_settled());
+        assert!(saved.clone().is_settled());
+        assert_eq!(ordinary.generation(), saved.generation());
+        assert!(!ordinary.same_capture(&saved));
+    }
+
     #[cfg(feature = "test-support")]
     #[test]
     fn simulated_evidence_cannot_authorize_native_replacement() {
@@ -246,15 +326,40 @@ mod tests {
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn save_as_reports_a_sharing_violation_on_the_chosen_target() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("chosen");
+        let _held = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&path)?;
+        let result = Resolution::new(&path, &[], Intent::Write { bound: None })
+            .execute(CheckedFiles::Native);
+        assert!(matches!(
+            result,
+            Err(ResolveError::Target(io::ErrorKind::ResourceBusy))
+        ));
+        Ok(())
+    }
+
     #[test]
     fn native_capture_shares_bytes_but_reopening_is_distinct() -> io::Result<()> {
         let path = std::env::temp_dir()
             .canonicalize()?
             .join(format!("pell-capture-{}", std::process::id()));
         let original = "\u{feff}港\r\n🌱\re\u{301}\n";
-        save::save_new(&path, original)?;
         {
+            let document = pell_document::Document::new(original);
+            let saved = CheckedFiles::Native
+                .publish(&path, None, ("", document.content()))
+                .execute()?;
+            assert_eq!(saved.is_settled(), saved.version()?.is_settled());
             let disk = CheckedFiles::Native.probe(&path)?;
+            assert!(!disk.is_settled());
             assert_eq!(disk.text(), original);
             assert!(std::ptr::eq(disk.text(), disk.version()?.text()));
             assert!(disk.same_capture(&disk.clone()));

@@ -26,6 +26,10 @@ pub const UNAVAILABLE: &str = "Unavailable";
 pub const SAVE_BEFORE_CLOSE: &str = "Save before closing?";
 pub const SAVE_BEFORE_NEW: &str = "Save before starting a new note?";
 pub const SAVE_BEFORE_OPEN: &str = "Save before opening another file?";
+pub const CLOSE_DOCUMENT: &str = "Close this document?";
+pub const START_NEW: &str = "Start a new note?";
+pub const OPEN_ANOTHER: &str = "Open another file?";
+pub const DISCARD_DOCUMENT: &str = "Discard closes this document without keeping a recovery copy. It won't delete the files listed here.";
 pub const DISCARD_UNSAVED_CHANGES: &str = "Discard unsaved changes?";
 pub const CLOSE_WARNING: &str = "Discarding edits permanently loses your unsaved changes.";
 pub const FINAL_DISCARD_WARNING: &str = "This cannot be undone.";
@@ -35,6 +39,15 @@ pub const TEMPORARY_COPY: &str = "Temporary copy · Unsaved edits";
 pub const SCROLL_LEAVE_DETAILS: &str = "Scroll file details · Page Up / Page Down";
 pub const CANCEL: &str = "Cancel";
 pub const DISCARD: &str = "Discard";
+
+pub const CHOOSE_SAVE: &str = "Choose Save to keep your edits, or Discard to lose them.";
+pub const CHOOSE_SAVE_AS: &str = "Choose Save As to keep your edits, or Discard to lose them.";
+pub const CHOOSE_COPY: &str = "Choose Save As to keep a copy, or Discard to continue without one.";
+pub const CHOOSE_DISCARD: &str = "Choose Discard to continue, or Cancel to go back.";
+
+pub fn close_announcement(title: &str, name: &str, choice: &str) -> String {
+    format!("{title} {name}. {choice}")
+}
 
 pub const READ_ONLY: &str = "Read-only";
 pub const EDIT_COPY: &str = "Edit a copy";
@@ -389,19 +402,62 @@ pub mod file {
     pub const FILES_BUSY: &str = "Files are opening. Try again shortly.";
     pub const SAVE_BUSY: &str = "Save busy. Try again shortly.";
     pub const SAVE_UNAVAILABLE: &str = "Save unavailable. Your edits are still open.";
+    pub fn save_reason(name: &str, reason: &str) -> String {
+        format!("{name} · {reason}")
+    }
+    pub fn notice_with_earlier(name: &str, earlier: &str) -> String {
+        format!("{name} (earlier saves to check · {earlier})")
+    }
+    pub fn earlier_save(reason: &str, name: &str) -> String {
+        format!("{reason} Earlier saves to check before closing · {name}")
+    }
+    pub const CLOSE_CHANGED: &str =
+        "This note changed while you were closing. Close again to check it.";
+    pub const CHECK_SAVE: &str = "Check before closing";
+    pub const CLOSE_FILE_CHANGED: &str = "The original file changed or was replaced.";
+    pub const CLOSE_UNCHECKED: &str = "Pell couldn't check the original file.";
+    pub const ORIGINAL_UNAVAILABLE: &str = "The original file is unavailable.";
+    pub const UNCLEAR_DOCUMENT: &str = "Pell couldn't confirm whether your changes were saved.";
+    pub const UNSETTLED_WRITE: &str =
+        "Pell wrote the file but couldn't confirm it was safely stored.";
+    pub const UNSETTLED_CHECK: &str =
+        "Pell verified the file but couldn't confirm it was safely stored.";
+    pub const SAVE_CURRENT_TEXT: &str = "Save again to confirm the current text.";
+    pub const SAVED_CHECK: &str = "Saved. Check the earlier files before closing.";
+    pub const LEAVE_SAVE_AS: &str = "Save\u{a0}As…";
+    pub const SAVED_UNCLEAR: &str =
+        "Saved. Pell cannot confirm an earlier save. Check the file before you close.";
+    pub const NO_SPACE: &str =
+        "Not enough space here. Your edits are still open. Use Save\u{a0}As.";
+    pub const DENIED: &str = "Pell cannot write here. Your edits are still open. Use Save\u{a0}As.";
+    pub const IN_USE: &str = "This file is in use. Try again or use Save\u{a0}As.";
+    pub const UNSAFE_REPLACE: &str = "Pell cannot safely replace this file. Use Save\u{a0}As.";
+    pub const UNCLEAR_SAVE: &str =
+        "Pell cannot confirm this save. Check the file before you close.";
+    pub const UNCLEAR_SPACE: &str =
+        "Not enough space here. Pell cannot confirm this save. Check the file before you close.";
+    pub const UNCLEAR_DENIED: &str =
+        "Pell cannot write here. Pell cannot confirm this save. Check the file before you close.";
+    pub const UNCLEAR_IN_USE: &str =
+        "This file is in use. Pell cannot confirm this save. Check the file before you close.";
+    pub const UNCLEAR_REPLACE: &str = "Pell cannot safely replace this file. Pell cannot confirm this save. Check the file before you close.";
+    pub const UNCLEAR_COLLISION: &str = "This name is taken. Choose another name. Pell cannot confirm this save. Check the file before you close.";
     pub const WRITE: &str = "Could not save. Choose a different location and try again.";
     pub const EXISTS: &str = "A file already exists here. Choose another name or location.";
     pub const CONFLICT: &str =
         "The destination changed on disk. Compare the files or choose another location.";
     pub const CONFLICT_SAME_TEXT: &str = "Both versions have the same text, but the file changed on disk since Pell last checked it. Choose another location to save.";
     pub const MISSING: &str =
-        "This file was moved or deleted. Save As can create it again or use another name.";
+        "This file was moved or deleted. Save\u{a0}As can create it again or use another name.";
     pub const UNREADABLE: &str =
         "The file already here cannot be compared as text. Choose another name or location.";
     pub const OWN_MOVED: &str =
         "This is the file this tab opened, now renamed. Choose another name or location.";
     pub const OPEN_ELSEWHERE: &str =
         "This file is open in another tab. Choose another name or location.";
+    pub const GONE: &str = "No longer in this folder";
+    pub const EARLIER_VERSION: &str = "An earlier version is open · Close that tab first";
+    pub const OPEN_UNVERIFIED: &str = "Could not check open tabs · Try again";
     pub const UNVERIFIED: &str =
         "Could not check this file against your open tabs. Choose a new name or try again.";
     pub const UNSUPPORTED_TARGET: &str =
@@ -460,7 +516,7 @@ pub mod file {
     pub const UNSUPPORTED_CHARACTERS: &str = "Unsupported control characters";
     pub const DOCUMENT_CHANGED: &str = "Document changed · Check destination";
     pub const OPEN_AGAIN: &str = "Document changed · Open the file again";
-    pub const FILE_MISSING: &str = "File moved or deleted · Use Save As";
+    pub const FILE_MISSING: &str = "File moved or deleted · Use Save\u{a0}As";
     pub const CANNOT_COMPARE: &str = "Cannot compare that file · Choose a new name";
     pub const OWN_FILE: &str = "This tab's own file · Choose a new name";
     pub const OTHER_TAB: &str = "Open in another tab · Choose a new name";

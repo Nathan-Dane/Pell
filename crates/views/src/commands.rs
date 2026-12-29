@@ -49,6 +49,24 @@ pub enum Command {
     Settings,
 }
 
+impl Command {
+    pub fn definition(&self) -> Option<pell_actions::command::Definition> {
+        match self {
+            Self::Control(_, intent, _) => intent.history().map(|command| command.definition()),
+            Self::File(_)
+            | Self::Table(..)
+            | Self::FileDetails
+            | Self::Close
+            | Self::Recent
+            | Self::OpenTabs
+            | Self::UnsavedTabs
+            | Self::Overview
+            | Self::DocumentDetails
+            | Self::Settings => None,
+        }
+    }
+}
+
 impl Pending {
     /// Settings also belongs to the empty window, which has no screen to query.
     pub fn settings(self) -> Option<(Home, Tool, Command)> {

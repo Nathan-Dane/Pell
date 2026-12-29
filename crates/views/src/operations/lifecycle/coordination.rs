@@ -11,6 +11,12 @@ use crate::presentation::{CloseAnswer, CloseRequest};
 use crate::window::{Screen, WindowSessions};
 use std::{collections::VecDeque, path::PathBuf};
 
+use crate::presentation::sidebar::Target;
+use pell_actions::{
+    browse::{BrowseError, ListedFile, PinnedFile},
+    command::{Access, Definition},
+};
+
 type Targets = Vec<(OpenId, OpenTarget)>;
 
 #[must_use]
@@ -26,7 +32,47 @@ impl WriteWork {
     }
 }
 
+struct ListedRequest {
+    target: Target,
+    file: ListedFile,
+    pin: Option<PinnedFile>,
+    foreground: bool,
+}
+
+impl ListedRequest {
+    fn read(
+        &mut self,
+        files: Files,
+        targets: &Targets,
+        loaded: Option<Opened>,
+    ) -> Result<ReadOutcome, FileError> {
+        if self.pin.is_none() {
+            self.pin = Some(self.file.open().map_err(|error| match error {
+                BrowseError::Missing | BrowseError::NotFolder | BrowseError::Replaced => {
+                    FileError::Gone
+                }
+                BrowseError::Unsupported => FileError::UnsupportedFile,
+                _ => FileError::Read,
+            })?);
+        }
+        let pin = self.pin.as_ref().expect("activated file");
+        if let Some(id) =
+            OpenTarget::listed_owner(pin, targets).map_err(crate::operations::owner_error)?
+        {
+            return Ok(ReadOutcome::Activate(id, loaded));
+        }
+        let item = match loaded {
+            Some(item) => item,
+            None => files
+                .open_pinned(pin)
+                .map_err(crate::operations::read_error)?,
+        };
+        Ok(ReadOutcome::Opened(item))
+    }
+}
+
 struct Request {
+    listed: Option<Box<ListedRequest>>,
     id: u64,
     path: std::path::PathBuf,
     source: ReadSource,
@@ -93,13 +139,19 @@ impl WindowSessions {
         let Some(owner) = self.active_id() else {
             return Err(flow.refuse(FileError::Stale));
         };
-        if !self.file_source().accepts(&write.draft) {
+        let source = self.file_source();
+        if !source.accepts(&write.draft)
+            || (write.kind == FileKind::SaveAs
+                && write.replace.is_some()
+                && (source.create_only() || source.evidence() != Some(write.draft.evidence())))
+        {
             return Err(flow.refuse(FileError::Stale));
         }
         if self.holds_review(owner) || !self.workspace.reserve_write(job.id) {
             return Err(flow.refuse(FileError::Busy));
         }
-        self.rechecks.retire();
+        self.checking = None;
+        self.rechecks.retire(owner);
         Ok(WriteWork {
             job,
             owner,
@@ -125,7 +177,18 @@ impl WindowSessions {
             *flow = FileLifecycle::default();
             return None;
         };
+        let deciding = flow.decision().is_some();
         let result = flow.deliver_document(delivery, presenter)?;
+        if matches!(
+            result,
+            FileCompletion::Proceed(crate::operations::Continuation::Close)
+        ) && let Some((snapshot, evidence, _)) = presenter.close_state()
+        {
+            self.workspace.accept_close(snapshot, evidence, false);
+        } else if deciding && flow.decision().is_none() && matches!(result, FileCompletion::Failed)
+        {
+            self.end_attempt(flow);
+        }
         if Some(owner) != active && matches!(result, FileCompletion::Failed) {
             self.parked.insert(owner, std::mem::take(flow));
         }
@@ -160,6 +223,7 @@ impl WindowSessions {
         }
         self.system.yield_focus();
         let request = Request {
+            listed: None,
             id: job.id,
             path: job.path,
             source,
@@ -168,13 +232,62 @@ impl WindowSessions {
             .reserve_read(request)
             .map_err(|_| flow.refuse(FileError::Busy))?;
         flow.phase = FilePhase::Idle;
+        flow.create_only = false;
         Ok(work)
     }
 
+    pub const OPEN_LISTED: Definition = pell_actions::command::OPEN_LISTED;
+    pub const REFRESH_FILES: Definition = Definition {
+        id: "files.refresh",
+        access: &[Access::View],
+        purpose: "Refresh the displayed folder listings.",
+    };
+
+    fn focus_origin(&self) -> Option<ReadSource> {
+        match self.file_source() {
+            super::FileSource::Document(p) => p.draft_target().map(ReadSource::Document),
+            super::FileSource::Inspection(i) => Some(ReadSource::Page(i.page_id())),
+            super::FileSource::Empty => Some(ReadSource::Empty),
+        }
+    }
+
+    pub fn start_listed_open(
+        &mut self,
+        target: &Target,
+        focus: bool,
+    ) -> Result<OpenWork, FileError> {
+        let file = self
+            .browser()
+            .resolve_file(target)
+            .ok_or(FileError::Stale)?;
+        let source = if focus {
+            self.focus_origin().ok_or(FileError::Unavailable)?
+        } else {
+            ReadSource::Empty
+        };
+        let request = Request {
+            id: super::next_generation(),
+            path: file.label(),
+            source,
+            listed: Some(Box::new(ListedRequest {
+                target: *target,
+                file,
+                pin: None,
+                foreground: focus,
+            })),
+        };
+        if focus {
+            self.system.yield_focus();
+        }
+        self.reserve_read(request).map_err(|_| FileError::Busy)
+    }
+
     fn reserve_read(&mut self, request: Request) -> Result<OpenWork, Request> {
-        if !self.workspace.reserve_open(request.id) {
+        let foreground = request.listed.as_ref().is_none_or(|r| r.foreground);
+        if !self.workspace.reserve_read(request.id, foreground) {
             return Err(request);
         }
+        self.checking = None;
         Ok(OpenWork {
             request,
             targets: self.targets(),
@@ -185,13 +298,20 @@ impl WindowSessions {
     /// The worker stopped without a reply, including a failed thread start.
     pub fn fail_open(&mut self, generation: u64, path: std::path::PathBuf) -> OpenResult {
         self.system.settle_first(generation);
-        match self.workspace.resolve_open(generation, false) {
+        let result = match self.workspace.resolve_open(generation, false) {
             Some(_) => OpenResult::Failed(path, FileError::Read),
             None => OpenResult::Ignore,
-        }
+        };
+        self.route_listed(generation, result)
     }
 
     pub fn finish_open(&mut self, reply: OpenReply) -> OpenResult {
+        let id = reply.generation();
+        let result = self.resolve_open(reply);
+        self.route_listed(id, result)
+    }
+
+    fn resolve_open(&mut self, reply: OpenReply) -> OpenResult {
         let targets = self.targets();
         let OpenReply {
             request,
@@ -200,7 +320,27 @@ impl WindowSessions {
         } = reply;
         let id = request.id;
         let recheck = outcome.is_ok() && !same_targets(&checked, &targets);
-        let Some(focus) = self.workspace.resolve_open(id, recheck) else {
+        let grant = self.workspace.resolve_open(id, recheck);
+        let mut request = request;
+        let mut eligible = true;
+        if (grant.is_none() || !recheck)
+            && let Some(listed) = request.listed.take()
+        {
+            let current = self.browser().current_location(listed.target);
+            eligible = listed.foreground
+                && current
+                && self.browser().resolve_file(&listed.target).is_some();
+            if let Some(pin) = listed.pin {
+                self.browser_mut().release(pin);
+            }
+            if current
+                && grant.is_some()
+                && matches!(outcome, Err(FileError::Gone | FileError::UnsupportedFile))
+            {
+                self.browser_mut().refresh();
+            }
+        }
+        let Some(focus) = grant else {
             return OpenResult::Ignore;
         };
         // A competing read may have installed the very same object. Recheck
@@ -208,6 +348,7 @@ impl WindowSessions {
         if recheck {
             let loaded = match outcome {
                 Ok(ReadOutcome::Opened(item)) => Some(item),
+                Ok(ReadOutcome::Activate(_, loaded)) => loaded,
                 _ => None,
             };
             return OpenResult::Retry(OpenWork {
@@ -220,6 +361,7 @@ impl WindowSessions {
         let current = self.file_source();
         let focus =
             focus
+                && eligible
                 && match request.source {
                     ReadSource::System => {
                         matches!(current, super::FileSource::Empty)
@@ -231,7 +373,12 @@ impl WindowSessions {
                 };
         match outcome {
             Ok(ReadOutcome::Opened(opened)) => OpenResult::Opened(opened, focus),
-            Ok(ReadOutcome::Activate(target)) => OpenResult::Activate(target, focus),
+            Ok(ReadOutcome::Activate(target, loaded)) => {
+                if let Some(item) = loaded {
+                    self.browser_mut().release(item);
+                }
+                OpenResult::Activate(target, focus)
+            }
             Err(error) => OpenResult::Failed(request.path, error),
         }
     }
@@ -246,6 +393,10 @@ fn same_targets(before: &[(OpenId, OpenTarget)], now: &[(OpenId, OpenTarget)]) -
 }
 
 impl OpenWork {
+    pub fn generation(&self) -> u64 {
+        self.request.id
+    }
+
     /// Run on the file worker, including every retry.
     pub fn execute(self, files: Files) -> OpenReply {
         let Self {
@@ -253,7 +404,11 @@ impl OpenWork {
             targets,
             loaded,
         } = self;
-        let outcome = read(files, &request.path, &targets, loaded);
+        let mut request = request;
+        let outcome = match &mut request.listed {
+            Some(listed) => listed.read(files, &targets, loaded),
+            None => read(files, &request.path, &targets, loaded),
+        };
         OpenReply {
             request,
             outcome,
@@ -328,6 +483,13 @@ impl WindowSessions {
             return Transition::Confirm(decision);
         };
         let transition = decision.answer(presenter, request, answer);
+        if matches!(
+            transition,
+            Transition::Proceed(crate::operations::Continuation::Close)
+        ) && let Some((snapshot, evidence, _)) = presenter.close_state()
+        {
+            self.workspace.accept_close(snapshot, evidence, true);
+        }
         if matches!(transition, Transition::Stay)
             && matches!(answer, CloseAnswer::Cancel)
             && let Some((_, ReadSource::Document(target))) = &mut self.system.focus
@@ -344,17 +506,15 @@ impl WindowSessions {
         if self.system.waiting.len() >= 1024 {
             return false;
         }
+        self.checking = None;
         self.yield_focus();
-        let origin = match self.file_source() {
-            super::FileSource::Document(p) => p.draft_target().map(ReadSource::Document),
-            super::FileSource::Inspection(i) => Some(ReadSource::Page(i.page_id())),
-            super::FileSource::Empty => Some(ReadSource::Empty),
-        };
+        let origin = self.focus_origin();
         let id = super::next_generation();
         self.system.focus = origin.map(|origin| (id, origin));
         self.system.waiting.push_back(Request {
             id,
             path,
+            listed: None,
             source: ReadSource::System,
         });
         true

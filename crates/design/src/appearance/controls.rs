@@ -51,14 +51,12 @@ impl Theme {
         let opaque = Color::opaque;
         let white = opaque(0xffffff);
         let transparent = Color::new(p.ink, 0.);
-        let action = self.action_ink();
-        let loss = self.themed_color(0xa0243aff, 0xffacb7ff);
         let mut recipe = ControlRecipe {
             radius: self.shape.control_radius,
             fill: transparent,
-            hover: self.themed_color(0x35578e14, 0xa8caff21),
-            pressed: self.themed_color(0x274c9224, 0x94baff48),
-            foreground: self.text_ink(),
+            hover: self.themed_color(0x0000000d, 0xffffff12),
+            pressed: self.themed_color(0x00000019, 0xffffff21),
+            foreground: opaque(p.ink),
             hover_foreground: None,
             pressed_foreground: None,
             border: None,
@@ -68,33 +66,36 @@ impl Theme {
             Checkbox => {
                 recipe.hover = opaque(p.hover);
                 recipe.pressed = opaque(p.pressed);
-                recipe.foreground = opaque(p.ink);
                 return recipe;
             }
             Quiet => return recipe,
             InlineAffirmative => {
-                recipe.foreground = action;
+                recipe.foreground = opaque(p.accent);
+                recipe.pressed_foreground = Some(self.strong());
+                recipe.hover_foreground = Some(self.strong());
                 recipe.hover = self.current();
                 return recipe;
             }
             Disabled => {
-                recipe.foreground = self.themed_color(0x697488ff, 0x94a1b6ff);
+                recipe.foreground = opaque(p.disabled);
                 recipe.hover = transparent;
                 recipe.pressed = transparent;
                 recipe.focus = None;
                 return recipe;
             }
             Normal => {
-                recipe.fill = self.themed_color(0xffffff96, 0xd7e5ff1c);
-                recipe.hover = self.quiet_over();
+                recipe.fill = self.themed_color(0x00000005, 0xffffff0d);
+                recipe.hover = self.themed_color(0x0000000f, 0xffffff1a);
             }
             Selected => {
                 recipe.fill = self.current();
-                recipe.foreground = action;
+                recipe.foreground = opaque(p.accent);
+                recipe.pressed_foreground = Some(self.strong());
+                recipe.hover_foreground = Some(self.strong());
             }
             Destructive => {
                 recipe.fill = self.themed_color(0xac243b10, 0xf8698124);
-                recipe.foreground = loss;
+                recipe.foreground = opaque(p.danger);
                 recipe.hover = self.themed_color(0xb1274123, 0x9e243cff);
                 if self.scheme == ColorScheme::Dark {
                     recipe.hover_foreground = Some(white);
@@ -109,10 +110,10 @@ impl Theme {
                 recipe.pressed = recipe.hover;
             }
             Affirmative => {
-                recipe.fill = self.themed_color(0x315cbcff, 0x345fbcff);
-                recipe.hover = self.themed_color(0x264fa9ff, 0x3968cbff);
-                recipe.pressed = self.themed_color(0x1c428fff, 0x294f9fff);
-                recipe.foreground = white;
+                recipe.fill = opaque(p.accent_solid);
+                recipe.hover = opaque(p.accent_solid_over);
+                recipe.pressed = Color::hex(0x00000019).over(p.accent_solid_over);
+                recipe.foreground = opaque(p.on_accent_solid);
             }
         }
         if matches!(role, Affirmative | Discard) {
@@ -144,7 +145,7 @@ mod tests {
     use crate::{appearance::ShapeProfile, tests::contrast};
 
     #[test]
-    fn standalone_edges_follow_policy_without_changing_focus_or_shape() {
+    fn standalone_edges_and_focus_follow_policy_without_changing_shape() {
         for scheme in [ColorScheme::Light, ColorScheme::Dark] {
             for role in [
                 ControlRole::Normal,
@@ -166,7 +167,7 @@ mod tests {
                     (
                         BorderPolicy::Subtle,
                         (role == ControlRole::Normal)
-                            .then_some(theme.themed_color(0x435b8026, 0xbfd8ff2b).alpha),
+                            .then_some(theme.themed_color(0x00000021, 0xffffff24).alpha),
                     ),
                     (BorderPolicy::Defined, Some(0.40)),
                     (BorderPolicy::Minimal, None),
@@ -174,7 +175,19 @@ mod tests {
                 ] {
                     let face = Theme { borders, ..theme }.control(role);
                     assert_eq!(face.border.map(|edge| edge.color.alpha), alpha);
-                    assert_eq!(face.focus, baseline.focus);
+                    if borders == BorderPolicy::HighContrast
+                        && !matches!(role, ControlRole::Affirmative | ControlRole::Discard)
+                    {
+                        assert_eq!(
+                            face.focus,
+                            Some(Stroke {
+                                color: theme.strong(),
+                                width: 2.
+                            })
+                        );
+                    } else {
+                        assert_eq!(face.focus, baseline.focus);
+                    }
                     assert_eq!(face.fill, baseline.fill);
                     assert_eq!(face.radius, 11.);
                 }
@@ -201,8 +214,8 @@ mod tests {
     #[test]
     fn selected_tint_has_readable_labels_and_quiet_faces_have_no_idle_chrome() {
         for (scheme, underlay) in [
-            (ColorScheme::Light, 0xf8faff),
-            (ColorScheme::Dark, 0x2b323e),
+            (ColorScheme::Light, 0xfdfdfd),
+            (ColorScheme::Dark, 0x2b2b2b),
         ] {
             let theme = Theme {
                 scheme,
@@ -230,25 +243,25 @@ mod tests {
         for (scheme, neutral, neutral_over, rule, hover, press, current, action, affirmative) in [
             (
                 ColorScheme::Light,
-                0xffffff96,
-                0xffffffd9,
-                0x435b8026,
-                0x35578e14,
-                0x274c9224,
-                0x3567c51a,
-                0x234fadff,
-                [0x315cbcff, 0x264fa9ff, 0x1c428fff],
+                0x00000005,
+                0x0000000f,
+                0x00000021,
+                0x0000000d,
+                0x00000019,
+                0x0078701c,
+                0x00655fff,
+                [0x007870ff, 0x006861ff, 0x005e57ff],
             ),
             (
                 ColorScheme::Dark,
-                0xd7e5ff1c,
-                0xd7e5ff2c,
-                0xbfd8ff2b,
-                0xa8caff21,
-                0x94baff48,
-                0x76a4ff38,
-                0xb5d2ffff,
-                [0x345fbcff, 0x3968cbff, 0x294f9fff],
+                0xffffff0d,
+                0xffffff1a,
+                0xffffff24,
+                0xffffff12,
+                0xffffff21,
+                0x2fc4b62b,
+                0x66dbcdff,
+                [0x00766eff, 0x007f76ff, 0x00736aff],
             ),
         ] {
             let theme = Theme {
@@ -265,7 +278,7 @@ mod tests {
             );
 
             let quiet = theme.menu_row(ControlRole::Normal);
-            assert_eq!(quiet.radius, 7.);
+            assert_eq!(quiet.radius, 6.);
             assert_eq!(quiet.fill.alpha, 0.);
             assert_eq!(quiet.hover, Color::hex(hover));
             assert_eq!(quiet.pressed, Color::hex(press));

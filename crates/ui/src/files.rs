@@ -26,7 +26,7 @@ use pell_views::operations::{
 };
 use pell_views::presentation::{
     CloseRequest, FileFact, FileFacts, Intent, NoteIdentity,
-    files::{Comparison, FileDetails, Opened, labels as text},
+    files::{Comparison, FileDetails, Opened, SaveRefusal, labels as text},
 };
 use pell_views::tool::Tool;
 use std::cell::Cell;
@@ -291,7 +291,15 @@ pub(super) fn failure(kind: FileKind, error: FileError) -> &'static str {
         FileError::UnsupportedTarget => text::CANNOT_REPLACE,
         FileError::OwnMoved => text::OWN_FILE,
         FileError::OpenElsewhere => text::OTHER_TAB,
+        FileError::Unverified if kind == FileKind::Open => text::OPEN_UNVERIFIED,
         FileError::Unverified => text::TABS_UNCHECKED,
+        FileError::NoSpace
+        | FileError::Denied
+        | FileError::InUse
+        | FileError::CannotReplace
+        | FileError::Unclear(_)
+        | FileError::Gone
+        | FileError::EarlierVersion => error.message(),
         FileError::Busy if kind == FileKind::Open => text::FILES_BUSY,
         FileError::Busy
         | FileError::Unavailable
@@ -399,8 +407,7 @@ impl ReadingFocus {
     }
 }
 
-/// The failure File details shows. A failure from the progress card waits in
-/// the phase, and one that arrived beneath an open page in `file_failure`.
+/// File details shows the phase or the tab's recorded feedback.
 /// Progress is already part of the save state.
 fn details_failure(phase: &FilePhase, kept: Option<&'static str>) -> Option<&'static str> {
     match phase {
@@ -505,6 +512,11 @@ impl Host {
                 }
             });
         let ink = if menu.is_some() { p.ink } else { p.disabled };
+        let mut file = file;
+        file.modified = self
+            .sessions
+            .active()
+            .is_some_and(Screen::needs_confirmation);
         file_face(button, p, file, warning, ink, chrome)
     }
 
@@ -547,6 +559,7 @@ impl Host {
     pub(super) fn hold_file_work(&mut self, cx: &mut Context<Self>) -> bool {
         let held = self.sessions.opening() || self.detached_save();
         if held {
+            self.file_notice.transient(&self.sessions);
             self.file_hold = true;
             cx.notify();
         }
@@ -566,8 +579,24 @@ impl Host {
         }
     }
 
+    pub(super) fn save_refusal(&self) -> Option<&SaveRefusal> {
+        let Screen::Example(p) = self.sessions.active()? else {
+            return None;
+        };
+        if self.displayed_phase().is_none() {
+            return p.save_refusal();
+        }
+        self.file_lifecycle.save_feedback(p, self.file_failure)
+    }
+
     /// The icon beside [`Self::background_file_feedback`].
     pub(super) fn background_icon(&self) -> Icon {
+        if self.displayed_phase().and_then(feedback).is_none()
+            && self.save_refusal().is_some()
+            && !self.sessions.opening()
+        {
+            return Icon::Warning;
+        }
         self.displayed_phase().map_or(Icon::Loading, feedback_icon)
     }
 
@@ -758,6 +787,7 @@ impl Host {
         }
         if let Some(panel) = self.panel.take() {
             self.modal_press = None;
+            self.file_failure = None;
             self.file_lifecycle.dismiss();
             if let Some(dialog) = &self.dialog {
                 self.focus_control(&dialog.cancel, window, cx);
@@ -808,8 +838,12 @@ impl Host {
             }
             return;
         }
+        self.file_failure = None;
         if matches!(command, FileCommand::Save | FileCommand::SaveAs) {
             if self.commit_before_save(command, window, cx) {
+                if self.save_retry.is_some() {
+                    self.file_notice.transient(&self.sessions);
+                }
                 return;
             }
         } else if self.commit_table_input(window, cx) {
@@ -886,7 +920,6 @@ impl Host {
             self.focus_leave_save(window, cx);
             return;
         };
-        self.file_failure = None;
         let began_empty = self.window_empty();
         if began_empty && !self.sessions.opening() {
             // Repeating the same failure must announce it again.
@@ -906,7 +939,14 @@ impl Host {
         if began_empty && let Some(reply) = self.acknowledge_launch(Some(command)) {
             self.open_result(reply, files, window, cx);
         }
-        let picker = pell_platform::pick_file(cx, save);
+        let suggestion = self
+            .sessions
+            .file_source()
+            .retry()
+            .filter(|_| save)
+            .and_then(|attempt| attempt.suggestion.as_ref())
+            .map(|(folder, name)| (folder.as_path(), name.as_deref()));
+        let picker = pell_platform::pick_file(cx, save, suggestion);
         cx.spawn_in(window, async move |host, cx| {
             let selected = picker.await;
             let _ = host.update_in(cx, |host, window, cx| {
@@ -984,6 +1024,10 @@ impl Host {
 
     fn show_file_failure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modal_press = None;
+        let transient = self.save_refusal().is_none();
+        if transient {
+            self.file_notice.transient(&self.sessions);
+        }
         if self.file_lifecycle.review().is_some() {
             self.focus_file_review(window, cx);
         } else if let Some(panel) = &self.panel {
@@ -1003,7 +1047,7 @@ impl Host {
                 }
             ) {
                 self.file_notice.replace(message.map(Into::into));
-            } else {
+            } else if transient {
                 self.file_failure = message;
             }
             self.file_lifecycle.dismiss();
@@ -1088,6 +1132,38 @@ impl Host {
         }
     }
 
+    pub(super) fn open_tree_file(
+        &mut self,
+        entry: &pell_views::presentation::sidebar::Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let files = self.files?;
+        if self.sessions.writer().is_some() {
+            self.hold_file_work(cx);
+            return None;
+        }
+        self.file_failure = None;
+        if !self.sessions.opening() {
+            self.file_notice.start_job(&self.file_lifecycle);
+        }
+        let work = match self.sessions.start_listed_open(entry, true) {
+            Ok(work) => work,
+            Err(error) => {
+                let name = self.sessions.browser().resolve_file(entry)?.label();
+                self.file_notice.failed(
+                    CloseRequest::native_label(name.file_name()?),
+                    failure(FileKind::Open, error),
+                );
+                return None;
+            }
+        };
+        let id = work.generation();
+        self.file_hold = false;
+        self.run_open(work, files, window, cx);
+        Some(id)
+    }
+
     fn run_open(
         &mut self,
         work: OpenWork,
@@ -1097,11 +1173,16 @@ impl Host {
     ) {
         let reply = cx.background_spawn(async move { work.execute(files) });
         cx.spawn_in(window, async move |host, cx| {
-            let reply = reply.await;
+            let mut reply = Some(reply.await);
             let _ = host.update_in(cx, |host, window, cx| {
-                host.open_result(reply, files, window, cx);
-                host.refresh_tab_list(window, cx);
+                if let Some(reply) = reply.take() {
+                    host.open_result(reply, files, window, cx);
+                    host.refresh_tab_list(window, cx);
+                }
             });
+            if let Some(reply) = reply {
+                cx.background_spawn(async move { drop(reply) }).detach();
+            }
         })
         .detach();
     }
@@ -1138,6 +1219,12 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         cx.notify();
+        let listed = if matches!(result, OpenResult::Retry(_)) {
+            None
+        } else {
+            self.run_browser(window, cx);
+            self.listed_delivery(generation, window, cx)
+        };
         match result {
             OpenResult::Retry(work) => self.run_open(work, files, window, cx),
             OpenResult::Ignore => {}
@@ -1156,14 +1243,14 @@ impl Host {
             OpenResult::Opened(opened, focus) => {
                 // The first document has nothing to interrupt, even while a
                 // picker is open.
-                if self.window_empty() || (focus && self.open_can_focus(window, cx)) {
+                if self.window_empty() || (focus && self.open_can_focus(listed, window, cx)) {
                     self.add_document(opened, Mount::Automatic, window, cx);
                 } else {
                     self.add_background_document(opened);
                 }
             }
             OpenResult::Activate(id, focus) => {
-                if focus && self.open_can_focus(window, cx) {
+                if focus && self.open_can_focus(listed, window, cx) {
                     self.mount_tab(id, Mount::Automatic, window, cx);
                 }
             }
@@ -1172,13 +1259,15 @@ impl Host {
 
     /// The source is unchanged. Native modality, preedit and work in the
     /// sidebar still keep focus.
-    fn open_can_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+    fn open_can_focus(&self, listed: Option<bool>, window: &Window, cx: &gpui::App) -> bool {
         let composing = matches!(self.sessions.active(), Some(Screen::Example(p))
             if p.source_capture().is_some_and(|input| input.is_marked()));
         !composing
             && !self.table_holds_focus()
-            && !self.modal_open()
-            && !self.sidebar_focused(window, cx)
+            && match listed {
+                Some(eligible) => eligible && !self.menu_open(),
+                None => !self.modal_open() && !self.sidebar_focused(window, cx),
+            }
             && self.dialog.is_none()
             && !self.file_in_flight()
             && self.file_lifecycle.review().is_none()
@@ -1192,7 +1281,7 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         self.file_failure = None;
-        if !self.sessions.opening() {
+        if job.is_open() && !self.sessions.opening() {
             self.file_notice.start_job(&self.file_lifecycle);
         }
         self.file_hold = false;
@@ -1222,6 +1311,12 @@ impl Host {
             self.show_file_failure(window, cx);
             return;
         };
+        if let Some(dialog) = &self.dialog {
+            window.focus(&dialog.cancel, cx);
+        }
+        if let Some(owner) = self.sessions.writer() {
+            self.file_notice.remove_save(owner);
+        }
         let delivery = cx.background_spawn(async move { work.execute(files) });
         cx.spawn_in(window, async move |host, cx| {
             let delivery = delivery.await;
@@ -1236,7 +1331,7 @@ impl Host {
     }
 
     /// Compare the note in front with its file, if that is due. The read runs
-    /// off the input thread and can only change a warning.
+    /// off the input thread and can also change the unsaved mark.
     pub(super) fn recheck_file(&mut self, cx: &mut Context<Self>) {
         let Some(files) = self.files else { return };
         let Some(work) = self.sessions.start_recheck() else {
@@ -1248,6 +1343,30 @@ impl Host {
             // Closing the window drops the host and its pending result.
             let _ = host.update(cx, |host, cx| {
                 if host.sessions.finish_recheck(reply) {
+                    host.tabs.rechecked = true;
+                    let before = host.file_lifecycle.decision().map(|d| d.request());
+                    let reviewing = host.file_lifecycle.review().is_some();
+                    host.sessions
+                        .refresh_file_decision(&mut host.file_lifecycle);
+                    if reviewing && host.file_lifecycle.review().is_none() {
+                        host.modal_press = None;
+                        if host.dialog.is_some() {
+                            host.panel = None;
+                        } else if let Some(panel) = &mut host.panel {
+                            panel.comparison = None;
+                            panel.scroll.set_offset(Default::default());
+                        }
+                        host.tabs.recheck_focus = true;
+                    }
+                    if before != host.file_lifecycle.decision().map(|d| d.request()) {
+                        host.reset_leave_details();
+                        if host.file_lifecycle.decision().is_none() {
+                            host.dialog = None;
+                            host.panel = None;
+                            host.file_failure = None;
+                        }
+                        host.tabs.recheck_focus = true;
+                    }
                     cx.notify();
                 }
                 host.recheck_file(cx);
@@ -1257,14 +1376,37 @@ impl Host {
     }
 
     fn file_result(&mut self, delivery: FileDelivery, window: &mut Window, cx: &mut Context<Self>) {
+        let attempt = self.file_lifecycle.generation();
+        let save_as = matches!(
+            self.file_lifecycle.phase(),
+            FilePhase::Working {
+                kind: FileKind::SaveAs,
+                ..
+            }
+        );
         let Some((owner, result)) = self
             .sessions
             .deliver_write(&mut self.file_lifecycle, delivery)
         else {
             return;
         };
+        self.reset_leave_details();
+        if self.dialog.is_some()
+            && self.file_lifecycle.decision().is_none()
+            && matches!(result, FileCompletion::Failed)
+        {
+            // Keep the mounted editor and its native composition intact.
+            self.dialog = None;
+            self.focus_editor(window, cx);
+        }
+        self.file_notice.publish(&self.sessions, owner, attempt);
         cx.notify();
-        if Some(owner) != self.sessions.active_id() {
+        if save_as && matches!(result, FileCompletion::Saved) {
+            self.sessions.browser_mut().refresh();
+            self.run_browser(window, cx);
+        }
+        let parked = Some(owner) != self.sessions.active_id();
+        if parked {
             self.settle_parked_save(owner, result);
             return;
         }
@@ -1276,7 +1418,6 @@ impl Host {
                     .as_ref()
                     .is_some_and(|panel| panel.showing_destination);
                 if failure_keeps_page(menu, details, self.file_lifecycle.review().is_some()) {
-                    self.file_failure = feedback(self.file_lifecycle.phase());
                     self.file_lifecycle.open_menu();
                     return;
                 }
@@ -1482,6 +1623,11 @@ impl Host {
         self.displayed_phase()
             .and_then(feedback)
             .or_else(|| self.sessions.opening().then_some(text::OPENING))
+            .or_else(|| {
+                let refusal = self.save_refusal()?;
+                let owner = self.sessions.active_id()?;
+                (!self.file_notice.covers(owner, refusal.id)).then(|| refusal.message())
+            })
     }
 
     fn close_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1536,9 +1682,10 @@ impl Host {
         } else {
             text::START
         };
-        let status = feedback(phase)
-            .or(self.file_failure)
-            .or(self.hold_feedback());
+        let failure = self
+            .save_refusal()
+            .map(SaveRefusal::detail)
+            .or_else(|| details_failure(phase, self.file_failure).map(str::to_owned));
         let base = |key| {
             file_card((key, id), p, &fit)
                 .track_focus(&panel.focus)
@@ -1556,7 +1703,7 @@ impl Host {
                     style,
                     details,
                     self.details_state(details),
-                    details_failure(phase, self.file_failure).map(|message| {
+                    failure.map(|message| {
                         feedback_line(id, message, true, None, DETAILS_LINE_HEIGHT, p)
                             .px_0()
                             .py_0()
@@ -1569,7 +1716,7 @@ impl Host {
             base("file-progress")
                 .role(Role::Dialog)
                 .aria_label(label)
-                .when_some(status, |el, message| {
+                .when_some(feedback(phase), |el, message| {
                     el.child(feedback_line(
                         id,
                         message,
@@ -1627,16 +1774,19 @@ impl Host {
                             .into_any_element(),
                     }
                 }))
-                .when_some(status, |el, message| {
-                    el.child(modal::menu_rule(p)).child(feedback_line(
-                        id,
-                        message,
-                        true,
-                        None,
-                        FEEDBACK_LINE_HEIGHT,
-                        p,
-                    ))
-                })
+                .when_some(
+                    failure.or_else(|| self.hold_feedback().map(str::to_owned)),
+                    |el, message| {
+                        el.child(modal::menu_rule(p)).child(feedback_line(
+                            id,
+                            message,
+                            true,
+                            None,
+                            FEEDBACK_LINE_HEIGHT,
+                            p,
+                        ))
+                    },
+                )
         };
         div()
             .absolute()
@@ -2293,14 +2443,15 @@ const FEEDBACK_LINE_HEIGHT: f32 = 16.;
 
 fn feedback_line(
     attempt: u64,
-    message: &'static str,
+    message: impl Into<gpui::SharedString>,
     failed: bool,
     destination: Option<&Path>,
     line_height: f32,
     p: Palette,
 ) -> gpui::Stateful<Div> {
     // The attempt ID stays stable on redraw and changes for an identical retry.
-    let value = destination.map_or_else(|| message.to_owned(), |path| path.display().to_string());
+    let message = message.into();
+    let value = destination.map_or_else(|| message.to_string(), |path| path.display().to_string());
     div()
         .id(("file-feedback", attempt))
         .px(px(MENU_ROW_PADDING))
@@ -2311,7 +2462,7 @@ fn feedback_line(
         .text_color(rgb(if failed { p.danger } else { p.quiet }))
         .when(failed, |el| el.font_weight(FontWeight::MEDIUM))
         .role(Role::Status)
-        .aria_label(message)
+        .aria_label(message.clone())
         .aria_value(value)
         .a11y_synthetic_children(|b| {
             b.parent_node().set_live(gpui::accesskit::Live::Polite);
@@ -2324,7 +2475,7 @@ fn feedback_line(
             div()
                 .min_w_0()
                 .when(destination.is_some(), |el| el.flex_none())
-                .child(gpui::Text::new_inaccessible(message.into())),
+                .child(gpui::Text::new_inaccessible(message)),
         )
         .when_some(destination.and_then(Path::file_name), |el, basename| {
             let basename = basename.to_string_lossy();
@@ -2427,7 +2578,10 @@ fn standard_menus_only_contain_supported_commands_and_compact_status() {
         (FileError::Exists, "Name taken · Choose a new name"),
         (FileError::Invalid, "Unsupported control characters"),
         (FileError::Stale, "Document changed · Check destination"),
-        (FileError::Missing, "File moved or deleted · Use Save As"),
+        (
+            FileError::Missing,
+            "File moved or deleted · Use Save\u{a0}As",
+        ),
         (
             FileError::Unreadable,
             "Cannot compare that file · Choose a new name",
@@ -2601,18 +2755,18 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
             let left = plus.left().min(client.width - px(230.));
             let top = caption
                 .filter(|native| left < native.right() && left + px(220.) > native.left())
-                .map_or(px(53.), |native| native.bottom().max(px(53.)));
+                .map_or(px(45.), |native| native.bottom().max(px(45.)));
             assert_eq!(start.origin(px(180.)), point(left, top));
             assert_eq!(
                 end.origin(px(180.)),
                 point(
                     identity.right().min(client.width - px(10.)) - end.width(),
-                    px(53.)
+                    px(45.)
                 )
             );
             for face in [plus, identity] {
-                assert_eq!(face.top(), px(15.));
-                assert_eq!(face.bottom(), px(47.));
+                assert_eq!(face.top(), px(11.));
+                assert_eq!(face.bottom(), px(39.));
             }
             assert_eq!(plus.size.width, frame.button);
             assert_eq!(identity.size.width, frame.button);

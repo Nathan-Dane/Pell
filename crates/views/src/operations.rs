@@ -3,21 +3,23 @@ use crate::presentation::{
     CloseAnswer, CloseRequest, Inspection, Intent, Presenter, ReadError, Rejection,
     files::{
         CheckedFiles, DiskConflict, DiskVersion, Draft, DraftTarget, Files, OpenTarget, Opened,
-        WriteLease, labels,
+        SaveAttempt, WriteIdentity, WriteLease, labels,
     },
 };
 use crate::surface::Builtin;
 use crate::tool::Tool;
 use std::{
     io::ErrorKind,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
 };
 
 pub use pell_actions::OpenId;
 mod lifecycle;
+pub(crate) use lifecycle::{Checking, Rechecks, SystemOpens};
+pub use lifecycle::{CloseCheck, ClosePoll, CloseReply, CloseScope, CloseWork};
 pub use lifecycle::{FileCompletion, FileKind, FileLifecycle, FilePhase, PickerCompletion};
 pub use lifecycle::{OpenReply, OpenResult, OpenWork, RecheckReply, RecheckWork, WriteWork};
-pub(crate) use lifecycle::{Rechecks, SystemOpens};
 
 #[derive(Clone, Copy)]
 pub enum FileSource<'a> {
@@ -224,6 +226,25 @@ impl<'a> FileSource<'a> {
             .find(|&command| target.allows(command, self, scope))
     }
 
+    pub fn retry(self) -> Option<&'a crate::presentation::files::SaveAttempt> {
+        self.document()?.save_refusal()?.retry()
+    }
+
+    fn create_only(self) -> bool {
+        self.retry().is_some()
+            || self
+                .document()
+                .is_some_and(|p| p.protected() || p.close_copy_only())
+    }
+
+    fn evidence(self) -> Option<u64> {
+        self.document()?.save_evidence()
+    }
+
+    fn last_failure(self) -> Option<u64> {
+        Some(self.document()?.save_refusal()?.latest.as_ref()?.id)
+    }
+
     fn document(self) -> Option<&'a Presenter> {
         match self {
             Self::Document(p) => Some(p),
@@ -293,6 +314,8 @@ impl Operation {
 }
 
 pub struct Picker {
+    create_only: bool,
+    last_failure: Option<u64>,
     id: u64,
     operation: Operation,
 }
@@ -304,6 +327,8 @@ pub struct FileJob {
 }
 
 pub struct FileDelivery {
+    owner: OpenId,
+    suggestion: Option<(PathBuf, Option<String>)>,
     formats: &'static [Builtin],
     id: u64,
     path: PathBuf,
@@ -312,7 +337,7 @@ pub struct FileDelivery {
 
 enum JobOperation {
     Read(ReadSource),
-    Write(WriteJob),
+    Write(Box<WriteJob>),
 }
 
 struct WriteJob {
@@ -332,6 +357,7 @@ pub enum FileOutcome {
 }
 
 enum DeliveryOutcome {
+    Refused(SaveAttempt, Option<DiskVersion>, bool),
     Activate(OpenId),
     Finished(FileOutcome),
     Review(FileReview),
@@ -346,13 +372,19 @@ enum Found {
 }
 
 impl Found {
-    fn probe(checked: CheckedFiles, path: &Path) -> std::io::Result<Self> {
-        match checked.probe(path) {
-            Ok(version) => Ok(Self::Text(version)),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::Missing),
-            Err(error) if error.kind() == ErrorKind::InvalidData => Ok(Self::Unreadable),
-            Err(error) => Err(error),
-        }
+    fn probe(checked: CheckedFiles, path: &Path) -> Result<Self, FileError> {
+        let error = match checked.probe(path) {
+            Ok(version) => return Ok(Self::Text(version)),
+            Err(error) => error,
+        };
+        let finding = match error.kind() {
+            ErrorKind::NotFound => Ok(Self::Missing),
+            ErrorKind::InvalidData => Ok(Self::Unreadable),
+            ErrorKind::Unsupported => Err(FileError::UnsupportedTarget),
+            _ => return Err(FileError::refused(error)),
+        };
+        let _ = worker_step(|| drop(error));
+        finding
     }
 }
 
@@ -370,6 +402,13 @@ pub struct FileReview {
 impl FileReview {
     pub fn can_replace(&self) -> bool {
         self.expected.is_some()
+    }
+
+    pub fn can_replace_for(&self, source: FileSource<'_>) -> bool {
+        self.can_replace()
+            && Some(self.draft.evidence()) == source.evidence()
+            && !source.create_only()
+            && source.accepts(&self.draft)
     }
 
     fn error(&self) -> FileError {
@@ -437,20 +476,58 @@ enum WriteResult {
     Failed(FileError),
 }
 
+#[cfg(test)]
+thread_local! {
+    static STOP_BEFORE_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STOP_SUGGESTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// As in Storage, a panic payload can itself panic when dropped. A worker
+// must still return its known outcome and release the writer in that case.
+fn worker_step<T>(step: impl FnOnce() -> T) -> Result<T, ()> {
+    catch_unwind(AssertUnwindSafe(step)).map_err(std::mem::forget)
+}
+
 impl WriteResult {
     fn conflict(checked: CheckedFiles, path: &Path, bound_conflict: bool) -> Self {
         Self::Review {
-            disk: Found::probe(checked, path).unwrap_or(Found::Unreadable),
+            disk: worker_step(|| Found::probe(checked, path).ok())
+                .ok()
+                .flatten()
+                .unwrap_or(Found::Unreadable),
             expected: None,
             bound_conflict,
         }
     }
 
-    fn written(result: std::io::Result<DiskVersion>, draft: &mut Draft) -> Self {
-        match result {
-            Ok(version) if draft.verify_write(&version) => Self::Saved(Some(version)),
-            Ok(_) => Self::Failed(FileError::Write),
-            Err(error) => Self::Failed(FileError::write(error.kind())),
+    fn written(
+        result: Result<DiskVersion, pell_actions::files::SaveError>,
+        draft: &mut Draft,
+    ) -> Self {
+        let version = match result {
+            Ok(version) => version,
+            Err(error) => return Self::Failed(FileError::publication(error)),
+        };
+        // Storage has reported publication. A lost verification can no longer
+        // be treated as a refusal or authorize a new baseline.
+        let verified = worker_step(|| {
+            #[cfg(test)]
+            assert!(
+                !STOP_BEFORE_VERIFY.replace(false),
+                "stopped before verification"
+            );
+            if let Some(write) = &mut draft.write {
+                write.unchanged = write
+                    .ordinary
+                    .as_ref()
+                    .is_some_and(|prior| prior.text() == version.text());
+            }
+            draft.verify_write(&version)
+        });
+        match verified {
+            Ok(true) => Self::Saved(Some(version)),
+            Ok(false) => Self::Failed(FileError::Unclear(SaveCause::Other(ErrorKind::InvalidData))),
+            Err(_) => Self::Failed(FileError::Unclear(SaveCause::Other(ErrorKind::Other))),
         }
     }
 }
@@ -477,14 +554,47 @@ impl CreateReceipt {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveCause {
+    NoSpace,
+    Denied,
+    InUse,
+    CannotReplace,
+    NameTaken,
+    Other(ErrorKind),
+}
+
+impl From<ErrorKind> for SaveCause {
+    fn from(kind: ErrorKind) -> Self {
+        match kind {
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::NoSpace,
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Self::Denied,
+            ErrorKind::ResourceBusy | ErrorKind::ExecutableFileBusy | ErrorKind::WouldBlock => {
+                Self::InUse
+            }
+            ErrorKind::Unsupported => Self::CannotReplace,
+            ErrorKind::AlreadyExists => Self::NameTaken,
+            _ => Self::Other(kind),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileError {
     Busy,
     Unavailable,
+    Gone,
+    EarlierVersion,
     UnsupportedFile,
     ChangedWhileOpening,
     Ambiguous,
     Read,
     Write,
+    NoSpace,
+    Denied,
+    InUse,
+    CannotReplace,
+    /// Publication started. Keep the underlying cause even when the outcome is unknown.
+    Unclear(SaveCause),
     Exists,
     Conflict,
     /// The compared or bound file is no longer at its path.
@@ -512,11 +622,49 @@ impl FileError {
         }
     }
 
+    pub(crate) fn offers_copy(self) -> bool {
+        matches!(
+            self,
+            Self::Write
+                | Self::Denied
+                | Self::NoSpace
+                | Self::InUse
+                | Self::UnsupportedTarget
+                | Self::CannotReplace
+                | Self::Unclear(_)
+                | Self::Exists
+        )
+    }
+
+    fn publication(error: pell_actions::files::SaveError) -> Self {
+        let classified = Self::classify(&error);
+        // A custom I/O error may panic on drop. Preserve the result already
+        // reported by Storage, particularly a possible publication.
+        let _ = worker_step(|| drop(error));
+        classified
+    }
+
+    fn classify(error: &pell_actions::files::SaveError) -> Self {
+        if error.may_have_published() {
+            Self::Unclear(error.kind().into())
+        } else {
+            Self::write(error.kind())
+        }
+    }
+
+    fn refused(error: std::io::Error) -> Self {
+        Self::publication(pell_actions::files::SaveError::refused(error))
+    }
+
     fn write(kind: ErrorKind) -> Self {
-        match kind {
-            ErrorKind::AlreadyExists => Self::Exists,
-            ErrorKind::InvalidData => Self::Invalid,
-            _ => Self::Write,
+        match SaveCause::from(kind) {
+            SaveCause::NoSpace => Self::NoSpace,
+            SaveCause::Denied => Self::Denied,
+            SaveCause::InUse => Self::InUse,
+            SaveCause::CannotReplace => Self::CannotReplace,
+            SaveCause::NameTaken => Self::Exists,
+            SaveCause::Other(ErrorKind::InvalidData) => Self::Invalid,
+            SaveCause::Other(_) => Self::Write,
         }
     }
 
@@ -526,9 +674,21 @@ impl FileError {
             Self::Unavailable => labels::SAVE_UNAVAILABLE,
             Self::Ambiguous => labels::AMBIGUOUS,
             Self::Read => labels::ERROR,
+            Self::Gone => labels::GONE,
+            Self::EarlierVersion => labels::EARLIER_VERSION,
             Self::UnsupportedFile => crate::en::UNSUPPORTED,
             Self::ChangedWhileOpening => crate::en::CHANGED,
             Self::Write => labels::WRITE,
+            Self::NoSpace => labels::NO_SPACE,
+            Self::Denied => labels::DENIED,
+            Self::InUse => labels::IN_USE,
+            Self::CannotReplace => labels::UNSAFE_REPLACE,
+            Self::Unclear(SaveCause::NameTaken) => labels::UNCLEAR_COLLISION,
+            Self::Unclear(SaveCause::NoSpace) => labels::UNCLEAR_SPACE,
+            Self::Unclear(SaveCause::Denied) => labels::UNCLEAR_DENIED,
+            Self::Unclear(SaveCause::InUse) => labels::UNCLEAR_IN_USE,
+            Self::Unclear(SaveCause::CannotReplace) => labels::UNCLEAR_REPLACE,
+            Self::Unclear(_) => labels::UNCLEAR_SAVE,
             Self::Exists => labels::EXISTS,
             Self::Conflict => labels::CONFLICT,
             Self::Missing => labels::MISSING,
@@ -561,7 +721,13 @@ impl Picker {
             FileSource::Empty if !save => Operation::Read(ReadSource::Empty),
             _ => return None,
         };
-        Some(Self { id, operation })
+
+        Some(Self {
+            id,
+            operation,
+            last_failure: source.last_failure(),
+            create_only: source.create_only(),
+        })
     }
 
     /// Cancellation and superseded pickers leave the restored window alone. A
@@ -577,7 +743,10 @@ impl Picker {
         }
         let failure = match &self.operation {
             Operation::Read(source) if source.matches(current) => FileError::Read,
-            Operation::Create(target) if current.document()?.accepts_target(target) => {
+            Operation::Create(target)
+                if current.document()?.accepts_target(target)
+                    && current.last_failure() == self.last_failure =>
+            {
                 FileError::Write
             }
             operation => {
@@ -594,14 +763,19 @@ impl Picker {
             path,
             operation: match self.operation {
                 Operation::Read(source) => JobOperation::Read(source),
-                Operation::Create(_) => JobOperation::Write(WriteJob {
+                Operation::Create(target) => JobOperation::Write(Box::new(WriteJob {
                     kind: FileKind::SaveAs,
                     draft: match current.document()?.draft() {
-                        Ok(draft) => draft,
+                        Ok(mut draft) => {
+                            draft.create_only = self.create_only
+                                || current.create_only()
+                                || target.evidence != draft.evidence();
+                            draft
+                        }
                         Err(error) => return Some(Err(FileError::capture(error))),
                     },
                     replace: None,
-                }),
+                })),
             },
         }))
     }
@@ -767,7 +941,7 @@ fn checked_writes_only_materialize_the_draft_for_review() {
             &[(other, PathBuf::from("other").into())],
         );
     assert!(
-        matches!(activation.result, Completed::Read(_, Ok(ReadOutcome::Activate(id))) if id == other)
+        matches!(activation.result, Completed::Read(_, Ok(ReadOutcome::Activate(id, _))) if id == other)
     );
     assert!(matches!(
         flow.deliver_document(conflict, &mut p),
@@ -838,6 +1012,7 @@ fn resolve_open(
     Resolution::new(selected, tabs, intent)
         .execute(checked)
         .map_err(|error| match error {
+            ResolveError::EarlierVersion => FileError::EarlierVersion,
             ResolveError::Unverified => FileError::Unverified,
             ResolveError::Target(ErrorKind::Unsupported) => FileError::UnsupportedTarget,
             ResolveError::Target(kind) => FileError::write(kind),
@@ -848,7 +1023,7 @@ fn resolve_open(
 }
 
 enum ReadOutcome {
-    Activate(OpenId),
+    Activate(OpenId, Option<Opened>),
     Opened(Opened),
 }
 
@@ -858,20 +1033,46 @@ fn read(
     tabs: &[(OpenId, OpenTarget)],
     loaded: Option<Opened>,
 ) -> Result<ReadOutcome, FileError> {
-    if let Some(id) = resolve_open(files.checked, path, None, tabs, None)? {
-        return Ok(ReadOutcome::Activate(id));
+    let owner = resolve_open(files.checked, path, None, tabs, None)?;
+    if loaded.is_none()
+        && let Some(id) = owner
+    {
+        return Ok(ReadOutcome::Activate(id, None));
     }
-    if let Some(item) = loaded {
-        return Ok(ReadOutcome::Opened(item));
+    let item = match loaded {
+        Some(item) => item,
+        None => files.open_checked(path.to_owned()).map_err(read_error)?,
+    };
+    let owner = match &item {
+        Opened::Editable(p) => p
+            .file_details()
+            .and_then(|d| d.open_target())
+            .ok_or(FileError::Unverified)?
+            .loaded_owner(tabs, owner)
+            .map_err(owner_error)?,
+        Opened::ReadOnly(_) => owner,
+    };
+    Ok(match owner {
+        Some(id) => ReadOutcome::Activate(id, Some(item)),
+        None => ReadOutcome::Opened(item),
+    })
+}
+
+fn owner_error(error: pell_actions::files::ResolveError) -> FileError {
+    use pell_actions::files::ResolveError;
+    match error {
+        ResolveError::EarlierVersion => FileError::EarlierVersion,
+        ResolveError::Ambiguous => FileError::Ambiguous,
+        _ => FileError::Unverified,
     }
-    files
-        .open_checked(path.to_owned())
-        .map(ReadOutcome::Opened)
-        .map_err(|error| match error {
-            ReadError::Failed => FileError::Read,
-            ReadError::Unsupported => FileError::UnsupportedFile,
-            ReadError::Changed => FileError::ChangedWhileOpening,
-        })
+}
+
+fn read_error(error: ReadError) -> FileError {
+    match error {
+        ReadError::Failed => FileError::Read,
+        ReadError::Unsupported => FileError::UnsupportedFile,
+        ReadError::Changed => FileError::ChangedWhileOpening,
+    }
 }
 
 impl FileJob {
@@ -883,11 +1084,11 @@ impl FileJob {
         Self {
             id,
             path,
-            operation: JobOperation::Write(WriteJob {
+            operation: JobOperation::Write(Box::new(WriteJob {
                 kind,
                 draft,
                 replace: Some(version),
-            }),
+            })),
         }
     }
 
@@ -911,23 +1112,52 @@ impl FileJob {
                 Completed::Read(source, read(files, &self.path, tabs, None))
             }
             JobOperation::Write(mut job) => {
-                let existing =
-                    resolve_open(files.checked, &self.path, Some(active), tabs, Some(&job));
+                job.draft.write = Some(WriteIdentity {
+                    id: self.id,
+                    owner: active,
+                    ordinary: if job.kind == FileKind::Save {
+                        job.replace.clone()
+                    } else {
+                        None
+                    },
+                    unchanged: false,
+                });
                 let lease = job.draft.try_write();
-                let result = match existing {
-                    Err(error) => WriteResult::Failed(error),
-                    Ok(Some(id)) if id != active => WriteResult::Failed(FileError::OpenElsewhere),
-                    _ if lease.is_some() => job.execute(files, &self.path),
-                    _ => WriteResult::Failed(FileError::Stale),
-                };
+                // Storage classifies failures across publication. Keep the
+                // request and lease outside any fallible worker preparation.
+                let result = worker_step(|| {
+                    match resolve_open(files.checked, &self.path, Some(active), tabs, Some(&job)) {
+                        Err(error) => WriteResult::Failed(error),
+                        Ok(Some(id)) if id != active => {
+                            WriteResult::Failed(FileError::OpenElsewhere)
+                        }
+                        _ if lease.is_some() => job.execute(files, &self.path),
+                        _ => WriteResult::Failed(FileError::Stale),
+                    }
+                })
+                .unwrap_or(WriteResult::Failed(FileError::Write));
                 if matches!(result, WriteResult::Review { .. }) {
-                    // Prepare the comparison before handing it to the UI.
-                    job.draft.text();
+                    // Failure to prepare display text cannot undo a comparison.
+                    let _ = worker_step(|| job.draft.text());
                 }
-                Completed::Write(job, result, lease)
+                Completed::Write(*job, result, lease)
             }
         };
+        let suggestion = match &result {
+            Completed::Write(_, WriteResult::Failed(error), _) if error.offers_copy() => {
+                worker_step(|| {
+                    #[cfg(test)]
+                    assert!(!STOP_SUGGESTION.replace(false), "stopped suggesting a name");
+                    pell_actions::files::suggest_copy(&self.path)
+                })
+                .ok()
+                .flatten()
+            }
+            _ => None,
+        };
         FileDelivery {
+            owner: active,
+            suggestion,
             formats: files.formats,
             id: self.id,
             path: self.path,
@@ -944,7 +1174,7 @@ impl WriteJob {
         checked
             .same_destination(bound, path)
             .map(|same| same || bound == path)
-            .map_err(|error| FileError::write(error.kind()))
+            .map_err(FileError::refused)
     }
 
     fn review(&self, checked: CheckedFiles, path: &Path, bound: bool) -> WriteResult {
@@ -953,6 +1183,9 @@ impl WriteJob {
             return Failed(FileError::Write);
         }
         let disk = match Found::probe(checked, path) {
+            Ok(Found::Text(_) | Found::Unreadable) if self.draft.create_only => {
+                return Failed(FileError::Exists);
+            }
             Ok(Found::Text(disk)) => disk,
             // The draft is not at fault, and nothing here can be compared.
             Ok(Found::Unreadable) if !bound => return Failed(FileError::Unreadable),
@@ -963,10 +1196,7 @@ impl WriteJob {
                     bound_conflict: bound,
                 };
             }
-            Err(error) if error.kind() == ErrorKind::Unsupported => {
-                return Failed(FileError::UnsupportedTarget);
-            }
-            Err(error) => return Failed(FileError::write(error.kind())),
+            Err(error) => return Failed(error),
         };
         // A probe supplies comparison text, but only the captured version
         // authorizes replacement of the bound destination.
@@ -994,7 +1224,7 @@ impl WriteJob {
             }
             return match create(path, self.draft.text()) {
                 Ok(()) => Saved(None),
-                Err(error) => Failed(FileError::write(error.kind())),
+                Err(error) => Failed(FileError::refused(error)),
             };
         };
         let bound = if self.kind == FileKind::Save {
@@ -1019,8 +1249,11 @@ impl WriteJob {
             let result = checked
                 .publish(path, Some(expected), self.draft.parts())
                 .execute();
-            if matches!(&result, Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound))
+            if matches!(&result, Err(error) if !error.may_have_published() && matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound))
             {
+                self.draft.found_missing =
+                    bound && matches!(&result, Err(error) if error.kind() == ErrorKind::NotFound);
+                let _ = worker_step(|| drop(result));
                 return WriteResult::conflict(checked, path, bound);
             }
             return WriteResult::written(result, &mut self.draft);
@@ -1038,9 +1271,18 @@ impl WriteJob {
             ) {
                 return review;
             }
+            // A later refusal or a competitor taking the name cannot undo
+            // this finding or turn this creation into a replacement.
+            self.draft.found_missing = true;
+            self.draft.create_only = true;
         }
         match checked.publish(path, None, self.draft.parts()).execute() {
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            Err(error)
+                if !self.draft.create_only
+                    && !error.may_have_published()
+                    && error.kind() == ErrorKind::AlreadyExists =>
+            {
+                let _ = worker_step(|| drop(error));
                 match self.is_bound_destination(checked, path) {
                     Ok(bound) => self.review(checked, path, bound),
                     Err(error) => Failed(error),
@@ -1052,6 +1294,16 @@ impl WriteJob {
 }
 
 impl FileDelivery {
+    /// Let host tests inject a publication error into a rejected write.
+    #[cfg(feature = "test-support")]
+    pub fn with_write_failure(mut self, cause: FileError) -> Self {
+        let Completed::Write(_, WriteResult::Failed(error), _) = &mut self.result else {
+            panic!("expected a rejected write");
+        };
+        *error = cause;
+        self
+    }
+
     fn kind(&self) -> FileKind {
         match self.result {
             Completed::Read(..) => FileKind::Open,
@@ -1069,6 +1321,7 @@ impl FileDelivery {
     ) -> Option<Result<FileOutcome, FileError>> {
         self.finish_for_lifecycle(id, path, current)
             .map(|result| match result? {
+                DeliveryOutcome::Refused(attempt, ..) => Err(attempt.error),
                 DeliveryOutcome::Activate(_) => Err(FileError::Stale),
                 DeliveryOutcome::Finished(outcome) => Ok(outcome),
                 DeliveryOutcome::Review(review) => Err(review.error()),
@@ -1090,7 +1343,7 @@ impl FileDelivery {
         Some(match self.result {
             Completed::Read(source, result) if source.matches(current) => {
                 result.map(|outcome| match outcome {
-                    ReadOutcome::Activate(id) => DeliveryOutcome::Activate(id),
+                    ReadOutcome::Activate(id, _) => DeliveryOutcome::Activate(id),
                     ReadOutcome::Opened(item) => DeliveryOutcome::Finished(FileOutcome::Read(item)),
                 })
             }
@@ -1131,7 +1384,20 @@ impl FileDelivery {
                         lease,
                     }))
                 }
-                WriteResult::Failed(error) if current.owns(&job.draft) => Err(error),
+                WriteResult::Failed(error) if current.owns(&job.draft) => {
+                    Ok(DeliveryOutcome::Refused(
+                        SaveAttempt {
+                            id: self.id,
+                            owner: self.owner,
+                            snapshot: job.draft.snapshot(),
+                            error,
+                            destination: self.path,
+                            suggestion: self.suggestion,
+                        },
+                        job.replace,
+                        job.draft.found_missing,
+                    ))
+                }
                 _ => Err(FileError::Stale),
             },
             _ => Err(FileError::Stale),
@@ -1212,6 +1478,15 @@ impl Decision {
         if request != self.request || presenter.pending_close() != Some(request) {
             return Transition::Confirm(self);
         }
+        let Some(fresh) = presenter.refresh_close(request) else {
+            return Transition::Stay;
+        };
+        if fresh != request {
+            return Transition::Confirm(Self {
+                request: fresh,
+                next: self.next,
+            });
+        }
         let leave = match self.next {
             Continuation::Close => presenter.answer_close(&request, answer),
             Continuation::New => presenter.answer_new(&request, answer),
@@ -1226,13 +1501,228 @@ impl Decision {
 
     /// A successful write can outlive both the displayed revision and its prompt.
     pub fn written(self, presenter: &mut Presenter, receipt: CreateReceipt) -> Transition {
-        let exact = presenter.pending_close() == Some(self.request)
-            && presenter.accepts_draft(&receipt.draft);
+        let live = presenter.pending_close() == Some(self.request);
+        let exact = live && presenter.accepts_draft(&receipt.draft);
         let recorded = receipt.record_for_decision(presenter, exact);
-        if recorded && exact {
-            Transition::Proceed(self.next)
+        if recorded && live && presenter.newer_input(self.request) {
+            // Restarting the question would retire a live composition. This
+            // also drops any staged New or Open along with the old question.
+            presenter.retire_close();
+            Transition::Stay
+        } else if recorded && exact {
+            Self::start(presenter, self.next)
         } else {
             Transition::Confirm(self)
+        }
+    }
+}
+
+#[test]
+fn save_causes_survive_an_unclear_publication() {
+    use pell_actions::files::SaveError;
+    for (kind, reason) in [
+        (ErrorKind::StorageFull, FileError::NoSpace),
+        (ErrorKind::QuotaExceeded, FileError::NoSpace),
+        (ErrorKind::PermissionDenied, FileError::Denied),
+        (ErrorKind::ReadOnlyFilesystem, FileError::Denied),
+        (ErrorKind::ResourceBusy, FileError::InUse),
+        (ErrorKind::Unsupported, FileError::CannotReplace),
+    ] {
+        assert_eq!(
+            FileError::publication(SaveError::refused(kind.into())),
+            reason
+        );
+        let unclear = FileError::publication(SaveError::unclear(kind.into()));
+        assert_eq!(unclear, FileError::Unclear(kind.into()));
+        assert!(unclear.message().ends_with(labels::UNCLEAR_SAVE));
+        assert_ne!(unclear.message(), labels::UNCLEAR_SAVE);
+    }
+}
+
+#[cfg(test)]
+mod stopped_writer {
+    use super::*;
+    use crate::window::{Screen, WindowSessions};
+
+    fn files() -> Files {
+        Files {
+            formats: &[],
+            inspect: |_| unreachable!(),
+            checked: CheckedFiles::Fixture(pell_actions::files::Fixture {
+                same_object: |_, _| Ok(false),
+                same_destination: |a, b| Ok(a == b),
+                probe: |_| Ok(DiskVersion::fixture("outside", 3)),
+                create: |_, _| Ok(DiskVersion::settled_fixture("one", 1)),
+                replace: |_, _, _| unreachable!(),
+            }),
+        }
+    }
+
+    fn write(w: &mut WindowSessions, flow: &mut FileLifecycle, path: &str) -> WriteWork {
+        flow.open_menu();
+        let picker = flow
+            .start_picker(FileKind::SaveAs, w.file_source())
+            .expect("picker");
+        let Some(PickerCompletion::Job(job)) =
+            flow.picked(picker, w.file_source(), Ok::<_, ()>(Some(path.into())))
+        else {
+            panic!("job")
+        };
+        w.start_write(flow, job).expect("writer")
+    }
+
+    #[test]
+    fn a_stopped_probe_preserves_the_comparison_even_if_its_payload_panics_on_drop() {
+        struct Payload;
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                panic!("panic while dropping a panic");
+            }
+        }
+        let mut backend = files();
+        let CheckedFiles::Fixture(f) = &mut backend.checked else {
+            unreachable!()
+        };
+        f.probe = |_| std::panic::panic_any(Payload);
+        assert!(matches!(
+            WriteResult::conflict(backend.checked, Path::new("bound"), true),
+            WriteResult::Review {
+                disk: Found::Unreadable,
+                expected: None,
+                bound_conflict: true
+            }
+        ));
+    }
+
+    #[derive(Debug)]
+    struct DropError;
+
+    impl std::fmt::Display for DropError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("custom error")
+        }
+    }
+
+    impl std::error::Error for DropError {}
+
+    impl Drop for DropError {
+        fn drop(&mut self) {
+            panic!("custom error destructor");
+        }
+    }
+
+    #[test]
+    fn a_missing_probe_survives_a_panicking_error_destructor() {
+        let mut backend = files();
+        let CheckedFiles::Fixture(f) = &mut backend.checked else {
+            unreachable!()
+        };
+        f.probe = |_| Err(std::io::Error::new(ErrorKind::NotFound, DropError));
+        assert!(matches!(
+            WriteResult::conflict(backend.checked, Path::new("bound"), true),
+            WriteResult::Review {
+                disk: Found::Missing,
+                expected: None,
+                bound_conflict: true
+            }
+        ));
+    }
+
+    #[test]
+    fn stopped_worker_delivers_once_and_preserves_known_outcomes_and_newer_text() {
+        for stop in [
+            "preparation",
+            "verification",
+            "suggestion",
+            "drop_refusal",
+            "drop_unclear",
+            "unclear",
+        ] {
+            let mut p = Presenter::untitled();
+            p.insert_source(&p.source_input().expect("source"), None, "one")
+                .expect("edit");
+            let mut w = WindowSessions::new(Screen::Example(p));
+            let owner = w.active_id().expect("owner");
+            let mut flow = FileLifecycle::default();
+            let work = write(&mut w, &mut flow, "first");
+            let id = flow.generation();
+            let mut backend = files();
+            let CheckedFiles::Fixture(f) = &mut backend.checked else {
+                unreachable!()
+            };
+            let expected = match stop {
+                "preparation" => {
+                    f.create = |_, _| panic!("stopped before writing");
+                    FileError::Write
+                }
+                "verification" => {
+                    STOP_BEFORE_VERIFY.set(true);
+                    FileError::Unclear(SaveCause::Other(ErrorKind::Other))
+                }
+                "drop_refusal" => {
+                    f.create =
+                        |_, _| Err(std::io::Error::new(ErrorKind::PermissionDenied, DropError));
+                    FileError::Denied
+                }
+                "drop_unclear" => {
+                    f.create = |_, _| {
+                        Err(pell_actions::files::SaveError::unclear(std::io::Error::new(
+                            ErrorKind::StorageFull,
+                            DropError,
+                        ))
+                        .into())
+                    };
+                    FileError::Unclear(SaveCause::NoSpace)
+                }
+                "suggestion" => {
+                    STOP_SUGGESTION.set(true);
+                    f.create = |_, _| Err(ErrorKind::PermissionDenied.into());
+                    FileError::Denied
+                }
+                _ => {
+                    STOP_SUGGESTION.set(true);
+                    f.create = |_, _| {
+                        Err(
+                            pell_actions::files::SaveError::unclear(ErrorKind::StorageFull.into())
+                                .into(),
+                        )
+                    };
+                    FileError::Unclear(SaveCause::NoSpace)
+                }
+            };
+            let reply = work.execute(backend);
+            let Some(Screen::Example(p)) = w.active_mut() else {
+                panic!("editor")
+            };
+            p.insert_source(&p.source_input().expect("source"), None, "!")
+                .expect("later");
+            assert!(
+                matches!(w.deliver_write(&mut flow, reply), Some((who, FileCompletion::Failed)) if who == owner)
+            );
+            assert!(w.writer().is_none());
+            let state = w.recorded_save(owner).expect("feedback");
+            let attempt = state.latest.as_ref().expect("attempt");
+            assert_eq!(
+                (attempt.owner, attempt.id, attempt.error),
+                (owner, id, expected)
+            );
+            assert_eq!(attempt.destination, Path::new("first"));
+            assert_eq!(
+                state.entries.len(),
+                usize::from(attempt.may_have_published())
+            );
+            assert!(w.active().expect("note").dirty());
+            let work = write(&mut w, &mut flow, "copy");
+            let mut backend = files();
+            let CheckedFiles::Fixture(f) = &mut backend.checked else {
+                unreachable!()
+            };
+            f.create = |_, _| Ok(DiskVersion::settled_fixture("one!", 2));
+            assert!(matches!(
+                w.deliver_write(&mut flow, work.execute(backend)),
+                Some((_, FileCompletion::Saved))
+            ));
+            assert!(!w.active().expect("saved").dirty());
         }
     }
 }

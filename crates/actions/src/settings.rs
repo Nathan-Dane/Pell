@@ -11,8 +11,8 @@
 //! the final check and the rename, so this is not an atomic compare-and-swap
 //! against other writers.
 pub use pell_settings::{
-    ContrastChoice, LineSpacing, RewriteRefusal, Settings, SettingsError, StatusCounts,
-    SystemContrast, ThemeChoice, TransparencyChoice,
+    AccentChoice, ContrastChoice, LineSpacing, RewriteRefusal, Settings, SettingsError,
+    StatusCounts, SystemContrast, ThemeChoice, TransparencyChoice,
 };
 use pell_settings::{MAX_BYTES, SettingsDocument};
 use pell_storage::save;
@@ -32,7 +32,7 @@ pub struct StoredSettings {
 }
 
 impl StoredSettings {
-    /// The effective preferences. Unknown values read as their defaults.
+    /// The effective preferences. Unknown draft recovery values mean Off.
     pub fn settings(&self) -> Settings {
         self.document.settings()
     }
@@ -48,8 +48,8 @@ impl StoredSettings {
     }
 }
 
-/// Why the settings file could not be read. Use the defaults, and never write
-/// over the file, because nothing here proves it is safe to replace.
+/// Why the settings file could not be read. A failed read pauses draft writes
+/// and gives no permission to replace the settings file.
 #[derive(Debug)]
 pub enum ReadError {
     /// The file could not be read as a settings candidate. This includes an
@@ -71,7 +71,7 @@ impl fmt::Display for ReadError {
 
 impl std::error::Error for ReadError {}
 
-/// Why a change was not saved. The file was left as it was.
+/// Why a change could not be confirmed.
 #[derive(Debug)]
 pub enum ChangeError {
     /// Saving would drop content this build cannot write back.
@@ -126,10 +126,27 @@ pub fn read(path: &Path) -> Result<StoredSettings, ReadError> {
     })
 }
 
+/// Adapt a fresh checked read for the draft keeper. A missing file already
+/// reads successfully. Wrap even a path lookup failure with kind `NotFound`
+/// because the keeper would otherwise treat it as the build default.
+pub fn draft_recovery(
+    read: Result<StoredSettings, ReadError>,
+) -> io::Result<crate::draft::Setting> {
+    Ok(read.map_err(io::Error::other)?.settings().draft_recovery)
+}
+
 /// Save `settings` over the file exactly as `expected` read it.
 pub fn change(
     expected: &StoredSettings,
     settings: Settings,
+) -> Result<StoredSettings, ChangeError> {
+    change_with(expected, settings, save::create)
+}
+
+fn change_with(
+    expected: &StoredSettings,
+    settings: Settings,
+    create: impl FnOnce(&Path, &str) -> io::Result<save::Version>,
 ) -> Result<StoredSettings, ChangeError> {
     let text = expected
         .document
@@ -161,7 +178,7 @@ pub fn change(
                 Err(error) => Err(error.into()),
             };
         }
-        None => save::create(path, &text)?,
+        None => create(path, &text)?,
     };
     Ok(StoredSettings {
         path: expected.path.clone(),
@@ -174,4 +191,31 @@ pub fn change(
 /// A document that cannot be rewritten is refused, never replaced.
 pub fn reset(expected: &StoredSettings) -> Result<StoredSettings, ChangeError> {
     change(expected, Settings::default())
+}
+
+#[test]
+fn unsettled_settings_apply_but_unclear_writes_fail() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().canonicalize()?.join("settings.toml");
+    let missing = read(&path).expect("missing");
+    let next = Settings {
+        contrast: ContrastChoice::AlwaysOn,
+        ..Settings::default()
+    };
+    let unclear = change_with(&missing, next, |_, _| {
+        Err(save::SaveError::Unclear(ErrorKind::TimedOut.into()).into())
+    });
+    assert!(matches!(unclear, Err(ChangeError::Io(e)) if e.kind() == ErrorKind::TimedOut));
+    let applied = change_with(&missing, next, |path, text| {
+        save::create(path, text)?;
+        save::probe(path)
+    })
+    .expect("verified settings");
+    assert!(!applied.disk.as_ref().expect("version").is_settled());
+    assert_eq!(applied.settings(), next);
+    assert_eq!(
+        reset(&applied).expect("reset").settings(),
+        Settings::default()
+    );
+    Ok(())
 }

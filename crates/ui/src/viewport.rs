@@ -253,14 +253,20 @@ pub(super) fn mount(root: Stateful<Div>, renderer: impl IntoElement) -> Stateful
 #[test]
 fn list_cues_fit_inside_every_surface_that_holds_a_list() {
     use pell_design::appearance::{SurfaceRole, Theme};
-    for role in [
-        SurfaceRole::Space,
-        SurfaceRole::SpaceSheet,
-        SurfaceRole::Menu,
+    assert_eq!(SCROLL_THUMB_INSET, px(2.));
+    let right = px(260.);
+    for (role, expected_inset, margin) in [
+        (SurfaceRole::Space, 5., 2.),
+        (SurfaceRole::SpaceSheet, 5., 2.),
+        (SurfaceRole::Menu, 4., 1.),
     ] {
         let inset = px(Theme::default().surface(role).geometry.inset);
-        // The thumb starts at the rows' edge and keeps its usual margin.
-        assert_eq!(inset, SCROLL_THUMB_WIDTH + SCROLL_THUMB_INSET, "{role:?}");
+        assert_eq!(inset, px(expected_inset), "{role:?}");
+        let rows = Bounds::from_corners(point(inset, px(40.)), point(right - inset, px(240.)));
+        let track = list_track(rows);
+        assert_eq!(track.origin, point(rows.right(), rows.top()), "{role:?}");
+        assert_eq!(track.size, size(px(3.), rows.size.height), "{role:?}");
+        assert_eq!(right - track.right(), px(margin), "{role:?}");
     }
 }
 

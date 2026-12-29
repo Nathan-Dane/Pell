@@ -104,7 +104,10 @@ fn check_dependencies(
         .ok_or("missing dependencies")?
     {
         let target = dep["name"].as_str().ok_or("missing dependency name")?;
-        check_edge(owner, target, adapters)?;
+        // Exercise the real window port in MCP integration tests only.
+        if !(owner == "mcp" && target == "pell-views" && dep["kind"] == "dev") {
+            check_edge(owner, target, adapters)?;
+        }
         if matches!(target, "pell-actions" | "pell-views")
             && (enables_fixture(Some(dep["rename"].as_str().unwrap_or(target)))
                 || dep["kind"] != "dev"
@@ -475,6 +478,46 @@ fn desktop_composes_format_hints() {
     for owner in ["desktop", "ui", "gallery", "storage", "actions"] {
         assert!(check_edge(owner, "pell-format-tabular").is_err());
     }
+}
+
+#[test]
+fn only_mcp_tests_can_depend_on_views_outside_the_allowlist() {
+    use serde_json::json;
+
+    let adapters = sample_adapters();
+    let check = |owner, package: Value| check_dependencies(owner, &package, "=0.3.0", &adapters);
+    let dev = json!({"name": "pell-views", "kind": "dev"});
+    assert!(check("mcp", json!({"dependencies": [dev]})).is_ok());
+    assert!(check("actions", json!({"dependencies": [dev]})).is_err());
+    assert!(
+        check(
+            "mcp",
+            json!({"dependencies": [{"name": "pell-ui", "kind": "dev"}]})
+        )
+        .is_err()
+    );
+
+    for edge in [
+        json!({"name": "pell-views"}),
+        json!({"name": "pell-views", "kind": null}),
+        json!({"name": "pell-views", "kind": "normal"}),
+        json!({"name": "pell-views", "kind": "build"}),
+        json!({"name": "pell-views", "kind": null, "rename": "panes"}),
+        json!({"name": "pell-views", "kind": "build", "target": "cfg(windows)"}),
+    ] {
+        for deps in [json!([edge]), json!([dev, edge]), json!([edge, dev])] {
+            assert!(
+                check("mcp", json!({"dependencies": deps})).is_err(),
+                "{deps}"
+            );
+        }
+    }
+
+    let forwarded = json!({
+        "dependencies": [{"name": "pell-views", "kind": "dev", "rename": "panes"}],
+        "features": {"default": ["panes/test-support"]}
+    });
+    assert!(check("mcp", forwarded).is_err());
 }
 
 #[test]

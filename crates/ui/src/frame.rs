@@ -236,7 +236,7 @@ impl Host {
             self.file_notices(p, pane.width(), chrome.depth, None, window, |bottom| {
                 obstruction = obstruction.max(bottom);
             });
-        // Only this direct, full-opacity editor path has complete paint coverage.
+        // Both live and passive document painters record their own full-opacity paint.
         // GPUI keeps inherited opacity private, so admit only this known ancestry.
         // The Files sheet and every menu sit above the same path. Other renderers
         // keep opaque shells.
@@ -245,9 +245,10 @@ impl Host {
             !file_notices.is_empty(),
             self.menu_open() || self.tabs.menu.is_some(),
         );
-        if table.is_none()
-            && lines.is_none()
-            && above.keeps_ink()
+        if (table.is_some() || lines.is_none())
+            && (above.keeps_ink()
+                || self.dialog.is_some()
+                || (table.is_some() && self.file_lifecycle.review().is_some()))
             && p.theme.local_surface(SurfaceRole::Island).is_some()
             && let Some(materials) = &self.materials
         {
@@ -309,6 +310,7 @@ impl Host {
                         presenter.source_input().expect("current source"),
                         insets,
                         caption,
+                        layer,
                     )
                     .into_any_element()
             };
@@ -429,7 +431,7 @@ impl Above {
         }
     }
 
-    /// Whether the text view still paints everything beneath its shells. A menu
+    /// Whether the live text view still paints everything beneath its shells. A menu
     /// has its own opaque card in front and adds nothing to that source, so the
     /// shells behind it stay as they were. A decision paints another copy of the
     /// document, and shells stay opaque beside a file notice.
@@ -567,11 +569,11 @@ mod tests {
 
     #[test]
     fn selection_keeps_the_document_row_and_history_anchored() {
-        // Two 14 px margins, 74 px history, a 10 px gap, and a 224 px text budget.
+        // Two 14 px margins, 64 px history, a 10 px gap, and a 224 px text budget.
         for (width, stacked) in [
-            (335.75, true),
-            (336., false),
-            (336.25, false),
+            (325.75, true),
+            (326., false),
+            (326.25, false),
             (740.25, false),
         ] {
             let mut idle = status::lower(width, 180., None, true, false);
@@ -587,7 +589,7 @@ mod tests {
                     .expect("idle document status is visible")
                     .shell
                     .height,
-                32.
+                28.
             );
             assert_eq!(
                 active
@@ -595,7 +597,7 @@ mod tests {
                     .expect("selection status is visible")
                     .shell
                     .height,
-                59.
+                55.
             );
             // A wrapped disclosure grows both layouts by the same amount.
             status::grow_document(&mut idle, 40.);
@@ -628,6 +630,6 @@ mod tests {
             .expect("document status remains visible behind the sheet");
         assert_eq!(status.document.width, 180.);
         assert_eq!(status.selection, None);
-        assert_eq!(status.shell.height, 32.);
+        assert_eq!(status.shell.height, 28.);
     }
 }

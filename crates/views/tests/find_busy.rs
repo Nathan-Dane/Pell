@@ -1,15 +1,10 @@
-//! Keep the process-wide document resources isolated in this binary: retained
-//! Find text saturates the real reader slots and a cancelled worker returns one.
-use pell_actions::{DocumentResources, Rejection};
+//! Isolate process-wide reader saturation in this test binary.
+use pell_actions::{DocumentResources, Rejection, Session};
 use pell_views::presentation::{
-    Direction, Presenter, SourceCapture,
-    find::{Find, FindReply, FindRequest},
+    Presenter, SourceCapture,
+    find::{Find, Hit, Mode},
 };
-use std::{
-    ops::Range,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{ops::Range, thread};
 
 const BODY: &str = "alpha beta\nbeta";
 // Each slot covers one live, queued or retiring owner across all windows.
@@ -30,77 +25,43 @@ fn state(p: &Presenter) -> (String, Range<usize>, bool, bool) {
     )
 }
 
-fn run(request: FindRequest, cancelled: bool) -> Option<FindReply> {
-    thread::spawn(move || request.run(|| cancelled))
-        .join()
-        .expect("worker")
-        .expect("in range")
-}
-
-/// Release reaches the slot through the disposal thread, so allow it a
-/// bounded moment. Every retry is a refused attempt.
-fn request_within(p: &Presenter, find: &mut Find, deadline: Duration) -> FindRequest {
-    let deadline = Instant::now() + deadline;
-    loop {
-        match p.find_request(find, Direction::Next) {
-            Ok(request) => return request,
-            Err(Rejection::Busy) => {
-                assert!(Instant::now() < deadline, "reader slot was not returned");
-                thread::sleep(Duration::from_millis(1));
-            }
-            Err(error) => panic!("unexpected refusal {error:?}"),
-        }
-    }
-}
-
 #[test]
-fn retained_text_saturates_and_cancellation_returns_a_slot() -> std::io::Result<()> {
+fn find_needs_no_reader_reservation() -> std::io::Result<()> {
     let resources = DocumentResources::start()?;
     let mut p = Presenter::untitled();
     p.replace_source(&source(&p), BODY).expect("insert");
-    let mut find = Find::open("beta");
+    let mut find = Find::open("beta").expect("query");
     let before = state(&p);
-
-    // Each outstanding request retains one revision of the text.
+    let other = Session::new("other".into());
     let mut held = Vec::new();
     loop {
-        match p.find_request(&mut find, Direction::Next) {
-            Ok(request) => held.push(request),
+        match other.capture() {
+            Ok(reader) => held.push(reader),
             Err(Rejection::Busy) => break,
             Err(error) => panic!("unexpected refusal {error:?}"),
         }
-        assert!(held.len() <= CAPACITY, "reader admission must be bounded");
+        assert!(held.len() <= CAPACITY);
     }
     assert!(!held.is_empty());
-    assert_eq!(state(&p), before, "Busy changes nothing");
-
-    // A cancelled worker publishes nothing and returns exactly one slot.
-    let cancelled = held.pop().expect("held request");
-    assert!(run(cancelled, true).is_none());
-    let fresh = request_within(&p, &mut find, Duration::from_secs(5));
-    assert!(matches!(
-        p.find_request(&mut find, Direction::Next),
-        Err(Rejection::Busy)
-    ));
-
-    // That refused attempt was a newer intent, so the fresh reply is retired.
-    let retired = run(fresh, false).expect("complete");
-    assert_eq!(retired.hit(), Some(6..10));
-    assert!(!retired.matches(&find, &source(&p)));
-    let current = source(&p);
-    assert_eq!(retired.jump(&find, &mut p, &current), Err(Rejection::Stale));
+    let request = p
+        .find_request(&mut find, Mode::Query)
+        .expect("bounded copy");
+    let reply = thread::spawn(move || request.run(|| false))
+        .join()
+        .expect("worker")
+        .expect("valid")
+        .expect("complete");
     assert_eq!(state(&p), before);
-
-    // With the held captures gone, a new request jumps.
-    drop(held);
-    let reply =
-        run(request_within(&p, &mut find, Duration::from_secs(5)), false).expect("complete");
-    let current = source(&p);
-    assert!(reply.matches(&find, &current));
-    reply.jump(&find, &mut p, &current).expect("jump");
+    let live = source(&p).find_capture().expect("unmarked");
+    let step = reply
+        .automatic(&mut find, &live)
+        .expect("fresh")
+        .expect("match");
+    assert_eq!(step.hit, Hit::Text(6..10));
+    reply.jump_source(&find, &mut p, &step.hit).expect("jump");
     let (text, _, dirty, undo) = before;
     assert_eq!(state(&p), (text, 6..10, dirty, undo));
-
-    drop((reply, retired, p));
+    assert!(matches!(other.capture(), Err(Rejection::Busy)));
+    drop((held, other, p));
     resources.shutdown()
 }

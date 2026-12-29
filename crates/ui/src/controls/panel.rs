@@ -97,10 +97,10 @@ pub(crate) fn strip_outline(p: Palette, first: bool, last: bool) -> impl IntoEle
     .inset_0()
 }
 pub(crate) fn tab(p: Palette) -> u32 {
-    if dark(p) { 0x415272 } else { p.hover }
+    p.selected
 }
 pub(crate) fn chosen(p: Palette) -> u32 {
-    if dark(p) { 0xf2f5fc } else { blue(p) }
+    p.accent
 }
 pub(crate) fn picture_ink(p: Palette) -> u32 {
     if contrast(p) {
@@ -112,22 +112,29 @@ pub(crate) fn picture_ink(p: Palette) -> u32 {
     }
 }
 pub(crate) fn raised(p: Palette) -> u32 {
-    if dark(p) { 0x5b6d88 } else { 0xffffff }
+    p.selected
 }
 pub(crate) fn ground(p: Palette) -> u32 {
-    if dark(p) { 0x323b4a } else { 0xfbfcff }
+    p.card
 }
 pub(crate) fn secondary(p: Palette) -> u32 {
-    if dark(p) { 0x536179 } else { 0xd4dbe8 }
+    p.card
+}
+pub(crate) fn switch_colors(p: Palette, on: bool) -> (u32, u32) {
+    if on {
+        (p.accent_solid, p.on_accent_solid)
+    } else {
+        (p.disabled, p.paper)
+    }
 }
 pub(crate) fn blue(p: Palette) -> u32 {
-    if dark(p) { p.accent } else { 0x234fad }
+    p.accent
 }
 pub(crate) fn preview_ground(p: Palette) -> u32 {
-    if dark(p) { 0x232a35 } else { 0xe6ebf3 }
+    p.paper
 }
 pub(crate) fn well(p: Palette) -> u32 {
-    if dark(p) { 0x424d61 } else { 0xebeff6 }
+    p.hover
 }
 /// Keep the button recipe, including its keyboard cue, inside the well.
 pub(crate) fn segment_palette(mut p: Palette) -> Palette {
@@ -466,7 +473,7 @@ fn reversed_motion_starts_at_last_painted_face_and_weight() {
 
 #[cfg(test)]
 pub(crate) fn test_palettes() -> impl Iterator<Item = Palette> {
-    use pell_design::appearance::{BorderPolicy, ColorScheme, Theme};
+    use pell_design::appearance::{Accent, BorderPolicy, ColorScheme, Theme};
     [ColorScheme::Light, ColorScheme::Dark]
         .into_iter()
         .flat_map(|scheme| {
@@ -477,11 +484,22 @@ pub(crate) fn test_palettes() -> impl Iterator<Item = Palette> {
                 BorderPolicy::HighContrast,
             ]
             .into_iter()
-            .map(move |borders| {
-                Palette::new(Theme {
-                    scheme,
-                    borders,
-                    ..Theme::default()
+            .flat_map(move |borders| {
+                [
+                    Accent::Lagoon,
+                    Accent::Ember,
+                    Accent::Rose,
+                    Accent::Fern,
+                    Accent::Nether,
+                ]
+                .into_iter()
+                .map(move |accent| {
+                    Palette::new(Theme {
+                        accent,
+                        scheme,
+                        borders,
+                        ..Theme::default()
+                    })
                 })
             })
         })
@@ -505,6 +523,17 @@ pub(crate) fn contrast_ratio(a: u32, b: u32) -> f64 {
 }
 
 #[test]
+fn pin_labels_and_sort_icons_share_the_selected_face() {
+    for p in test_palettes() {
+        let face = raised(p);
+        assert_eq!(face, p.selected);
+        // Both use accent ink, so the smaller pin label sets the stricter floor.
+        let ratio = contrast_ratio(p.accent, face);
+        assert!(ratio >= 4.5, "{:?} selection contrast {ratio}", p.theme);
+    }
+}
+
+#[test]
 fn panel_text_and_choice_artwork_keep_contrast() {
     for p in test_palettes() {
         for (ink, bg, min) in [
@@ -512,9 +541,11 @@ fn panel_text_and_choice_artwork_keep_contrast() {
             (p.ink, well(p), 4.5),
             (p.ink, ground(p), 4.5),
             (p.ink, secondary(p), 4.5),
+            (p.accent, secondary(p), 4.5),
+            (p.on_accent_solid, p.accent_solid, 4.5),
             (picture_ink(p), well(p), 3.),
-            (blue(p), ground(p), 3.),
-            (blue(p), well(p), 3.),
+            (blue(p), ground(p), 4.5),
+            (blue(p), well(p), 4.5),
             (p.accent, tab(p), 4.5),
             (p.quiet, ground(p), 4.5),
         ] {

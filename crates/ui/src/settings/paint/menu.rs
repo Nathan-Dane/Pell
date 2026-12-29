@@ -53,7 +53,9 @@ impl OptionFace {
                     .flex_1()
                     .child(gpui::Text::new_inaccessible(self.name.into())),
             )
-            .when(self.check, |b| b.child(controls::check(p)))
+            .when(self.check, |b| {
+                b.child(icon::icon(Icon::Check, icon::IconSize::Medium, p.accent))
+            })
     }
 }
 
@@ -255,6 +257,7 @@ impl Scene<'_> {
                 .when_some(entry.unavailable, |b, reason| b.aria_description(reason))
                 .px(px(8.))
                 .flex_none()
+                .min_h_0()
                 .h(px(layout::item_height(self.style.touch)))
                 .when(face.active, |b| b.bg(rgb(p.selected)))
                 .when(face.enabled, |b| b.hover(|b| b.bg(rgb(p.hover))))

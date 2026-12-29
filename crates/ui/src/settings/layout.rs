@@ -7,7 +7,11 @@ use std::collections::HashMap;
 pub(super) mod sample;
 
 pub(super) fn item_height(touch: bool) -> f32 {
-    if touch { 46. } else { 34. }
+    if touch {
+        46.
+    } else {
+        pell_design::appearance::MENU_ROW_HEIGHT
+    }
 }
 
 pub(super) type Layout = pell_design::placement::ModalPanel;
@@ -121,10 +125,10 @@ mod tests {
         for (width, rail) in [
             (300., 0.),
             (599., 0.),
-            (600., 172.),
-            (819., 172.),
-            (820., 210.),
-            (1920., 210.),
+            (600., 184.),
+            (819., 184.),
+            (820., 184.),
+            (1920., 184.),
         ] {
             let fit = Layout::fit(width, 900.);
             assert_eq!(fit.rail, rail);
@@ -174,7 +178,7 @@ mod tests {
 
     #[test]
     fn rail_and_content_share_the_card_width() {
-        for (width, inset, room) in [(320., 0., 268.), (740., 8., 484.), (1200., 10., 492.)] {
+        for (width, inset, room) in [(320., 0., 268.), (740., 8., 472.), (1200., 10., 518.)] {
             let fit = Layout::fit(width, 511.);
             assert_eq!(fit.inset(), inset);
             assert_eq!(fit.room(), room);

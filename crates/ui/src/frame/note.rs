@@ -91,8 +91,10 @@ impl Host {
                                 p.theme.shape.control_radius * (5. / pell_design::CONTROL_RADIUS)
                             ))
                             .border_1()
-                            .border_color(rgb(p.accent))
-                            .when(done, |el| el.bg(rgb(p.accent)).child(controls::check(p))),
+                            .border_color(rgb(if done { p.accent_solid } else { p.accent }))
+                            .when(done, |el| {
+                                el.bg(rgb(p.accent_solid)).child(controls::check(p))
+                            }),
                     )
                     .child(
                         div()
@@ -226,7 +228,8 @@ mod tests {
         // Feedback and disclosure measured to three 16 px lines.
         status::grow_document(&mut lower, 48.);
         let insets = document_insets(width, true, lower);
-        assert_eq!(insets.below, px(86.));
+        assert_eq!(insets.above, px(58.));
+        assert_eq!(insets.below, px(78.));
         let delta = |y| {
             reveal_task(
                 Bounds::new(gpui::point(px(16.), px(y)), size(px(180.), px(32.))),
@@ -234,8 +237,8 @@ mod tests {
                 insets,
             )
         };
-        assert_eq!(delta(20.), px(47.));
+        assert_eq!(delta(20.), px(38.));
         assert_eq!(delta(200.), px(0.));
-        assert_eq!(delta(320.), px(-48.));
+        assert_eq!(delta(320.), px(-40.));
     }
 }

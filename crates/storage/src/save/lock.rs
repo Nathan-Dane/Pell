@@ -152,7 +152,7 @@ fn open(
 #[cfg(windows)]
 fn same_lock(file: &File, path: &Path, _: &Handle) -> io::Result<bool> {
     let current = super::open_regular(path, false).map_err(sibling_error)?;
-    Ok(pell_file_metadata::identity(file)? == pell_file_metadata::identity(&current)?)
+    Handle::strict(file.try_clone()?)?.same(&Handle::strict(current)?)
 }
 
 #[cfg(test)]

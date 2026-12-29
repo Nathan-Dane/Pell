@@ -1,3 +1,6 @@
+mod close_check;
+pub(crate) use close_check::Checking;
+pub use close_check::{CloseCheck, ClosePoll, CloseReply, CloseScope, CloseWork};
 mod coordination;
 pub(crate) use coordination::SystemOpens;
 mod recheck;
@@ -9,7 +12,11 @@ use super::{
     Continuation, CreateReceipt, Decision, DeliveryOutcome, FileDelivery, FileError, FileJob,
     FileOutcome, FileReview, FileScope, FileSource, Picker, Transition,
 };
-use crate::presentation::{Inspection, Presenter, files::Opened};
+use crate::presentation::{
+    CloseAnswer, CloseRequest, Inspection, Presenter,
+    files::{Opened, SaveRefusal},
+};
+use crate::window::{Screen, WindowSessions};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -75,6 +82,9 @@ pub struct FileLifecycle {
     phase: FilePhase,
     decision: Option<Decision>,
     review: Option<FileReview>,
+    // A missing original or expired comparison requires a fresh name
+    // through every picker in this attempt, even if the original returns.
+    create_only: bool,
 }
 
 impl FileLifecycle {
@@ -84,6 +94,26 @@ impl FileLifecycle {
 
     pub fn phase(&self) -> &FilePhase {
         &self.phase
+    }
+
+    /// Transient failures and reviews own their feedback until dismissal.
+    /// Only a matching write may add its recorded destination and history.
+    pub fn save_feedback<'a>(
+        &self,
+        presenter: &'a Presenter,
+        transient: Option<&str>,
+    ) -> Option<&'a SaveRefusal> {
+        if transient.is_some() {
+            return None;
+        }
+        let refusal = presenter.save_refusal()?;
+        match self.phase {
+            FilePhase::Working { .. } | FilePhase::Picking(_) => None,
+            FilePhase::Failed { .. } => {
+                (refusal.latest.as_ref()?.id == self.generation).then_some(refusal)
+            }
+            FilePhase::Idle | FilePhase::Menu => Some(refusal),
+        }
     }
 
     pub fn review(&self) -> Option<&FileReview> {
@@ -104,6 +134,64 @@ impl FileLifecycle {
 
     pub fn take_decision(&mut self) -> Option<Decision> {
         self.decision.take()
+    }
+
+    /// Cancel retires only the decision. An admitted write can still report
+    /// its own receipt, even if another tab has returned to the front.
+    pub fn answer_locked(&self, answer: CloseAnswer) -> bool {
+        matches!(
+            self.phase,
+            FilePhase::Picking(_) | FilePhase::Working { .. }
+        ) && matches!(answer, CloseAnswer::Discard)
+    }
+
+    pub fn answer_leave(
+        &mut self,
+        sessions: &mut WindowSessions,
+        request: CloseRequest,
+        answer: CloseAnswer,
+    ) -> Option<Transition> {
+        if self.answer_locked(answer) {
+            return None;
+        }
+        let transition = sessions.answer_decision(self.take_decision()?, request, answer);
+        if matches!(transition, Transition::Stay) {
+            sessions.end_attempt(self);
+        }
+        if !matches!(transition, Transition::Confirm(_)) {
+            self.dismiss();
+        }
+        Some(transition)
+    }
+
+    fn retire_changed_review(&mut self, source: FileSource<'_>) {
+        if self.review.as_ref().is_some_and(|r| {
+            source.owns_session(&r.draft) && Some(r.draft.evidence()) != source.evidence()
+        }) {
+            self.review = None;
+            self.create_only = true;
+            if matches!(self.phase, FilePhase::Failed { .. }) {
+                self.generation = next_generation();
+                self.phase = FilePhase::Menu;
+            }
+        }
+    }
+
+    pub fn refresh_decision(&mut self, presenter: &mut Presenter) {
+        self.retire_changed_review(FileSource::Document(presenter));
+        let Some(decision) = &mut self.decision else {
+            return;
+        };
+        if let Some(request) = presenter.refresh_close(decision.request) {
+            decision.request = request;
+        } else {
+            let late_result = presenter.newer_input(decision.request)
+                && matches!(self.phase, FilePhase::Failed { .. });
+            self.decision = None;
+            if !late_result {
+                self.dismiss();
+            }
+        }
     }
 
     pub fn scope(&self) -> FileScope {
@@ -130,6 +218,9 @@ impl FileLifecycle {
     /// Retire the menu or native attempt while leaving any decision in place.
     pub fn dismiss(&mut self) {
         if !self.phase.is_busy() {
+            if self.decision.is_none() {
+                self.create_only = false;
+            }
             self.review = None;
             self.phase = FilePhase::Idle;
         }
@@ -163,8 +254,8 @@ impl FileLifecycle {
     }
 
     pub fn confirm_replace(&mut self, source: FileSource<'_>) -> Option<FileJob> {
-        let review = self.review()?;
-        if !review.can_replace() || !source.accepts(&review.draft) {
+        self.retire_changed_review(source);
+        if !self.review()?.can_replace_for(source) {
             return None;
         }
         let review = self.review.take()?;
@@ -195,8 +286,19 @@ impl FileLifecycle {
         {
             return None;
         }
+        self.retire_changed_review(source);
         let generation = next_generation();
-        let picker = Picker::start(generation, source, kind == FileKind::SaveAs)?;
+        let mut picker = Picker::start(generation, source, kind == FileKind::SaveAs)?;
+        if kind == FileKind::SaveAs {
+            self.create_only |= source
+                .document()
+                .is_some_and(Presenter::original_unavailable)
+                || self
+                    .review
+                    .as_ref()
+                    .is_some_and(|r| r.bound_conflict && r.is_missing());
+            picker.create_only |= self.create_only;
+        }
         self.generation = generation;
         self.phase = FilePhase::Picking(kind);
         Some(picker)
@@ -247,8 +349,10 @@ impl FileLifecycle {
         self.generation = next_generation();
         self.phase = match &self.review {
             Some(review)
-                if (review.can_replace() && source.accepts(&review.draft))
-                    || (!review.can_replace() && source.owns_session(&review.draft)) =>
+                if review.can_replace_for(source)
+                    || (!review.can_replace()
+                        && Some(review.draft.evidence()) == source.evidence()
+                        && source.owns_session(&review.draft)) =>
             {
                 FilePhase::Failed {
                     kind: review.kind,
@@ -264,7 +368,7 @@ impl FileLifecycle {
                         path: None,
                         error,
                     },
-                    None => FilePhase::Idle,
+                    None => return self.dismiss(),
                 }
             }
         };
@@ -278,7 +382,9 @@ impl FileLifecycle {
         presenter: &mut Presenter,
     ) -> Option<FileCompletion> {
         let result = self.finish(delivery, FileSource::Document(presenter))?;
-        Some(self.complete(result, Some(presenter)))
+        let completion = self.complete(result, Some(presenter));
+        self.refresh_decision(presenter);
+        Some(completion)
     }
 
     pub fn deliver_inspection(
@@ -313,6 +419,13 @@ impl FileLifecycle {
             unreachable!("only accepted file work can deliver a result");
         };
         let completion = match result {
+            Ok(DeliveryOutcome::Refused(attempt, expected, found_missing)) => {
+                let error = attempt.error;
+                if let Some(presenter) = presenter {
+                    presenter.note_save_failure(attempt, expected, found_missing);
+                }
+                Err(error)
+            }
             Ok(DeliveryOutcome::Activate(slot)) => Ok(FileCompletion::Activate(slot)),
             Ok(DeliveryOutcome::Finished(FileOutcome::Read(opened))) => {
                 Ok(FileCompletion::Opened(opened))
@@ -325,7 +438,7 @@ impl FileLifecycle {
                 if let Some(conflict) = review.bound_conflict()
                     && let Some(presenter) = presenter
                 {
-                    presenter.note_disk_conflict(&review.draft, conflict);
+                    presenter.note_disk_conflict(&mut review.draft, conflict);
                 }
                 drop(review.lease.take());
                 self.review = Some(review);
@@ -334,7 +447,10 @@ impl FileLifecycle {
             Err(error) => Err(error),
         };
         match completion {
-            Ok(completion) => completion,
+            Ok(completion) => {
+                self.dismiss();
+                completion
+            }
             Err(error) => {
                 self.phase = FilePhase::Failed {
                     kind,
@@ -353,15 +469,61 @@ impl FileLifecycle {
     ) -> Result<FileCompletion, FileError> {
         let presenter = presenter.ok_or(FileError::Stale)?;
         if let Some(decision) = self.decision.take() {
+            let previous = decision.request();
             match decision.written(presenter, receipt) {
                 Transition::Proceed(next) => return Ok(FileCompletion::Proceed(next)),
-                Transition::Confirm(decision) => self.decision = Some(decision),
-                Transition::Stay => unreachable!("a save cannot cancel a decision"),
+                Transition::Confirm(decision) => {
+                    let renewed = previous != decision.request();
+                    self.decision = Some(decision);
+                    if renewed {
+                        return Ok(FileCompletion::Saved);
+                    }
+                }
+                // Keep the normal changed-document feedback, without a
+                // question or staged replacement over the newer input.
+                Transition::Stay => return Err(FileError::Stale),
             }
         } else if receipt.record(presenter) {
             return Ok(FileCompletion::Saved);
         }
         Err(FileError::Stale)
+    }
+}
+
+impl WindowSessions {
+    /// Drop the entire leave attempt. An admitted write still belongs to
+    /// its tab, as does a result that must be shown over newer input.
+    pub fn end_attempt(&mut self, flow: &mut FileLifecycle) {
+        self.cancel_close();
+        flow.decision = None;
+        flow.create_only = false;
+    }
+
+    /// A recheck can end the question without authorizing the old intention.
+    pub fn refresh_file_decision(&mut self, flow: &mut FileLifecycle) {
+        if let Some(Screen::Example(p)) = self.active_mut() {
+            let deciding = flow.decision.is_some();
+            flow.refresh_decision(p);
+            if deciding && flow.decision.is_none() {
+                self.end_attempt(flow);
+            }
+        }
+    }
+
+    pub fn parked_review(&self, owner: super::OpenId) -> Option<&FileLifecycle> {
+        self.parked
+            .get(&owner)
+            .filter(|flow| flow.review().is_some())
+    }
+
+    pub fn recorded_save(&self, owner: super::OpenId) -> Option<&SaveRefusal> {
+        if self.writer() == Some(owner) || self.holds_review(owner) {
+            return None;
+        }
+        let (_, Screen::Example(p)) = self.items().find(|(id, _)| *id == owner)? else {
+            return None;
+        };
+        p.save_refusal()
     }
 }
 

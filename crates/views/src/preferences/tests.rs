@@ -1317,6 +1317,7 @@ fn widening_keeps_the_highlight_without_activating_or_reusing_the_menu_offer() {
 fn visibility_controls_changes_search_and_confirmation_without_losing_hidden_values() {
     let settings = Settings {
         theme: ThemeChoice::Dark,
+        accent: AccentChoice::Fern,
         transparency: TransparencyChoice::AlwaysSolid,
         folders_first: true,
         ..Settings::default()
@@ -1325,12 +1326,12 @@ fn visibility_controls_changes_search_and_confirmation_without_losing_hidden_val
         let catalog = Catalog::project(settings, Access::Editable, false, visible);
         check_catalog(&catalog);
         let mut panel = Panel::new(catalog);
-        assert_eq!(panel.present().count, if visible { 3 } else { 2 });
+        assert_eq!(panel.present().count, if visible { 4 } else { 3 });
         assert!(panel.reset_proposal().is_none());
         search(&mut panel, "transparency");
         assert_eq!(panel.present().count, usize::from(visible));
         activate(&mut panel, CHANGED);
-        assert_eq!(panel.present().count, if visible { 3 } else { 2 });
+        assert_eq!(panel.present().count, if visible { 4 } else { 3 });
         assert_eq!(activate(&mut panel, Target::ResetAll), Effect::ResetAll);
         assert_eq!(
             panel.reset_proposal(),
@@ -1364,7 +1365,7 @@ fn contrast_holds_reduced_without_changing_the_preference() {
     let mut panel = Panel::new(Catalog::project(settings, Access::Editable, true, true));
     {
         let view = panel.present();
-        let row = view.sections[0].groups[0].rows[2];
+        let row = view.sections[0].groups[0].rows[3];
         assert!(!row.changed);
         assert!(choices(row)[1].selected);
         assert_eq!(choices(row)[1].label, "Reduced");
@@ -1380,7 +1381,7 @@ fn contrast_holds_reduced_without_changing_the_preference() {
     );
     panel.replace(Catalog::project(settings, Access::Editable, false, true));
     let view = panel.present();
-    let options = choices(view.sections[0].groups[0].rows[2]);
+    let options = choices(view.sections[0].groups[0].rows[3]);
     assert!(options[0].selected && options[1].select.is_some());
 }
 
@@ -1413,6 +1414,8 @@ fn one_measured_overflow_folds_the_whole_page_and_resize_retires_offers() {
         Effect::Refresh
     );
     assert_eq!(panel.present().popup, None);
+    assert_eq!(panel.present().focus, Target::Control(RowId("accent")));
+    key(&mut panel, Event::Travel(Travel::Next));
     assert_eq!(panel.present().focus, Target::Control(RowId("contrast")));
     panel.set_layout(true, false);
     check_names(&panel);

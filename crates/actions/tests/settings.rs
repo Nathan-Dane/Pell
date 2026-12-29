@@ -1,3 +1,4 @@
+use pell_actions::draft::Setting;
 use pell_actions::settings::{
     self, ChangeError, ContrastChoice, ReadError, RewriteRefusal, Settings, SettingsError,
 };
@@ -15,10 +16,12 @@ use std::{
 const ALWAYS_ON: Settings = Settings {
     contrast: ContrastChoice::AlwaysOn,
     theme: pell_settings::ThemeChoice::FollowSystem,
+    accent: pell_settings::AccentChoice::Lagoon,
     transparency: pell_settings::TransparencyChoice::FollowSystem,
     line_spacing: pell_settings::LineSpacing::Standard,
     status_counts: pell_settings::StatusCounts::WordsAndCharacters,
     folders_first: false,
+    draft_recovery: Setting::Default,
 };
 const ALWAYS_ON_TEXT: &str = "version = 1\ncontrast = \"always-on\"\n";
 
@@ -154,6 +157,14 @@ fn documents_that_cannot_be_rewritten_stay_untouched() -> io::Result<()> {
         ("version = 1 # mine\n", RewriteRefusal::Comments),
         ("version = 2\n", RewriteRefusal::NewerVersion(2)),
         (
+            "version=1\naccent='future'\n",
+            RewriteRefusal::UnknownValue("accent"),
+        ),
+        (
+            "version=1\ndraft_recovery='unknown'\n",
+            RewriteRefusal::UnknownValue("draft_recovery"),
+        ),
+        (
             "version = 1\nfont = \"x\"\n",
             RewriteRefusal::UnknownKey("font".into()),
         ),
@@ -183,6 +194,11 @@ fn unreadable_documents_are_never_treated_as_missing() -> io::Result<()> {
     let path = folder.file();
     for (bytes, error) in [
         (&b"version = \n"[..], None),
+        (b"version=1\ndraft_recovery=\n", None),
+        (
+            b"version=1\ndraft_recovery=true\ndraft_recovery=false\n",
+            None,
+        ),
         (
             b"contrast = \"always-on\"\n",
             Some(SettingsError::MissingVersion),
@@ -380,7 +396,7 @@ fn foreign_lock_contents_are_preserved() -> io::Result<()> {
 
 #[test]
 fn checked_changes_preserve_siblings_and_require_a_new_read_after_conflict() -> io::Result<()> {
-    use settings::{LineSpacing, StatusCounts, ThemeChoice, TransparencyChoice};
+    use settings::{AccentChoice, LineSpacing, StatusCounts, ThemeChoice, TransparencyChoice};
     let folder = Folder::new()?;
     let path = folder.file();
     let initial = settings::read(&path).expect("missing");
@@ -390,14 +406,21 @@ fn checked_changes_preserve_siblings_and_require_a_new_read_after_conflict() -> 
         status_counts: StatusCounts::Words,
         transparency: TransparencyChoice::AlwaysSolid,
         folders_first: true,
+        draft_recovery: Setting::Off,
         ..ALWAYS_ON
     };
     let written = settings::change(&initial, values).expect("create");
     let expected = settings::read(&path).expect("read");
     assert_eq!(expected.settings(), values);
+    let accented = Settings {
+        accent: AccentChoice::Nether,
+        ..values
+    };
+    let written = settings::change(&written, accented).expect("change accent");
+    assert_eq!(settings::read(&path).expect("restart").settings(), accented);
     let next = Settings {
         theme: ThemeChoice::Light,
-        ..values
+        ..accented
     };
     settings::change(&written, next).expect("replace");
     assert!(matches!(
@@ -416,5 +439,51 @@ fn checked_changes_preserve_siblings_and_require_a_new_read_after_conflict() -> 
         )))
     ));
     assert_eq!(fs::read_to_string(path)?, protected);
+    Ok(())
+}
+
+#[test]
+fn recovery_survives_unrelated_changes_and_failed_writes() -> io::Result<()> {
+    let folder = Folder::new()?;
+    let path = folder.file();
+    let missing = settings::read(&path).expect("missing");
+    assert_eq!(missing.settings().draft_recovery, Setting::Default);
+    let off = Settings {
+        draft_recovery: Setting::Off,
+        ..Settings::default()
+    };
+    let saved = settings::change(&missing, off).expect("opt out");
+    let next = Settings {
+        folders_first: true,
+        ..saved.settings()
+    };
+    settings::change(&saved, next).expect("change sibling");
+    let bytes = fs::read(&path)?;
+    assert!(matches!(settings::reset(&saved), Err(ChangeError::Stale)));
+    assert_eq!(fs::read(&path)?, bytes);
+
+    let current = settings::read(&path).expect("reread");
+    assert_eq!(current.settings(), next);
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(folder.0.join("settings.toml.lock"))?;
+    lock.try_lock()?;
+    let on = Settings {
+        draft_recovery: Setting::On,
+        ..next
+    };
+    assert!(matches!(
+        settings::change(&current, on),
+        Err(ChangeError::Busy)
+    ));
+    assert_eq!(fs::read(&path)?, bytes);
+    lock.unlock()?;
+
+    let fresh = settings::read(&path).expect("after failed save");
+    assert_eq!(fresh.settings().draft_recovery, Setting::Off);
+    let reset = settings::reset(&fresh).expect("reset stored settings");
+    assert_eq!(reset.settings().draft_recovery, Setting::Default);
+    assert_eq!(fs::read_to_string(path)?, "version = 1\n");
     Ok(())
 }

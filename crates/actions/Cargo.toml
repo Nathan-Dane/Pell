@@ -17,4 +17,5 @@ pell-storage = { path = "../storage" }
 test-support = []
 
 [dev-dependencies]
+pell-storage = { path = "../storage", features = ["test-support"] }
 tempfile = "3.27"

@@ -877,15 +877,19 @@ impl Layout {
         }
     }
 
-    pub(super) fn paint_passive(&self, window: &mut Window, cx: &mut App) {
+    pub(super) fn paint_passive(&self, layer: &Layer, window: &mut Window, cx: &mut App) {
         let shifted = Bounds::new(
             self.bounds.origin + point(px(0.), self.paint_clearance),
             self.bounds.size,
         );
         let bounds = self.bounds.intersect(&shifted);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            self.paint_text(self.paint_clearance, None, window, cx);
-            self.paint_scroll_thumb(None, window);
+            let mut source = layer.record(window.content_mask().bounds, window.scale_factor());
+            self.paint_text(self.paint_clearance, source.as_mut(), window, cx);
+            self.paint_scroll_thumb(source.as_mut(), window);
+            if let Some(source) = source {
+                layer.publish(source);
+            }
         });
     }
 }

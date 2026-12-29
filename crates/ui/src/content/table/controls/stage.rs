@@ -95,9 +95,9 @@ impl Stage {
         live: &Live<'_, '_>,
         renderer: &Renderer,
         p: Palette,
-        bounds: gpui::Bounds<Pixels>,
+        (bounds, sheet): (gpui::Bounds<Pixels>, Option<f32>),
         window: &Window,
-        sheet: Option<f32>,
+        base: &crate::surfaces::Layer,
     ) -> Option<(Div, Rc<Painted>)> {
         self.painted = None;
         let width = bounds.size.width.as_f32();
@@ -243,7 +243,12 @@ impl Stage {
             None,
             p,
             &drawing,
-            (&motion.glass.layer, widths, self.transition.layers()),
+            paint::Artwork {
+                base,
+                lift: &motion.glass.layer,
+                widths,
+                layers: self.transition.layers(),
+            },
         )
         .ok()?;
         let content = div()
@@ -258,7 +263,12 @@ impl Stage {
             .absolute()
             .inset_0()
             .child(content)
-            .children(bar.map(|b| b.paint(p, sheet.is_some())));
+            .children(bar.map(|b| {
+                b.paint(p, sheet.is_some()).when(base.enabled(), |d| {
+                    d.child(paint::rounded_fill(base, p.quiet, 0.65, 3.))
+                })
+            }))
+            .when(base.enabled(), |d| d.child(base.end_base()));
         let painted = Rc::new(Painted {
             key: live.surface_key(),
             style: live.style().clone(),
@@ -646,7 +656,8 @@ impl Host {
     ) -> Div {
         let root = div().relative().size_full();
         let reduced = cx.reduce_motion() || pell_platform::reduced_motion();
-        let sheet = sheet_progress(window.viewport_size().width, self.style_progress(), reduced);
+        let progress = self.style_progress();
+        let sheet = sheet_progress(window.viewport_size().width, progress, reduced);
         let (Some(scene), Some(mut live)) = (self.table.as_mut(), grid(&mut self.sessions)) else {
             return root;
         };
@@ -667,7 +678,24 @@ impl Host {
         {
             window.request_animation_frame();
         }
-        let Some((content, painted)) = stage.draw(&live, renderer, p, bounds, window, sheet) else {
+        // During entry and exit, faded window chrome paints below the grid.
+        // Only a settled stage has a fully known base.
+        if progress == 1.
+            && p.theme
+                .local_surface(pell_design::appearance::SurfaceRole::Island)
+                .is_some()
+            && let Some(materials) = &self.materials
+        {
+            self.local.enable(materials, cx);
+        }
+        let Some((content, painted)) = stage.draw(
+            &live,
+            renderer,
+            p,
+            (bounds, sheet),
+            window,
+            &self.local.layer,
+        ) else {
             return root;
         };
         // Observe the initial contact without claiming the gesture. GPUI
@@ -973,14 +1001,14 @@ mod tests {
                 .expect("moving sheet layout");
                 let layout = columns.preview_layout(view, Scroll::default());
                 let y = offset.y.as_f32();
-                assert_eq!(layout.heading().start + y, 105. - 38. * progress);
+                assert_eq!(layout.heading().start + y, 105. - (105. - 58.) * progress);
                 assert_eq!(view.height + y, edge);
                 if progress != 1. {
                     continue;
                 }
                 assert!(vertical);
-                assert_eq!(layout.body_top() + y, 99.);
-                assert_eq!(layout.row(6).expect("sixth visible row").end + y, 291.);
+                assert_eq!(layout.body_top() + y, 90.);
+                assert_eq!(layout.row(6).expect("sixth visible row").end + y, 282.);
                 assert_eq!(layout.hit(80., 31. - y), None);
                 assert_eq!(
                     layout.hit(80., 83. - y),
@@ -1104,7 +1132,7 @@ mod tests {
                 .expect("fitted sheet translation");
             assert_eq!(
                 layout.heading().start + offset.y.as_f32(),
-                200. - 133. * progress
+                200. - (200. - 58.) * progress
             );
         }
     }

@@ -528,3 +528,59 @@ fn retained_listings_of_long_names_share_every_prefix() {
         .join()
         .expect("deep listings");
 }
+
+#[test]
+#[cfg(feature = "test-support")]
+fn one_match_cannot_hide_a_failed_comparison() -> io::Result<()> {
+    use pell_actions::files::{OpenTarget, ResolveError};
+    let temp = Folder::new()?;
+    let path = temp.0.join("note");
+    fs::write(&path, "text")?;
+    let root = open(&temp.0).expect("root");
+    let pin = file(&root, &[], "note").open().expect("pin");
+    let version = DiskVersion::bind(&pin)?;
+    let owner = OpenId::new();
+    let mut tabs = [
+        (owner, OpenTarget::new(path.clone(), Some(version.clone()))),
+        (
+            OpenId::new(),
+            OpenTarget::new(
+                temp.0.join("other"),
+                Some(DiskVersion::fixture("unknown", 1)),
+            ),
+        ),
+    ];
+    let loaded = OpenTarget::new(path, Some(version));
+    for _ in 0..2 {
+        assert_eq!(
+            OpenTarget::listed_owner(&pin, &tabs),
+            Err(ResolveError::Unverified)
+        );
+        assert_eq!(
+            loaded.loaded_owner(&tabs, Some(owner)),
+            Err(ResolveError::Unverified)
+        );
+        tabs.reverse();
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_the_same_leaf_under_a_substitute_parent_prevents_binding() -> io::Result<()> {
+    let temp = Folder::new()?;
+    let parent = temp.0.join("notes");
+    fs::create_dir(&parent)?;
+    fs::write(parent.join("note"), "original")?;
+    let root = open(&temp.0).expect("root");
+    let pin = file(&root, &["notes"], "note").open().expect("pin");
+    fs::rename(&parent, temp.0.join("old"))?;
+    fs::create_dir(&parent)?;
+    fs::rename(temp.0.join("old/note"), parent.join("note"))?;
+    assert!(DiskVersion::bind(&pin).is_err());
+    assert_eq!(
+        pin.reader().page(0).expect("pinned read").copy_body(&[]),
+        Some("original")
+    );
+    Ok(())
+}

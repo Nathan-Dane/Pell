@@ -2233,7 +2233,7 @@ fn the_row_keeps_its_width_until_the_document_is_narrower() {
     assert_eq!(row_width(320.), 300.);
     assert_eq!(row_width(0.), 0.);
     let resting = row_bottom(5., 0.);
-    assert_eq!(resting, 93.);
+    assert_eq!(resting, 84.);
     assert_eq!(row_bottom(5., 34.), resting + 34.);
 }
 

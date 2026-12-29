@@ -16,6 +16,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 /// [`io::ErrorKind::Unsupported`]. There is no fallback to the older 64-bit
 /// index, which two live objects on one ReFS volume can share.
 pub fn identity(file: &File) -> io::Result<FileIdentity> {
+    optional_identity(file)?.ok_or_else(no_identity)
+}
+
+/// Only a refusal of this specific information class permits legacy comparison.
+pub fn optional_identity(file: &File) -> io::Result<Option<FileIdentity>> {
     let mut info = FILE_ID_INFO::default();
     // SAFETY: The borrowed File keeps this handle live throughout the call. The
     // exclusively borrowed value is initialized, has the layout this class
@@ -29,16 +34,36 @@ pub fn identity(file: &File) -> io::Result<FileIdentity> {
         )
     };
     if ok == 0 {
-        let error = io::Error::last_os_error();
-        return match error.raw_os_error().map(|code| code as u32) {
-            // How volumes without this query refuse it.
-            Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED) => {
-                Err(no_identity())
-            }
-            _ => Err(error),
-        };
+        return query_error(io::Error::last_os_error());
     }
-    FileIdentity::new(info.VolumeSerialNumber, info.FileId.Identifier)
+    FileIdentity::new(info.VolumeSerialNumber, info.FileId.Identifier).map(Some)
+}
+
+fn query_error(error: io::Error) -> io::Result<Option<FileIdentity>> {
+    match error.raw_os_error().map(|code| code as u32) {
+        Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED) => Ok(None),
+        _ => Err(error),
+    }
+}
+
+pub fn legacy_identity(file: &File) -> io::Result<(u32, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The file stays open and the output is a writable native structure.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    legacy_key(info.dwVolumeSerialNumber, index)
+}
+
+fn legacy_key(volume: u32, index: u64) -> io::Result<(u32, u64)> {
+    if matches!(index, 0 | u64::MAX) {
+        return Err(no_identity());
+    }
+    Ok((volume, index))
 }
 
 /// A volume serial number and the full 128-bit identifier on that volume. It is
@@ -70,6 +95,29 @@ fn no_identity() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unsupported_queries_allow_legacy_identity() {
+        for code in [
+            ERROR_INVALID_FUNCTION,
+            ERROR_INVALID_PARAMETER,
+            ERROR_NOT_SUPPORTED,
+        ] {
+            assert!(matches!(
+                query_error(io::Error::from_raw_os_error(code as i32)),
+                Ok(None)
+            ));
+        }
+        for error in [
+            io::Error::from_raw_os_error(5),
+            io::ErrorKind::Unsupported.into(),
+        ] {
+            assert!(query_error(error).is_err());
+        }
+        for index in [0, u64::MAX] {
+            assert!(legacy_key(1, index).is_err());
+        }
+    }
 
     #[test]
     fn identity_uses_the_volume_and_all_128_bits() {

@@ -52,7 +52,7 @@ impl Scene<'_> {
             .w(px(36.))
             .h(px(21.))
             .rounded_full()
-            .bg(rgb(if on { p.accent } else { p.quiet }))
+            .bg(rgb(if on { p.accent_solid } else { p.quiet }))
             .child(
                 div()
                     .absolute()
@@ -60,7 +60,7 @@ impl Scene<'_> {
                     .top(px(3.))
                     .size(px(15.))
                     .rounded_full()
-                    .bg(rgb(if on { p.on_accent } else { p.card })),
+                    .bg(rgb(if on { p.on_accent_solid } else { p.card })),
             );
         self.ports.mount(
             target,
@@ -106,11 +106,7 @@ impl Scene<'_> {
                 .top(edge)
                 .bottom(edge)
                 .rounded(px(7.))
-                .bg(rgb(if self.high_contrast() {
-                    p.selected
-                } else {
-                    p.card
-                }))
+                .bg(rgb(p.selected))
                 .shadow_sm()
         });
         self.well("settings-options")

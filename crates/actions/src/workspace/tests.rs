@@ -167,11 +167,17 @@ fn cancelled_quit_keeps_abandoned_slots_until_reply() {
     for id in 1..=8 {
         assert!(w.reserve_open(id));
     }
+    w.abandon_opens_for_window_close();
+    assert!(!w.opening());
+    assert!(!w.reserve_open(9));
     w.begin_window_close(|_| true);
     assert_eq!(w.cancel_close(), w.active_id());
     assert!(!w.reserve_open(9));
     assert_eq!(w.resolve_open(1, false), None);
     assert!(w.reserve_open(9));
+    assert_eq!(w.resolve_open(1, false), None);
+    // Probe capacity without withdrawing the focus claim of Open 9.
+    assert!(!w.reserve_read(10, false));
     assert_eq!(w.resolve_open(9, true), Some(true));
     assert!(!w.reserve_write(10));
     assert_eq!(w.resolve_open(9, false), Some(true));
@@ -265,4 +271,72 @@ fn cancel_open_keeps_capacity_charged_until_delivery() {
     assert_eq!(w.resolve_open(4, false), None);
     assert!(!w.reserve_open(10));
     assert_eq!(w.resolve_open(9, false), Some(true));
+}
+
+#[test]
+fn checked_close_requires_an_answer_for_the_live_owner_and_evidence() {
+    let snapshot = Snapshot {
+        session: 1,
+        revision: crate::Document::new("").revision(),
+    };
+    let state = |s: &(Snapshot, u64, bool)| Some(*s);
+    let mut w = Workspace::new((snapshot, 1, true));
+    let first = w.active_id().expect("first");
+    for answer in [None, Some(false), Some(true)] {
+        w.begin_tab_close();
+        w.capture_close(state);
+        if let Some(discarded) = answer {
+            w.accept_close(snapshot, 1, discarded);
+        }
+        let step = w.finish_close_checked(state);
+        if answer == Some(true) {
+            assert_eq!(step, CloseStep::Removed(first));
+        } else {
+            assert_eq!(step, CloseStep::Stale);
+            assert_eq!(w.active_id(), Some(first));
+        }
+    }
+}
+
+#[test]
+fn final_check_includes_the_first_answer_and_initially_clean_items() {
+    let snapshot = Snapshot {
+        session: 1,
+        revision: crate::Document::new("").revision(),
+    };
+    let state = |s: &(Snapshot, u64, bool)| Some(*s);
+    for changed in [&[][..], &[0], &[1], &[2], &[2, 1], &[2, 0, 1]] {
+        let mut w = Workspace::new((snapshot, 0, true));
+        w.add_background((
+            Snapshot {
+                session: 2,
+                ..snapshot
+            },
+            0,
+            false,
+        ));
+        let last = w.add_background((
+            Snapshot {
+                session: 3,
+                ..snapshot
+            },
+            0,
+            true,
+        ));
+        w.begin_window_close(|s| s.2);
+        w.capture_close(state);
+        w.accept_close(snapshot, 0, true);
+        assert_eq!(w.finish_close_checked(state), CloseStep::Review(last));
+        assert!(w.activate(last));
+        let current = w.active().expect("last").0;
+        w.accept_close(current, 0, true);
+        for &index in changed {
+            w.iter_mut().nth(index).expect("tab").1.1 += 1;
+        }
+        let expected = changed.iter().min().map_or(CloseStep::Window, |&index| {
+            CloseStep::Changed(w.at(index).expect("changed tab").0)
+        });
+        assert_eq!(w.finish_close_checked(state), expected);
+        assert_eq!(w.count(), 3);
+    }
 }

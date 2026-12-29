@@ -1,6 +1,10 @@
 use super::DeValue;
 
-pub(super) trait Wire: Sized {
+pub(super) trait Wire: Default {
+    fn unknown() -> Self {
+        Self::default()
+    }
+
     fn read(value: &DeValue<'_>) -> Option<Self>;
     fn write(self, text: &mut String, key: &str);
 }
@@ -15,6 +19,41 @@ impl Wire for bool {
 
     fn write(self, text: &mut String, key: &str) {
         text.push_str(&format!("{key} = {self}\n"));
+    }
+}
+
+/// Only an unchosen preference follows the build default.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DraftRecovery {
+    #[default]
+    Default,
+    On,
+    Off,
+}
+
+impl DraftRecovery {
+    pub fn enabled(self) -> bool {
+        match self {
+            Self::Default => !cfg!(debug_assertions),
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
+impl Wire for DraftRecovery {
+    fn unknown() -> Self {
+        Self::Off
+    }
+
+    fn read(value: &DeValue<'_>) -> Option<Self> {
+        bool::read(value).map(|on| if on { Self::On } else { Self::Off })
+    }
+
+    fn write(self, text: &mut String, key: &str) {
+        if self != Self::Default {
+            self.enabled().write(text, key);
+        }
     }
 }
 
@@ -57,6 +96,16 @@ choices! {
         #[default] FollowSystem => "follow-system",
         Light => "light",
         Dark => "dark",
+    }
+}
+
+choices! {
+    AccentChoice {
+        #[default] Lagoon => "lagoon",
+        Ember => "ember",
+        Rose => "rose",
+        Fern => "fern",
+        Nether => "nether",
     }
 }
 

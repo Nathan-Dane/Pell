@@ -10,31 +10,43 @@ use crate::{
     modal, surfaces, viewport,
 };
 use gpui::{
-    AnyElement, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollStrategy,
-    Stateful, Subscription, Task, UniformListScrollHandle, Window, accesskit, div, point,
-    prelude::*, px, rgb, uniform_list,
+    AnyElement, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels, Role,
+    SharedString, Stateful, Subscription, UniformListScrollHandle, Window, accesskit, canvas, div,
+    fill, point, prelude::*, px, rgb, size, uniform_list,
 };
-use pell_design::placement::browser::{self, Area, Contents, ROW_PITCH, ROW_RADIUS, RowKind};
+use pell_design::{
+    appearance::{BorderPolicy, BorderRole, Color, Stroke, SurfaceRole},
+    placement::browser::{
+        self, Area, Contents, List, ListEnd, Motion, PANEL_PADDING, ROW_HEIGHT, ROW_PITCH,
+        ROW_RADIUS, RowKind, SCROLL_RULE_TOP, SECTION_GAP,
+    },
+};
 use pell_views::{
     presentation::{
         field::Field,
         files::labels as text,
-        sidebar::{BrowseError, EntryKind, FolderState, Move, Row, Target as Entry},
+        sidebar::{
+            ActiveState, BrowseError, EntryKind, FolderState, Location, Move, Row, Target as Entry,
+        },
     },
     tool::Tool,
-    window::browser::{Browser, PlaceTarget, Reply},
+    window::{
+        WindowSessions,
+        browser::{Browser, PlaceTarget, Reply},
+    },
 };
-use std::{ops::Range, time::Duration};
+use std::{cell::Cell, ops::Range, path::Path, rc::Rc};
 
 const SEARCH_BYTES: usize = 256;
 const LABEL_LINE: f32 = 16.;
-/// A folder's name and the note below it share the height of one row.
-const NOTED_LABEL_TOP: f32 = 1.;
-const NOTE_TOP: f32 = 16.;
+/// A folder's name and the note below it share the height of one row. Their lines
+/// overlap by less than the room that each leaves around its letters.
+const NOTED_LABEL_TOP: f32 = 0.;
+const NOTE_TOP: f32 = 14.;
 const NOTE_LINE: f32 = 14.;
 const FOLDER_WEIGHT: FontWeight = FontWeight::MEDIUM;
-/// How long a scroll rests before the tree settles on a whole row.
-const SETTLE: Duration = Duration::from_millis(120);
+/// The line under the search in more contrast.
+const SCROLL_RULE: f32 = 1.;
 /// Rows a crowded sheet keeps above its file messages.
 const LEAST_ROWS: f32 = 2.;
 const TREE: &str = "folder-tree";
@@ -47,23 +59,253 @@ pub(super) struct View {
     /// The tree is one stop. The browser knows which of its rows has focus.
     pub tree: FocusHandle,
     scroll: UniformListScrollHandle,
-    /// The whole rows that fit in the last frame.
-    fits: Option<usize>,
-    settling: Option<Task<()>>,
+    placed: Rc<Cell<Placed>>,
     _focus: Subscription,
 }
 
-/// Where a scrolled list should rest, given its viewport and content heights.
-/// GPUI rounds rows to device pixels, so this measures the rows it laid out.
-fn rest(scrolled: f32, viewport: f32, content: f32, rows: usize) -> Option<f32> {
-    let pitch = content / rows as f32;
-    if !pitch.is_finite() || pitch <= 0. {
-        return None;
+impl View {
+    fn scrolled(&self) -> f32 {
+        -f32::from(self.scroll.0.borrow().base_handle.offset().y)
     }
-    let scale = pitch / ROW_PITCH;
-    let fits = (viewport / pitch + 0.01) as usize;
-    let rest = browser::snap(scrolled / scale, fits, rows) * scale;
-    ((rest - scrolled).abs() > 0.01).then_some(rest)
+}
+
+/// What the next frame needs to place the rows. They are measured only then,
+/// because messages in a sheet can shorten their viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Placed {
+    /// The list in the last frame.
+    drawn: Option<List>,
+    /// The list when it last had room for rows, which its offset belongs to.
+    settled: Option<List>,
+    /// A row to bring into view, once there is room for one.
+    reveal: Option<usize>,
+}
+
+impl Placed {
+    /// Why this list has to move. Only a list with other measures needs to know
+    /// which row has keyboard focus, so only then is it looked up.
+    fn motion(self, list: List, scrolled: f32, focused: impl FnOnce() -> Option<usize>) -> Motion {
+        let before = self.settled.filter(|before| !before.measures_like(list));
+        Motion {
+            pitch: before
+                .map(|before| before.pitch)
+                .filter(|pitch| *pitch != list.pitch),
+            // GPUI rounds the end of a list, so allow for less than a pixel.
+            at_end: before.is_some_and(|before| {
+                let end = before.end();
+                list.viewport < before.viewport && end > 0. && scrolled > end - 1.
+            }),
+            reveal: self.reveal,
+            keep: before
+                .filter(|_| self.reveal.is_none())
+                .and_then(|_| focused()),
+        }
+    }
+
+    /// Settle this frame's list, and return where it stands. Without any room
+    /// it stays as it was, and a request waits.
+    fn place(&mut self, list: List, scrolled: f32, focused: impl FnOnce() -> Option<usize>) -> f32 {
+        self.drawn = Some(list);
+        if !list.has_room() {
+            return scrolled;
+        }
+        let at = list.settle(scrolled, self.motion(list, scrolled, focused));
+        self.settled = Some(list);
+        self.reveal = None;
+        at
+    }
+}
+
+/// Where a folder's row stands while its options are open beside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Stand {
+    pub row: usize,
+    top: f32,
+    list: List,
+}
+
+impl Stand {
+    pub fn new(list: List, row: usize, scrolled: f32) -> Self {
+        Self {
+            row,
+            top: list.row_top(row, scrolled),
+            list,
+        }
+    }
+
+    /// Whether the row or its viewport is elsewhere in this frame. The list
+    /// also moves when rows below leave it shorter than it was scrolled.
+    fn moved(self, list: List, scrolled: f32) -> bool {
+        let top = list.row_top(self.row, scrolled.min(list.end()));
+        !self.list.measures_like(list) || (top - self.top).abs() >= 1.
+    }
+}
+
+/// Everything about a row that its place in the list and its entry decide. The
+/// drawing reads this and looks nothing up again.
+#[derive(Clone, Debug, PartialEq)]
+struct RowLook {
+    place: browser::Row,
+    /// The top of its face, measured from the top of the viewport.
+    top: f32,
+    opacity: f32,
+    fill: Color,
+    /// Takes the place of the fill under the pointer.
+    hover: Color,
+    /// Lies over the fill where the row is pressed.
+    pressed: Color,
+    /// Lies behind the row's options under the pointer.
+    options: Color,
+    edge: Option<Stroke>,
+    label: SharedString,
+    label_area: Area,
+    note: Option<(&'static str, Area)>,
+    /// The name.
+    ink: u32,
+    /// The icon beside the name.
+    icon: u32,
+    /// The arrow and note.
+    mark: u32,
+    /// Whether assistive technology calls it selected. Only a file can be, so a
+    /// folder that stands in for one says nothing.
+    selected: Option<bool>,
+}
+
+impl RowLook {
+    /// `current` is the row that [`current_row`] found for this drawing.
+    fn new(row: &Row<'_>, width: f32, top: f32, current: Option<Entry>, p: Palette) -> Self {
+        let current = current == Some(row.target);
+        let kind = if row.kind == EntryKind::Folder {
+            RowKind::Folder
+        } else {
+            RowKind::File
+        };
+        let place = browser::row(width, row.depth.into(), kind);
+        let troubled =
+            row.kind == EntryKind::Unavailable || matches!(row.state, Some(FolderState::Failed(_)));
+        let quiet = p.theme.files_secondary().rgb;
+        let (ink, icon, mark) = if troubled {
+            let warning = p.theme.warning().rgb;
+            (warning, warning, warning)
+        } else if current {
+            let strong = p.theme.file_row_foreground(true).rgb;
+            (strong, strong, quiet)
+        } else {
+            (p.ink, quiet, quiet)
+        };
+        let note = folder_note(row).map(|note| {
+            let area = Area {
+                top: NOTE_TOP,
+                height: NOTE_LINE,
+                ..place.label
+            };
+            (note, area)
+        });
+        let mut label_area = place.label;
+        if note.is_some() {
+            label_area.top = NOTED_LABEL_TOP;
+        }
+        let face = p.theme.control(ButtonKind::Quiet);
+        // Nothing lies over the current fill, so the pointer changes nothing.
+        let (fill, hover, pressed, options) = if current {
+            let fill = Color {
+                rgb: p.current_row(),
+                alpha: 1.,
+            };
+            (fill, fill, face.fill, face.fill)
+        } else {
+            (face.fill, face.hover, face.pressed, face.hover)
+        };
+        let edge = (current && high_contrast(p))
+            .then(|| p.theme.border(BorderRole::Entity))
+            .flatten();
+        Self {
+            place,
+            top,
+            opacity: 1.,
+            fill,
+            hover,
+            pressed,
+            options,
+            edge,
+            label: row.label.to_owned().into(),
+            label_area,
+            note,
+            ink,
+            icon,
+            mark,
+            selected: (row.kind == EntryKind::File).then_some(current),
+        }
+    }
+
+    /// Fade the whole row by its place. Without this it is cut cleanly.
+    fn faded(mut self, list: List, end: ListEnd) -> Self {
+        self.opacity = list.opacity(self.top, end);
+        self
+    }
+}
+
+/// The width of the rows, and how they meet the edges of their viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Frame {
+    width: f32,
+    end: ListEnd,
+    /// More contrast rules off a scrolled list instead of fading its rows.
+    contrast: bool,
+}
+
+impl Frame {
+    /// Rows never show above the line that more contrast draws.
+    fn start(self) -> f32 {
+        if self.contrast {
+            SCROLL_RULE_TOP + SCROLL_RULE
+        } else {
+            0.
+        }
+    }
+
+    /// The list as this window rounds it.
+    fn list(self, viewport: f32, rows: usize, window: &Window) -> List {
+        let snap = |length: f32| f32::from(window.pixel_snap(px(length)));
+        List {
+            viewport,
+            start: snap(self.start()),
+            pitch: snap(ROW_PITCH),
+            face: snap(ROW_HEIGHT),
+            bottom: snap(PANEL_PADDING),
+            rows,
+        }
+    }
+}
+
+/// What every row of one drawing shares.
+#[derive(Clone, Copy)]
+struct Drawing {
+    frame: Frame,
+    /// The row that stands for the document in front.
+    current: Option<Entry>,
+    live: bool,
+    p: Palette,
+}
+
+/// What the list is drawn from, besides the browser's rows.
+pub(super) struct Shown<'a> {
+    pub contents: &'a Contents,
+    pub end: ListEnd,
+    /// The folder on show, described once for the whole sidebar.
+    pub location: Option<&'a Location>,
+}
+
+/// How far above the panel's edge the scroll thumb stops. It stands beside the
+/// rows, where the panel's round corner begins earlier.
+fn thumb_end(end: ListEnd) -> f32 {
+    match end {
+        ListEnd::Messages => 0.,
+        ListEnd::Panel => {
+            let side = PANEL_PADDING - f32::from(viewport::SCROLL_THUMB_WIDTH);
+            browser::corner_rise(side) + f32::from(viewport::SCROLL_THUMB_INSET)
+        }
+    }
 }
 
 fn browse_error(error: BrowseError) -> &'static str {
@@ -84,6 +326,20 @@ fn listing_error(browser: &Browser) -> Option<BrowseError> {
     match browser.state() {
         Some(FolderState::Failed(error)) if browser.count() > 0 => Some(error),
         _ => None,
+    }
+}
+
+/// The row of the document in front, or the closed folder that hides it. This is
+/// for drawing only and proves nothing about the file.
+fn current_row(sessions: &WindowSessions) -> Option<Entry> {
+    let path = sessions.active()?.path()?;
+    row_showing(sessions.browser(), &path)
+}
+
+fn row_showing(browser: &Browser, path: &Path) -> Option<Entry> {
+    match browser.active_state(path) {
+        ActiveState::Listed(row) | ActiveState::Collapsed(row) => Some(row),
+        ActiveState::Filtered | ActiveState::Outside | ActiveState::Missing => None,
     }
 }
 
@@ -157,6 +413,8 @@ fn row_detail(row: &Row<'_>) -> Option<&'static str> {
         (_, Some(FolderState::Loading)) => Some(text::LOADING_FOLDER),
         (EntryKind::Link, _) => Some(text::FOLDER_LINK),
         (EntryKind::Unavailable, _) => Some(text::ENTRY_UNAVAILABLE),
+        // What the current row says goes here, before the note. Neither a file
+        // nor a closed folder has one.
         _ => folder_note(row),
     }
 }
@@ -202,6 +460,8 @@ impl Host {
             .detach();
         let focus = search.read(cx).focus().clone();
         let tree = cx.focus_handle().tab_stop(true);
+        cx.on_blur(&tree, window, |host, _, _| host.cancel_listed_focus())
+            .detach();
         let focused = cx.on_focus(&tree, window, |host, window, cx| {
             host.hold_row(None, window);
             cx.notify();
@@ -210,8 +470,7 @@ impl Host {
             search,
             tree,
             scroll: UniformListScrollHandle::new(),
-            fits: None,
-            settling: None,
+            placed: Rc::default(),
             _focus: focused,
         });
         focus
@@ -224,12 +483,16 @@ impl Host {
     /// Whether the tree stands in the sidebar, rather than the way to a folder.
     pub(super) fn has_tree(&self) -> bool {
         let browser = self.sessions.browser();
-        browser.is_opening() || browser.location().is_some()
+        browser.is_opening() || browser.state().is_some()
     }
 
-    fn scroll_tree(&self, row: usize) {
+    /// Bring a row into view in the next frame.
+    pub(super) fn scroll_tree(&self, row: usize) {
         if let Some(view) = &self.sidebar.view {
-            view.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            view.placed.set(Placed {
+                reveal: Some(row),
+                ..view.placed.get()
+            });
         }
     }
 
@@ -259,6 +522,7 @@ impl Host {
         let Event::Change(value) = event else {
             return;
         };
+        self.cancel_listed_focus();
         let view = self.sidebar.view.as_ref();
         let in_tree = view.is_some_and(|view| view.tree.is_focused(window));
         // A new location already emptied its own filter and chose its place.
@@ -319,7 +583,7 @@ impl Host {
     }
 
     /// Run every job the browser allows now. Each reply makes room for more.
-    fn run_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(work) = self.sessions.browser_mut().next_work() {
             let job = cx.background_spawn(async move { work.run() });
             cx.spawn_in(window, async move |host, cx| {
@@ -351,6 +615,11 @@ impl Host {
             }
             self.follow_filter(window, cx);
             self.hold_row(row, window);
+            if let Some((_, entry)) = self.sidebar.listed.and_then(|claim| claim.row)
+                && self.focused_file() != Some(entry)
+            {
+                self.cancel_listed_focus();
+            }
             cx.notify();
         }
         self.run_browser(window, cx);
@@ -359,7 +628,7 @@ impl Host {
     /// Messages about the last choice and the browsed folder, while Files shows.
     /// Neither hides or clears the other.
     pub(crate) fn folder_notices(&self) -> [Option<&'static str>; 2] {
-        if !self.sidebar.visible() || self.window_empty() {
+        if !self.sidebar.visible() {
             return [None; 2];
         }
         let listing = listing_error(self.sessions.browser()).map(browse_error);
@@ -374,6 +643,7 @@ impl Host {
         if std::mem::replace(&mut self.sidebar.picking, true) {
             return;
         }
+        self.cancel_listed_focus();
         self.sidebar.choice_failure = None;
         let choice = self.sessions.browser_mut().begin_choice();
         let picker = pell_platform::pick_folder(cx);
@@ -460,6 +730,7 @@ impl Host {
     // Rows
 
     fn toggle_folder(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_listed_focus();
         let browser = self.sessions.browser_mut();
         if browser.focus(entry) {
             browser.toggle(entry);
@@ -468,11 +739,71 @@ impl Host {
     }
 
     fn move_in_tree(&mut self, step: Move, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.focused_file();
         if let Some(row) = self.sessions.browser_mut().move_focus(step) {
+            if before != self.focused_file() {
+                self.cancel_listed_focus();
+            }
             self.scroll_tree(row);
         }
         self.tab_navigation = true;
         self.browsed(window, cx);
+    }
+
+    pub(super) fn focused_file(&self) -> Option<Entry> {
+        let browser = self.sessions.browser();
+        let row = browser.row(browser.focused_row()?)?;
+        (row.kind == EntryKind::File).then_some(row.target)
+    }
+
+    fn activate_file(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = self.tree_focus() else {
+            return;
+        };
+        if !self.sidebar.accepts_file_activation()
+            || !window.is_window_active()
+            || self.sessions.browser().resolve_file(&entry).is_none()
+            || self.commit_table_input(window, cx)
+            || !self.sessions.browser_mut().focus(&entry)
+        {
+            return;
+        }
+        self.cancel_listed_focus();
+        window.focus(&tree, cx);
+        let first = self.window_empty() && self.opening.is_none();
+        if let Some(id) = self.open_tree_file(&entry, window, cx) {
+            // Choosing the first file ends an abandoned launch, as New and Open
+            // do. No other reply can come in between, and none is held here.
+            if first {
+                let held = self.acknowledge_launch(None);
+                debug_assert!(held.is_none());
+            }
+            self.sidebar.listed = Some(super::ListedFocus {
+                generation: id,
+                row: Some((self.sidebar.epoch, entry)),
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn tree_key_up(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((epoch, entry)) = self.sidebar.release_file_key(&event.keystroke.key) else {
+            return;
+        };
+        if self.sidebar_current(epoch)
+            && self
+                .tree_focus()
+                .is_some_and(|tree| tree.is_focused(window))
+            && self.focused_file() == Some(entry)
+        {
+            self.activate_file(entry, window, cx);
+        }
+        cx.stop_propagation();
     }
 
     /// The focused row, if it is a folder.
@@ -533,10 +864,12 @@ impl Host {
             self.move_in_tree(step, window, cx);
         } else if matches!(key.key.as_str(), "enter" | "space") {
             // A held key opens or closes the folder once.
-            if !event.is_held
-                && let Some(entry) = self.focused_folder()
-            {
-                self.toggle_folder(&entry, window, cx);
+            if !event.is_held {
+                if let Some(entry) = self.focused_folder() {
+                    self.toggle_folder(&entry, window, cx);
+                } else if let Some(entry) = self.focused_file() {
+                    self.sidebar.press_file(entry, key.key == "enter");
+                }
             }
         } else {
             return false;
@@ -545,7 +878,8 @@ impl Host {
     }
 
     /// Open a folder's options beside its row. A keyboard request can come
-    /// while the row is out of view, so the menu stays level with the tree.
+    /// while the row is out of view, so the menu opens where the row comes to
+    /// rest.
     fn show_folder_options(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         let browser = self.sessions.browser_mut();
         if !browser.focus(entry) {
@@ -558,91 +892,61 @@ impl Host {
             return;
         };
         let (name, depth) = (row.label.to_owned(), usize::from(row.depth));
-        let tree = self.sidebar_contents(window, cx).tree;
+        let count = browser.count();
+        let area = self.sidebar_contents(window, cx).list;
+        let frame = Frame {
+            width: area.width,
+            end: ListEnd::Panel,
+            contrast: high_contrast(self.desktop_palette(window)),
+        };
         let Some(view) = &self.sidebar.view else {
             return;
         };
-        let scrolled = -f32::from(view.scroll.0.borrow().base_handle.offset().y);
-        let last = (tree.bottom() - ROW_PITCH).max(tree.top);
-        let top = (tree.top + index as f32 * ROW_PITCH - scrolled).clamp(tree.top, last);
-        let context = browser::row(tree.width, depth, RowKind::Folder).context;
+        let list = List {
+            rows: count,
+            ..view
+                .placed
+                .get()
+                .drawn
+                .unwrap_or_else(|| frame.list(area.height, count, window))
+        };
+        let stand = Stand::new(list, index, list.reveal(index, view.scrolled()));
+        let top = area.top + stand.top.clamp(0., (list.viewport - list.pitch).max(0.));
+        let context = browser::row(area.width, depth, RowKind::Folder).context;
         let anchor = Area {
-            left: tree.left + context.left,
+            left: area.left + context.left,
             top: top + context.top,
             ..context
         };
         self.scroll_tree(index);
         self.open_popup(Kind::Folder(*entry, name), anchor, window, cx);
-    }
-
-    // Scrolling
-
-    /// Settle on a whole row once a scroll has stopped.
-    fn settle_scroll(&mut self, cx: &mut Context<Self>) {
-        let timer = cx.background_executor().timer(SETTLE);
-        let task = cx.spawn(async move |host, cx| {
-            timer.await;
-            let _ = host.update(cx, |host, cx| host.rest_tree(cx));
-        });
-        if let Some(view) = &mut self.sidebar.view {
-            view.settling = Some(task);
-        }
-    }
-
-    fn rest_tree(&self, cx: &mut Context<Self>) {
-        let Some(view) = &self.sidebar.view else {
-            return;
-        };
-        let state = view.scroll.0.borrow();
-        let Some(size) = state.last_item_size else {
-            return;
-        };
-        let scrolled = -f32::from(state.base_handle.offset().y);
-        let rows = self.sessions.browser().count();
-        if let Some(rest) = rest(
-            scrolled,
-            size.item.height.into(),
-            size.contents.height.into(),
-            rows,
-        ) {
-            state.base_handle.set_offset(point(px(0.), px(-rest)));
-            cx.notify();
-        }
-    }
-
-    /// Keep the focused row in view when the number of rows that fit changes.
-    /// Run this before the rows are placed.
-    pub(super) fn fit_tree(&mut self, fits: usize, window: &Window) {
-        let Some(view) = &mut self.sidebar.view else {
-            return;
-        };
-        let changed = view.fits.replace(fits).is_some_and(|before| before != fits);
-        if changed
-            && view.tree.is_focused(window)
-            && let Some(row) = self.sessions.browser().focused_row()
-        {
-            view.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
-        }
+        self.sidebar.stand_beside(stand);
     }
 
     // Drawing
 
-    /// The rows in a viewport a whole number of them high, or the way to a
-    /// folder before there is one.
+    /// The rows, from the search to the panel's edge or to the messages that
+    /// follow them, or the way to a folder before there is one.
     pub(super) fn tree_body(
         &mut self,
-        contents: &Contents,
+        shown: &Shown<'_>,
         live: bool,
         p: Palette,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let area = contents.tree;
+        let (area, end) = (shown.contents.list, shown.end);
         if !self.has_tree() {
             return self
                 .choose_folder_row(area.width, live, p, cx)
+                .mt(px(SECTION_GAP))
                 .into_any_element();
         }
+        let frame = Frame {
+            width: area.width,
+            end,
+            contrast: high_contrast(p),
+        };
         let browser = self.sessions.browser();
         let count = browser.count();
         let filtering = browser.is_filtering();
@@ -652,9 +956,9 @@ impl Host {
                 empty_message(browser.state(), browser.is_opening(), filtering, pending)
             })
             .flatten();
-        let label = browser
-            .location()
-            .map_or_else(|| text::FILES.to_owned(), |location| location.label);
+        let label = shown
+            .location
+            .map_or_else(|| text::FILES.to_owned(), |location| location.label.clone());
         // Rows announce themselves. Only messages and match counts are news.
         let news = match message {
             Some(message) => message.to_owned(),
@@ -664,31 +968,75 @@ impl Host {
         let Some(view) = &self.sidebar.view else {
             return div().into_any_element();
         };
-        let width = area.width;
+        let cue = self.tab_navigation && live && view.tree.is_focused(window);
+        // Only the ring around a tree without a focused row asks in every frame.
+        let focused = (cue && message.is_none()).then(|| browser.focused_row());
+        let ground = Ground {
+            host: cx.entity(),
+            view,
+            rows: count,
+            focused,
+            stand: self.sidebar.popup.as_ref().and_then(|popup| popup.stand),
+            frame,
+            p,
+        };
+        // The space at the end belongs to the content. GPUI skips rows that show
+        // only in a list's own bottom padding, so an empty row makes that space
+        // and the part of it that is too much stays below the viewport.
+        let items = if count == 0 { 0 } else { count + 1 };
+        // Found again for every drawing, so it follows the rows and documents.
+        let drawing = Drawing {
+            frame,
+            current: current_row(&self.sessions),
+            live,
+            p,
+        };
         let rows = uniform_list(
             "folder-rows",
-            count,
+            items,
             cx.processor(move |host, range: Range<usize>, window, cx| {
-                host.tree_rows(range, width, live, p, window, cx)
+                host.tree_rows(range, drawing, window, cx)
             }),
         )
         .track_scroll(&view.scroll)
-        .size_full();
+        .size_full()
+        .pt(px(SECTION_GAP));
+        let clip = frame.start();
+        // Both rounded as the window lays them out, so the end is exact.
+        let extra = window.pixel_snap(px(ROW_PITCH)) - window.pixel_snap(px(PANEL_PADDING));
+        let rows = div()
+            .absolute()
+            .inset_0()
+            .top(px(clip))
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .top(px(-clip))
+                    .bottom(-extra)
+                    .child(rows),
+            );
         let secondary = p.theme.files_secondary().rgb;
         let stroke = p.theme.focus_ring().stroke;
-        let cue = self.tab_navigation && live && view.tree.is_focused(window);
         // Without a focused row or a message, the ring goes around the tree.
-        let around = (cue && message.is_none() && browser.focused_row().is_none())
-            .then(|| surfaces::menu_focus_cue(&view.tree, ROW_RADIUS, stroke, 0.));
+        let around = (focused == Some(None)).then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .top(px(SECTION_GAP))
+                .bottom(px(PANEL_PADDING))
+                .child(surfaces::menu_focus_cue(&view.tree, ROW_RADIUS, stroke, 0.))
+        });
         let (host, epoch) = (cx.weak_entity(), self.sidebar.epoch);
         let mark = message_icon(browser.state(), browser.is_opening());
         let message = message.map(|message| {
             div()
                 .absolute()
-                .top_0()
+                .top(px(SECTION_GAP))
                 .left_0()
                 .w_full()
-                .h(px(ROW_PITCH - 2.))
+                .h(px(ROW_HEIGHT))
                 .px(px(9.))
                 .flex()
                 .items_center()
@@ -710,6 +1058,8 @@ impl Host {
         let position = div()
             .absolute()
             .inset_0()
+            .top(px(SECTION_GAP))
+            .bottom(px(thumb_end(end)))
             .opacity(0.)
             .group_hover(TREE, |bar| bar.opacity(1.))
             .child(viewport::list_cue(p, &view.scroll));
@@ -718,7 +1068,7 @@ impl Host {
             .relative()
             .w_full()
             .h(px(area.height))
-            .min_h(px(area.height.min(LEAST_ROWS * ROW_PITCH)))
+            .min_h(px(area.height.min(SECTION_GAP + LEAST_ROWS * ROW_PITCH)))
             // File messages in a wide sheet take their room from the rows.
             .flex_shrink(1000.)
             .when(live, |el| {
@@ -726,7 +1076,6 @@ impl Host {
                     .track_focus(&view.tree)
                     .role(Role::Tree)
                     .aria_label(label)
-                    .on_scroll(cx.listener(|host, _, _, cx| host.settle_scroll(cx)))
                     .on_a11y_action(accesskit::Action::Focus, move |_, window, cx| {
                         let _ = host.update(cx, |host, cx| {
                             if host.sidebar_current(epoch)
@@ -739,6 +1088,7 @@ impl Host {
                         });
                     })
             })
+            .child(ground.canvas())
             .child(rows)
             .children(message)
             .children(around)
@@ -780,6 +1130,7 @@ impl Host {
         .relative()
         .flex_none()
         .p_0()
+        .min_h_0()
         .w(px(place.face.width))
         .h(px(place.face.height));
         // Children start inside the border that a button reserves for focus.
@@ -801,28 +1152,57 @@ impl Host {
     fn tree_rows(
         &self,
         range: Range<usize>,
-        width: f32,
-        live: bool,
-        p: Palette,
+        drawing: Drawing,
         window: &Window,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
+        let Drawing {
+            frame,
+            current,
+            live,
+            p,
+        } = drawing;
         let Some(view) = &self.sidebar.view else {
             return Vec::new();
         };
         let inside = live && view.tree.is_focused(window);
-        self.sessions
-            .browser()
-            .rows(range)
-            .map(|row| {
+        let browser = self.sessions.browser();
+        // The list is already settled and measured for this frame. GPUI also asks
+        // for one row before the first frame, only to measure it.
+        let list = view
+            .placed
+            .get()
+            .drawn
+            .unwrap_or_else(|| frame.list(f32::MAX, browser.count(), window));
+        let scrolled = view.scrolled();
+        let wanted = range.len();
+        browser
+            .rows(range.clone())
+            .zip(range)
+            .map(|(row, index)| {
+                let top = list.row_top(index, scrolled);
+                // GPUI also asks for rows beyond the edges, which nothing may
+                // focus or press.
+                if !list.touches(top) {
+                    return div().h(px(ROW_PITCH)).into_any_element();
+                }
                 let focused = inside && row.focused;
+                let mut look = RowLook::new(&row, frame.width, top, current, p);
+                if !frame.contrast {
+                    look = look.faded(list, frame.end);
+                }
                 div()
                     .relative()
                     .w_full()
                     .h(px(ROW_PITCH))
-                    .child(self.tree_row(&row, width, live, focused, p, cx))
+                    .child(self.tree_row(&row, look, live, focused, p, cx))
                     .into_any_element()
             })
+            // The empty row that keeps the last one clear of the edge.
+            .chain(std::iter::repeat_with(|| {
+                div().h(px(ROW_PITCH)).into_any_element()
+            }))
+            .take(wanted)
             .collect()
     }
 
@@ -831,34 +1211,35 @@ impl Host {
     fn tree_row(
         &self,
         row: &Row<'_>,
-        width: f32,
+        look: RowLook,
         live: bool,
         focused: bool,
         p: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let folder = row.kind == EntryKind::Folder;
-        let kind = if folder {
-            RowKind::Folder
-        } else {
-            RowKind::File
-        };
-        let place = browser::row(width, row.depth.into(), kind);
+        let RowLook {
+            place,
+            opacity,
+            fill,
+            hover,
+            pressed,
+            options: options_hover,
+            edge,
+            label,
+            label_area,
+            note,
+            ink,
+            icon: icon_ink,
+            mark,
+            selected,
+            ..
+        } = look;
         let origin = (place.face.left, place.face.top);
         let id = row.target.key().id();
         let detail = row_detail(row);
-        let troubled =
-            row.kind == EntryKind::Unavailable || matches!(row.state, Some(FolderState::Failed(_)));
         let secondary = p.theme.files_secondary().rgb;
-        let (ink, mark) = if troubled {
-            let warning = p.theme.warning().rgb;
-            (warning, warning)
-        } else {
-            (p.ink, secondary)
-        };
-        let label = row.label.to_owned();
-        let quiet = p.theme.control(ButtonKind::Quiet);
-        let reacts = live && folder;
+        let reacts = live && (folder || row.kind == EntryKind::File);
         let epoch = self.sidebar.epoch;
         let entry = row.target;
 
@@ -873,24 +1254,14 @@ impl Host {
                 .items_center()
                 .child(icon(arrow, IconSize::Medium, mark))
         });
-        let note = folder_note(row);
-        let mut label_area = place.label;
-        if note.is_some() {
-            label_area.top = NOTED_LABEL_TOP;
-        }
         let name = within(div(), label_area, origin)
             .truncate()
             .line_height(px(LABEL_LINE))
             .text_color(rgb(ink))
             .when(folder, |el| el.font_weight(FOLDER_WEIGHT))
-            .child(gpui::Text::new_inaccessible(label.clone().into()));
+            .child(gpui::Text::new_inaccessible(label.clone()));
         // The row's description already reads this to a screen reader.
-        let note = note.map(|note| {
-            let area = Area {
-                top: NOTE_TOP,
-                height: NOTE_LINE,
-                ..place.label
-            };
+        let note = note.map(|(note, area)| {
             within(div(), area, origin)
                 .truncate()
                 .line_height(px(NOTE_LINE))
@@ -901,9 +1272,11 @@ impl Host {
         let target = within(div().id("folder-target"), place.target, origin)
             .rounded(px(ROW_RADIUS))
             .when(live, |el| {
-                let hint =
-                    detail.map_or_else(|| label.clone(), |detail| format!("{label}\n{detail}"));
-                el.tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone().into())).into())
+                let hint = detail.map_or_else(
+                    || label.clone(),
+                    |detail| format!("{label}\n{detail}").into(),
+                );
+                el.tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone())).into())
             })
             .when_some(
                 self.sidebar
@@ -916,20 +1289,22 @@ impl Host {
                 },
             );
         let target = if reacts {
-            let pressed = quiet.pressed;
             let target = target
                 .cursor_pointer()
                 .active(move |style| style.bg(surfaces::color(pressed)));
             let press = modal::Target::Folder(epoch, entry.key());
             self.guarded_row(target, press, cx, move |host, window, cx| {
-                host.toggle_folder(&entry, window, cx);
+                if folder {
+                    host.toggle_folder(&entry, window, cx);
+                } else {
+                    host.activate_file(entry, window, cx);
+                }
             })
         } else {
             target
         };
-        let options = reacts.then(|| {
+        let options = (live && folder).then(|| {
             let shown = focused && self.tab_navigation || self.sidebar.shows_options(&entry);
-            let hover = quiet.hover;
             let button = within(div().id("folder-options"), place.context, origin)
                 .flex()
                 .items_center()
@@ -938,7 +1313,7 @@ impl Host {
                 .cursor_pointer()
                 .opacity(if shown { 1. } else { 0. })
                 .group_hover(ROW, |style| style.opacity(1.))
-                .hover(move |style| style.opacity(1.).bg(surfaces::color(hover)))
+                .hover(move |style| style.opacity(1.).bg(surfaces::color(options_hover)))
                 .tooltip(move |_, cx| {
                     cx.new(|_| Hint(p, Tool::FolderOptions.label().into()))
                         .into()
@@ -950,17 +1325,21 @@ impl Host {
             })
         });
 
-        let face = within(div().id((ROW, id)), place.face, (0., 0.))
-            .rounded(px(ROW_RADIUS))
+        let mut recipe = surfaces::recipe(p, SurfaceRole::FileRow { active: true });
+        recipe.fill = fill;
+        recipe.border = edge;
+        recipe.geometry.radius = ROW_RADIUS;
+        let face = within(div().id((ROW, id)), place.face, (0., 0.));
+        let face = surfaces::paint(face, recipe)
+            .opacity(opacity)
             .text_size(px(pell_design::LABEL_SIZE))
             .when(reacts, |el| {
-                let hover = quiet.hover;
                 el.group(ROW)
                     .hover(move |style| style.bg(surfaces::color(hover)))
             })
             .child(target)
             .children(disclosure)
-            .child(within(div(), place.icon, origin).child(lead(row.icon(), mark)))
+            .child(within(div(), place.icon, origin).child(lead(row.icon(), icon_ink)))
             .child(name)
             .children(note)
             .children(options);
@@ -975,21 +1354,37 @@ impl Host {
             .aria_size_of_set(row.siblings)
             .when_some(detail, |el, detail| el.aria_description(detail))
             .when_some(row.expanded, |el, expanded| el.aria_expanded(expanded))
+            .when_some(selected, |el, selected| el.aria_selected(selected))
             .when(focused, |el| el.aria_active_descendant());
         let face = self.row_action(
             face,
             accesskit::Action::Focus,
             cx,
             move |host, window, cx| {
+                host.cancel_listed_focus();
                 if host.sessions.browser_mut().focus(&entry)
                     && let Some(tree) = host.tree_focus()
                 {
+                    // A tree that has focus already does not report it again.
+                    if let Some(row) = host.sessions.browser().focused_row() {
+                        host.scroll_tree(row);
+                    }
                     host.tab_navigation = true;
                     window.focus(&tree, cx);
                     cx.notify();
                 }
             },
         );
+        if row.kind == EntryKind::File {
+            return self.row_action(
+                face,
+                accesskit::Action::Click,
+                cx,
+                move |host, window, cx| {
+                    host.activate_file(entry, window, cx);
+                },
+            );
+        }
         if !folder {
             return face;
         }
@@ -1031,39 +1426,205 @@ impl Host {
     }
 }
 
+fn high_contrast(p: Palette) -> bool {
+    p.theme.borders == BorderPolicy::HighContrast
+}
+
+/// Lies behind the rows. It settles their scroll offset once their viewport is
+/// known and before they are placed, and draws the line that more contrast shows
+/// under the search while the list is scrolled.
+struct Ground<'a> {
+    host: Entity<Host>,
+    view: &'a View,
+    rows: usize,
+    /// The row with focus, if this frame has looked for it already.
+    focused: Option<Option<usize>>,
+    /// The row that an open folder menu stands beside.
+    stand: Option<Stand>,
+    frame: Frame,
+    p: Palette,
+}
+
+impl Ground<'_> {
+    fn canvas(self) -> impl IntoElement + use<> {
+        let Self {
+            host,
+            view,
+            rows,
+            focused,
+            stand,
+            frame,
+            p,
+        } = self;
+        let handle = view.scroll.0.borrow().base_handle.clone();
+        let offset = handle.clone();
+        let (placed, tree) = (view.placed.clone(), view.tree.clone());
+        let rule = p.theme.border(BorderRole::Divider);
+        canvas(
+            move |bounds: Bounds<Pixels>, window, cx| {
+                let list = frame.list(bounds.size.height.into(), rows, window);
+                let at = -f32::from(handle.offset().y);
+                let mut next = placed.get();
+                let settled = next.place(list, at, || {
+                    let row = || host.read(cx).sessions.browser().focused_row();
+                    tree.is_focused(window)
+                        .then(|| focused.unwrap_or_else(row))
+                        .flatten()
+                });
+                placed.set(next);
+                if settled != at {
+                    handle.set_offset(point(px(0.), px(-settled)));
+                }
+                // The menu was placed before this was known. End it once this
+                // frame is drawn.
+                if stand.is_some_and(|stand| stand.moved(list, settled)) {
+                    window.defer(cx, move |window, cx| {
+                        host.update(cx, |host, cx| host.leave_folder_options(stand, window, cx));
+                    });
+                }
+            },
+            move |bounds, (), window, _| {
+                if let Some(rule) = rule.filter(|_| frame.contrast && offset.offset().y < px(0.)) {
+                    let line = Bounds::new(
+                        bounds.origin + point(px(0.), px(SCROLL_RULE_TOP)),
+                        size(bounds.size.width, px(SCROLL_RULE)),
+                    );
+                    window.paint_quad(fill(line, surfaces::color(rule.color)));
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        fs,
-        path::{Path, PathBuf},
+    use crate::controls::panel::{contrast_ratio, test_palettes};
+    use pell_views::{
+        operations::OpenResult,
+        presentation::{Presenter, files::Files},
+        window::Screen,
     };
+    use std::{fs, path::PathBuf};
+
+    fn list(viewport: f32, rows: usize) -> List {
+        List {
+            viewport,
+            start: 0.,
+            pitch: ROW_PITCH,
+            face: ROW_HEIGHT,
+            bottom: PANEL_PADDING,
+            rows,
+        }
+    }
+
+    fn placed(list: List) -> Placed {
+        Placed {
+            drawn: Some(list),
+            settled: Some(list),
+            reveal: None,
+        }
+    }
 
     #[test]
-    fn a_scroll_rests_on_a_whole_row_at_any_scale() {
-        for scale in [1., 1.1, 1.25, 1.5, 2.] {
-            // GPUI lays out rows a whole number of device pixels high.
-            let pitch = (ROW_PITCH * scale - 0.5_f32).ceil() / scale;
-            let (rows, fits) = (40, 9);
-            let viewport = fits as f32 * ROW_PITCH;
-            let content = pitch * rows as f32;
-            let near = |at: f32, row: f32| {
-                let rest = rest(at, viewport, content, rows).unwrap_or(at);
-                assert!((rest - row * pitch).abs() < 0.02, "{scale} {at} {rest}");
-            };
-            near(0., 0.);
-            near(pitch * 3.4, 3.);
-            near(pitch * 3.6, 4.);
-            near(pitch * 7., 7.);
+    fn a_list_moves_for_a_request_or_new_measures_and_never_by_itself() {
+        let long = list(300., 40);
+        let end = long.end();
+        // Drawing again, wherever it was left and whatever rows came or went.
+        // Nothing asks for the focused row either.
+        for at in [0., 13.5, end] {
+            for rows in [38, 40, 41] {
+                let motion = placed(long).motion(list(300., rows), at, || panic!("looked up"));
+                assert_eq!(motion, Motion::default());
+            }
         }
-        // The end keeps the last row in view.
-        let content = ROW_PITCH * 40.;
-        let end = ROW_PITCH * 31.;
-        assert_eq!(rest(end, ROW_PITCH * 9., content, 40), None);
-        assert_eq!(rest(end - 3., ROW_PITCH * 9., content, 40), Some(end));
-        // Nothing to rest on.
-        assert_eq!(rest(0., 100., 0., 0), None);
-        assert_eq!(rest(5., 100., 0., 4), None);
+        // A shorter viewport holds a list that stood at its end there.
+        let at_end = |viewport, at| {
+            let motion = placed(long).motion(list(viewport, 40), at, || None);
+            motion.at_end
+        };
+        assert!(at_end(200., end) && at_end(200., end - 0.6));
+        assert!(!at_end(200., end - 10.) && !at_end(320., end));
+        // One that did not scroll starts at the top, not at its end.
+        let short = placed(list(300., 4)).motion(list(100., 4), 0., || None);
+        assert!(!short.at_end);
+        // The focused row stays in view through any change of its measures.
+        let scaled = List {
+            pitch: 28.8,
+            ..long
+        };
+        let ruled = List { start: 4., ..long };
+        for (list, pitch) in [
+            (list(200., 40), None),
+            (list(320., 40), None),
+            (scaled, Some(ROW_PITCH)),
+            (ruled, None),
+        ] {
+            let motion = placed(long).motion(list, 0., || Some(3));
+            assert_eq!((motion.keep, motion.pitch), (Some(3), pitch));
+        }
+        // The first frame has nothing to compare with, but can bring a row.
+        let first = Placed {
+            reveal: Some(7),
+            ..Placed::default()
+        };
+        let motion = first.motion(long, 0., || panic!("looked up"));
+        let only = Motion {
+            reveal: Some(7),
+            ..Motion::default()
+        };
+        assert_eq!(motion, only);
+    }
+
+    #[test]
+    fn a_request_waits_for_a_list_with_room_and_is_used_once() {
+        let long = list(300., 40);
+        let mut state = Placed {
+            reveal: Some(30),
+            ..placed(long)
+        };
+        for none in [0., -5.] {
+            assert_eq!(state.place(list(none, 40), 60., || None), 60.);
+            assert_eq!(state.reveal, Some(30));
+        }
+        // It is still the list from before that the offset belongs to.
+        assert_eq!(state.settled, Some(long));
+        assert_eq!(state.drawn, Some(list(-5., 40)));
+        let shown = state.place(long, 60., || None);
+        assert_eq!(shown, long.reveal(30, 60.));
+        assert_eq!(state.reveal, None);
+        assert_eq!(state.place(long, 60., || None), 60.);
+    }
+
+    #[test]
+    fn a_folder_menu_stands_only_while_its_row_and_viewport_do() {
+        let long = list(300., 40);
+        // Opening it brings the row into view, which is where it stands.
+        let mut state = Placed {
+            reveal: Some(20),
+            ..placed(long)
+        };
+        let stand = Stand::new(long, 20, long.reveal(20, 0.));
+        let at = state.place(long, 0., || None);
+        assert!(!stand.moved(long, at));
+        assert!(!stand.moved(list(300., 60), at), "rows arrived below");
+        // A warning in the sheet leaves less height without a resize.
+        let shorter = list(240., 40);
+        let at = state.place(shorter, at, || None);
+        assert!(stand.moved(shorter, at));
+        // Its row moves with a scroll, or when too few rows are left below it.
+        let at = long.reveal(20, 0.);
+        assert!(stand.moved(long, at + ROW_PITCH));
+        assert!(stand.moved(list(300., 21), at));
+    }
+
+    #[test]
+    fn the_scroll_thumb_clears_the_corner_of_the_panel() {
+        let side = PANEL_PADDING - f32::from(viewport::SCROLL_THUMB_WIDTH);
+        assert!(thumb_end(ListEnd::Panel) > browser::corner_rise(side));
+        assert_eq!(thumb_end(ListEnd::Messages), 0.);
     }
 
     #[test]
@@ -1141,6 +1702,72 @@ mod tests {
     fn labels(browser: &Browser) -> Vec<String> {
         let rows = browser.rows(0..browser.count());
         rows.map(|row| row.label.to_owned()).collect()
+    }
+
+    #[test]
+    fn pressing_a_file_revokes_a_slow_click_before_key_release() {
+        let folder = Folder::new("held-key", &["note.txt"]);
+        let browser = browse(&folder.0);
+        let entry = browser.row(0).expect("note").target;
+        for enter in [true, false] {
+            let mut sidebar = crate::sidebar::Sidebar::default();
+            let epoch = sidebar.epoch;
+            sidebar.listed = Some(crate::sidebar::ListedFocus {
+                generation: 1,
+                row: Some((epoch, entry)),
+            });
+            sidebar.press_file(entry, enter);
+            let late = sidebar.listed.expect("old delivery still guarded");
+            assert_eq!(late.generation, 1);
+            assert!(late.row.is_none());
+            assert_eq!(sidebar.file_key.take(), Some((epoch, entry, enter)));
+            assert!(sidebar.file_key.is_none());
+        }
+    }
+
+    #[test]
+    fn a_click_during_a_file_key_press_cannot_send_repeats_to_the_editor() {
+        let folder = Folder::new("key-then-click", &["first.txt", "other.txt"]);
+        let browser = browse(&folder.0);
+        let entry = browser.row(0).expect("first").target;
+        for key in ["enter", "space"] {
+            let mut sidebar = crate::sidebar::Sidebar::default();
+            sidebar.press_file(entry, key == "enter");
+            assert!(!sidebar.accepts_file_activation());
+            assert!(sidebar.file_key.is_none());
+            // A second click or accessibility action still cannot open a
+            // file even though the first cancelled the row's activation.
+            assert!(sidebar.holds_file_key(key));
+            assert!(!sidebar.accepts_file_activation());
+            assert_eq!(sidebar.release_file_key(key), None);
+            assert!(sidebar.accepts_file_activation());
+            assert!(!sidebar.holds_file_key(key));
+        }
+    }
+
+    #[test]
+    fn release_opens_once_and_leaves_clicks_available_in_every_sidebar_mode() {
+        use crate::sidebar::{Mode, Sidebar};
+        let folder = Folder::new("release", &["note.txt"]);
+        let entry = browse(&folder.0).row(0).expect("note").target;
+        for mode in [Mode::Dock, Mode::Sheet, Mode::Full] {
+            let mut sidebar = Sidebar::default();
+            sidebar.settle(mode != Mode::Sheet, false);
+            sidebar.show();
+            if mode == Mode::Full {
+                sidebar.toggle_full();
+            }
+            assert_eq!(sidebar.mode(), mode);
+            for key in ["enter", "space"] {
+                sidebar.press_file(entry, key == "enter");
+                let epoch = sidebar.epoch;
+                assert_eq!(sidebar.release_file_key(key), Some((epoch, entry)));
+                assert!(sidebar.accepts_file_activation());
+                assert_eq!(sidebar.release_file_key(key), None);
+                // The next accessibility click uses this same guard.
+                assert!(sidebar.accepts_file_activation());
+            }
+        }
     }
 
     #[test]
@@ -1339,11 +1966,20 @@ mod tests {
         finish(&mut browser);
         assert!(!menu.is_gone(&browser));
 
+        // An entry above it moves its row, though it is the same folder.
+        assert_eq!(menu.folder_row(&browser), Some(0));
+        fs::create_dir(folder.0.join("a new one")).expect("folder");
+        browser.refresh();
+        finish(&mut browser);
+        assert!(!menu.is_gone(&browser));
+        assert_eq!(menu.folder_row(&browser), Some(1));
+
         fs::remove_dir_all(folder.0.join("first")).expect("remove");
         browser.refresh();
         assert!(!menu.is_gone(&browser), "nothing has arrived yet");
         finish(&mut browser);
         assert!(menu.is_gone(&browser));
+        assert_eq!(menu.folder_row(&browser), None);
         assert!(!Kind::Sort { full: false }.is_gone(&browser));
     }
 
@@ -1399,9 +2035,293 @@ mod tests {
         assert_eq!(browser.count(), rows + 1);
     }
 
+    fn target(browser: &Browser, label: &str) -> Entry {
+        let mut rows = browser.rows(0..browser.count());
+        let row = rows.find(|row| row.label == label);
+        row.expect("listed row").target
+    }
+
+    fn toggle(browser: &mut Browser, label: &str) {
+        let entry = target(browser, label);
+        assert!(browser.toggle(&entry));
+        finish(browser);
+    }
+
+    fn filter(browser: &mut Browser, text: &str) {
+        browser.set_filter(text);
+        finish(browser);
+    }
+
+    /// The names of the rows that are drawn as current. There is one for a row
+    /// that was found, and otherwise none.
+    fn marked(browser: &Browser, current: Option<Entry>) -> Option<String> {
+        let p = Palette::for_scheme(pell_design::appearance::ColorScheme::Light);
+        let mut labels = Vec::new();
+        for row in browser.rows(0..browser.count()) {
+            let look = RowLook::new(&row, 240., 0., current, p);
+            let filled = look.fill.alpha == 1.;
+            // Only a file is selected, and only the one that is marked.
+            let file = row.kind == EntryKind::File;
+            assert_eq!(look.selected, file.then_some(filled), "{}", row.label);
+            if filled {
+                labels.push(row.label.to_owned());
+            }
+        }
+        assert_eq!(labels.len(), usize::from(current.is_some()), "{labels:?}");
+        labels.pop()
+    }
+
+    fn marked_for(browser: &Browser, path: &Path) -> Option<String> {
+        marked(browser, row_showing(browser, path))
+    }
+
+    #[test]
+    fn the_closest_closed_folder_stands_in_for_a_hidden_file() {
+        let folder = Folder::new("current", &["other.md", "outer/inner/deep.md"]);
+        let mut browser = browse(&folder.0);
+        let path = folder.0.join("outer/inner/deep.md");
+        let shown = |browser: &Browser| marked_for(browser, &path);
+
+        // Finding it opens, reads and focuses nothing.
+        let before = labels(&browser);
+        assert_eq!(shown(&browser).as_deref(), Some("outer"));
+        assert!(browser.next_work().is_none());
+        assert_eq!(labels(&browser), before);
+        assert_eq!(
+            (browser.focused_row(), browser.selected_row()),
+            (None, None)
+        );
+
+        toggle(&mut browser, "outer");
+        assert_eq!(shown(&browser).as_deref(), Some("inner"));
+        toggle(&mut browser, "inner");
+        assert_eq!(shown(&browser).as_deref(), Some("deep.md"));
+        // Closing passes it back up, also past a folder that stays open inside.
+        toggle(&mut browser, "outer");
+        assert_eq!(shown(&browser).as_deref(), Some("outer"));
+        toggle(&mut browser, "outer");
+        assert_eq!(shown(&browser).as_deref(), Some("deep.md"));
+        toggle(&mut browser, "inner");
+        assert_eq!(shown(&browser).as_deref(), Some("inner"));
+    }
+
+    #[test]
+    fn a_filter_marks_the_file_only_while_it_matches() {
+        let folder = Folder::new("current-filter", &["other.md", "outer/deep.md"]);
+        let mut browser = browse(&folder.0);
+        let path = folder.0.join("outer/deep.md");
+        toggle(&mut browser, "outer");
+        // The filter shows a match inside a closed folder.
+        toggle(&mut browser, "outer");
+        filter(&mut browser, "deep");
+        assert_eq!(marked_for(&browser, &path).as_deref(), Some("deep.md"));
+        filter(&mut browser, "other");
+        assert_eq!(labels(&browser), ["other.md"]);
+        assert_eq!(marked_for(&browser, &path), None);
+        // The folder around it matches, but it is open and the file is left out.
+        filter(&mut browser, "outer");
+        assert!(labels(&browser).iter().any(|label| label == "outer"));
+        assert_eq!(marked_for(&browser, &path), None);
+        filter(&mut browser, "");
+        assert_eq!(marked_for(&browser, &path).as_deref(), Some("outer"));
+    }
+
+    #[test]
+    fn a_file_outside_the_folder_or_missing_from_it_marks_nothing() {
+        let folder = Folder::new("current-none", &["other.md", "outer/deep.md"]);
+        let mut browser = browse(&folder.0);
+        for path in [
+            folder.0.with_extension("away").join("other.md"),
+            folder.0.join("gone.md"),
+            // A document is never a folder.
+            folder.0.join("outer"),
+            folder.0.clone(),
+        ] {
+            assert_eq!(marked_for(&browser, &path), None, "{path:?}");
+            assert_eq!(marked_for(&Browser::default(), &path), None);
+        }
+        // Browsing further in leaves the files beside that folder outside.
+        let (other, deep) = (folder.0.join("other.md"), folder.0.join("outer/deep.md"));
+        assert_eq!(marked_for(&browser, &other).as_deref(), Some("other.md"));
+        let outer = target(&browser, "outer");
+        assert!(browser.enter(&outer));
+        finish(&mut browser);
+        assert_eq!(marked_for(&browser, &other), None);
+        assert_eq!(marked_for(&browser, &deep).as_deref(), Some("deep.md"));
+        assert!(browser.back());
+        finish(&mut browser);
+        assert_eq!(marked_for(&browser, &other).as_deref(), Some("other.md"));
+        assert_eq!(marked_for(&browser, &deep).as_deref(), Some("outer"));
+    }
+
+    #[test]
+    fn a_refresh_or_another_order_keeps_the_mark_on_the_same_file() {
+        let folder = Folder::new("current-refresh", &["m.md", "z/item.md"]);
+        let mut browser = browse(&folder.0);
+        let path = folder.0.join("m.md");
+        let place = |browser: &Browser| {
+            let label = marked_for(browser, &path)?;
+            labels(browser).iter().position(|shown| *shown == label)
+        };
+        assert_eq!(place(&browser), Some(0));
+        for name in ["a.md", "b.md"] {
+            fs::write(folder.0.join(name), "").expect("file");
+        }
+        browser.refresh();
+        assert_eq!(place(&browser), Some(0), "the earlier rows stay");
+        finish(&mut browser);
+        assert_eq!(place(&browser), Some(2));
+        browser.set_folders_first(true);
+        assert_eq!(place(&browser), Some(3));
+        fs::remove_file(&path).expect("remove");
+        browser.refresh();
+        finish(&mut browser);
+        assert_eq!(place(&browser), None);
+    }
+
+    #[test]
+    fn the_mark_follows_the_document_in_front() {
+        let folder = Folder::new("current-tabs", &["a.md", "b.md", "outer/c.md"]);
+        // A new document has no path yet.
+        let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+        let untitled = w.active_id().expect("untitled");
+        let shown = |w: &WindowSessions| marked(w.browser(), current_row(w));
+        let picker = w.browser_mut().begin_choice();
+        let picked = Some(folder.0.clone());
+        assert!(w.browser_mut().finish_choice(picker, picked));
+        finish(w.browser_mut());
+        assert_eq!(shown(&w), None);
+
+        toggle(w.browser_mut(), "outer");
+        let mut opened = Vec::new();
+        for name in ["a.md", "b.md", "c.md"] {
+            let entry = target(w.browser(), name);
+            let work = w.start_listed_open(&entry, true).expect("open");
+            let OpenResult::Opened(file, true) = w.finish_open(work.execute(Files::native(&[])))
+            else {
+                panic!("an ordinary open that takes focus")
+            };
+            w.add(file.into());
+            finish(w.browser_mut());
+            assert_eq!(shown(&w).as_deref(), Some(name));
+            opened.push(w.active_id().expect("the file"));
+        }
+        toggle(w.browser_mut(), "outer");
+        assert_eq!(shown(&w).as_deref(), Some("outer"));
+        for (id, name) in [
+            (opened[0], Some("a.md")),
+            (opened[1], Some("b.md")),
+            (untitled, None),
+            (opened[2], Some("outer")),
+        ] {
+            assert!(w.activate(id));
+            assert_eq!(shown(&w).as_deref(), name);
+        }
+        assert_eq!(current_row(&WindowSessions::empty()), None);
+        // The documents hold their files open.
+        drop(w);
+    }
+
+    #[test]
+    fn the_current_look_reads_in_every_theme_and_ignores_the_pointer() {
+        let folder = Folder::new("current-look", &["a.md", "outer/deep.md"]);
+        let browser = browse(&folder.0);
+        let file = target(&browser, "a.md");
+        let closed = target(&browser, "outer");
+        let row = |entry: Entry| {
+            let mut rows = browser.rows(0..browser.count());
+            rows.find(|row| row.target == entry).expect("row")
+        };
+        let mut accents = std::collections::HashSet::new();
+        for p in test_palettes() {
+            let background = p.current_row();
+            accents.insert(background);
+            let look = |row: &Row<'_>, current| RowLook::new(row, 240., 0., current, p);
+            let quiet = p.theme.control(ButtonKind::Quiet);
+            let secondary = p.theme.files_secondary().rgb;
+            for entry in [file, closed] {
+                let (plain, current) = (look(&row(entry), None), look(&row(entry), Some(entry)));
+                // At rest and hovered. A press and the options add nothing.
+                for fill in [current.fill, current.hover] {
+                    assert_eq!((fill.rgb, fill.alpha), (background, 1.));
+                }
+                assert_eq!((current.pressed.alpha, current.options.alpha), (0., 0.));
+                if p.theme.scheme == pell_design::appearance::ColorScheme::Light {
+                    let panel = surfaces::recipe(p, SurfaceRole::Space).fill.rgb;
+                    let hover = rgb(panel).blend(surfaces::color(plain.hover).to_rgb());
+                    assert!(contrast_ratio(background, panel) >= 1.08);
+                    // A tinted row can match the gray hover in luminance.
+                    // Require at least 20 levels of separation in one sRGB channel.
+                    for neutral in [panel, u32::from(hover) >> 8] {
+                        let differs = [0, 8, 16].into_iter().any(|shift| {
+                            let channel = |rgb: u32| (rgb >> shift) & 255u32;
+                            channel(background).abs_diff(channel(neutral)) >= 20
+                        });
+                        assert!(differs, "{:?} current row against {neutral:06x}", p.theme);
+                    }
+                }
+                let strong = p.theme.file_row_foreground(true).rgb;
+                assert_eq!((current.ink, current.icon), (strong, strong));
+                assert_eq!(current.mark, secondary);
+                assert!(contrast_ratio(strong, background) >= 4.5);
+                assert!(contrast_ratio(secondary, background) >= 4.5);
+                assert!(contrast_ratio(p.focus, background) >= 3.);
+                let edge = high_contrast(p).then(|| p.theme.border(BorderRole::Entity));
+                assert_eq!(current.edge, edge.flatten());
+                assert_eq!(current.edge.is_some(), high_contrast(p));
+
+                // Everything else is the same row, and fades the same way.
+                assert_eq!((current.place, current.top), (plain.place, plain.top));
+                assert_eq!(current.label_area, plain.label_area);
+                let cut = list(ROW_HEIGHT / 2., 2);
+                let faded = current.clone().faded(cut, ListEnd::Panel);
+                assert!(faded.opacity < 1.);
+                let usual = plain.clone().faded(cut, ListEnd::Panel);
+                assert_eq!(faded.opacity, usual.opacity);
+                assert_eq!(faded.fill, current.fill);
+
+                // Other rows stay neutral while one is current.
+                let other = if entry == file { closed } else { file };
+                let beside = look(&row(entry), Some(other));
+                assert_eq!(beside, plain);
+                assert_eq!((plain.fill, plain.hover), (quiet.fill, quiet.hover));
+                assert_eq!((plain.pressed, plain.options), (quiet.pressed, quiet.hover));
+                assert_eq!((plain.ink, plain.icon), (p.ink, secondary));
+                assert_eq!(plain.edge, None);
+            }
+
+            // Unavailable files and failed folders keep their warning.
+            let mut unavailable = row(file);
+            unavailable.kind = EntryKind::Unavailable;
+            let mut failed = row(closed);
+            failed.state = Some(FolderState::Failed(BrowseError::Denied));
+            for troubled in [unavailable, failed] {
+                let (plain, current) = (
+                    look(&troubled, None),
+                    look(&troubled, Some(troubled.target)),
+                );
+                let warning = p.theme.warning().rgb;
+                assert_eq!(current.fill.rgb, background);
+                assert_eq!(current.hover, current.fill);
+                assert_eq!((current.pressed.alpha, current.options.alpha), (0., 0.));
+                assert_eq!([current.ink, current.icon, current.mark], [warning; 3]);
+                assert_eq!([plain.ink, plain.icon, plain.mark], [warning; 3]);
+                let edge = high_contrast(p).then(|| p.theme.border(BorderRole::Entity));
+                assert_eq!(current.edge, edge.flatten());
+                assert_eq!(current.edge.is_some(), high_contrast(p));
+                assert_eq!((plain.edge, current.selected), (None, None));
+                assert!(contrast_ratio(warning, background) >= 4.5);
+            }
+        }
+        assert_eq!(accents.len(), 10, "five accents, light and dark");
+    }
+
     #[test]
     fn a_folder_note_fits_below_the_name_in_its_row() {
         let row = browser::row(180., 9, RowKind::Folder);
-        assert!(NOTE_TOP + NOTE_LINE <= row.face.height);
+        assert!(NOTED_LABEL_TOP >= 0. && NOTE_TOP + NOTE_LINE <= row.face.height);
+        // The letters of both stay apart, though their lines overlap.
+        let room = row.label.height - pell_design::LABEL_SIZE;
+        assert!(NOTED_LABEL_TOP + LABEL_LINE - NOTE_TOP < room);
     }
 }

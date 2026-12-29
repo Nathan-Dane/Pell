@@ -347,6 +347,7 @@ impl Editor {
         input: SourceInput,
         insets: Insets,
         caption_mask: Option<Bounds<Pixels>>,
+        layer: crate::surfaces::Layer,
     ) -> Div {
         let offset = self.displayed_offset;
         let metrics = self.offset_metrics;
@@ -357,7 +358,7 @@ impl Editor {
                     Layout::with_viewport(&input, bounds, insets, offset, metrics, style, window)
                         .clear_passive_caption(caption_mask)
                 },
-                |_, layout, window, cx| layout.paint_passive(window, cx),
+                move |_, layout, window, cx| layout.paint_passive(&layer, window, cx),
             )
             .size_full(),
         )

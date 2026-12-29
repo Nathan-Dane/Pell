@@ -48,7 +48,9 @@ pub fn catalog_for(settings: Settings) -> Catalog<Settings> {
         "Example",
         Control::Description {
             text: "Restore example",
-            action: Some(catalog.bind(action, "Restore example".into(), Settings::default())),
+            action: catalog
+                .reset_all
+                .map(|reset| catalog.bind(action, "Restore example".into(), reset)),
         },
     );
 

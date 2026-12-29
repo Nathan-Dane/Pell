@@ -305,6 +305,7 @@ impl Host {
             return root;
         };
         let bar = Toolbar {
+            layer: Default::default(),
             passive: true,
             grid: &live,
             history: &history,
@@ -485,6 +486,7 @@ impl Host {
             !passive && (self.grid_focus.is_focused(window) || scene.cell.is_some()),
             p,
             window,
+            &self.local.layer,
         );
         let tools = placement.filter(|_| !backdrop).map(|placement| {
             let (hint, tooltips) = scene.moves.hints(
@@ -493,6 +495,7 @@ impl Host {
                 window.last_input_was_keyboard(),
             );
             Toolbar {
+                layer: self.local.layer.clone(),
                 passive,
                 grid: &live,
                 history: &history,
@@ -523,7 +526,14 @@ impl Host {
         if passive {
             let table = table.a11y_synthetic_children(|builder| builder.parent_node().set_hidden());
             return Some((
-                div().relative().size_full().child(table).children(tools),
+                div()
+                    .relative()
+                    .size_full()
+                    .child(table)
+                    .when(self.local.layer.enabled(), |d| {
+                        d.child(self.local.layer.end_base())
+                    })
+                    .children(tools),
                 key,
             ));
         }
@@ -655,7 +665,7 @@ impl Host {
                 |d| d.on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()),
             )
         });
-        let overlay = scene.structure_overlay(&live, (width, height), p, cx);
+        let overlay = scene.structure_overlay(&live, (width, height), p, &self.local.layer, cx);
         let table = table
             .on_mouse_down(MouseButton::Right, cx.listener(context_menu))
             .track_focus(&self.grid_focus)
@@ -727,8 +737,19 @@ impl Host {
             .h(px(height))
             .child(table)
             .child(pointer::listen(top, left, cx))
-            .children(editor)
-            .children(reset)
+            .children(editor.map(|d| {
+                d.when(!armed && self.local.layer.enabled(), |d| {
+                    d.child(super::paint::missing(&self.local.layer))
+                })
+            }))
+            .children(reset.map(|d| {
+                d.when(self.local.layer.enabled(), |d| {
+                    d.child(super::paint::missing(&self.local.layer))
+                })
+            }))
+            .when(self.local.layer.enabled(), |d| {
+                d.child(self.local.layer.end_base())
+            })
             .capture_key_down(cx.listener(move |host, event, window, cx| {
                 // Never send grid shortcuts to the document while a live
                 // draft is regaining focus after a panel closes.

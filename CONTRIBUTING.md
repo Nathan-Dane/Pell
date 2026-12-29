@@ -44,23 +44,64 @@ python3 packaging/stage.py target/debug/pell-desktop target/pell-local
 ```
 
 On Windows use `python` and add `.exe` to the input binary name. The first
-command checks temporary fixtures. The second prints both files it stages.
-These names identify local tests only. The script does not install or register
-Pell, change defaults or start the app. Keep the output in place because
-Windows and Linux commands include the resolved executable path.
+command checks temporary fixtures. On macOS it uses Clang and codesign to
+test a small executable without running it. The second creates the new
+directory and prints the main files in its `ready` folder. If
+staging stops later, there is no `ready` folder. Ignore what it left and
+start again with another new directory.
+The script does not install or register Pell, change defaults or start the app.
 
-| System | Files relative to the new directory | Open With declaration |
+The app folder and its archive are named
+`Pell-<version>-<system>-<architecture>`. Both hold the app with its
+[license notice](LICENSE) and both license texts. The version is the workspace
+version in `Cargo.toml`, which the script reads through Cargo. Set `CARGO` if
+Cargo is not on your path. The system and architecture come from the
+executable, so stage it on the system it was built for. `SHA256SUMS` covers
+the archive and the packaged executable. Record the revision and the input
+executable's SHA-256 when you build. The script cannot infer the revision.
+
+On macOS the script checks the private copy against the input, then ad hoc
+signs only the staged app with `/usr/bin/codesign`, preserving entitlements.
+It checks the signature with `--verify --strict` on both the staged app and
+a fresh extraction. It compares file names, modes and bytes before promoting
+the package. This local seal uses no signing identity and provides no
+notarization or publisher verification. Keep the package local.
+
+Compare the build record's digest with `ready/BUILD-SHA256` on macOS.
+Signing can change the executable, so its entry in `SHA256SUMS` covers the
+signed copy. On Windows and Linux compare the build record directly with
+the executable entry in `SHA256SUMS`. On every system verify the archive
+digest before extraction, then check the extracted executable's digest
+against `SHA256SUMS` and confirm its executable permissions.
+
+The names below identify local tests only. Keep the output in place because
+the Windows and Linux declarations include the resolved executable path.
+They stay outside the archive for the same reason.
+
+| System | App files in the named folder | Open With declaration |
 | --- | --- | --- |
-| macOS | `Pell.app/Contents/MacOS/Pell` and `Pell.app/Contents/Info.plist` | `io.github.nathan-dane.PellLocal` is an alternate editor for existing plain text, CSV and TSV types. |
-| Windows | `PellLocal.exe` and `OpenWith.reg.txt` | Inert registry text under `HKEY_CURRENT_USER\Software\Classes\Applications\PellLocal.exe` only. Inspect the display name, `SupportedTypes`, `shell\open` and its `command`. Leave it unimported. |
-| Linux | `bin/pell-local` and `share/applications/io.github.nathan_dane.PellLocal.desktop` | One desktop entry for X11 and Wayland passes local paths as separate arguments with `%F`. |
+| macOS | `Pell.app/Contents/MacOS/Pell`, `Pell.app/Contents/Info.plist` and `Pell.app/Contents/_CodeSignature/CodeResources` | `io.github.nathan-dane.PellLocal` is an alternate editor for existing plain text, CSV and TSV types. |
+| Windows | `PellLocal.exe` | `OpenWith.reg.txt` in `ready` is inert registry text under `HKEY_CURRENT_USER\Software\Classes\Applications\PellLocal.exe` only. Inspect the display name, `SupportedTypes`, `shell\open` and its `command`. Leave it unimported. |
+| Linux | `bin/pell-local` | `share/applications/io.github.nathan_dane.PellLocal.desktop` in `ready` is one desktop entry for X11 and Wayland. It passes local paths as separate arguments with `%F`. |
+
+The Windows list must match `.txt` plus the extensions in the adapters'
+`format.toml` files. The macOS and Linux types are separate names, so update
+all three when you offer another file type. The macOS minimum version follows
+the shader target in GPUI and does not mean Pell was tested there.
+Release builds on Windows have no console, so startup errors are not visible.
 
 Avoid `%` in the Windows staging path because the Shell interprets command
 placeholders. Linux executable paths cannot contain `=` and staging also
 rejects tabs and line breaks there. These limits concern the package path.
-The script does not sign, bundle runtime dependencies or check system discovery.
+The script does not bundle runtime dependencies or check system discovery.
 
 ### Check file delivery
+
+Use a disposable login or VM for delivery checks, including direct launches.
+Keep staging and extraction private to that environment. Start with no Pell
+profile or other PellLocal copy and use synthetic files. A temporary `HOME`
+alone cannot isolate desktop discovery. Record defaults and **Open With**
+lists before and after the checks.
 
 Report staging and delivery separately. Inspect the files in the table above
 and record what the script produced. On macOS, Finder or a launch may cause
@@ -72,7 +113,10 @@ original default and other applications intact. If no entry exists, mark the
 delivery steps unverified. Do not manually register the staged files to create
 one. Repeat on macOS, Windows, X11 and Wayland and record unavailable cases
 separately. Mark Finder, Explorer and menu integration unverified unless you
-exercised it through that entry.
+exercised it through that entry. A missing entry leaves only discovery and
+menu delivery unverified. You can still check direct arguments in step 3.
+On Windows you can also use a disposable account to browse to the staged
+executable from **Open With**. Choose **Just once** and record it as browsing.
 
 1. With Pell stopped after a fresh boot, choose Pell for `Blå 100%.txt`,
    `日本 %20.csv` and `A & B.tsv` individually. Use different content in each.

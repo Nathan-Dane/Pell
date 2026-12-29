@@ -18,6 +18,11 @@ use std::{
 };
 
 pub mod browser;
+mod edit;
+mod files;
+pub mod find;
+pub mod recovery;
+pub use edit::HostInput;
 mod table_move;
 
 /// The native host fits the display name to the available title width.
@@ -60,6 +65,17 @@ impl Screen {
         self.details().is_some_and(|d| d.identity.modified)
     }
 
+    pub fn needs_confirmation(&self) -> bool {
+        matches!(self, Self::Example(p) if p.needs_confirmation())
+    }
+
+    fn close_state(&self) -> Option<(pell_actions::Snapshot, u64, bool)> {
+        match self {
+            Self::Example(p) => p.close_state(),
+            Self::Inspection(_) => None,
+        }
+    }
+
     pub fn file_source(&self) -> FileSource<'_> {
         match self {
             Self::Example(p) => FileSource::Document(p),
@@ -80,7 +96,10 @@ pub struct WindowSessions {
     pub(crate) parked: HashMap<OpenId, FileLifecycle>,
     pub(crate) system: SystemOpens,
     pub(crate) rechecks: Rechecks,
+    pub(crate) checking: Option<crate::operations::Checking>,
     browser: Browser,
+    listed: Vec<files::Pending>,
+    recovery: Option<recovery::Recovery>,
 }
 
 impl WindowSessions {
@@ -98,7 +117,10 @@ impl WindowSessions {
             parked: HashMap::new(),
             system: Default::default(),
             rechecks: Rechecks::default(),
+            checking: None,
             browser: Browser::default(),
+            listed: Vec::new(),
+            recovery: None,
         }
     }
 
@@ -113,7 +135,11 @@ impl WindowSessions {
     pub fn active(&self) -> Option<&Screen> {
         self.workspace.active()
     }
+    /// Handing out mutable input authority retires an in-flight close check.
+    /// Paste and table edits can start before the first revision change.
+    /// Use active() to inspect the screen while waiting for a close check.
     pub fn active_mut(&mut self) -> Option<&mut Screen> {
+        self.checking = None;
         self.workspace.active_mut()
     }
     pub fn active_id(&self) -> Option<OpenId> {
@@ -162,14 +188,20 @@ impl WindowSessions {
             return false;
         }
         if self.active_id() != Some(id) && self.position(id).is_some() {
+            self.retire_question();
             self.cancel_table_move();
         }
-        self.workspace.activate(id)
+        let closing = self.workspace.is_closing();
+        let activated = self.workspace.activate(id);
+        if closing && !self.workspace.is_closing() {
+            self.clear_staged_questions();
+        }
+        activated
     }
     /// Move a tab into another tab's place. Both must still be open, and no
     /// close may be waiting for a decision.
     pub fn move_tab(&mut self, id: OpenId, target: OpenId) -> bool {
-        self.workspace.relocate(id, target)
+        self.checking.is_none() && self.workspace.relocate(id, target)
     }
     /// Move a tab past one neighbor. The ends of the order refuse.
     pub fn shift_tab(&mut self, id: OpenId, shift: Shift) -> bool {
@@ -181,18 +213,33 @@ impl WindowSessions {
         target.is_some_and(|target| self.move_tab(id, target))
     }
     pub fn add(&mut self, screen: Screen) -> OpenId {
+        self.add_labeled(screen, None)
+    }
+
+    fn add_labeled(&mut self, screen: Screen, label: Option<String>) -> OpenId {
+        self.invalidate_close_check();
+        self.retire_question();
         self.cancel_table_move();
-        self.workspace.add(screen)
+        let id = self.workspace.add(screen);
+        self.admit_draft(self.active_index(), label);
+        id
     }
     pub fn add_background(&mut self, screen: Screen) -> OpenId {
-        self.workspace.add_background(screen)
+        self.invalidate_close_check();
+        self.retire_question();
+        let id = self.workspace.add_background(screen);
+        self.admit_draft(self.count() - 1, None);
+        id
     }
     pub fn replace_active(&mut self, screen: Screen) -> OpenId {
+        self.invalidate_close_check();
         if let Some(id) = self.active_id() {
             self.parked.remove(&id);
             self.browser.forget_open(id);
         }
-        self.workspace.replace_active(screen)
+        let id = self.workspace.replace_active(screen);
+        self.admit_draft(self.active_index(), None);
+        id
     }
 
     /// Only the front pane may request a rebuild. Opening already supplied
@@ -296,22 +343,79 @@ impl WindowSessions {
             .remove(&id)
             .filter(|flow| flow.review().is_some())
     }
+    /// Temporary unchecked entry for the desktop until it drives close checks.
+    /// Make private when migrating those callers.
     pub fn begin_tab_close(&mut self) {
+        if self.checking.is_some() {
+            return;
+        }
         self.cancel_table_move();
-        self.workspace.begin_tab_close();
+        if !self.workspace.is_closing() {
+            self.workspace.begin_tab_close();
+            self.workspace.capture_close(Screen::close_state);
+        }
     }
+    /// Temporary unchecked entry for the desktop until it drives close checks.
+    /// Make private when migrating those callers.
     pub fn begin_window_close(&mut self) {
-        if self.pending_review().is_none() && self.writer().is_none() {
+        if self.checking.is_none()
+            && !self.workspace.is_closing()
+            && self.pending_review().is_none()
+            && self.writer().is_none()
+        {
             self.cancel_table_move();
-            self.workspace.begin_window_close(Screen::dirty);
+            self.workspace
+                .begin_window_close(Screen::needs_confirmation);
+            self.workspace.capture_close(Screen::close_state);
             self.retire_system_reads();
         }
     }
+    fn invalidate_close_check(&mut self) {
+        self.checking = None;
+        if self.workspace.is_closing() {
+            self.clear_staged_questions();
+        }
+    }
+
+    fn clear_staged_questions(&mut self) {
+        for (_, screen) in self.workspace.iter_mut() {
+            if let Screen::Example(p) = screen
+                && p.close_copy_only()
+            {
+                p.retire_close();
+            }
+        }
+    }
+
+    fn retire_question(&mut self) {
+        if let Some(Screen::Example(p)) = self.active_mut() {
+            p.retire_close();
+        }
+    }
+
+    /// Capture the return tab before an answer ends the walk.
+    pub fn close_origin(&self) -> Option<OpenId> {
+        self.workspace.close_origin()
+    }
+
     pub fn cancel_close(&mut self) -> Option<OpenId> {
+        self.invalidate_close_check();
+        self.retire_question();
         self.workspace.cancel_close()
     }
+    /// Called only after accepting the active document. A live question
+    /// cannot serve as its own answer.
     pub fn finish_close(&mut self) -> CloseStep {
-        let step = self.workspace.finish_close();
+        if self.checking.is_some() {
+            return CloseStep::Stale;
+        }
+        if matches!(self.active(), Some(Screen::Example(p)) if p.pending_close().is_some()) {
+            return CloseStep::Stale;
+        }
+        let step = self.workspace.finish_close_checked(Screen::close_state);
+        if !self.workspace.is_closing() {
+            self.clear_staged_questions();
+        }
         if let CloseStep::Removed(id) = &step {
             self.parked.remove(id);
             self.browser.forget_open(*id);

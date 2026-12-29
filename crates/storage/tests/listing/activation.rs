@@ -333,23 +333,38 @@ fn dropping_the_last_holder_releases_the_file() -> io::Result<()> {
     let inner = outer.join("inner");
     let note = inner.join("note.md");
 
+    // Each pin keeps the immediate parent for checked binding. Neither
+    // the pin nor a reader needs the intermediate traversal handles.
     let listed = root.open_file(Path::new(NOTE))?;
     assert!(is_open(&note)?);
-    // The folders were only needed to open it.
-    assert!(!is_open(&inner)?);
+    assert!(is_open(&inner)?);
     assert!(!is_open(&outer)?);
     let clone = listed.clone();
     drop(listed);
     assert!(is_open(&note)?);
+    assert!(is_open(&inner)?);
+
+    // A reader needs only the leaf. On Windows that alone can still
+    // prevent moving its containing folder.
     let reader = open_reader(&clone);
     drop(clone);
     assert!(is_open(&note)?);
+    assert!(!is_open(&inner)?);
+    assert!(!is_open(&outer)?);
     drop(reader);
     assert!(!is_open(&note)?);
+    assert!(!is_open(&inner)?);
 
     let refused = root.open_file(Path::new("outer/inner/gone.md"));
     assert_refused(refused, io::ErrorKind::NotFound);
     assert!(!is_open(&inner)?);
+    assert!(!is_open(&outer)?);
+
+    let renamed = outer.join("renamed");
+    let moved = base.join("elsewhere/moved");
+    fs::rename(&inner, &renamed)?;
+    fs::rename(&renamed, &moved)?;
+    assert_eq!(fs::read(moved.join("note.md"))?, TEXT.as_bytes());
     Ok(())
 }
 
@@ -379,4 +394,41 @@ fn append(page: &Page, bytes: &mut Vec<u8>) {
 fn assert_refused<T>(result: io::Result<T>, kind: io::ErrorKind) {
     let error = result.err().expect("the file is refused");
     assert_eq!(error.kind(), kind, "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn listed_match_propagates_descriptor_exhaustion() -> io::Result<()> {
+    // Limit only the child so other tests can continue opening files.
+    const CHILD: &str = "PELL_LISTED_FD_LIMIT";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new("sh")
+            .args(["-c", r#"ulimit -n 64 && exec "$1" --exact "$2""#, "sh"])
+            .arg(std::env::current_exe()?)
+            .arg(std::thread::current().name().expect("test name"))
+            .env(CHILD, "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let (_dir, base) = fixture()?;
+    let root = base.join("root");
+    let listed = activate(&root, NOTE)?;
+    let version = pell_storage::save::probe(listed.path())?;
+    let mut files = Vec::new();
+    for _ in 0..64 {
+        match File::open(listed.path()) {
+            Ok(file) => files.push(file),
+            Err(error) if error.raw_os_error() == Some(libc::EMFILE) => break,
+            Err(error) => return Err(error),
+        }
+    }
+    let result = version.same_listed(&listed);
+    drop(files);
+    assert_eq!(
+        result.expect_err("cannot clone").raw_os_error(),
+        Some(libc::EMFILE)
+    );
+    assert!(version.same_listed(&listed)?);
+    Ok(())
 }

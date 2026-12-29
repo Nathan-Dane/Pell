@@ -1,4 +1,5 @@
 use super::{Model, Presenter, Snapshot, en, files::FileDetails, shell::OpenTabs};
+use crate::operations::FileCommand;
 use pell_actions::OpenId;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -46,13 +47,26 @@ pub(super) fn escape_native_character(c: char) -> bool {
         )
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CheckReason {
+    Changed,
+    Unknown,
+}
+
 /// Keep the request from the displayed confirmation, including across redraws.
 /// A new request at the same snapshot has a different identity.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct CloseRequest {
     pub(super) snapshot: Snapshot,
     id: u64,
+    evidence: u64,
+    modified: bool,
+    protected: bool,
     destination: Destination,
+    // Only the current close walk owns this reason. Parked questions are
+    // staged until the host requests the corresponding decision.
+    check_reason: Option<CheckReason>,
+    staged: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -62,15 +76,20 @@ pub enum CloseAnswer {
 }
 
 impl CloseRequest {
-    fn new(snapshot: Snapshot, destination: Destination) -> Self {
+    fn new(editor: &super::Editor, destination: Destination) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("close request identifiers exhausted");
         Self {
-            snapshot,
+            snapshot: editor.session.actions.snapshot(),
+            evidence: editor.evidence(),
+            modified: editor.modified(),
+            protected: editor.protected(),
             id,
             destination,
+            check_reason: None,
+            staged: false,
         }
     }
 
@@ -78,6 +97,14 @@ impl CloseRequest {
     /// this cannot be reused after a cancelled request is dropped.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    pub fn has_protection(&self) -> bool {
+        self.protected
+    }
+
+    pub fn has_edits(&self) -> bool {
+        self.modified
     }
 
     pub fn is_new(&self) -> bool {
@@ -89,6 +116,13 @@ impl CloseRequest {
     }
 
     pub fn title(&self, can_save: bool) -> &'static str {
+        if !self.modified {
+            return match self.destination {
+                Destination::Close => en::CLOSE_DOCUMENT,
+                Destination::New => en::START_NEW,
+                Destination::Open => en::OPEN_ANOTHER,
+            };
+        }
         if !can_save {
             return en::DISCARD_UNSAVED_CHANGES;
         }
@@ -99,12 +133,26 @@ impl CloseRequest {
         }
     }
 
+    /// Use the displayed name from `close_item`. Paths and reasons stay on the file card.
+    pub fn opening_announcement(&self, name: &str, save: Option<FileCommand>) -> String {
+        let choice = match save {
+            None => en::CHOOSE_DISCARD,
+            Some(_) if !self.modified => en::CHOOSE_COPY,
+            Some(FileCommand::Save) if !self.protected => en::CHOOSE_SAVE,
+            // A protected Save is labelled Try again and accompanied by Save As.
+            Some(_) => en::CHOOSE_SAVE_AS,
+        };
+        en::close_announcement(self.title(save.is_some()), name, choice)
+    }
+
     pub fn warning(&self) -> &'static str {
         en::CLOSE_WARNING
     }
 
     pub fn summary(&self, can_save: bool) -> &'static str {
-        if can_save {
+        if !self.modified {
+            en::DISCARD_DOCUMENT
+        } else if can_save {
             en::LEAVE_SAVE_WARNING
         } else {
             self.warning()
@@ -190,11 +238,81 @@ impl Presenter {
         matches!(self.0, Model::Editor(_))
     }
 
+    pub(crate) fn newer_input(&self, request: CloseRequest) -> bool {
+        matches!(&self.0, Model::Editor(e) if e.session.actions.snapshot() != request.snapshot
+            || e.pane.composition.is_some())
+    }
+
+    pub(crate) fn close_copy_only(&self) -> bool {
+        matches!(&self.0, Model::Editor(e) if e.close.is_some_and(|r| r.check_reason.is_some()))
+    }
+
+    pub(crate) fn apply_close_check(&mut self, result: super::files::Standing) {
+        use super::files::Standing;
+        let Model::Editor(editor) = &mut self.0 else {
+            return;
+        };
+        let reason = match result {
+            Standing::Same => return,
+            Standing::Missing => {
+                editor.record_missing();
+                return;
+            }
+            Standing::Changed => CheckReason::Changed,
+            Standing::Unknown => CheckReason::Unknown,
+        };
+        let mut request = CloseRequest::new(editor, Destination::Close);
+        request.check_reason = Some(reason);
+        request.protected = true;
+        request.staged = true;
+        editor.close = Some(request);
+    }
+
+    pub(crate) fn retire_close(&mut self) {
+        if let Model::Editor(editor) = &mut self.0 {
+            editor.close = None;
+        }
+    }
+
     pub fn pending_close(&self) -> Option<CloseRequest> {
         match &self.0 {
-            Model::Editor(editor) => editor.close,
+            Model::Editor(editor) => editor.close.filter(|r| !r.staged),
             Model::Gallery(_) => None,
         }
+    }
+
+    /// Draw each independent reason, even when two attempts name the same file.
+    pub fn close_files(&self, request: CloseRequest) -> Vec<(String, &'static str)> {
+        if self.pending_close() != Some(request) {
+            return Vec::new();
+        }
+        let mut files = Vec::new();
+        if let Some(reason) = request.check_reason
+            && let Some(path) = self.destination()
+        {
+            let label = match reason {
+                CheckReason::Changed => en::file::CLOSE_FILE_CHANGED,
+                CheckReason::Unknown => en::file::CLOSE_UNCHECKED,
+            };
+            files.push((CloseRequest::native_label(path.as_os_str()), label));
+        }
+        if self.original_unavailable()
+            && let Some(path) = self.destination()
+        {
+            files.push((
+                CloseRequest::native_label(path.as_os_str()),
+                en::file::ORIGINAL_UNAVAILABLE,
+            ));
+        }
+        if let Some(state) = self.save_refusal() {
+            files.extend(state.entries.iter().map(|entry| {
+                (
+                    CloseRequest::native_label(entry.destination.as_os_str()),
+                    entry.reason(),
+                )
+            }));
+        }
+        files
     }
 
     /// The current name, unsaved state and native path, independent of any
@@ -209,18 +327,26 @@ impl Presenter {
         if editor.close != Some(*request) {
             return None;
         }
+        let status = if request.has_edits() {
+            en::UNSAVED_EDITS
+        } else {
+            en::file::CHECK_SAVE
+        };
         if let Some(path) = self.destination() {
             let name = path.file_name().unwrap_or(path.as_os_str());
-            return Some((
-                CloseRequest::native_label(name),
-                en::UNSAVED_EDITS,
-                Some(path),
-            ));
+            return Some((CloseRequest::native_label(name), status, Some(path)));
         }
         let (name, state) = if editor.session.is_untitled() {
-            (en::UNTITLED_NAME, en::UNSAVED_EDITS)
+            (en::UNTITLED_NAME, status)
         } else if editor.session.source_only() {
-            (en::COPY_NAME, en::TEMPORARY_COPY)
+            (
+                en::COPY_NAME,
+                if request.has_edits() {
+                    en::TEMPORARY_COPY
+                } else {
+                    status
+                },
+            )
         } else {
             (en::SAMPLE, en::UNSAVED_EDITS)
         };
@@ -245,21 +371,55 @@ impl Presenter {
     }
 
     fn request_exit(&mut self, destination: Destination) -> Option<CloseRequest> {
+        // An ordinary comparison may add evidence before the first question.
+        // Refresh the staged reason just as for an already displayed request.
+        if let Model::Editor(editor) = &self.0
+            && let Some(request) = editor.close.filter(|r| r.staged)
+        {
+            let _ = self.refresh_close(request);
+        }
         let Model::Editor(editor) = &mut self.0 else {
             return None;
         };
         let snapshot = editor.session.actions.snapshot();
-        if let Some(request) = editor.close
+        if let Some(mut request) = editor.close
             && request.snapshot == snapshot
+            && request.evidence == editor.evidence()
         {
+            request.staged = false;
+            editor.close = Some(request);
             return Some(request);
         }
         editor.close = editor
-            .modified()
-            .then(|| CloseRequest::new(snapshot, destination));
+            .needs_confirmation()
+            .then(|| CloseRequest::new(editor, destination));
         if editor.close.is_some() && editor.pane.active.is_some() {
             editor.cancel_mark();
             editor.pane.refresh_target();
+        }
+        editor.close
+    }
+
+    /// Keep a live question tied to its evidence, even when a recheck
+    /// changed only protection behind an unchanged disk warning.
+    pub(crate) fn refresh_close(&mut self, request: CloseRequest) -> Option<CloseRequest> {
+        let newer = self.newer_input(request);
+        let Model::Editor(editor) = &mut self.0 else {
+            return None;
+        };
+        if editor.close != Some(request) {
+            return None;
+        }
+        if newer {
+            editor.close = None;
+        } else if editor.evidence() != request.evidence {
+            editor.close =
+                (editor.needs_confirmation() || request.check_reason.is_some()).then(|| {
+                    let mut fresh = CloseRequest::new(editor, request.destination);
+                    fresh.check_reason = request.check_reason;
+                    fresh.protected |= fresh.check_reason.is_some();
+                    fresh
+                });
         }
         editor.close
     }
@@ -289,7 +449,104 @@ impl Presenter {
         editor.close = None;
         matches!(answer, CloseAnswer::Discard)
             && request.snapshot == editor.session.actions.snapshot()
+            && request.evidence == editor.evidence()
     }
+}
+
+#[test]
+fn opening_uses_only_the_question_name_and_available_choices() {
+    use super::{
+        Inspection,
+        files::{CheckedFiles, DiskVersion, Files, Opened, Standing},
+    };
+    use pell_actions::files::{Fixture, Script};
+
+    let files = Files {
+        formats: &[],
+        inspect: |_| Inspection::scripted(Script::new(1, |_, _| Ok(vec![b'x']))),
+        checked: CheckedFiles::Fixture(Fixture {
+            probe: |_| Ok(DiskVersion::fixture("x", 1)),
+            same_destination: |_, _| unreachable!(),
+            same_object: |_, _| unreachable!(),
+            create: |_, _| unreachable!(),
+            replace: |_, _, _| unreachable!(),
+        }),
+    };
+    let open = |name| {
+        let Some(Opened::Editable(p)) = files.open(Path::new("private").join(name)) else {
+            panic!("editable fixture");
+        };
+        p
+    };
+    let edit = |p: &mut Presenter| {
+        p.insert_source(&p.source_capture().expect("source"), None, "edit")
+            .expect("insert");
+    };
+    let mut p = open("Refusal.md");
+    edit(&mut p);
+    let request = p.request_close().expect("edited");
+    let (name, _, _) = p.close_item(&request).expect("item");
+    assert_eq!(
+        request.opening_announcement(&name, Some(FileCommand::Save)),
+        "Save before closing? Refusal.md. Choose Save to keep your edits, or Discard to lose them."
+    );
+
+    for edited in [false, true] {
+        let mut p = open("M.md");
+        if edited {
+            edit(&mut p);
+        }
+        let held = p.held_file().expect("bound file").1.clone();
+        assert!(p.note_recheck(&held, Standing::Missing));
+        let request = p.request_close().expect("missing file");
+        let (name, _, _) = p.close_item(&request).expect("item");
+        assert_eq!(
+            p.close_files(request),
+            [(
+                CloseRequest::native_label(Path::new("private").join("M.md").as_os_str()),
+                en::file::ORIGINAL_UNAVAILABLE
+            )]
+        );
+        for command in [FileCommand::Save, FileCommand::SaveAs] {
+            assert_eq!(
+                request.opening_announcement(&name, Some(command)),
+                if edited {
+                    "Save before closing? M.md. Choose Save As to keep your edits, or Discard to lose them."
+                } else {
+                    "Close this document? M.md. Choose Save As to keep a copy, or Discard to continue without one."
+                }
+            );
+        }
+        if edited {
+            assert_eq!(
+                request.opening_announcement(&name, None),
+                "Discard unsaved changes? M.md. Choose Discard to continue, or Cancel to go back."
+            );
+        }
+    }
+}
+
+#[test]
+fn replacement_questions_use_the_displayed_name_without_a_destination() {
+    let mut note = Presenter::untitled();
+    note.insert_source(&note.source_capture().expect("source"), None, "edit")
+        .expect("insert");
+    let new = note.request_new().expect("edited note");
+    let (name, _, _) = note.close_item(&new).expect("item");
+    assert_eq!(
+        new.opening_announcement(&name, Some(FileCommand::SaveAs)),
+        "Save before starting a new note? Untitled. Choose Save As to keep your edits, or Discard to lose them."
+    );
+
+    let mut copy = Presenter::admit_copy(b"", "x".into(), "x").expect("copy");
+    copy.insert_source(&copy.source_capture().expect("source"), None, "edit")
+        .expect("insert");
+    let open = copy.request_open().expect("edited copy");
+    let (name, _, _) = copy.close_item(&open).expect("item");
+    assert_eq!(
+        open.opening_announcement(&name, Some(FileCommand::SaveAs)),
+        "Save before opening another file? Copy. Choose Save As to keep your edits, or Discard to lose them."
+    );
 }
 
 #[test]

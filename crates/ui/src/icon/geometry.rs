@@ -16,7 +16,7 @@ mod tests;
 
 pub(super) use path::{Point, Step};
 
-use path::Path;
+use path::{Path, at, round};
 use pell_design::appearance::{CONTROL_ICON_SIZES, ICON_SIZES, ICON_WEIGHT};
 use pell_views::icon::Icon;
 
@@ -37,6 +37,12 @@ fn master(icon: Icon) -> (Family, fn(&Grid) -> Drawing) {
         Icon::Sort => (Symbol, files::sort),
         Icon::Link => (Symbol, files::link),
         Icon::Unavailable => (Symbol, files::unavailable),
+        Icon::MoveTo => (Symbol, move_to),
+        Icon::CopyPath => (Symbol, copy_path),
+        Icon::CopyRelativePath => (Symbol, copy_relative_path),
+        Icon::Reveal => (Symbol, reveal),
+        Icon::CollapseAll => (Symbol, collapse_all),
+        Icon::ShowInFiles => (Symbol, show_in_files),
         Icon::File => (Symbol, files::file),
         Icon::FileOther => (Symbol, files::file_other),
         Icon::Table => (Symbol, files::table),
@@ -325,4 +331,80 @@ impl Grid {
             large
         }
     }
+}
+
+/// An arrow into the open side of another place.
+fn move_to(g: &Grid) -> Drawing {
+    let (a, b, c, u) = (g.a, g.b, g.c, g.u);
+    let open = c + 0.4 * u;
+    let path = Path::new().arrow(a, c, c + 1.7 * u, c, 2.9 * u).open(&[
+        at(open, a),
+        round(b, a, g.r),
+        round(b, b, g.r),
+        at(open, b),
+    ]);
+    Drawing::lines(g, path)
+}
+
+/// A square around the slash of a path, which leans this far from the middle.
+fn path_square(g: &Grid, middle: f32) -> Path {
+    let (a, b, c, u, r) = (g.a, g.b, g.c, g.u, g.r);
+    Path::new()
+        .polygon(&[
+            round(a, a, r),
+            round(b, a, r),
+            round(b, b, r),
+            round(a, b, r),
+        ])
+        .line(middle - 1.2 * u, c + 2.7 * u, middle + 1.2 * u, c - 2.7 * u)
+}
+
+fn copy_path(g: &Grid) -> Drawing {
+    Drawing::lines(g, path_square(g, g.c))
+}
+
+/// The dot is the folder that the path starts from.
+fn copy_relative_path(g: &Grid) -> Drawing {
+    let (c, u) = (g.c, g.u);
+    Drawing::lines(g, path_square(g, c + 1.4 * u)).with_dot(c - 2.8 * u, c + 2.7 * u, 0.52 * g.w)
+}
+
+/// An arrow out of the open corner of a box.
+fn reveal(g: &Grid) -> Drawing {
+    let (a, b, c, u, r) = (g.a, g.b, g.c, g.u, g.r);
+    let path = Path::new()
+        .open(&[at(c + 2. * u, a), at(b, a), at(b, c - 2. * u)])
+        .line(b, a, c + 0.3 * u, c - 0.3 * u)
+        .open(&[
+            at(c - 1.8 * u, a + u),
+            round(a, a + u, r),
+            round(a, b, r),
+            round(b - u, b, r),
+            at(b - u, c + 1.8 * u),
+        ]);
+    Drawing::lines(g, path)
+}
+
+/// Everything above and below folds towards one line.
+fn collapse_all(g: &Grid) -> Drawing {
+    let (a, b, c) = (g.a, g.b, g.c);
+    let reach = 3.1 * g.u;
+    let path = Path::new()
+        .open(&[at(c - reach, a), at(c, a + reach), at(c + reach, a)])
+        .open(&[at(c - reach, b), at(c, b - reach), at(c + reach, b)])
+        .line(a, c, b, c);
+    Drawing::lines(g, path)
+}
+
+/// A sight over one place, open in the middle.
+fn show_in_files(g: &Grid) -> Drawing {
+    let (a, b, c, u) = (g.a, g.b, g.c, g.u);
+    let (near, far) = (c - 4.5 * u, c + 4.5 * u);
+    let path = Path::new()
+        .ring(c, c, 4. * u)
+        .line(c, a, c, near)
+        .line(c, far, c, b)
+        .line(a, c, near, c)
+        .line(far, c, b, c);
+    Drawing::lines(g, path)
 }

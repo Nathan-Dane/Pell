@@ -678,7 +678,7 @@ impl Host {
                         RowFace {
                             name: tab.name.clone(),
                             location: tab.location.clone(),
-                            label: text::tab_name(&tab.label(), tab.modified),
+                            label: tab.status.label(&tab.label()),
                             path: tab.full_path.clone(),
                             active: tab.active,
                             modified: tab.modified,

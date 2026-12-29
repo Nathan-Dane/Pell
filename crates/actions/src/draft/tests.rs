@@ -11,6 +11,9 @@ fn reply(capture: &Capture, revision: u64, result: Written) -> Reply {
         generation: capture.generation,
         revision: Revision(revision),
         result,
+        draft: None,
+        written_at: None,
+        secure: None,
     }
 }
 
@@ -18,6 +21,8 @@ fn insert(capture: &Capture, revision: u64, offset: usize, added: &str) -> Messa
     Message {
         generation: capture.generation,
         revision: Revision(revision),
+        secure: None,
+        epoch: 0,
         change: Change::Edit {
             range: offset..offset,
             added: added.into(),
@@ -101,7 +106,15 @@ fn failure_is_reported_beside_the_last_durable_sequence() {
 fn refusals_before_the_queued_checkpoint_need_no_other() {
     let (mut capture, _worker) = capture();
     capture.alignment = Alignment::Aligned;
-    capture.checkpoint = Some(Revision(5));
+    capture.pending = 3;
+    capture.checkpoint_position = 3;
+    capture.accept(reply(
+        &capture,
+        4,
+        Written::VerificationFailed(ErrorKind::InvalidData),
+    ));
+    assert_eq!(capture.pending, 3);
+    assert_eq!(capture.checkpoint_position, 3);
     capture.accept(reply(&capture, 4, Written::Refused));
     capture.accept(reply(&capture, 4, Written::Failed(ErrorKind::Other)));
     assert_eq!(capture.alignment, Alignment::Aligned);
@@ -109,9 +122,87 @@ fn refusals_before_the_queued_checkpoint_need_no_other() {
 
     for revision in [5, 6] {
         capture.alignment = Alignment::Aligned;
+        capture.pending = 1;
         capture.accept(reply(&capture, revision, Written::Refused));
         assert_eq!(capture.alignment, Alignment::Gapped, "at {revision}");
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_refusal_between_poll_and_resync_needs_only_one_checkpoint() -> io::Result<()> {
+    use crate::Edit;
+
+    let dir = tempfile::tempdir()?;
+    let store = DraftStore::open(&dir.path().join("drafts"), 1)?;
+    let mut session = Session::bounded(String::new(), 16).expect("bounded");
+    let mut worker = session.protect("").expect("capture");
+    let replace = |session: &mut Session, range, value| {
+        session
+            .apply(session.snapshot(), Edit::Replace { range, value })
+            .expect("edit");
+    };
+    replace(&mut session, 0..0, "ab");
+    assert!(worker.serve_next(&store));
+    replace(&mut session, 0..1, "x");
+    let x = worker.queue.try_recv().expect("x in flight");
+    replace(&mut session, 1..2, "y");
+    worker.answer(x.generation, x.revision, x.secure, Written::Paused);
+
+    // Split refresh at the point where y leaves the queue. Its refusal
+    // arrives before the replacement is sent but is read only afterwards.
+    let capture = session.draft.as_mut().expect("capture");
+    capture.poll();
+    assert_eq!(capture.alignment, Alignment::Gapped);
+    assert!(worker.serve_next(&store));
+    capture.resync(&session.document);
+    assert_eq!(capture.pending, 2);
+    assert!(worker.serve_next(&store));
+    let status = session.refresh_protection().expect("caught up");
+    assert_eq!(status.revision, Some(Revision(3)));
+    assert_eq!(status.durable, Some(2));
+    assert!(!status.pending && !status.owed);
+    assert!(!worker.serve_next(&store), "no duplicate checkpoint");
+    let id = worker.journal.as_ref().expect("journal").id();
+    drop(worker);
+    assert_eq!(store.0.recover(id)?.prefix.expect("verified").text, "xy");
+    Ok(())
+}
+
+#[test]
+fn a_failed_checkpoint_needs_retry_even_with_a_later_edit_pending() {
+    let mut session = Session::bounded("a".into(), 16).expect("bounded");
+    let mut worker = session.protect_modified("", "").expect("capture");
+    let checkpoint = worker.queue.try_recv().expect("checkpoint in flight");
+    session
+        .apply(
+            session.snapshot(),
+            crate::Edit::Replace {
+                range: 1..1,
+                value: "b",
+            },
+        )
+        .expect("edit");
+    worker.answer(
+        checkpoint.generation,
+        checkpoint.revision,
+        None,
+        Written::Failed(ErrorKind::StorageFull),
+    );
+    let status = session.refresh_protection().expect("failure");
+    assert_eq!(status.failure, Some(ErrorKind::StorageFull));
+    assert!(status.pending && status.owed);
+    assert_eq!(
+        session.draft.as_ref().expect("capture").alignment,
+        Alignment::Gapped
+    );
+    let edit = worker.queue.try_recv().expect("later edit");
+    assert!(matches!(edit.change, Change::Edit { .. }));
+    worker.answer(edit.generation, edit.revision, None, Written::Refused);
+    session.refresh_protection();
+    let retry = worker.queue.try_recv().expect("retry");
+    assert_eq!(retry.revision, Revision(1));
+    assert!(matches!(retry.change, Change::Checkpoint { .. }));
 }
 
 /// The store refuses to open outside Linux and macOS.
@@ -135,6 +226,8 @@ fn after_a_failed_edit_the_journal_takes_nothing_until_a_checkpoint() {
         let message = Message {
             generation: capture.generation,
             revision: Revision(revision),
+            secure: None,
+            epoch: 0,
             change: Change::Edit {
                 range,
                 added: added.into(),

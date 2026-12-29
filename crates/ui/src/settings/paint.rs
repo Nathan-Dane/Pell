@@ -300,7 +300,7 @@ impl Frame<'_> {
             .flex()
             .flex_col()
             .gap(px(1.));
-        let row_height = if ui.style.touch { 44. } else { 32. };
+        let row_height = if ui.style.touch { 44. } else { 30. };
         let scroll = ui.rail_scroll.clone();
         let visual = self.visual;
         let selected = rail_fill(p);
@@ -454,7 +454,8 @@ impl Frame<'_> {
             .children(self.status())
             .child(self.body(w));
         shell
-            .card(
+            .card_over(
+                self.live.ui.layer.clone(),
                 labels::SETTINGS,
                 self.scene.view.popup.is_some(),
                 (!self.scene.fit.narrow()).then(|| self.rail(shell)),

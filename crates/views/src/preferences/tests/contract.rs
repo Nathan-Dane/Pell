@@ -1,5 +1,6 @@
 use super::super::fixture as examples;
 use super::*;
+use pell_actions::draft::Setting;
 
 #[test]
 fn reload_uses_the_current_layer_and_expires_on_every_accepted_activation() {
@@ -231,14 +232,70 @@ fn disabled_choices_are_skipped_even_when_folded_reordered_or_named_alike() {
 }
 
 #[test]
-fn every_stored_choice_projects_once_and_resets_only_its_field() {
+fn accent_menu_search_keyboard_and_reset_preserve_hidden_recovery() {
+    let initial = Settings {
+        draft_recovery: Setting::Off,
+        ..Settings::default()
+    };
+    let changed = Settings {
+        accent: AccentChoice::Ember,
+        ..initial
+    };
+    let id = RowId("accent");
+    let owner = Target::Control(id);
+    for catalog in [
+        Catalog::new(initial, Access::Editable),
+        examples::catalog_for(initial),
+    ] {
+        let mut panel = Panel::new(catalog);
+        search(&mut panel, "accent colour nether");
+        let view = panel.present();
+        assert_eq!(view.count, 1);
+        assert_eq!(view.label(owner), Some("Accent colour, Lagoon"));
+        let Control::Menu(items) = &view.sections[0].groups[0].rows[0].control else {
+            panic!("accent menu")
+        };
+        assert_eq!(
+            items.iter().map(|item| item.label).collect::<Vec<_>>(),
+            ["Lagoon", "Ember", "Rose", "Fern", "Nether"]
+        );
+        key(&mut panel, Event::Travel(Travel::Down));
+        assert_eq!(panel.present().focus, owner);
+        key(&mut panel, Event::Activate);
+        key(&mut panel, Event::Travel(Travel::Down));
+        let ember = Target::Choice(id, OptionId("ember"));
+        assert_eq!(panel.present().focus, ember);
+        assert_eq!(panel.present().label(ember), Some("Accent colour, Ember"));
+        assert_eq!(key(&mut panel, Event::Activate), Effect::Propose(&changed));
+    }
+
+    let mut panel = Panel::new(examples::catalog_for(changed));
+    assert_eq!(
+        activate(&mut panel, Target::Control(RowId("restore"))),
+        Effect::Propose(&initial)
+    );
+    activate(&mut panel, CHANGED);
+    assert_eq!(
+        panel.present().label(Target::Reset(id)),
+        Some("Reset Accent colour to Lagoon")
+    );
+    assert_eq!(
+        activate(&mut panel, Target::Reset(id)),
+        Effect::Propose(&initial)
+    );
+}
+
+#[test]
+fn every_visible_choice_projects_once_and_resets_only_its_field() {
     let settings = Settings {
         theme: ThemeChoice::Dark,
+        accent: AccentChoice::Nether,
         contrast: ContrastChoice::FollowSystem,
         transparency: TransparencyChoice::AlwaysSolid,
         line_spacing: LineSpacing::Compact,
         status_counts: StatusCounts::Hidden,
         folders_first: true,
+        draft_recovery: Setting::Off,
     };
     macro_rules! verify {
         ($field:ident, $ty:ty) => {
@@ -291,8 +348,53 @@ fn every_stored_choice_projects_once_and_resets_only_its_field() {
         };
     }
     verify!(theme, ThemeChoice);
+    verify!(accent, AccentChoice);
     verify!(contrast, ContrastChoice);
     verify!(transparency, TransparencyChoice);
     verify!(line_spacing, LineSpacing);
     verify!(status_counts, StatusCounts);
+}
+
+#[test]
+fn hidden_recovery_is_neither_counted_nor_reset_by_the_panel() {
+    for draft_recovery in [Setting::On, Setting::Off] {
+        let hidden = Settings {
+            draft_recovery,
+            ..Settings::default()
+        };
+        let one_change = Settings {
+            theme: ThemeChoice::Dark,
+            ..hidden
+        };
+        let catalog = Catalog::new(one_change, Access::Editable);
+        assert!(
+            catalog
+                .pages()
+                .iter()
+                .flat_map(|p| &p.groups)
+                .flat_map(|g| &g.rows)
+                .all(|row| row.id != RowId(Settings::KEYS.draft_recovery))
+        );
+        let mut panel = Panel::new(catalog);
+        activate(&mut panel, CHANGED);
+        assert_eq!(panel.present().count, 1);
+        assert!(panel.present().offer(Target::ResetAll).is_none());
+
+        for two_changes in [
+            Settings {
+                folders_first: true,
+                ..one_change
+            },
+            Settings {
+                accent: AccentChoice::Rose,
+                ..one_change
+            },
+        ] {
+            let mut panel = Panel::new(Catalog::new(two_changes, Access::Editable));
+            activate(&mut panel, CHANGED);
+            assert_eq!(panel.present().count, 2);
+            assert_eq!(activate(&mut panel, Target::ResetAll), Effect::ResetAll);
+            assert_eq!(panel.reset_proposal(), Some(hidden));
+        }
+    }
 }

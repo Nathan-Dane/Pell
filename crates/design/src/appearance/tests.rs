@@ -36,6 +36,25 @@ fn samples_backdrop(role: SurfaceRole) -> bool {
 }
 
 #[test]
+fn toolbar_weight_tracks_contrast_in_both_schemes() {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        assert_eq!(theme.icon_weight(), 500.);
+        assert_eq!(
+            Theme {
+                borders: BorderPolicy::HighContrast,
+                ..theme
+            }
+            .icon_weight(),
+            600.
+        );
+    }
+}
+
+#[test]
 fn theme_axes_change_independently() {
     let theme = Theme {
         material: Material::Translucent(Underlay::Light { min_channel: 0xc0 }),
@@ -50,12 +69,26 @@ fn theme_axes_change_independently() {
             BorderPolicy::HighContrast,
         ] {
             let changed = Theme { borders, ..theme };
-            assert_eq!(changed.focus_ring(), theme.focus_ring());
+            let high = borders == BorderPolicy::HighContrast;
+            let expected = if high {
+                Theme {
+                    material: Material::Opaque,
+                    ..theme
+                }
+                .surface(role)
+            } else {
+                base
+            };
+            let mut ring = theme.focus_ring();
+            if high {
+                ring.stroke.color = theme.strong();
+            }
+            assert_eq!(changed.focus_ring(), ring);
             assert_eq!(
                 changed.surface(role),
                 SurfaceRecipe {
                     border: changed.surface(role).border,
-                    ..base
+                    ..expected
                 }
             );
         }
@@ -94,7 +127,7 @@ fn theme_axes_change_independently() {
 
     let menu = theme.surface(SurfaceRole::Menu);
     let shape = ShapeProfile {
-        surface_radius: 10.,
+        surface_radius: 9.,
         ..theme.shape
     };
     let changed = Theme { shape, ..theme };
@@ -102,8 +135,8 @@ fn theme_axes_change_independently() {
         changed.surface(SurfaceRole::Menu),
         SurfaceRecipe {
             geometry: Geometry {
-                radius: 10.,
-                inset: 5.
+                radius: 9.,
+                inset: 4.
             },
             ..menu
         }
@@ -159,15 +192,15 @@ fn default_geometry_matches_the_kit_scale() {
     let window = theme.surface(SurfaceRole::Window);
     assert_eq!(
         (island.radius, island.inset, island.inner_radius()),
-        (12., 4., 8.)
+        (10., 3., 7.)
     );
     assert_eq!(
         (menu.radius, menu.inset, menu.inner_radius()),
-        (12., 5., 7.)
+        (10., 4., 6.)
     );
-    assert_eq!(theme.surface(SurfaceRole::Field).geometry.radius, 8.);
+    assert_eq!(theme.surface(SurfaceRole::Field).geometry.radius, 7.);
     assert_eq!(theme.surface(SurfaceRole::Card).geometry.inset, 12.);
-    assert_eq!(theme.surface(SurfaceRole::Dialog).geometry.radius, 20.);
+    assert_eq!(theme.surface(SurfaceRole::Dialog).geometry.radius, 14.);
     assert_eq!(
         (window.geometry.radius, window.border, window.shadow),
         (0., None, None)
@@ -295,14 +328,14 @@ fn local_surfaces_can_opt_in_over_an_opaque_window() {
         (
             ColorScheme::Light,
             Underlay::Light { min_channel: 0xf6 },
-            0.68,
-            0.76,
+            0.72,
+            0.72,
         ),
         (
             ColorScheme::Dark,
             Underlay::Dark { max_channel: 0x27 },
-            0.885,
-            0.84,
+            0.70,
+            0.70,
         ),
     ] {
         let window_theme = Theme {
@@ -350,7 +383,10 @@ fn decisions_use_the_study_scrim_and_attention_wash() {
             scheme,
             ..Theme::default()
         };
-        assert_eq!(theme.decision_scrim(), Color::hex(0x192d491f));
+        assert_eq!(
+            theme.decision_scrim(),
+            theme.themed_color(0x0000001a, 0x00000052)
+        );
         assert_eq!(theme.attention_wash(), Color::hex(wash));
     }
 }
@@ -360,16 +396,16 @@ fn solid_fallback_uses_the_effective_fills_and_sizes() {
     use SurfaceRole::*;
 
     for (role, radius, inset, light, dark) in [
-        (Window, 0., 0., 0xeef1f6, 0x1b1f27),
-        (Island, 12., 4., 0xffffff, 0x333a46),
-        (Space, 12., 5., 0xf6f7f8, 0x2d343f),
-        (SpaceSheet, 12., 5., 0xf7f9fd, 0x2c333e),
-        (Dock(DockSide::Left), 0., 12., 0xf8faff, 0x202630),
-        (Sheet, 0., 12., 0xf8faff, 0x2b323e),
-        (Popup, 12., 12., 0xf8faff, 0x2b323e),
-        (Menu, 12., 5., 0xf8faff, 0x2b323e),
-        (Dialog, 20., 18., 0xf1f5fb, 0x202b3e),
-        (SelectedTab, 8., 0., 0xe3ecff, 0x404d60),
+        (Window, 0., 0., 0xfafafa, 0x1b1b1b),
+        (Island, 10., 3., 0xffffff, 0x292929),
+        (Space, 12., 5., 0xffffff, 0x292929),
+        (SpaceSheet, 12., 5., 0xffffff, 0x292929),
+        (Dock(DockSide::Left), 0., 12., 0xebebeb, 0x202020),
+        (Sheet, 0., 12., 0xf7f7f7, 0x252525),
+        (Popup, 10., 12., 0xfdfdfd, 0x2b2b2b),
+        (Menu, 10., 4., 0xfdfdfd, 0x2b2b2b),
+        (Dialog, 14., 16., 0xfafafa, 0x2a2a2a),
+        (SelectedTab, 7., 0., 0xe3f0ef, 0x2a4341),
     ] {
         for (scheme, rgb) in [(ColorScheme::Light, light), (ColorScheme::Dark, dark)] {
             let face = Theme {
@@ -395,25 +431,25 @@ fn translucent_backdrops_keep_the_window_glass_and_frost_distinct() {
         ..Theme::default()
     };
     for (role, fill, blur, saturation) in [
-        (SurfaceRole::Window, Color::new(0xf6f8fb, 0.77), 30., 0.78),
-        (SurfaceRole::Island, Color::new(0xffffff, 0.68), 14., 0.90),
-        (SurfaceRole::Panel, Color::new(0xf9fafc, 0.61), 20., 0.90),
+        (SurfaceRole::Window, Color::new(0xfafafa, 0.77), 30., 0.78),
+        (SurfaceRole::Island, Color::new(0xffffff, 0.72), 24., 1.3),
+        (SurfaceRole::Panel, Color::new(0xebebeb, 0.80), 24., 1.3),
         (
             SurfaceRole::SpaceSheet,
-            Color::new(0xf7fafd, 0.83),
-            20.,
-            0.90,
+            Color::new(0xffffff, 0.80),
+            24.,
+            1.3,
         ),
-        (SurfaceRole::Menu, Color::new(0xf6f8fb, 0.76), 24., 0.85),
-        (SurfaceRole::Popup, Color::new(0xf6f8fb, 0.87), 24., 0.85),
-        (SurfaceRole::Sheet, Color::new(0xf6f8fb, 0.87), 24., 0.85),
+        (SurfaceRole::Menu, Color::new(0xfdfdfd, 0.72), 24., 1.3),
+        (SurfaceRole::Popup, Color::new(0xfdfdfd, 0.72), 24., 1.3),
+        (SurfaceRole::Sheet, Color::new(0xf7f7f7, 0.78), 24., 1.3),
     ] {
         let face = light.surface(role);
         assert_eq!(face.fill, fill);
         assert_eq!(face.backdrop, Some(Backdrop { blur, saturation }));
     }
     let tab = light.surface(SurfaceRole::SelectedTab);
-    assert_eq!(tab.fill, Color::hex(0xffffffca));
+    assert_eq!(tab.fill, Color::hex(0x0078701c));
     assert_eq!(tab.backdrop, None);
 }
 
@@ -424,23 +460,23 @@ fn files_rows_have_distinct_inset_edges_and_docks_have_one_inside_rule() {
     for (scheme, entity, card_line, current, field_edge, rule, hover, action) in [
         (
             ColorScheme::Light,
-            0xffffff61,
-            0x3d5a8615,
-            0x3567c51a,
-            0x354d733b,
-            0x435b8026,
-            0xffffffd9,
-            0x234fadff,
+            0xffffffff,
+            0x0000000f,
+            0x0078701c,
+            0x0078701c,
+            0x0000001c,
+            0x0000000d,
+            0x004743ff,
         ),
         (
             ColorScheme::Dark,
-            0xd7e5ff0e,
-            0xc8ddff18,
-            0x76a4ff38,
-            0xbfd8ff4d,
-            0xbfd8ff2b,
-            0xd7e5ff2c,
-            0xb5d2ffff,
+            0x262626ff,
+            0xffffff12,
+            0x2fc4b62b,
+            0x2fc4b62b,
+            0xffffff1f,
+            0xffffff12,
+            0xa9efe6ff,
         ),
     ] {
         let theme = Theme {
@@ -487,7 +523,7 @@ fn files_rows_have_distinct_inset_edges_and_docks_have_one_inside_rule() {
 }
 
 #[test]
-fn the_sidebar_changes_only_the_tint_and_inset_of_an_island() {
+fn the_sidebar_keeps_island_border_policy_with_its_own_geometry_and_shadow() {
     for scheme in [ColorScheme::Light, ColorScheme::Dark] {
         for borders in [
             BorderPolicy::Subtle,
@@ -502,25 +538,20 @@ fn the_sidebar_changes_only_the_tint_and_inset_of_an_island() {
             };
             let island = theme.surface(SurfaceRole::Island);
             let space = theme.surface(SurfaceRole::Space);
-            assert_ne!(space.fill, island.fill);
+            assert_eq!(space.fill, island.fill);
+            assert_ne!(space.shadow, island.shadow);
             assert_eq!(
                 SurfaceRecipe {
-                    fill: island.fill,
                     geometry: island.geometry,
+                    shadow: island.shadow,
+                    shadow_details: island.shadow_details,
                     ..space
                 },
                 island
             );
-            assert_eq!(space.geometry.radius, island.geometry.radius);
+            assert_eq!(space.geometry.radius, 12.);
             let sheet = theme.surface(SurfaceRole::SpaceSheet);
-            assert_ne!(sheet.fill, space.fill);
-            assert_eq!(
-                SurfaceRecipe {
-                    fill: space.fill,
-                    ..sheet
-                },
-                space
-            );
+            assert_eq!(sheet, space);
             if borders == BorderPolicy::HighContrast {
                 let edge = space.border.expect("high contrast edge");
                 assert_eq!(edge.color, Color::opaque(theme.palette().ink));
@@ -536,18 +567,17 @@ fn the_sidebar_changes_only_the_tint_and_inset_of_an_island() {
 }
 
 #[test]
-fn files_secondary_is_its_own_dark_tone_and_stays_readable() {
-    for (scheme, secondary, quiet) in [
-        (ColorScheme::Light, 0x4c5d76, 0x4c5d76),
-        (ColorScheme::Dark, 0xc1cde0, 0xb8c6dc),
+fn files_secondary_uses_quiet_ink_and_stays_readable() {
+    for (scheme, secondary) in [
+        (ColorScheme::Light, 0x575757),
+        (ColorScheme::Dark, 0xb5b5b5),
     ] {
         let theme = Theme {
             scheme,
             ..Theme::default()
         };
         assert_eq!(theme.files_secondary(), Color::opaque(secondary));
-        // Quiet text everywhere else keeps its tone.
-        assert_eq!(theme.palette().quiet, quiet);
+        assert_eq!(theme.palette().quiet, secondary);
         let row = theme.control(ControlRole::Quiet);
         for role in [
             SurfaceRole::Space,
@@ -592,14 +622,8 @@ fn list_details_and_scroll_indicators_stay_visible_in_both_themes() {
 }
 
 #[test]
-fn elevated_surfaces_keep_exact_keylines_light_and_drop_layers() {
+fn floating_surfaces_keep_elevation_without_standard_outlines() {
     use SurfaceRole::*;
-    let stroke = |value| {
-        Some(Stroke {
-            color: Color::hex(value),
-            width: 1.,
-        })
-    };
     let layer = |value, offset_y, blur, spread, inset| Shadow {
         color: Color::hex(value),
         offset_y,
@@ -607,79 +631,105 @@ fn elevated_surfaces_keep_exact_keylines_light_and_drop_layers() {
         spread,
         inset,
     };
-    for (scheme, island_edge, island_near, soft, menu_edge, glints, dialog_far, tab_shadow) in [
+    for (scheme, soft, near, deep) in [
         (
             ColorScheme::Light,
-            0x15233808,
-            &[
-                layer(0x1623340f, 1., 3., 0., false),
-                layer(0xffffff9e, 1., 0., 0., true),
-            ][..],
-            layer(0x1724371f, 3., 12., -1., false),
-            0x24364e1a,
-            [
-                layer(0x1623380a, -1., 0., 0., true),
-                layer(0xfffffff0, 1., 0., 0., true),
-            ],
-            layer(0x0e162a3d, 18., 48., -16., false),
-            layer(0x203f751c, 1., 4., 0., false),
+            layer(0x0000001c, 2., 8., -2., false),
+            layer(0x0000000f, 1., 2., 0., false),
+            layer(0x00000045, 16., 40., -14., false),
         ),
         (
             ColorScheme::Dark,
-            0xffffff0a,
-            &[
-                layer(0x02050a40, 1., 3., 0., false),
-                layer(0xffffff18, 1., 0., 0., true),
-            ][..],
-            layer(0x02050a6b, 3., 12., -1., false),
-            0xffffff1a,
-            [
-                layer(0x00000021, -1., 0., 0., true),
-                layer(0xffffff26, 1., 0., 0., true),
-            ],
-            layer(0x02081599, 22., 62., -16., false),
-            layer(0x00000022, 1., 3., 0., false),
+            layer(0x00000070, 2., 10., -2., false),
+            layer(0x0000004d, 1., 2., 0., false),
+            layer(0x000000a6, 20., 52., -14., false),
         ),
     ] {
         let theme = Theme {
             scheme,
             ..Theme::default()
         };
-        let island = theme.surface(Island);
-        assert_eq!(island.border, stroke(island_edge));
-        assert_eq!(island.border_placement, BorderPlacement::Outside);
-        assert_eq!(island.shadow, Some(soft));
-        assert_eq!(island.shadow_details, island_near);
-
-        let menu = theme.surface(Menu);
-        assert_eq!(menu.border, stroke(menu_edge));
-        assert_eq!(menu.border_placement, BorderPlacement::Outside);
-        assert_eq!(menu.shadow, Some(soft));
-        assert_eq!(menu.shadow_details, &island_near[..1]);
-
-        // Everything that floats shares one pair. No surface stacks two.
-        for role in [Space, SpaceSheet] {
-            let files = theme.surface(role);
-            assert_eq!(
-                (files.shadow, files.shadow_details),
-                (Some(soft), island_near)
-            );
-        }
-        for role in [Popup, Sheet, Dialog] {
+        for role in [Island, Space, SpaceSheet, Popup, Sheet, Menu, Dialog] {
             let face = theme.surface(role);
-            assert_eq!(face.border, stroke(0x1523380d));
+            let (soft, near) = match (role, scheme) {
+                (Space | SpaceSheet, ColorScheme::Light) => (
+                    layer(0x00000030, 2., 16., 0., false),
+                    layer(0x00000018, 0., 4., 0., false),
+                ),
+                (Space | SpaceSheet, ColorScheme::Dark) => (
+                    layer(0x00000078, 2., 14., -1., false),
+                    layer(0x00000050, 0., 3., 0., false),
+                ),
+                _ => (soft, near),
+            };
+            assert_eq!(face.border, None);
+            assert_eq!(
+                theme
+                    .local_surface(role)
+                    .expect("local surface")
+                    .recipe
+                    .border,
+                None
+            );
+            for borders in [BorderPolicy::Defined, BorderPolicy::HighContrast] {
+                assert!(Theme { borders, ..theme }.surface(role).border.is_some());
+            }
             assert_eq!(face.border_placement, BorderPlacement::Outside);
-            let far = if role == Dialog { dialog_far } else { soft };
-            assert_eq!(face.shadow, Some(far));
-            assert_eq!(face.shadow_details, &[island_near[0], glints[0], glints[1]]);
+            assert_eq!(face.shadow, Some(if role == Dialog { deep } else { soft }));
+            if role == Dialog {
+                assert_eq!(face.shadow_details, &[layer(0x00000014, 1., 3., 0., false)]);
+            } else if role == Island && scheme == ColorScheme::Dark {
+                assert_eq!(
+                    face.shadow_details,
+                    &[near, layer(0xffffff0a, 1., 0., 0., true)]
+                );
+            } else {
+                assert_eq!(face.shadow_details, &[near]);
+            }
         }
-
         for borders in [BorderPolicy::Subtle, BorderPolicy::HighContrast] {
             let tab = Theme { borders, ..theme }.surface(SelectedTab);
             assert_eq!(tab.border, None);
-            assert_eq!(tab.shadow, Some(tab_shadow));
+            assert_eq!(tab.shadow, None);
             assert!(tab.shadow_details.is_empty());
             contrast(theme.selected_tab_foreground().rgb, tab.fill.rgb, 4.5);
+        }
+    }
+}
+
+#[test]
+fn files_shadows_match_across_opaque_and_blurred_faces_and_respect_flat_mode() {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        let flat = Theme {
+            elevation: ElevationPolicy::Flat,
+            ..theme
+        };
+        for role in [SurfaceRole::Space, SurfaceRole::SpaceSheet] {
+            let faces = |t: Theme| {
+                [
+                    t.surface(role),
+                    t.blurred_surface(role),
+                    t.local_surface(role).expect("local blur").recipe,
+                ]
+            };
+            let opaque = theme.surface(role);
+            for (raised, flat) in faces(theme).into_iter().zip(faces(flat)) {
+                assert_eq!(raised.shadow, opaque.shadow);
+                assert_eq!(raised.shadow_details, opaque.shadow_details);
+                assert_eq!(raised.border, None);
+                assert_eq!(
+                    flat,
+                    SurfaceRecipe {
+                        shadow: None,
+                        shadow_details: &[],
+                        ..raised
+                    }
+                );
+            }
         }
     }
 }
@@ -695,10 +745,7 @@ fn live_blur_keeps_geometry_and_respects_high_contrast_without_a_bound() {
         for role in ROLES {
             let solid = theme.surface(role);
             let glass = theme.blurred_surface(role);
-            if matches!(
-                role,
-                SurfaceRole::Island | SurfaceRole::Window | SurfaceRole::Space
-            ) {
+            if matches!(role, SurfaceRole::Island | SurfaceRole::Window) {
                 assert!(glass.backdrop.is_some());
                 assert!(glass.fill.alpha < 1.);
                 assert_eq!(
@@ -724,8 +771,8 @@ fn live_blur_keeps_geometry_and_respects_high_contrast_without_a_bound() {
 #[test]
 fn native_window_tints_are_independent_of_local_filter_strength() {
     for (scheme, tint) in [
-        (ColorScheme::Light, Color::new(0xfdfdfe, 0.925)),
-        (ColorScheme::Dark, Color::new(0x16191e, 0.90)),
+        (ColorScheme::Light, Color::new(0xfafafa, 0.925)),
+        (ColorScheme::Dark, Color::new(0x1b1b1b, 0.90)),
     ] {
         let theme = Theme {
             scheme,
@@ -795,15 +842,15 @@ fn local_island_preserves_paper_and_limits_extreme_pixels_before_tinting() {
     for (scheme, min, max, tint) in [
         (
             ColorScheme::Light,
-            [168; 3],
+            [157; 3],
             [255; 3],
-            Color::new(0xffffff, 0.64),
+            Color::new(0xffffff, 0.72),
         ),
         (
             ColorScheme::Dark,
             [0; 3],
-            [68, 78, 118],
-            Color::new(0x3c4451, 0.60),
+            [96; 3],
+            Color::new(0x292929, 0.70),
         ),
     ] {
         let theme = Theme {
@@ -815,7 +862,7 @@ fn local_island_preserves_paper_and_limits_extreme_pixels_before_tinting() {
             .expect("standard contrast");
         assert_eq!((local.min_rgb, local.max_rgb), (min, max));
         assert_eq!(local.recipe.fill, tint);
-        assert_eq!(local.recipe.backdrop.expect("local filter").blur, 10.);
+        assert_eq!(local.recipe.backdrop.expect("local filter").blur, 24.);
         assert!(
             Theme {
                 borders: BorderPolicy::HighContrast,
@@ -917,31 +964,73 @@ fn assert_files_controls(theme: Theme, parent: u32) {
 }
 
 #[test]
-fn a_docked_sidebar_shows_the_desktop_through_the_window_tint_and_stays_readable() {
+fn files_resting_color_is_independent_of_width_desktop_and_filter_availability() {
     for scheme in [ColorScheme::Light, ColorScheme::Dark] {
         let theme = Theme {
             scheme,
             ..Theme::default()
         };
         let solid = theme.surface(SurfaceRole::Space);
-        let glass = theme.blurred_surface(SurfaceRole::Space);
-        assert_eq!(glass.fill.rgb, solid.fill.rgb);
-        let window = theme.blurred_surface(SurfaceRole::Window).fill;
-        let [black, white] = [0, 0xffffff].map(|desktop| {
-            let parents = composite_variants(window, desktop);
-            for parent in parents {
-                for face in composite_variants(glass.fill, parent) {
-                    assert_files_controls(theme, face);
-                }
+        for role in [SurfaceRole::Space, SurfaceRole::SpaceSheet] {
+            assert_eq!(theme.surface(role), solid);
+            assert_eq!(theme.blurred_surface(role), solid);
+            let local = theme.local_surface(role).expect("filtered Files");
+            assert_eq!(local.clear, solid.fill);
+            for blank in composite_variants(local.recipe.fill, theme.palette().paper) {
+                assert_eq!(blank, solid.fill.rgb);
+                assert_files_controls(theme, blank);
             }
-            composite(glass.fill, parents[0])
-        });
-        for shift in [0_u32, 8, 16] {
-            let channel = |rgb: u32| (rgb >> shift) & 255;
-            assert!(channel(white) - channel(black) >= 8);
-            // Whatever is behind the window, the face stays near its solid tone.
-            for face in [black, white] {
-                assert!(channel(face).abs_diff(channel(solid.fill.rgb)) <= 20);
+        }
+    }
+}
+
+#[test]
+fn files_backgrounds_brighten_only_the_sidebar_and_protect_pressed_rows() {
+    use SurfaceRole::*;
+    for (scheme, rgb, panel, alpha, bound) in [
+        (
+            ColorScheme::Light,
+            0xffffff,
+            0xebebeb,
+            0.80,
+            Underlay::Light { min_channel: 192 },
+        ),
+        (
+            ColorScheme::Dark,
+            0x292929,
+            0x202020,
+            0.78,
+            Underlay::Dark { max_channel: 64 },
+        ),
+    ] {
+        let theme = Theme {
+            scheme,
+            accent: Accent::Ember,
+            ..Theme::default()
+        };
+        let glass = Theme {
+            material: Material::Translucent(bound),
+            ..theme
+        };
+        for role in [Panel, Dock(DockSide::Left), Dock(DockSide::Right)] {
+            assert_eq!(theme.surface(role).fill, Color::opaque(panel));
+            assert_eq!(glass.surface(role).fill, Color::new(panel, alpha));
+        }
+        for role in [Space, SpaceSheet] {
+            assert_eq!(theme.surface(role).fill, Color::opaque(rgb));
+            assert_eq!(glass.surface(role).fill, Color::new(rgb, alpha));
+            let local = theme.local_surface(role).expect("filtered Files");
+            let (bounded, filtered) = match scheme {
+                ColorScheme::Light => (0xc0c0c0, 0xa9a9a9),
+                ColorScheme::Dark => (0x404040, 0x2d2d2d),
+            };
+            for (fill, backdrop) in [
+                (glass.surface(role).fill, bounded),
+                (local.recipe.fill, filtered),
+            ] {
+                for face in composite_variants(fill, backdrop) {
+                    assert_local_contrast(theme, role, face);
+                }
             }
         }
     }
@@ -949,55 +1038,27 @@ fn a_docked_sidebar_shows_the_desktop_through_the_window_tint_and_stays_readable
 
 #[test]
 fn files_shows_ink_beneath_it_and_stays_readable() {
-    for (scheme, role, density, visible) in [
-        (ColorScheme::Light, SurfaceRole::SpaceSheet, 0.15, 8),
-        (ColorScheme::Dark, SurfaceRole::SpaceSheet, 0.15, 6),
-        (ColorScheme::Light, SurfaceRole::Space, 0.1, 8),
-        (ColorScheme::Dark, SurfaceRole::Space, 0.1, 6),
-    ] {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
         let theme = Theme {
             scheme,
             ..Theme::default()
         };
-        let p = theme.palette();
-        let local = theme.local_surface(role).expect("standard contrast");
-        assert_eq!(
-            local.recipe.fill.rgb,
-            theme.surface_recipe(role, true).fill.rgb
-        );
-        let low = u32::from_be_bytes([0, local.min_rgb[0], local.min_rgb[1], local.min_rgb[2]]);
-        let high = u32::from_be_bytes([0, local.max_rgb[0], local.max_rgb[1], local.max_rgb[2]]);
-        for pixel in [low, high, p.paper] {
-            for face in composite_variants(local.recipe.fill, pixel) {
-                assert_files_controls(theme, face);
+        for role in [SurfaceRole::Space, SurfaceRole::SpaceSheet] {
+            let local = theme.local_surface(role).expect("standard contrast");
+            for [r, g, b] in [local.min_rgb, local.max_rgb] {
+                for face in composite_variants(local.recipe.fill, u32::from_be_bytes([0, r, g, b]))
+                {
+                    assert_files_controls(theme, face);
+                }
             }
-        }
-        let blank = composite(local.recipe.fill, p.paper);
-        assert_eq!(local.clear, Color::opaque(blank));
-        if role == SurfaceRole::Space {
-            // Text coming and going beneath a dock keeps its resting tint.
-            assert_eq!(local.recipe.fill, theme.blurred_surface(role).fill);
-        }
-        // Ordinary prose stays inside the limits, so its shape survives them.
-        // Prose covers about a tenth of its paper.
-        let prose = composite(Color::new(p.ink, density), p.paper);
-        let inked = composite(local.recipe.fill, prose);
-        for shift in [8_u32, 16] {
-            let channel = |rgb: u32| (rgb >> shift) & 255;
-            assert!((channel(low)..=channel(high)).contains(&channel(prose)));
-            assert!(channel(blank).abs_diff(channel(inked)) >= visible);
-        }
-        for role in ROLES {
-            let expected = matches!(
-                role,
-                SurfaceRole::Island | SurfaceRole::Space | SurfaceRole::SpaceSheet
-            );
-            assert_eq!(theme.local_surface(role).is_some(), expected);
-            let high = Theme {
-                borders: BorderPolicy::HighContrast,
-                ..theme
+            // Check the available range here. The raster tests cover the
+            // nonlinear response to individual prose densities.
+            let (limit, shift) = match scheme {
+                ColorScheme::Light => (0xa9a9a9, 29),
+                ColorScheme::Dark => (0x2d2d2d, 5),
             };
-            assert_eq!(high.local_surface(role), None);
+            let ink = composite(local.recipe.fill, limit);
+            assert_eq!((ink & 255).abs_diff(local.clear.rgb & 255), shift);
         }
     }
 }
@@ -1020,5 +1081,146 @@ fn assert_island_controls(theme: Theme, parent: u32) {
         for icon in [p.ink, p.quiet, p.accent, p.danger] {
             contrast(icon, bg, 3.);
         }
+    }
+}
+
+#[test]
+fn settings_keeps_dialog_contrast_with_a_lighter_local_tint() {
+    use Accent::*;
+    for (scheme, alpha) in [(ColorScheme::Light, 0.74), (ColorScheme::Dark, 0.72)] {
+        for accent in [Lagoon, Ember, Rose, Fern, Nether] {
+            let theme = Theme {
+                scheme,
+                accent,
+                ..Theme::default()
+            };
+            let local = theme.settings_surface().expect("settings");
+            assert_eq!(local.recipe.fill.alpha, alpha);
+            assert_eq!(local.clear, local.recipe.fill.over(theme.palette().paper));
+            for [r, g, b] in [local.min_rgb, local.max_rgb] {
+                for face in composite_variants(local.recipe.fill, u32::from_be_bytes([0, r, g, b]))
+                {
+                    assert_local_contrast(theme, SurfaceRole::Dialog, face);
+                }
+            }
+            let high = Theme {
+                borders: BorderPolicy::HighContrast,
+                ..theme
+            };
+            assert!(high.settings_surface().is_none());
+        }
+    }
+}
+
+#[test]
+fn accents_keep_neutral_containers_and_legible_actions() {
+    use Accent::*;
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let baseline = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        assert_eq!(baseline.accent, Lagoon);
+        for accent in [Lagoon, Ember, Rose, Fern, Nether] {
+            let theme = Theme { accent, ..baseline };
+            let p = theme.palette();
+            assert_eq!(p.focus, p.accent);
+            assert_eq!(
+                p.accent_soft,
+                composite(theme.current(), theme.surface(SurfaceRole::Island).fill.rgb)
+            );
+            assert_ne!(p.accent, p.danger);
+            assert_ne!(p.accent, theme.warning().rgb);
+            assert_eq!(p.danger, baseline.palette().danger);
+            assert_eq!(theme.warning(), baseline.warning());
+            contrast(p.on_accent, p.accent, 4.5);
+            contrast(p.ink, p.selection, 4.5);
+            contrast(p.accent, p.selection, 3.);
+            for bg in [p.paper, p.card, p.hover, p.pressed, p.accent_soft] {
+                for fg in [p.ink, p.accent, p.danger] {
+                    contrast(fg, bg, 4.5);
+                }
+            }
+            let primary = theme.control(ControlRole::Affirmative);
+            assert_eq!(primary.foreground, Color::opaque(0xffffff));
+            for fill in [primary.fill, primary.hover, primary.pressed] {
+                contrast(primary.foreground.rgb, fill.rgb, 4.5);
+                contrast(primary.focus.expect("focus").color.rgb, fill.rgb, 3.);
+            }
+            let high = Theme {
+                borders: BorderPolicy::HighContrast,
+                ..theme
+            };
+            assert_eq!(high.palette().accent, theme.strong().rgb);
+            assert_eq!(high.palette().shortcut, p.ink);
+            for role in ROLES {
+                assert!(high.local_surface(role).is_none());
+                let eligible = samples_backdrop(role) && role != SurfaceRole::Window;
+                let local = theme.local_surface(role);
+                assert_eq!(local.is_some(), eligible);
+                let Some(local) = local else { continue };
+                assert_eq!(Some(local), baseline.local_surface(role));
+                use SurfaceRole::*;
+                let (light, dark) = match role {
+                    Island | Menu | Popup => (0.72, 0.70),
+                    Space | SpaceSheet => (0.66, 0.74),
+                    Panel | Dock(_) => (0.80, 0.78),
+                    Sheet | Dialog => (0.78, 0.76),
+                    _ => panic!("unexpected local face {role:?}"),
+                };
+                assert_eq!(
+                    local.recipe.fill.alpha,
+                    if scheme == ColorScheme::Light {
+                        light
+                    } else {
+                        dark
+                    }
+                );
+                assert_eq!(
+                    local.recipe.backdrop,
+                    Some(Backdrop {
+                        blur: 24.,
+                        saturation: 1.3
+                    })
+                );
+                for channels in [local.min_rgb, local.max_rgb] {
+                    let [r, g, b] = channels;
+                    for face in
+                        composite_variants(local.recipe.fill, u32::from_be_bytes([0, r, g, b]))
+                    {
+                        assert_local_contrast(theme, role, face);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn assert_local_contrast(theme: Theme, role: SurfaceRole, face: u32) {
+    use SurfaceRole::*;
+    let p = theme.palette();
+    let button = theme.control(ControlRole::Quiet);
+    assert_foregrounds(theme, face);
+    match role {
+        Island => assert_island_controls(theme, face),
+        Space | SpaceSheet | Panel | Dock(_) => {
+            assert_files_controls(theme, face);
+            let row = composite(theme.surface(FileRow { active: true }).fill, face);
+            for state in [button.fill, button.hover, button.pressed] {
+                let bg = composite(state, row);
+                contrast(theme.file_row_foreground(true).rgb, bg, 4.5);
+                contrast(p.focus, bg, 3.);
+            }
+        }
+        Menu | Popup | Dialog | Sheet => {
+            let field = theme.surface(Field);
+            contrast(field.border.expect("field outline").color.rgb, face, 3.);
+            for state in [button.fill, button.hover, button.pressed] {
+                contrast(p.shortcut, composite(state, face), 4.5);
+            }
+            let selected = theme.menu_row(ControlRole::Selected);
+            contrast(selected.foreground.rgb, composite(selected.fill, face), 4.5);
+        }
+        _ => panic!("unexpected local face {role:?}"),
     }
 }

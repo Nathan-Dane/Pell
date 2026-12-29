@@ -406,7 +406,9 @@ fn small_controls_are_heavier_for_their_size() {
     }
     assert_eq!(side(Icon::Search, IconSize::Small), 16.);
     assert_eq!(side(Icon::Close, IconSize::Small), 10.);
-    assert_eq!(IconWeight::new(ICON_WEIGHT).0, 600.);
+    assert_eq!(side(Icon::ChevronDown, IconSize::Small), 10.);
+    assert_eq!(side(Icon::Plus, IconSize::Medium), 12.);
+    assert_eq!(IconWeight::new(ICON_WEIGHT).0, 500.);
 }
 
 /// `FolderOpen` as `folder-open`.

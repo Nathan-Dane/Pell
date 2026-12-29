@@ -2,7 +2,7 @@
 //! minimum width and otherwise opens as a sheet over the document. Either can
 //! fill the window's width, which covers the document as a sheet does. This owns
 //! its visibility, focus and controls. The window's browser owns the folder it
-//! shows, and nothing here opens a file or changes a document.
+//! shows. File activation goes through the window's checked open path.
 use super::{
     ButtonKind, ControlId, Host, Palette, button,
     controls::{self, BUTTON_BORDER},
@@ -20,14 +20,14 @@ use pell_design::{
     appearance::SurfaceRole,
     placement::{
         browser::{
-            self, Area, Button, Contents, DEFAULT_WIDTH, LocationRow, PANEL_PADDING, PANEL_RADIUS,
-            Placement, ROW_RADIUS, TOOL_RADIUS,
+            self, Area, Button, Contents, DEFAULT_WIDTH, ListEnd, LocationRow, PANEL_PADDING,
+            PANEL_RADIUS, Placement, ROW_RADIUS, TOOL_RADIUS,
         },
         panels::Bounds,
     },
 };
 use pell_views::{
-    presentation::{Intent, files::labels as text},
+    presentation::{Intent, files::labels as text, sidebar::Location},
     tool::Tool,
     window::browser::Browser,
 };
@@ -51,7 +51,7 @@ const SPLITTER: usize = 5;
 const FIRST_ITEM: usize = 6;
 const CONTROLS: usize = FIRST_ITEM + popup::MAX_ITEMS;
 /// The narrowest place for file messages beside a sheet. The default width
-/// leaves this much in the smallest window. A wider sheet lists them inside.
+/// leaves more in the smallest window. A wider sheet lists them inside.
 const NOTICE_LANE: f32 = 156.;
 
 fn control_id(slot: usize) -> ControlId {
@@ -133,9 +133,22 @@ enum Mode {
     Full,
 }
 
+#[derive(Clone, Copy)]
+struct ListedFocus {
+    generation: u64,
+    row: Option<(u64, pell_views::presentation::sidebar::Target)>,
+}
+
 /// Whether Files is showing. A dock that folds away in a narrow window returns
 /// with the space. Leaving a sheet closes Files, so nothing returns.
 pub(super) struct Sidebar {
+    // Keep an invalidated request until delivery so it can never fall back
+    // to the ordinary focus rule after the tree loses focus.
+    listed: Option<ListedFocus>,
+    // A row change cancels activation, but the key can still repeat.
+    held_enter: bool,
+    held_space: bool,
+    file_key: Option<(u64, pell_views::presentation::sidebar::Target, bool)>,
     open: bool,
     sheet: bool,
     fits: bool,
@@ -161,6 +174,10 @@ pub(super) struct Sidebar {
 impl Default for Sidebar {
     fn default() -> Self {
         Self {
+            listed: None,
+            held_enter: false,
+            held_space: false,
+            file_key: None,
             open: false,
             sheet: false,
             fits: false,
@@ -178,6 +195,63 @@ impl Default for Sidebar {
 }
 
 impl Sidebar {
+    fn press_file(&mut self, entry: pell_views::presentation::sidebar::Target, enter: bool) {
+        // A previous click may finish during this key press. It must not
+        // move focus to an editor that would receive the remaining repeats.
+        self.cancel_activation();
+        if enter {
+            self.held_enter = true;
+        } else {
+            self.held_space = true;
+        }
+        self.file_key = Some((self.epoch, entry, enter));
+    }
+
+    pub(super) fn holds_file_key(&self, key: &str) -> bool {
+        match key {
+            "enter" => self.held_enter,
+            "space" => self.held_space,
+            _ => false,
+        }
+    }
+
+    // Release and consume the press together. A sheet and the window can
+    // share a capture element, so separate callbacks cannot assume an order.
+    fn release_file_key(
+        &mut self,
+        key: &str,
+    ) -> Option<(u64, pell_views::presentation::sidebar::Target)> {
+        match key {
+            "enter" => self.held_enter = false,
+            "space" => self.held_space = false,
+            _ => return None,
+        }
+        let (epoch, entry, enter) = self.file_key.take()?;
+        (enter == (key == "enter") && !self.held_enter && !self.held_space)
+            .then_some((epoch, entry))
+    }
+
+    pub(super) fn deactivate_files(&mut self) {
+        self.held_enter = false;
+        self.held_space = false;
+        self.cancel_activation();
+    }
+
+    fn accepts_file_activation(&mut self) -> bool {
+        if self.held_enter || self.held_space {
+            self.cancel_activation();
+            return false;
+        }
+        true
+    }
+
+    fn cancel_activation(&mut self) {
+        self.file_key = None;
+        if let Some(claim) = &mut self.listed {
+            claim.row = None;
+        }
+    }
+
     fn mode(&self) -> Mode {
         let shown = if self.fits { self.open } else { self.sheet };
         match (shown, self.full, self.fits) {
@@ -299,12 +373,12 @@ impl Sidebar {
     }
 }
 
-/// What stands above the search. Earlier locations are limited, so a folder
-/// inside the picked one can be left without a way back but keeps its name.
+/// What stands above the search. The folder on show is always named. Earlier
+/// locations are limited, so any folder can be without a way back.
 fn location_parts(browser: &Browser) -> LocationRow {
     if browser.can_go_back() {
         LocationRow::CurrentWithBack
-    } else if browser.is_below_picked() {
+    } else if browser.state().is_some() {
         LocationRow::Current
     } else {
         LocationRow::Hidden
@@ -408,6 +482,7 @@ impl Host {
         self.files.is_some()
             && self.panel.is_none()
             && self.dialog.is_none()
+            && self.opening.is_none()
             && !self.file_locked()
             && self.file_lifecycle.review().is_none()
     }
@@ -461,15 +536,14 @@ impl Host {
 
     /// Match the sidebar to the window before anything is placed.
     pub(super) fn settle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Without a document Files stays hidden. Its form, width, search and
-        // place wait here until the next one arrives.
-        if self.files.is_none() || self.window_empty() {
+        if self.files.is_none() {
             self.sidebar.popup = None;
             return;
         }
-        // A decision or native picker replaces what covers the document. A menu
-        // from the header opens over it.
+        // A decision, a native picker or the progress of a launch replaces what
+        // covers the document. A menu from the header opens over it.
         let replaced = self.dialog.is_some()
+            || self.opening.is_some()
             || (self.file_locked() && !self.settings_open())
             || self.file_lifecycle.review().is_some();
         let mut changed = replaced && self.sidebar.dismiss_sheet();
@@ -493,10 +567,6 @@ impl Host {
             self.modal_press = None;
         }
         self.settle_popup(window, cx);
-        if self.sidebar.visible() {
-            let fits = self.sidebar_contents(window, cx).visible_rows;
-            self.fit_tree(fits, window);
-        }
     }
 
     /// Where everything goes inside the open panel.
@@ -585,12 +655,55 @@ impl Host {
         }
     }
 
+    pub(super) fn cancel_listed_focus(&mut self) {
+        self.sidebar.cancel_activation();
+    }
+
+    pub(super) fn returned_to_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar.visible() {
+            self.sessions.browser_mut().refresh_if_idle();
+            self.run_browser(window, cx);
+        }
+    }
+
+    pub(super) fn listed_delivery(
+        &mut self,
+        generation: u64,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<bool> {
+        let claim = self.sidebar.listed?;
+        if claim.generation != generation {
+            return None;
+        }
+        self.sidebar.listed = None;
+        Some(claim.row.is_some_and(|(epoch, entry)| {
+            self.sidebar_current(epoch)
+                && self.sidebar.visible()
+                && !self.sidebar.picking
+                && self.sidebar.drag.is_none()
+                && !cx.has_active_drag()
+                && window.is_window_active()
+                && self
+                    .tree_focus()
+                    .is_some_and(|tree| tree.is_focused(window))
+                && self.focused_file() == Some(entry)
+        }))
+    }
+
     fn sidebar_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.escape_sidebar_drag(event, window, cx) {
             return;
         }
+        // In a sheet this handler can run before the window repeat guard.
+        if self.sidebar.holds_file_key(&event.keystroke.key) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         // Controls see this key later and can start their own press.
         files::retire_press(&mut self.modal_press, event);
+        files::retire_press(&mut self.sidebar.file_key, event);
         if self.search_composing(window, cx) {
             // The window must not move focus either. Other keys still reach
             // the platform, which may turn them into text.
@@ -733,6 +846,7 @@ impl Host {
     fn location_row(
         &mut self,
         place: browser::Location,
+        location: Option<&Location>,
         origin: (f32, f32),
         live: bool,
         p: Palette,
@@ -750,9 +864,8 @@ impl Host {
             };
             row.push(self.tool(tool, origin, live, p, cx));
         }
-        let location = self.sessions.browser().location();
         let (name, path) = location.map_or_else(Default::default, |location| {
-            (location.label, location.full_path)
+            (location.label.clone(), location.full_path.clone())
         });
         let tool = ToolButton {
             slot: BROWSE,
@@ -806,13 +919,14 @@ impl Host {
     fn sidebar_tools(
         &mut self,
         contents: &Contents,
+        location: Option<&Location>,
         origin: (f32, f32),
         live: bool,
         p: Palette,
         cx: &Context<Self>,
     ) -> Vec<Stateful<Div>> {
         let mut tools = contents.location.map_or_else(Vec::new, |place| {
-            self.location_row(place, origin, live, p, cx)
+            self.location_row(place, location, origin, live, p, cx)
         });
         tools.extend(self.search_face(&contents.search, origin, live, p, cx));
         if let Some(clear) = contents.search.clear {
@@ -829,7 +943,6 @@ impl Host {
             };
             tools.push(self.tool(tool, origin, live, p, cx));
         }
-        let location = self.sessions.browser().location();
         let tool = ToolButton {
             slot: SORT,
             label: location
@@ -897,8 +1010,25 @@ impl Host {
         let notices = NoticePlace::new(&self.sidebar, &place);
         let contents = self.sidebar_contents(window, cx);
         let origin = (place.panel.left, place.panel.top);
-        let tools = self.sidebar_tools(&contents, origin, live, p, cx);
-        let body = self.tree_body(&contents, live, p, window, cx);
+        // Describing it builds its path, so do that once for everything here.
+        let location = self.sessions.browser().location();
+        let location = location.as_ref();
+        let tools = self.sidebar_tools(&contents, location, origin, live, p, cx);
+        // A dock's messages are in the document pane.
+        let warnings = (notices == NoticePlace::InSheet)
+            .then(|| self.sheet_warnings(contents.list.width, p, window))
+            .flatten();
+        let end = if warnings.is_some() {
+            ListEnd::Messages
+        } else {
+            ListEnd::Panel
+        };
+        let shown = tree::Shown {
+            contents: &contents,
+            end,
+            location,
+        };
+        let body = self.tree_body(&shown, live, p, window, cx);
         let role = if mode == Mode::Dock {
             SurfaceRole::Space
         } else {
@@ -927,15 +1057,6 @@ impl Host {
         // Outside the panel's clip, so its shadow survives.
         let root =
             root.children(backdrop.map(|face| within(div(), place.panel, (0., 0.)).child(face)));
-        // A dock's messages are in the document pane.
-        let warnings = (notices == NoticePlace::InSheet)
-            .then(|| self.sheet_warnings(contents.tree.width, p, window))
-            .flatten();
-        // The tree's whole rows can leave part of this space unused.
-        let slot = Area {
-            height: place.panel.bottom() - PANEL_PADDING - contents.tree.top,
-            ..contents.tree
-        };
         let panel = within(panel, place.panel, (0., 0.))
             .rounded(px(PANEL_RADIUS))
             .overflow_hidden()
@@ -943,7 +1064,7 @@ impl Host {
             .text_size(px(pell_design::LABEL_SIZE))
             .children(tools)
             .child(
-                within(div(), slot, origin)
+                within(div(), contents.list, origin)
                     .flex()
                     .flex_col()
                     .child(body)
@@ -991,6 +1112,7 @@ impl Host {
                 // scroll.
                 .min_h_0()
                 .mt(px(pell_design::ISLAND_INSET))
+                .mb(px(PANEL_PADDING))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
@@ -1022,7 +1144,7 @@ mod tests {
     use super::*;
     use crate::frame::{Messages, messages};
     use pell_views::{
-        operations::{FileCompletion, FileKind, FileLifecycle, PickerCompletion},
+        operations::{FileCompletion, FileKind, FileLifecycle, OpenResult, PickerCompletion},
         presentation::{
             Affinity, Anchor, Presenter, Selection,
             files::{Files, Opened},
@@ -1086,17 +1208,78 @@ mod tests {
     }
 
     #[test]
-    fn a_dock_returns_with_its_width_after_an_empty_window() {
+    fn a_dock_keeps_its_width_when_the_last_document_closes() {
         let mut sidebar = wide();
         sidebar.show();
         sidebar.width = 300.;
-        // Closing the last tab leaves a dock alone. Nothing settles until
-        // the next document, by which time the window may be narrower.
-        sidebar.dismiss_sheet();
+        // Closing the last tab leaves a dock alone, and it still follows the
+        // window. An idle one folds away and returns with the space.
+        assert!(!sidebar.dismiss_sheet());
+        assert_eq!(sidebar.mode(), Mode::Dock);
         assert!(sidebar.settle(false, false));
         assert_eq!(sidebar.mode(), Mode::Hidden);
         sidebar.settle(true, false);
         assert_eq!((sidebar.mode(), sidebar.width), (Mode::Dock, 300.));
+    }
+
+    #[test]
+    fn files_work_in_an_empty_window_until_the_first_file_opens() -> io::Result<()> {
+        let folder = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-empty-window-{}", std::process::id()));
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("first.txt"), "first")?;
+        for resized in [false, true] {
+            let mut w = WindowSessions::empty();
+            let browser = w.browser_mut();
+            assert_eq!(location_parts(browser), LocationRow::Hidden);
+            let picker = browser.begin_choice();
+            assert!(browser.finish_choice(picker, Some(folder.clone())));
+            while let Some(work) = browser.next_work() {
+                browser.deliver(work.run());
+            }
+            assert_eq!(location_parts(browser), LocationRow::Current);
+
+            // Nothing shows Files but its button. Escape hides it from inside.
+            let mut sidebar = wide();
+            assert_eq!(sidebar.mode(), Mode::Hidden);
+            sidebar.show();
+            assert_eq!(sidebar.mode(), Mode::Dock);
+            let outside = escape(sidebar.covers_narrow(), Focus::Outside);
+            assert_eq!(outside, None, "a dock leaves the buttons alone");
+            let inside = escape(sidebar.covers_narrow(), Focus::Files);
+            assert_eq!(inside, Some(Escape::Close));
+            sidebar.close();
+            assert_eq!(sidebar.mode(), Mode::Hidden);
+            sidebar.show();
+
+            // A narrow window turns a dock in use into a sheet and back.
+            if resized {
+                assert!(sidebar.settle(false, true));
+                assert_eq!(sidebar.mode(), Mode::Sheet);
+                assert!(blocked(false, sidebar.covers(), false), "buttons wait");
+                let outside = escape(sidebar.covers_narrow(), Focus::Outside);
+                assert_eq!(outside, Some(Escape::Close));
+                assert!(sidebar.settle(true, true));
+                assert_eq!(sidebar.mode(), Mode::Dock);
+                sidebar.settle(false, true);
+            }
+
+            assert!(w.active().is_none());
+            let entry = w.browser().row(0).expect("first.txt").target;
+            let work = w.start_listed_open(&entry, true).expect("open");
+            let OpenResult::Opened(opened, true) = w.finish_open(work.execute(native())) else {
+                panic!("an ordinary open that takes focus")
+            };
+            w.add(opened.into());
+            // The document uncovers itself, and a dock stays beside it.
+            sidebar.dismiss_sheet();
+            let after = if resized { Mode::Hidden } else { Mode::Dock };
+            assert_eq!(sidebar.mode(), after);
+            assert_eq!(w.items().count(), 1);
+            assert!(w.active().is_some_and(|screen| !screen.dirty()));
+        }
+        fs::remove_dir_all(folder)
     }
 
     #[test]
@@ -1118,7 +1301,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_inside_the_picked_one_keeps_its_name_without_a_way_back() {
+    fn the_folder_on_show_is_named_with_or_without_a_way_back() {
         let temporary = std::env::temp_dir()
             .canonicalize()
             .expect("temporary folder");
@@ -1134,7 +1317,12 @@ mod tests {
         let picker = browser.begin_choice();
         assert!(browser.finish_choice(picker, Some(root.clone())));
         finish(&mut browser);
-        assert_eq!(location_parts(&browser), LocationRow::Hidden);
+        assert_eq!(location_parts(&browser), LocationRow::Current);
+        let named = |browser: &Browser| browser.location().expect("location").label;
+        assert_eq!(
+            Some(named(&browser).as_str()),
+            root.file_name().and_then(|name| name.to_str())
+        );
         for _ in 0..9 {
             let inner = browser.row(0).expect("inner folder").target;
             assert!(browser.enter(&inner));
@@ -1147,7 +1335,7 @@ mod tests {
             finish(&mut browser);
         }
         assert_eq!(location_parts(&browser), LocationRow::Current);
-        assert_eq!(browser.location().expect("location").label, "1");
+        assert_eq!(named(&browser), "1");
         // The picked folder is one visit away, and Back returns from it.
         let picked = browser.places()[0].target;
         assert!(browser.visit_place(&picked));
@@ -1370,7 +1558,7 @@ mod tests {
             end: client,
         };
         let mut sidebar = Sidebar::default();
-        for (client, start) in [(734., None), (735., Some(274.)), (1080., Some(274.))] {
+        for (client, start) in [(734., None), (735., Some(260.)), (1080., Some(260.))] {
             let place = sidebar.place(gpui::size(px(client), px(720.)), px(0.));
             let fits = place.docked;
             assert_eq!(fits, start.is_some());
@@ -1394,10 +1582,11 @@ mod tests {
         use pell_design::placement::panels::MAX_WIDTH;
         for (client, saved, beside) in [
             (430., DEFAULT_WIDTH, true),
-            (430., 275., false),
+            (430., 284., true),
+            (430., 285., false),
             (430., MAX_WIDTH, false),
-            (575., MAX_WIDTH, false),
-            (576., MAX_WIDTH, true),
+            (565., MAX_WIDTH, false),
+            (566., MAX_WIDTH, true),
             (734., MAX_WIDTH, true),
         ] {
             let sidebar = Sidebar {

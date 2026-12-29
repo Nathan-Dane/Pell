@@ -71,7 +71,10 @@ fn typing_never_waits_for_a_stalled_worker() {
         Some(Protection {
             durable: None,
             lag: 502,
+            owed: true,
+            pending: true,
             failure: None,
+            ..Protection::default()
         })
     );
     assert_eq!(session.document().content().len_bytes(), 1000);
@@ -311,23 +314,16 @@ mod stored {
         // The last durable reply is still unread when the worker stops.
         drop(worker);
 
-        assert_eq!(
-            session.refresh_protection(),
-            Some(Protection {
-                durable: Some(2),
-                lag: 0,
-                failure: Some(ErrorKind::BrokenPipe),
-            })
-        );
+        let last = session.refresh_protection().expect("protected");
+        assert_eq!(last.durable, Some(2));
+        assert_eq!(last.draft, Some(draft));
+        assert_eq!(last.lag, 0);
+        assert_eq!(last.failure, Some(ErrorKind::BrokenPipe));
         type_at_end(&mut session, "!");
         assert_eq!(text(&session), "xyz!");
         assert_eq!(
             session.refresh_protection(),
-            Some(Protection {
-                durable: Some(2),
-                lag: 1,
-                failure: Some(ErrorKind::BrokenPipe),
-            })
+            Some(Protection { lag: 1, ..last })
         );
         assert_recovers(dir.path(), draft, 2, "\u{feff}xyz");
     }

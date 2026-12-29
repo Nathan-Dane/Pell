@@ -178,13 +178,15 @@ impl Host {
             }
         }
 
-        let body = kit::surface(p)
+        let body = div()
+            .flex()
+            .flex_col()
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .text_color(rgb(p.ink))
             .size_full()
             .rounded(px(16.))
             .overflow_hidden()
-            .p_0()
-            .gap_0()
-            .bg(rgb(kit::ground(p)))
             .id("style-panel")
             .occlude()
             .track_focus(&focus)
@@ -326,7 +328,13 @@ impl Host {
         }
         self.tabs.styles.viewport = Some(viewport);
         self.tabs.styles.stops = stops;
-        body.into_any_element()
+        self.local
+            .layer
+            .floating_shell(p, pell_design::appearance::SurfaceRole::Popup, 16.)
+            .relative()
+            .size_full()
+            .child(body)
+            .into_any_element()
     }
 
     fn style_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -815,11 +823,7 @@ impl Builder<'_, '_> {
         let mut start = 0;
         while start < panel.tiles.len() {
             let group = panel.tiles[start].group;
-            let ground = if kit::dark(self.p) {
-                0x3b4658
-            } else {
-                0xf0f3f9
-            };
+            let ground = kit::well(self.p);
             let count = panel.tiles[start..]
                 .iter()
                 .take_while(|t| t.group == group)
@@ -994,7 +998,7 @@ impl Builder<'_, '_> {
                 secondary(self.button(
                     Command::Save,
                     l::SAVE,
-                    Kind::Quiet,
+                    Kind::InlineAffirmative,
                     Action::Apply(Intent::Update),
                 ))
                 .aria_label(l::UPDATE),
@@ -1004,14 +1008,18 @@ impl Builder<'_, '_> {
             .child(secondary(self.button(
                 Command::New,
                 if own || narrow { l::NEW_SHORT } else { l::NEW },
-                if edited { Kind::Quiet } else { Kind::Disabled },
+                if edited {
+                    Kind::InlineAffirmative
+                } else {
+                    Kind::Disabled
+                },
                 Action::Ask(Question::Name, l::MY_STYLE.into()),
             )))
             .child(secondary(self.button(
                 Command::Default,
                 l::DEFAULT,
                 if can_default {
-                    Kind::Quiet
+                    Kind::InlineAffirmative
                 } else {
                     Kind::Disabled
                 },

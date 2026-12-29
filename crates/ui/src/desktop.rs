@@ -53,7 +53,6 @@ struct NativeState {
     rebuild: crate::content::table::Rebuild,
     scroll: ScrollHandle,
     byte_metrics: crate::content::ByteMetrics,
-    failure: Option<&'static str>,
 }
 
 impl NativeState {
@@ -61,12 +60,10 @@ impl NativeState {
         &mut self,
         scroll: &mut ScrollHandle,
         byte_metrics: &mut crate::content::ByteMetrics,
-        failure: &mut Option<&'static str>,
         viewport: impl FnOnce(&mut editor::SavedViewport),
     ) {
         std::mem::swap(&mut self.scroll, scroll);
         std::mem::swap(&mut self.byte_metrics, byte_metrics);
-        std::mem::swap(&mut self.failure, failure);
         viewport(&mut self.viewport);
     }
 }
@@ -97,6 +94,8 @@ pub(super) struct Tabs {
     /// The painted document status, local to its pane. Its details open above it.
     pub status: Option<pell_design::placement::LowerBounds>,
     pub pristine: bool,
+    pub(super) rechecked: bool,
+    pub(super) recheck_focus: bool,
 }
 
 impl Tabs {
@@ -107,14 +106,6 @@ impl Tabs {
     /// Changes when the mounted document or menu does, which retires presses.
     pub(super) fn epoch(&self) -> u64 {
         self.epoch
-    }
-
-    /// A failure without a comparison waits with its tab's native state.
-    fn set_failure(&mut self, id: OpenId, message: Option<&'static str>) {
-        self.parked
-            .get_mut(&id)
-            .expect("inactive tab keeps its native state")
-            .failure = message;
     }
 
     pub fn reset_scroll(&self, id: OpenId) {
@@ -197,7 +188,8 @@ impl Host {
         if !self.file_in_flight() {
             self.file_lifecycle.dismiss();
         }
-        reason.finish(&mut self.file_notice);
+        self.file_failure = None;
+        self.file_notice.mounted(&self.sessions, reason);
         self.remember_current();
         self.recheck_file(cx);
         self.focus_screen(window, cx);
@@ -233,11 +225,13 @@ impl Host {
         // Retire input against the outgoing document before it is parked.
         self.end_input(window, cx);
         let previous = self.sessions.active_id();
+        if previous == Some(id) {
+            self.sessions.window_returned();
+        }
         // Choosing the visible tab leaves a blank first note replaceable.
         let pristine = self.tabs.pristine && previous == Some(id);
-        let mut review = None;
-        if previous != Some(id) && self.sessions.activate(id) {
-            review = self.sessions.take_review(id);
+        let switched = previous != Some(id) && self.sessions.activate(id);
+        if switched {
             let native = self.tabs.unpark(id);
             let outgoing = self.exchange(native);
             if let Some(previous) = previous {
@@ -246,7 +240,7 @@ impl Host {
         }
         self.mounted(reason, window, cx);
         self.tabs.pristine = pristine;
-        if let Some(review) = review {
+        if switched && let Some(review) = self.sessions.take_review(id) {
             self.restore_file_review(review, window, cx);
         }
     }
@@ -255,12 +249,9 @@ impl Host {
     fn exchange(&mut self, mut native: NativeState) -> NativeState {
         self.rebuild.unmount(self.table.take());
         std::mem::swap(&mut self.rebuild, &mut native.rebuild);
-        native.exchange(
-            &mut self.scroll,
-            &mut self.tabs.byte_metrics,
-            &mut self.file_failure,
-            |viewport| self.editor.exchange(viewport),
-        );
+        native.exchange(&mut self.scroll, &mut self.tabs.byte_metrics, |viewport| {
+            self.editor.exchange(viewport)
+        });
         native
     }
 
@@ -277,10 +268,13 @@ impl Host {
             && self
                 .sessions
                 .active()
-                .is_some_and(|current| !current.dirty() && current.path().is_none());
+                .is_some_and(|current| !current.needs_confirmation() && current.path().is_none());
         let screen = Screen::from(opened);
         let outgoing = self.exchange(NativeState::default());
         if replace {
+            if let Some(owner) = self.sessions.active_id() {
+                self.file_notice.remove_save(owner);
+            }
             self.sessions.replace_active(screen);
         } else {
             let previous = self.sessions.active_id();
@@ -308,32 +302,20 @@ impl Host {
     }
 
     pub(super) fn settle_parked_save(&mut self, owner: OpenId, result: FileCompletion) {
-        let details = self
-            .sessions
-            .items()
-            .find(|(id, _)| *id == owner)
-            .and_then(|(_, screen)| {
-                let name = screen.details()?.identity.name.clone();
-                Some((name, screen.path()))
-            });
         match result {
             FileCompletion::Saved => {
-                if let Some((_, Some(path))) = details {
+                if let Some(path) = self
+                    .sessions
+                    .items()
+                    .find(|(id, _)| *id == owner)
+                    .and_then(|(_, screen)| screen.path())
+                {
                     self.tabs.remember(&path);
                 }
             }
             FileCompletion::Failed => {
-                let message = self
-                    .sessions
-                    .take_parked_error(owner)
-                    .map(|(kind, error)| super::files::failure(kind, error));
-                if !self.sessions.holds_review(owner) {
-                    self.tabs.set_failure(owner, message);
-                }
-                if let (Some((name, _)), Some(message)) = (details, message) {
-                    self.file_notice
-                        .replace(Some(frame::FileNotice::named(name, message)));
-                }
+                // Only an outstanding review needs to retain its lifecycle.
+                let _ = self.sessions.take_parked_error(owner);
             }
             // A leave decision keeps its tab mounted. Reads never park here.
             FileCompletion::Proceed(_)
@@ -361,15 +343,25 @@ impl Host {
                     return;
                 };
                 // The successor is active. The displaced state was the closed tab's.
-                let review = self.sessions.take_review(id);
                 let native = self.tabs.unpark(id);
                 drop(self.exchange(native));
                 self.mounted(Mount::Automatic, window, cx);
-                if let Some(review) = review {
+                if let Some(review) = self.sessions.take_review(id) {
                     self.restore_file_review(review, window, cx);
                 }
             }
+            CloseStep::Changed(id) => {
+                self.sessions.end_attempt(&mut self.file_lifecycle);
+                if self.sessions.active_id() == Some(id) {
+                    self.focus_screen(window, cx);
+                } else {
+                    self.mount_tab(id, Mount::Automatic, window, cx);
+                }
+                self.file_failure = Some(text::CLOSE_CHANGED);
+                cx.notify();
+            }
             CloseStep::Stale => {
+                self.sessions.end_attempt(&mut self.file_lifecycle);
                 self.focus_screen(window, cx);
                 cx.notify();
             }
@@ -393,8 +385,13 @@ impl Host {
         self.mounted(Mount::Automatic, window, cx);
     }
 
-    pub(super) fn cancel_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.sessions.cancel_close() {
+    pub(super) fn restore_close_focus(
+        &mut self,
+        origin: Option<OpenId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = origin {
             self.mount_tab(id, Mount::CancelClose, window, cx);
         } else {
             self.focus_screen(window, cx);
@@ -1008,7 +1005,13 @@ impl Host {
 
     /// Resizing and finished file work change what an open menu may offer.
     /// Update it after this render, before the next input arrives.
-    pub(super) fn follow_commands(&self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn follow_commands(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.tabs.rechecked) && self.tabs.list.is_some() {
+            let host = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = host.update(cx, |host, cx| host.refresh_tab_list(window, cx));
+            });
+        }
         let stale = self.tabs.menu.as_ref().is_some_and(|menu| {
             self.command_rows(menu.page)
                 .is_some_and(|next| !same_commands(&menu.rows, &next))
@@ -1527,6 +1530,29 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        // The comparison callback has no Window. Restore focus once the
+        // new controls have been painted, before the next input.
+        if std::mem::take(&mut self.tabs.recheck_focus) {
+            let host = cx.weak_entity();
+            let active = self.sessions.active_id();
+            let scope = self.file_scope();
+            window.defer(cx, move |window, cx| {
+                let _ = host.update(cx, |host, cx| {
+                    if active != host.sessions.active_id() || scope != host.file_scope() {
+                        return;
+                    }
+                    if let Some(focus) = host.file_review_focus() {
+                        window.focus(focus, cx);
+                    } else if let Some(dialog) = &host.dialog {
+                        window.focus(&dialog.cancel, cx);
+                    } else if let Some(panel) = &host.panel {
+                        window.focus(&panel.focus, cx);
+                    } else if !host.menu_open() {
+                        host.focus_screen(window, cx);
+                    }
+                });
+            });
+        }
         let chrome = self.chrome(window);
         let client = window.viewport_size().width;
         let icons = client > px(COMPACT_WIDTH);
@@ -1698,7 +1724,7 @@ impl Host {
                     let fitted = fit_title(name, folder, tabs[index].shared, room, |text| {
                         title_width(window, text)
                     });
-                    let label = text::tab_name(title, tab.modified);
+                    let label = tab.status.label(title);
                     let ink = if tab.active {
                         tab_ink(p, true)
                     } else {
@@ -2195,7 +2221,11 @@ fn tab_hint(details: &FileDetails<'_>) -> String {
     let file = &details.identity;
     format!(
         "{}\n{}",
-        text::tab_name(&file.name, file.modified),
+        if !file.modified && details.needs_confirmation() {
+            text::save_reason(&file.name, details.state())
+        } else {
+            text::tab_name(&file.name, file.modified)
+        },
         details.destination_label()
     )
 }
@@ -2577,16 +2607,17 @@ mod tests {
 
     #[test]
     fn a_focused_file_or_plus_folded_over_files_continues_on_more() {
-        let wide = document_header(header_input(1080., 0, 43.));
+        let wide = document_header(header_input(1080., 0, 49.));
         for held in [Held::File, Held::Plus] {
             assert_eq!(stand_in(&wide, held), None);
         }
-        // File folds first, and plus only when there is less room still.
-        let narrow = document_header(header_input(430., 0, 42.));
+        // With File folded, 154.75 px remain for a 104 px tab, a 2 px gap
+        // and the overflow count. One more pixel folds Plus into More.
+        let narrow = document_header(header_input(430., 0, 48.));
         assert_eq!(stand_in(&narrow, Held::File), Some(MORE));
         assert!(!search_takes(&narrow, Held::File));
         assert_eq!(stand_in(&narrow, Held::Plus), None);
-        let narrowest = document_header(header_input(430., 0, 43.));
+        let narrowest = document_header(header_input(430., 0, 49.));
         for held in [Held::File, Held::Plus] {
             assert_eq!(stand_in(&narrowest, held), Some(MORE));
             assert!(!search_takes(&narrowest, held));
@@ -3132,12 +3163,9 @@ mod tests {
     fn native_state_follows_its_tab_and_retires_with_it() {
         // Stand in for the fields `Host` mounts, which need a window to build.
         fn mount(mounted: &mut NativeState, mut next: NativeState) -> NativeState {
-            next.exchange(
-                &mut mounted.scroll,
-                &mut mounted.byte_metrics,
-                &mut mounted.failure,
-                |viewport| std::mem::swap(viewport, &mut mounted.viewport),
-            );
+            next.exchange(&mut mounted.scroll, &mut mounted.byte_metrics, |viewport| {
+                std::mem::swap(viewport, &mut mounted.viewport)
+            });
             next
         }
         let at = |y| gpui::point(px(0.), px(y));
@@ -3148,7 +3176,6 @@ mod tests {
         mounted.viewport.offset = at(120.);
         mounted.scroll.set_offset(gpui::point(px(-87.), px(-40.)));
         mounted.byte_metrics = crate::content::ByteMetrics::fixture(first, px(850.));
-        mounted.failure = Some("first");
 
         // A new tab starts clean and leaves the previous state parked.
         let second = workspace.add(untitled());
@@ -3157,7 +3184,6 @@ mod tests {
         assert_eq!(mounted.viewport.offset, at(0.));
         assert_eq!(mounted.scroll.offset(), at(0.));
         assert_eq!(mounted.byte_metrics.width(), None);
-        assert_eq!(mounted.failure, None);
         mounted.viewport.offset = at(7.);
         mounted.viewport.follow = true;
         mounted.scroll.set_offset(at(-9.));
@@ -3171,7 +3197,6 @@ mod tests {
         assert!(!mounted.viewport.follow);
         assert_eq!(mounted.scroll.offset(), gpui::point(px(-87.), px(-40.)));
         assert_eq!(mounted.byte_metrics.width(), Some(px(850.)));
-        assert_eq!(mounted.failure, Some("first"));
 
         // Closing the mounted tab restores its successor and keeps nothing else.
         workspace.begin_tab_close();
@@ -3183,7 +3208,6 @@ mod tests {
         assert!(mounted.viewport.follow);
         assert_eq!(mounted.scroll.offset(), at(-9.));
         assert_eq!(mounted.byte_metrics.width(), Some(px(515.)));
-        assert_eq!(mounted.failure, None);
         assert!(tabs.parked.is_empty());
     }
 

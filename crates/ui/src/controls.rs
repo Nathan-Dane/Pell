@@ -348,8 +348,8 @@ pub(super) fn control_face(
                         .justify_center()
                         .rounded(checkbox_glyph_radius(p.theme.shape.control_radius))
                         .border_1()
-                        .border_color(rgb(p.accent))
-                        .when(done, |el| el.bg(rgb(p.accent)).child(check(p))),
+                        .border_color(rgb(if done { p.accent_solid } else { p.accent }))
+                        .when(done, |el| el.bg(rgb(p.accent_solid)).child(check(p))),
                 )
                 .child(
                     div()
@@ -367,7 +367,7 @@ pub(super) fn control_face(
 
 /// The tick inside a done task's box.
 pub(super) fn check(p: Palette) -> impl IntoElement {
-    icon::icon(Icon::Check, IconSize::Medium, p.on_accent)
+    icon::icon(Icon::Check, IconSize::Medium, p.on_accent_solid)
 }
 
 #[cfg(any(windows, test))]

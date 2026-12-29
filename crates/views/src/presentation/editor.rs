@@ -1,8 +1,11 @@
 use super::{Model, PaneView, Presenter};
 use crate::source::{Composition, Pane, Selection, Target};
 use crate::{EditIntent, SAMPLE, dispatch, en, sample_text};
+use pell_actions::command::DocumentText;
 use pell_actions::draft::RestoredSession;
-use pell_actions::{EDITABLE_LIMIT, EditOutcome, Rejection, Session, Snapshot};
+use pell_actions::{
+    EDITABLE_LIMIT, Edit, EditOutcome, HistoryCommand, Rejection, Session, Snapshot,
+};
 use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
@@ -41,6 +44,7 @@ pub(super) struct EditorSession {
     pub(super) write_gate: Arc<super::files::WriteGate>,
     /// A refused save found this. It also limits what a comparison may offer.
     pub(super) disk_conflict: Option<super::files::DiskConflict>,
+    pub(super) save_refusal: Option<Box<super::files::SaveRefusal>>,
     /// The last recheck found this. It is only a warning.
     pub(super) disk_notice: Option<super::files::DiskConflict>,
 }
@@ -77,6 +81,44 @@ struct Opening {
 }
 
 impl Presenter {
+    pub(crate) fn document_snapshot(&self) -> Option<Snapshot> {
+        match &self.0 {
+            Model::Editor(e) if e.session.source_only() => Some(e.session.actions.snapshot()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn document_text(&self) -> Result<DocumentText, Rejection> {
+        let Model::Editor(e) = &self.0 else {
+            return Err(Rejection::Unavailable);
+        };
+        Ok(DocumentText {
+            snapshot: self.document_snapshot().ok_or(Rejection::Unavailable)?,
+            text: e.session.text(),
+        })
+    }
+
+    pub(crate) fn edit_document(
+        &mut self,
+        expected: Snapshot,
+        edit: Edit<'_>,
+    ) -> Result<EditOutcome, Rejection> {
+        let Model::Editor(e) = &mut self.0 else {
+            return Err(Rejection::Unavailable);
+        };
+        if e.pane.composition.is_some() {
+            return Err(Rejection::Busy);
+        }
+        let history = match edit {
+            Edit::Undo => Some(HistoryCommand::Undo),
+            Edit::Redo => Some(HistoryCommand::Redo),
+            Edit::Replace { .. } => None,
+        };
+        let outcome = e.session.actions.apply(expected, edit)?;
+        e.settle(&outcome, history);
+        Ok(outcome)
+    }
+
     /// This projection is specific to the bundled fixture.
     pub fn sample(session: Session) -> Self {
         assert!(
@@ -135,6 +177,7 @@ impl Presenter {
             saved: None,
             write_gate: Arc::default(),
             disk_conflict: None,
+            save_refusal: None,
             disk_notice: None,
         };
         let pane = PaneState::new(&session);
@@ -447,19 +490,27 @@ impl Editor {
     pub fn edit(&mut self, target: EditTarget, edit: EditIntent) -> Result<EditOutcome, Rejection> {
         self.check_edit(target, edit)?;
         let outcome = dispatch(&mut self.session.actions, target.snapshot, edit)?;
-        if let EditIntent::History(command) = edit
+        let history = match edit {
+            EditIntent::History(command) => Some(command),
+            EditIntent::Toggle(_) => None,
+        };
+        self.settle(&outcome, history);
+        Ok(outcome)
+    }
+
+    fn settle(&mut self, outcome: &EditOutcome, history: Option<HistoryCommand>) {
+        if let Some(command) = history
             && let Some(table) = &mut self.pane.table
             && outcome.delta().is_some()
         {
             table.history(outcome.snapshot(), command);
         }
         self.pane
-            .observe(&outcome)
+            .observe(outcome)
             .expect("editor delivers each external edit in order");
         if self.pane.view == PaneView::SampleNote && !note_available(&self.session.text()) {
             self.switch(PaneView::SOURCE);
         }
-        Ok(outcome)
     }
 
     /// An ordinary note has nothing to report until it approaches the limit.

@@ -64,7 +64,7 @@ impl Metrics {
 pub struct Preview {
     pub grid: Resolved,
     pub metrics: Metrics,
-    theme: Theme,
+    palette: TablePalette,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,7 +77,11 @@ pub struct Glyph {
 
 impl Style {
     pub fn preview(&self, theme: Theme) -> Preview {
-        let grid = self.resolve(
+        self.preview_with_palette(theme.into())
+    }
+
+    pub fn preview_with_palette(&self, palette: TablePalette) -> Preview {
+        let grid = self.resolve_with_palette(
             Layout {
                 columns: 3,
                 rows: 4,
@@ -85,7 +89,7 @@ impl Style {
                 pins: 1,
                 total: false,
             },
-            theme,
+            palette,
         );
         Preview {
             grid,
@@ -94,7 +98,7 @@ impl Style {
                 gap: 0.8,
                 radius: self.corners.radius(false) * 0.42,
             },
-            theme,
+            palette,
         }
     }
 }
@@ -136,18 +140,18 @@ impl Preview {
             cell.text
         };
         let bold = special && text.weight.value() >= 600 && text.ink != Ink::Quiet;
-        let white = cell.accent.is_some_and(|p| p.alpha == 1.);
-        let paint = if white {
-            paint(0xffffff, if bold { 1. } else { 0.7 })
+        let solid = cell.accent.is_some_and(|p| p.alpha == 1.);
+        let paint = if solid {
+            paint(cell.ink.rgb, if bold { 1. } else { 0.7 })
         } else if !matches!(text.ink, Ink::Normal | Ink::Quiet) {
             let role = if c == 0 && !special {
                 Role::Row
             } else {
                 cell.role
             };
-            paint(self.theme.ink(text.ink, self.grid.ground(role)).rgb, 0.85)
+            paint(self.palette.ink(text.ink, self.grid.ground(role)).rgb, 0.85)
         } else {
-            paint(self.theme.text(), if bold { 0.78 } else { 0.38 })
+            paint(self.palette.theme.text(), if bold { 0.78 } else { 0.38 })
         };
         let x = match if special { cell.align } else { text.align } {
             Align::Right => Self::X[c + 1] - 3.5 - width,

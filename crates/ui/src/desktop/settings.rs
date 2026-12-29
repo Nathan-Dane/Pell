@@ -474,10 +474,17 @@ impl Host {
             .absolute()
             .inset_0()
             .track_focus(&self.focus)
-            .child(panel);
+            .child(panel.clone());
         let root = crate::content_layer("settings-backdrop", p);
         let pane = self.document_pane(window);
         let backdrop = if self.table_surface().is_some() {
+            if p.theme
+                .local_surface(pell_design::appearance::SurfaceRole::Dialog)
+                .is_some()
+                && let Some(materials) = &self.materials
+            {
+                self.local.enable(materials, cx);
+            }
             let top = frame::notices_top(self.chrome(window).depth);
             let files = content::table::tools::FileAvailability {
                 save: false,
@@ -492,7 +499,21 @@ impl Host {
                 Some(Screen::Example(presenter)) => {
                     let body = presenter
                         .source_input()
-                        .map(|input| self.editor.paint_only(input, self.editor.insets, None))
+                        .map(|input| {
+                            if p.theme
+                                .local_surface(pell_design::appearance::SurfaceRole::Dialog)
+                                .is_some()
+                                && let Some(materials) = &self.materials
+                            {
+                                self.local.enable(materials, cx);
+                            }
+                            self.editor.paint_only(
+                                input,
+                                self.editor.insets,
+                                None,
+                                self.local.layer.clone(),
+                            )
+                        })
                         .unwrap_or_else(div);
                     content::mount(root, pane, body, None)
                 }
@@ -510,6 +531,7 @@ impl Host {
                 _ => root,
             }
         };
+        panel.update(cx, |panel, _| panel.layer = self.local.layer.above());
         let backdrop = self
             .sidebar_layer(backdrop, p, window, cx)
             .child(div().absolute().inset_0().occlude())

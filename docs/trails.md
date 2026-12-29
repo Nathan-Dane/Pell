@@ -36,8 +36,12 @@ The window keeps inactive notes alive. Returning to a tab should restore its
 history and viewport without accepting input meant for the previous tab.
 
 1. [Local staging](../packaging/stage.py) declares macOS document types,
-   a Windows Open With command and a Linux desktop entry. Check the inventory
-   and quoting with `python3 -B packaging/test_stage.py`, then follow the
+   a Windows Open With command and a Linux desktop entry. On macOS it signs
+   the staged app ad hoc and verifies the seal on both the staged app and
+   a fresh extraction. Run `python3 -B packaging/test_stage.py` to check the
+   archive inventory, quoting and seal. Follow the
+   [staging guide](../CONTRIBUTING.md#stage-a-local-desktop-package) to
+   compare build and package checksums before the
    [native checks](../CONTRIBUTING.md#check-file-delivery).
    [Desktop entry](../apps/desktop/src/main.rs) starts document resources
    and accepts paths in argument order. For the first path, [file launch](../crates/ui/src/launch.rs)
@@ -330,8 +334,23 @@ record parsing and folder identity.
 
 ## Read a listed file
 
-A listed file is opened from its checked folder and then read from that handle.
-The desktop does not call this code, and nothing here can write.
+Start at `activate_file` in the [sidebar tree](../crates/ui/src/sidebar/tree.rs)
+for a press, keyboard release or accessibility click. The
+[window](../crates/views/src/operations/lifecycle/coordination.rs) resolves the
+displayed target in `start_listed_open` and reserves a read. A worker opens
+the file and keeps the same pin across ownership retries.
+
+For the in-process route, follow the [Files client](../crates/mcp/src/files.rs)
+through the [window port](../crates/views/src/window/files.rs). Run jobs from
+`take_listed_work` off the input thread. Deliver through `finish_open`
+and run every `Retry` on a worker. Use `fail_open` if a worker fails.
+`route_listed` settles the client's request and returns `Ignore` so the
+host cannot install a second tab. After delivery, drain
+`Browser::next_work` on the host, run each job off-thread and pass replies
+to `Browser::deliver` until idle. This releases pins and runs refreshes.
+Run
+`cargo test --locked -p pell-mcp --test files` for grant isolation,
+stale rows, ownership retries, dirty tabs and close handling.
 
 1. [Actions](../crates/actions/src/browse.rs) issues a `ListedFile` only from an
    entry reported as a file. If a row has no file, start at `ListedEntry::file`.
@@ -342,13 +361,22 @@ The desktop does not call this code, and nothing here can write.
    parent. Check these if a link is followed or a pipe blocks the open. On Windows
    an `Unsupported` error can also mean that the volume has no
    [full identifier](../crates/storage/metadata/src/windows/identity.rs).
-3. The [open file](../crates/storage/src/listing/file.rs) keeps the handle and
-   identity. [PinnedFile](../crates/actions/src/browse/pinned.rs) passes it on
+3. The [open file](../crates/storage/src/listing/file.rs) holds the file and
+   its parent. [PinnedFile](../crates/actions/src/browse/pinned.rs) passes it on
    without exposing storage. If a file stays open, look for a remaining pin or
    reader.
 4. [PageReader](../crates/actions/src/files/pages.rs) starts a
    [reader](../crates/storage/src/inspection/reader.rs) on that handle for its
    first page. After `Changed`, retry with a new reader from the pin.
+5. [Files::load](../crates/views/src/presentation/files.rs) checks the format
+   and exact opening bytes for both paths and pins. For an unexpected read-only
+   tab, follow `ListedFile::bind` to [Version::from_listed](../crates/storage/src/save/listed.rs).
+   It checks the parent reached from the picked root and asks Storage to verify
+   the held file before reading any bytes for editing.
+6. If focus moves unexpectedly, follow the request generation from
+   [apply_open](../crates/ui/src/files.rs) to
+   [listed_delivery](../crates/ui/src/sidebar.rs). A background request must
+   leave the earlier foreground claim alone in [jobs](../crates/actions/src/workspace/jobs.rs).
 
 Run `cargo test --locked -p pell-storage --test listing activation` for swaps,
 links, special files, independent pages and release. The release check runs on Linux
@@ -361,36 +389,29 @@ run `cargo test --locked -p pell-file-metadata identity` for full identifiers.
 
 ## Match a listed file to an open item
 
-This compares files that are already open. It never opens a tab or permits a write,
-and the desktop does not call it. The outcomes are in
-[architecture](architecture.md#finding-who-holds-a-listed-file).
+1. [OpenTarget::listed_owner](../crates/actions/src/files/resolve.rs) checks
+   held versions and inspection readers. An editable tab can also claim its
+   destination. An earlier read-only file at that destination can block a new
+   open. For an alias, follow `same_entry` and `same_destination` in the
+   [pinned file](../crates/storage/src/listing/file.rs).
+2. For a late picker or system open, follow [read](../crates/views/src/operations.rs)
+   through `loaded_owner`. A path and a loaded object can identify different
+   tabs after a rename. [finish_open](../crates/views/src/operations/lifecycle/coordination.rs)
+   must retain the loaded object on every retry, even after an activation.
+3. [HeldOwner::find](../crates/actions/src/files/owners.rs) compares only the
+   handles supplied to it. Its [outcomes](architecture.md#finding-who-holds-a-listed-file)
+   alone cannot decide which tab to activate.
 
-1. [Owners](../crates/actions/src/files/owners.rs) holds `HeldOwner::find`. If the
-   wrong item wins, check which `OpenId` the caller paired with each file. If the
-   outcome is `Unknown`, a comparison failed, even if another matched.
-   `Competing` needs two different items.
-2. `DiskVersion::same_listed` in [files](../crates/actions/src/files.rs) passes on a
-   held version. A scripted one has no file and always gives an error.
-3. `Version::same_listed` in [save](../crates/storage/src/save.rs) asks
-   `matches_handle` in the [open file](../crates/storage/src/listing/file.rs) to
-   query the version's handle. Start there if a renamed file stops matching or a
-   replacement with the same name does.
-4. If the outcome is `Unmatched` while the file is on screen, look for an
-   inspection opened by path. It holds no file, so the caller must account for it.
-
-`find` and `same_listed` query open handles and can block. If the window stalls, check
-that they run on a worker.
-
-Run `cargo test --locked -p pell-actions --test browse held` for renames, identical
-copies, order and competing items. Add `--features test-support` and use the filter
-`evidence` for comparisons that fail. Without the feature that test is left out. Run
-`cargo test --locked -p pell-storage --test listing activation::a_held_version` for
-a held version after both names were replaced.
+Run `cargo test --locked -p pell-desktop --test listed_open -- --nocapture`
+for both reply orders, competing claims, replacement and Undo. Check the
+reported case sensitivity before counting capitalization coverage.
+Run `cargo test --locked -p pell-storage --lib save::listed` for parent and
+leaf substitutions and `cargo test --locked -p pell-views --test sidebar`
+for background focus and refresh.
 
 ## Browse a folder tree
 
-Each window browses one picked folder in its Files sidebar. The sidebar lists
-folders and does not open files. `Tree` in
+Each window browses one picked folder in its Files sidebar. `Tree` in
 [shell](../crates/views/src/presentation/shell.rs) is a different model that only
 its own tests fill.
 
@@ -454,14 +475,26 @@ must still refer to the pane, selection and composition that created it.
    Check [graphemes](../crates/navigation/src/grapheme.rs),
    [line movement](../crates/navigation/src/lines.rs) or
    [UTF-16](../crates/navigation/src/utf16.rs) before changing offsets.
-   [Find](../crates/navigation/src/find.rs) is a cancellable literal search
-   over one snapshot, exact or by Unicode simple case folding through
-   [the fold key](../crates/navigation/src/find/fold.rs). Ranges are always
-   original bytes. [Views](../crates/views/src/presentation/find.rs) owns the
-   query episode, its case and wrap options, and stale-result checks. Check the
-   engine with `cargo test --locked -p pell-navigation --test find` and
-   `cargo test --locked -p pell-navigation --lib find::fold`, and the episode
-   with `cargo test --locked -p pell-views --lib presentation::find` and
+   [Find](../crates/navigation/src/find.rs) reuses a cancellable literal
+   matcher for exact search or Unicode simple case folding through
+   [the fold key](../crates/navigation/src/find/fold.rs). Source ranges use
+   original bytes. [Table](../crates/views/src/surface/table/find.rs) searches
+   decoded cells in display order and counts hidden rows.
+   [Views](../crates/views/src/presentation/find.rs) owns the query episode,
+   automatic selection guard and stepping with optional wrap.
+   [Window sessions](../crates/views/src/window/find.rs) capture a named tab
+   and recheck its surface and table index on delivery. A separate reveal
+   checks the content and coordinates without activating the tab.
+   For `find.search`, trace the [Read grant](../crates/mcp/src/find.rs)
+   through the [document port](../crates/views/src/window/edit.rs) to
+   `find_search` and `deliver_find`. Keep the worker reply opaque until
+   delivery. Run `cargo test --locked -p pell-mcp --test find` for revocation,
+   tab replacement, unchanged selections and filtered tables.
+   Check the native routes with `cargo test --locked -p pell-views --lib window::find`
+   and `cargo test --locked -p pell-views --lib surface::table::find`.
+   Check the engine with `cargo test --locked -p pell-navigation --test find`
+   and `cargo test --locked -p pell-navigation --lib find::fold`. Check the
+   episode with `cargo test --locked -p pell-views --lib presentation::find` and
    `cargo test --locked -p pell-views --test find_acceptance --test find_busy`.
    A toolchain with a new Unicode version fails the version pin in the fold
    key until its exceptions are checked again.
@@ -490,7 +523,15 @@ One session owns mutation. Undo restores text from an earlier root while the
 revision advances. A retained text snapshot alone cannot authorize an edit.
 
 1. [Session::apply](../crates/actions/src/lib.rs) checks identity and policy.
-   The [in-process grant](../crates/mcp/src/lib.rs) borrows this same path.
+   Check [document command constants](../crates/actions/src/lib.rs) and
+   [command types and port](../crates/actions/src/command.rs). Follow a request
+   from the [in-process client](../crates/mcp/src/lib.rs) to the
+   [named tab](../crates/views/src/window/edit.rs). Check grants and revocation
+   with `cargo test --locked -p pell-mcp`. Native [menu commands](../crates/views/src/commands.rs)
+   take Undo and Redo identities from their history intents. Both routes reach
+   [Editor::settle](../crates/views/src/presentation/editor.rs) after applying
+   history. Run `cargo test --locked -p pell-views --test shared_commands` for
+   background edits, input, close and save admission and table order.
 2. [Document](../crates/document/src/lib.rs) publishes outcomes and
    [TextSnapshot](../crates/document/src/text.rs) exposes borrowed reads.
    Keep the following representation details inside this crate.
@@ -534,9 +575,11 @@ For recovery and save capacity, run
 
 1. Given a known draft identity, follow
    [DraftStore::restore](../crates/actions/src/draft/restore.rs) on the worker.
-   Check the verified sequence and any stopped replay or newer journal that
-   recovery could not use. The worker holds the original lease until the new
-   copy has a durable checkpoint. The original stays on disk.
+   Check the display label, verified sequence and any stopped replay or
+   newer journal that recovery could not use. Restore must release the
+   lease and leave the original unchanged. With the draft store full or
+   recovery off, verify that an admitted copy opens without creating a
+   second draft. Protection of the copy is a separate step.
 2. [Presenter::restored](../crates/views/src/presentation/editor.rs) takes the
    new session and its encoding prefix. Even an empty copy starts modified
    because it has no saved baseline or destination.

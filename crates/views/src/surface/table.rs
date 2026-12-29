@@ -2,6 +2,7 @@
 mod appearance;
 pub mod clipboard;
 pub use appearance::NumericScan;
+pub(crate) mod find;
 mod impact;
 mod index;
 pub use impact::Impact;

@@ -257,12 +257,13 @@ impl Scene {
         live: &Grid<'_, '_>,
         size: Point,
         p: Palette,
+        base: &crate::surfaces::Layer,
         cx: &Context<Host>,
     ) -> Option<Div> {
         let layout = self.renderer.painted_layout(live, live.surface_key())?;
         let mut layer = div().absolute().inset_0().overflow_hidden();
         if let Some(menu) = &self.structure.menu {
-            layer = layer.child(menu.render(live, &layout, size, p, cx));
+            layer = layer.child(menu.render(live, &layout, size, p, base, cx));
         } else if self.open.is_none() && !self.moves.pending && self.moves.held.is_none() {
             layer = layer.child(self.structure.guides(&layout, live, size, p));
         }

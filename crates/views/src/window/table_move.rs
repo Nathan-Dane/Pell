@@ -60,7 +60,7 @@ impl WindowSessions {
         let Some(Screen::Example(p)) = self.active() else {
             return Err(Rejection::Unavailable);
         };
-        if self.writer() == Some(open) || self.holds_review(open) {
+        if self.edit_blocked(open, true) {
             return Err(Rejection::Busy);
         }
         if !p.can_capture_draft() {

@@ -10,13 +10,14 @@ pub fn directory(root: &Path, create: bool) -> io::Result<bool> {
         return Err(ErrorKind::InvalidInput.into());
     }
     if create {
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let result = {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        if let Err(e) = builder.create(root)
+            fs::DirBuilder::new().mode(0o700).create(root)
+        };
+        #[cfg(not(unix))]
+        let result = fs::create_dir(root);
+        if let Err(e) = result
             && e.kind() != ErrorKind::AlreadyExists
         {
             return Err(e);

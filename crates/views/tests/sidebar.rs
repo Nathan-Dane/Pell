@@ -2,13 +2,16 @@ use pell_actions::browse::{BrowseFiles, FixtureEntry, FixtureFolder};
 use pell_views::{
     icon::Icon,
     operations::OpenId,
-    presentation::sidebar::{BrowseError, EntryKind, FolderState, Move, Row, Target},
+    presentation::sidebar::{
+        ActiveState, BrowseError, Destination, EntryKind, FolderState, Move, Operation, Preview,
+        Reason, Row, Target,
+    },
     window::browser::{Browser, PlaceTarget, Reply, Work},
 };
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -1375,4 +1378,461 @@ fn only_a_current_row_of_this_window_opens_its_own_file() -> std::io::Result<()>
     let folder = target(&browser, "note.md");
     assert!(browser.resolve_file(&folder).is_none());
     Ok(())
+}
+
+#[test]
+fn returning_does_not_restart_or_queue_behind_an_active_listing() {
+    let (disk, mut browser) = engadin();
+    settle(&mut browser);
+    disk.put(&[], &[("late.txt", FILE)]);
+    browser.refresh_if_idle();
+    let running = browser.next_work().expect("refresh");
+    for _ in 0..4 {
+        browser.refresh_if_idle();
+    }
+    assert!(browser.next_work().is_none());
+    browser.deliver(running.run());
+    assert_eq!(labels(&browser), ["late.txt"]);
+    let jobs = run_together(&mut browser);
+    for job in jobs {
+        assert!(!browser.deliver(job));
+    }
+}
+
+#[test]
+fn background_file_opens_preserve_a_persons_pending_focus_claim() -> std::io::Result<()> {
+    use pell_views::{
+        operations::{FileError, OpenResult},
+        presentation::{Presenter, files::Files},
+        surface::{Builtin, PLAIN_TEXT},
+        window::{Screen, WindowSessions},
+    };
+    static FORMATS: &[Builtin] = &[Builtin::Plain(&PLAIN_TEXT)];
+    let files = Files::native(FORMATS);
+    let real = Real::new("foreground")?;
+    for name in ["chosen.txt", "background.txt"] {
+        std::fs::write(real.0.join(name), name)?;
+    }
+    let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    let initial = w.active_id();
+    *w.browser_mut() = real.browse();
+    let chosen = target(w.browser(), "chosen.txt");
+    let other = target(w.browser(), "background.txt");
+    let foreign = target(&real.browse(), "chosen.txt");
+    assert!(matches!(
+        w.start_listed_open(&foreign, true),
+        Err(FileError::Stale)
+    ));
+    let work = w.start_listed_open(&chosen, true).expect("foreground");
+    let generation = work.generation();
+    let pending = work.execute(files);
+    assert_eq!(pending.generation(), generation);
+    let reply = w
+        .start_listed_open(&other, false)
+        .expect("background")
+        .execute(files);
+    let OpenResult::Opened(item, false) = w.finish_open(reply) else {
+        panic!("background opening")
+    };
+    let id = w.add_background(item.into());
+    let reply = w
+        .start_listed_open(&other, false)
+        .expect("background repeat")
+        .execute(files);
+    assert!(matches!(w.finish_open(reply),OpenResult::Activate(tab,false) if tab==id));
+    assert_eq!(w.active_id(), initial);
+    let OpenResult::Retry(work) = w.finish_open(pending) else {
+        panic!("ownership retry")
+    };
+    assert!(matches!(
+        w.finish_open(work.execute(files)),
+        OpenResult::Opened(_, true)
+    ));
+    assert!(w.items().all(|(_, screen)| !screen.dirty()));
+    settle(w.browser_mut());
+    Ok(())
+}
+
+#[test]
+fn active_file_follows_the_nearest_visible_folder_and_filter() {
+    let (_, mut browser) = engadin();
+    browser.set_folders_first(true);
+    let path = Path::new("/Engadin/Transport/Route/Pass.md");
+    let transport = target(&browser, "Transport");
+    assert_eq!(
+        browser.active_state(path),
+        ActiveState::Collapsed(transport)
+    );
+    assert!(browser.next_work().is_none());
+    toggle(&mut browser, "Transport");
+    settle(&mut browser);
+    let route = target(&browser, "Route");
+    assert_eq!(browser.active_state(path), ActiveState::Collapsed(route));
+    toggle(&mut browser, "Route");
+    settle(&mut browser);
+    let pass = target(&browser, "Pass.md");
+    assert_eq!(browser.active_state(path), ActiveState::Listed(pass));
+    toggle(&mut browser, "Transport");
+    assert_eq!(
+        browser.active_state(path),
+        ActiveState::Collapsed(transport)
+    );
+    browser.set_filter("pass");
+    settle(&mut browser);
+    assert_eq!(browser.active_state(path), ActiveState::Listed(pass));
+    browser.set_filter("timetable");
+    settle(&mut browser);
+    assert_eq!(browser.active_state(path), ActiveState::Filtered);
+    browser.set_filter("");
+    assert!(browser.enter(&transport));
+    settle(&mut browser);
+    assert_eq!(
+        browser.active_state(Path::new("/Engadin/Transport-old/Pass.md")),
+        ActiveState::Outside
+    );
+    assert_eq!(
+        browser.active_state(Path::new("/Engadin/Transport/missing")),
+        ActiveState::Missing
+    );
+    assert_eq!(
+        browser.active_state(path),
+        ActiveState::Collapsed(target(&browser, "Route"))
+    );
+}
+
+#[test]
+fn collapse_all_forgets_hidden_expansion_and_cancels_pending_reads() {
+    let (_, mut browser) = engadin();
+    toggle(&mut browser, "Transport");
+    settle(&mut browser);
+    toggle(&mut browser, "Route");
+    settle(&mut browser);
+    toggle(&mut browser, "Transport");
+    assert!(browser.collapse_all());
+    assert!(!browser.collapse_all());
+    toggle(&mut browser, "Transport");
+    settle(&mut browser);
+    assert_eq!(row(&browser, "Route").expanded, Some(false));
+    toggle(&mut browser, "Route");
+    let late = browser.next_work().expect("listing").run();
+    let pass = target(&browser, "Pass.md");
+    assert!(browser.focus(&pass));
+    assert!(browser.collapse_all());
+    assert_eq!(focused(&browser), Some("Transport"));
+    assert!(!browser.deliver(late));
+    settle(&mut browser);
+    assert_eq!(browser.drop_destination(&pass), None);
+    assert_eq!(
+        browser.check(&Operation::Trash { entry: pass }),
+        Err(Reason::Stale)
+    );
+}
+
+#[test]
+fn drop_targets_are_folders_and_moves_reject_unexpanded_descendants() {
+    use Destination::{Current, Entry, Root};
+    let (disk, mut browser) = engadin();
+    let transport = target(&browser, "Transport");
+    let lake = target(&browser, "lake.md");
+    assert_eq!(browser.drop_destination(&lake), Some(Current));
+    assert_eq!(browser.drop_destination(&transport), Some(Entry(transport)));
+    disk.put(&["Transport"], &[("lake.md", FILE), ("Route", FOLDER)]);
+    toggle(&mut browser, "Transport");
+    settle(&mut browser);
+    let route = target(&browser, "Route");
+    for folder in [transport, route] {
+        assert_eq!(
+            browser.check(&Operation::Move {
+                entry: transport,
+                to: Entry(folder)
+            }),
+            Err(Reason::Cycle)
+        );
+    }
+    assert_eq!(
+        browser.check(&Operation::Move {
+            entry: lake,
+            to: Entry(transport)
+        }),
+        Err(Reason::Exists)
+    );
+    assert_eq!(
+        browser.check(&Operation::Move {
+            entry: lake,
+            to: Entry(route)
+        }),
+        Ok(Preview::Ready)
+    );
+    // Root files precede Transport in name order. Group folders to find the other row.
+    browser.set_folders_first(true);
+    let nested = target(&browser, "lake.md");
+    assert_ne!(lake, nested);
+    assert_eq!(browser.drop_destination(&nested), Some(Entry(transport)));
+    assert_eq!(
+        browser.check(&Operation::Move {
+            entry: transport,
+            to: Entry(nested)
+        }),
+        Err(Reason::Unsupported)
+    );
+    assert!(browser.enter(&transport));
+    settle(&mut browser);
+    let entry = target(&browser, "lake.md");
+    assert_eq!(browser.drop_destination(&entry), Some(Current));
+    assert_eq!(
+        browser.check(&Operation::Move { entry, to: Current }),
+        Ok(Preview::Unchanged)
+    );
+    assert_eq!(
+        browser.check(&Operation::Move { entry, to: Root }),
+        Ok(Preview::Ready)
+    );
+    assert_eq!(
+        browser.check(&Operation::Trash { entry: lake }),
+        Err(Reason::Stale)
+    );
+}
+
+#[test]
+fn inline_names_and_numbered_suggestions_use_all_siblings() {
+    let disk = Disk::default();
+    disk.put(
+        &[],
+        &[
+            ("a.b.md", FILE),
+            ("a.b copy.md", FILE),
+            ("a.b copy 2.md", FOLDER),
+            (".notes", FILE),
+        ],
+    );
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    browser.set_folders_first(true);
+    let entry = target(&browser, "a.b.md");
+    let folder = target(&browser, "a.b copy 2.md");
+    let dot = target(&browser, ".notes");
+    assert_eq!(
+        browser.suggest_duplicate(&dot).as_deref(),
+        Ok(".notes copy")
+    );
+    assert_eq!(browser.suggest_duplicate(&folder), Err(Reason::Unsupported));
+    let rename = |entry, name: &str| Operation::Rename {
+        entry,
+        name: name.into(),
+    };
+    assert_eq!(
+        browser.check(&rename(dot, ".notes.csv")),
+        Ok(Preview::ExtensionChange)
+    );
+    assert_eq!(browser.check(&rename(folder, "Folder")), Ok(Preview::Ready));
+    browser.set_filter("a.b.md");
+    settle(&mut browser);
+    assert_eq!(
+        browser.suggest_duplicate(&entry).as_deref(),
+        Ok("a.b copy 3.md")
+    );
+    assert_eq!(
+        browser.check(&rename(entry, "a.b.md")),
+        Ok(Preview::Unchanged)
+    );
+    assert_eq!(browser.check(&rename(entry, "new.md")), Ok(Preview::Ready));
+    for name in ["new", "a.b.csv"] {
+        assert_eq!(
+            browser.check(&rename(entry, name)),
+            Ok(Preview::ExtensionChange)
+        );
+    }
+    assert_eq!(
+        browser.check(&rename(entry, "a.b copy 2.md")),
+        Err(Reason::Exists)
+    );
+    assert_eq!(
+        browser.check(&rename(entry, "../x")),
+        Err(Reason::InvalidName)
+    );
+    assert_eq!(
+        browser.check(&Operation::Duplicate {
+            entry,
+            name: "a.b.md".into()
+        }),
+        Err(Reason::Exists)
+    );
+    assert_eq!(
+        browser.check(&Operation::NewFile {
+            at: Destination::Current,
+            name: ".notes".into()
+        }),
+        Err(Reason::Exists)
+    );
+    assert_eq!(
+        browser.check(&Operation::NewFolder {
+            at: Destination::Root,
+            name: String::new()
+        }),
+        Err(Reason::InvalidName)
+    );
+    assert!(browser.next_work().is_none());
+}
+
+#[test]
+fn previews_reject_foreign_targets_and_never_follow_links() {
+    let disk = Disk::default();
+    disk.put(&[], &[("link", EntryKind::Link), ("folder", FOLDER)]);
+    let mut browser = disk.browse();
+    let mut other = disk.browse();
+    settle(&mut browser);
+    settle(&mut other);
+    let foreign = target(&other, "folder");
+    assert_eq!(
+        browser.check(&Operation::Trash { entry: foreign }),
+        Err(Reason::Stale)
+    );
+    assert_eq!(browser.drop_destination(&foreign), None);
+    let entry = target(&browser, "link");
+    let item = Destination::Entry(entry);
+    for operation in [
+        Operation::CopyPath { item },
+        Operation::CopyRelativePath { item },
+        Operation::Reveal { item },
+    ] {
+        assert_eq!(browser.check(&operation), Ok(Preview::Ready));
+    }
+    assert_eq!(
+        browser.check(&Operation::Trash { entry }),
+        Err(Reason::Link)
+    );
+    assert_eq!(
+        browser.check(&Operation::NewFile {
+            at: item,
+            name: "note".into()
+        }),
+        Err(Reason::Link)
+    );
+    assert_eq!(browser.drop_destination(&entry), Some(Destination::Current));
+    assert!(browser.next_work().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn inline_rename_does_not_round_trip_a_lossy_name() {
+    use std::os::unix::ffi::OsStringExt;
+    let disk = Disk::default();
+    disk.set(
+        &[],
+        Script::Entries(vec![FixtureEntry {
+            name: OsString::from_vec(vec![0xff]),
+            kind: FILE,
+        }]),
+    );
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    let entry = browser.row(0).expect("native file").target;
+    assert_eq!(
+        browser.check(&Operation::Rename {
+            entry,
+            name: "replacement".into()
+        }),
+        Err(Reason::InvalidName)
+    );
+    assert_eq!(browser.suggest_duplicate(&entry), Err(Reason::InvalidName));
+}
+
+#[test]
+fn retained_names_survive_failed_refresh_and_retry() {
+    let disk = Disk::default();
+    disk.put(&[], &[("a.md", FILE), ("a copy.md", FILE)]);
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    let entry = target(&browser, "a.md");
+    let check = |browser: &Browser| {
+        assert_eq!(
+            browser.active_state(Path::new("/Engadin/a.md")),
+            ActiveState::Listed(entry)
+        );
+        assert_eq!(
+            browser.check(&Operation::NewFile {
+                at: Destination::Current,
+                name: "a.md".into()
+            }),
+            Err(Reason::Exists)
+        );
+        assert_eq!(
+            browser.suggest_duplicate(&entry).as_deref(),
+            Ok("a copy 2.md")
+        );
+    };
+    disk.set(&[], Script::Refused(BrowseError::Offline));
+    browser.refresh();
+    settle(&mut browser);
+    assert_eq!(
+        browser.state(),
+        Some(FolderState::Failed(BrowseError::Offline))
+    );
+    check(&browser);
+    browser.refresh();
+    assert_eq!(browser.state(), Some(FolderState::Loading));
+    check(&browser);
+    settle(&mut browser);
+    check(&browser);
+}
+
+#[test]
+fn collapsing_during_search_keeps_focus_until_the_filter_is_cleared() {
+    let (_, mut browser) = engadin();
+    for label in ["Transport", "Route"] {
+        toggle(&mut browser, label);
+        settle(&mut browser);
+    }
+    browser.set_filter("pass");
+    settle(&mut browser);
+    assert!(browser.focus(&target(&browser, "Pass.md")));
+    assert!(browser.collapse_all());
+    let focused = |b: &Browser| {
+        b.row(b.focused_row().expect("focused"))
+            .expect("row")
+            .target
+    };
+    assert_eq!(focused(&browser), target(&browser, "Pass.md"));
+    browser.set_filter("");
+    assert_eq!(focused(&browser), target(&browser, "Transport"));
+}
+
+#[test]
+fn dropping_over_links_and_unavailable_entries_uses_the_container_only() {
+    let disk = Disk::default();
+    disk.put(
+        &[],
+        &[("folder", FOLDER), ("unknown", EntryKind::Unavailable)],
+    );
+    disk.put(
+        &["folder"],
+        &[
+            ("alias", EntryKind::Link),
+            ("hidden", EntryKind::Unavailable),
+        ],
+    );
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    toggle(&mut browser, "folder");
+    settle(&mut browser);
+    let folder = target(&browser, "folder");
+    assert_eq!(
+        browser.drop_destination(&target(&browser, "unknown")),
+        Some(Destination::Current)
+    );
+    for label in ["alias", "hidden"] {
+        let entry = target(&browser, label);
+        assert_eq!(
+            browser.drop_destination(&entry),
+            Some(Destination::Entry(folder))
+        );
+        assert!(
+            browser
+                .check(&Operation::Move {
+                    entry,
+                    to: Destination::Root
+                })
+                .is_err()
+        );
+    }
 }

@@ -29,6 +29,12 @@ icons! {
     Sort,
     Link,
     Unavailable,
+    MoveTo,
+    CopyPath,
+    CopyRelativePath,
+    Reveal,
+    CollapseAll,
+    ShowInFiles,
     // Kinds of file.
     File,
     FileOther,
@@ -148,11 +154,17 @@ icons! {
 impl Icon {
     /// Drawn and tested, but for features Pell does not have. No control may
     /// show one until its feature exists.
-    pub const UNUSED: [Self; 5] = [
+    pub const UNUSED: [Self; 11] = [
         Self::Home,
         Self::FolderNew,
         Self::Permission,
         Self::Image,
         Self::Attention,
+        Self::MoveTo,
+        Self::CopyPath,
+        Self::CopyRelativePath,
+        Self::Reveal,
+        Self::CollapseAll,
+        Self::ShowInFiles,
     ];
 }

@@ -1,11 +1,13 @@
 //! For controls and overlays, x starts at the client's left edge and y
 //! starts just below the header. The grid extends behind the toolbar.
 use super::Bounds;
+use crate::ISLAND_INSET;
 use crate::placement::{self, GROUP, LowerBounds, LowerInput, StatusInput, StatusSide};
-use crate::{CONTROL_HEIGHT, ISLAND_INSET};
 
 pub const LABEL_PADDING: f32 = 6.;
 const INSET: f32 = 8.;
+/// Keep horizontal targets generous even when the visible face is smaller.
+pub const TARGET_WIDTH: f32 = 32.;
 const COUNT: usize = 10;
 const SPLIT: usize = 6;
 
@@ -34,12 +36,12 @@ pub fn layout(width: f32, height: f32, sidebar: f32, gap: f32, labels: [f32; 2])
     // Close gaps first, then trim the divider and finally one point per
     // target. Even the smallest supported pane keeps all ten commands.
     let available = pane - 2. * (placement::EDGE + ISLAND_INSET);
-    let spare = available - COUNT as f32 * CONTROL_HEIGHT;
+    let spare = available - COUNT as f32 * TARGET_WIDTH;
     let margin = if spare < 11. { 3. } else { 5. };
     let control = if spare < 7. {
-        CONTROL_HEIGHT - 1.
+        TARGET_WIDTH - 1.
     } else {
-        CONTROL_HEIGHT
+        TARGET_WIDTH
     };
     let spacing = gap.min(((spare - 11.) / COUNT as f32).floor().max(0.));
     let step = control + spacing;

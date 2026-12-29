@@ -1,8 +1,11 @@
 //! The shared mutation path. Callers must authorize access before dispatch.
 pub mod browse;
+pub mod command;
 mod disposal;
 pub mod draft;
 pub mod files;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod history;
 mod resources;
 pub mod settings;
 pub mod styles;
@@ -10,6 +13,7 @@ mod workspace;
 
 pub use workspace::{CloseStep, Workspace};
 
+use command::{Access, Definition};
 pub use pell_document::{Delta, EDITABLE_LIMIT, Rejection, TextSnapshot, is_raw_control};
 use pell_document::{Document, Revision};
 use resources::OwnedDocument;
@@ -78,7 +82,7 @@ pub struct Session {
     id: u64,
     document: OwnedDocument,
     byte_limit: Option<usize>,
-    draft: Option<draft::Capture>,
+    draft: Option<Box<draft::Capture>>,
 }
 
 impl Session {
@@ -164,7 +168,23 @@ impl Session {
             return Err(draft::Unprotected::Recording);
         }
         let (capture, worker) = draft::start(self.byte_limit, prefix, self.document().revision())?;
-        self.draft = Some(capture);
+        self.draft = Some(Box::new(capture));
+        Ok(worker)
+    }
+
+    /// Start a standalone worker with an initial checkpoint owed even if
+    /// the session never receives another edit.
+    pub fn protect_modified(
+        &mut self,
+        prefix: &'static str,
+        label: &str,
+    ) -> Result<draft::Worker, draft::Unprotected> {
+        let mut worker = self.protect(prefix)?;
+        worker.set_label(label);
+        self.draft
+            .as_mut()
+            .expect("attached")
+            .resync(&self.document);
         Ok(worker)
     }
 
@@ -235,11 +255,42 @@ fn check_text(value: &str) -> Result<(), Rejection> {
     Ok(())
 }
 
+pub const DOCUMENT_READ: Definition = Definition {
+    id: "document.read",
+    access: &[Access::Read],
+    purpose: "Read committed text and its snapshot.",
+};
+pub const DOCUMENT_REPLACE: Definition = Definition {
+    id: "document.replace",
+    access: &[Access::Edit],
+    purpose: "Replace a UTF-8 byte range in the document.",
+};
+pub const DOCUMENT_UNDO: Definition = Definition {
+    id: "document.undo",
+    access: &[Access::Edit],
+    purpose: "Undo the last document edit.",
+};
+pub const DOCUMENT_REDO: Definition = Definition {
+    id: "document.redo",
+    access: &[Access::Edit],
+    purpose: "Redo the last undone document edit.",
+};
+
 #[derive(Debug)]
 pub enum Edit<'a> {
     Replace { range: Range<usize>, value: &'a str },
     Undo,
     Redo,
+}
+
+impl Edit<'_> {
+    pub fn definition(&self) -> Definition {
+        match self {
+            Self::Replace { .. } => DOCUMENT_REPLACE,
+            Self::Undo => HistoryCommand::Undo.definition(),
+            Self::Redo => HistoryCommand::Redo.definition(),
+        }
+    }
 }
 
 /// A history intent to pair with the snapshot captured by the caller.
@@ -250,6 +301,13 @@ pub enum HistoryCommand {
 }
 
 impl HistoryCommand {
+    pub fn definition(self) -> Definition {
+        match self {
+            Self::Undo => DOCUMENT_UNDO,
+            Self::Redo => DOCUMENT_REDO,
+        }
+    }
+
     /// Reports whether the captured revision has history in this direction.
     pub fn is_available(self, session: &Session, expected: Snapshot) -> Result<bool, Rejection> {
         if expected != session.snapshot() {

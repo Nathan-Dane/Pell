@@ -226,8 +226,12 @@ fn build_host(
                 .detach();
         }
         cx.observe_window_activation(window, |host, window, cx| {
+            if !window.is_window_active() {
+                host.sidebar.deactivate_files();
+            }
             host.restore_focus(window, cx);
             if window.is_window_active() && !host.table_gallery {
+                host.returned_to_files(window, cx);
                 if host.opening.as_ref().is_some_and(empty::Opening::ready) {
                     window.focus(&host.focus, cx);
                 }
@@ -426,7 +430,10 @@ impl Host {
             } else if let Some(first) = self.command_focus() {
                 window.focus(first, cx);
             } else if self.window_empty() {
-                self.focus_screen(window, cx);
+                match self.sidebar_fallback(window, cx) {
+                    Some(focus) => window.focus(&focus, cx),
+                    None => self.focus_screen(window, cx),
+                }
             } else if self.showing_workspace()
                 && let Some(workspace) = &self.workspace
             {
@@ -493,7 +500,16 @@ fn profile_palette(
     } else {
         SystemContrast::Unavailable
     };
-    native_palette(scheme, settings.contrast.increased(system), scale)
+    use pell_design::appearance::Accent;
+    use pell_views::preferences::AccentChoice;
+    let accent = match settings.accent {
+        AccentChoice::Lagoon => Accent::Lagoon,
+        AccentChoice::Ember => Accent::Ember,
+        AccentChoice::Rose => Accent::Rose,
+        AccentChoice::Fern => Accent::Fern,
+        AccentChoice::Nether => Accent::Nether,
+    };
+    native_palette(scheme, accent, settings.contrast.increased(system), scale)
 }
 
 impl Host {
@@ -518,6 +534,41 @@ mod desktop_palette_tests {
     use super::*;
     use pell_design::appearance::BorderPolicy;
     use pell_views::preferences::ContrastChoice;
+
+    #[test]
+    fn profile_accent_resolves_before_paint_and_resets_to_lagoon() {
+        use pell_design::appearance::Accent;
+        use pell_views::preferences::AccentChoice;
+
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            for (choice, accent) in [
+                (AccentChoice::Lagoon, Accent::Lagoon),
+                (AccentChoice::Ember, Accent::Ember),
+                (AccentChoice::Rose, Accent::Rose),
+                (AccentChoice::Fern, Accent::Fern),
+                (AccentChoice::Nether, Accent::Nether),
+                (AccentChoice::default(), Accent::Lagoon),
+            ] {
+                let settings = Settings {
+                    accent: choice,
+                    ..Settings::default()
+                };
+                let p = profile_palette(settings, scheme, false, 2.);
+                let expected = Theme {
+                    scheme,
+                    accent,
+                    ..Theme::default()
+                };
+                assert_eq!(p.theme, expected);
+                let colors = expected.palette();
+                assert_eq!(p.accent, colors.accent);
+                assert_eq!(p.accent_solid, colors.accent_solid);
+                assert_eq!(p.selected, colors.selected);
+                assert_eq!(p.selection, colors.selection);
+                assert_eq!(p.focus, colors.focus);
+            }
+        }
+    }
 
     #[test]
     fn desktop_hints_follow_changes_of_display_with_a_saved_theme() {
@@ -569,13 +620,19 @@ fn window_scheme(window: &Window) -> ColorScheme {
 fn window_palette(window: &Window) -> Palette {
     native_palette(
         window_scheme(window),
+        Default::default(),
         pell_platform::increased_contrast(),
         window.scale_factor(),
     )
 }
 
 /// What the system asks for: its colors, stronger borders and scale.
-fn native_palette(scheme: ColorScheme, increased_contrast: bool, scale_factor: f32) -> Palette {
+fn native_palette(
+    scheme: ColorScheme,
+    accent: pell_design::appearance::Accent,
+    increased_contrast: bool,
+    scale_factor: f32,
+) -> Palette {
     let borders = if increased_contrast {
         BorderPolicy::HighContrast
     } else {
@@ -585,6 +642,7 @@ fn native_palette(scheme: ColorScheme, increased_contrast: bool, scale_factor: f
         scale_factor,
         ..Palette::new(Theme {
             scheme,
+            accent,
             borders,
             ..Theme::default()
         })
@@ -595,8 +653,8 @@ fn native_palette(scheme: ColorScheme, increased_contrast: bool, scale_factor: f
 fn increased_contrast_strengthens_every_window_border_and_nothing_else() {
     use pell_design::appearance::{BorderRole, SurfaceRole};
     for scheme in [ColorScheme::Light, ColorScheme::Dark] {
-        let standard = native_palette(scheme, false, 2.);
-        let strong = native_palette(scheme, true, 2.);
+        let standard = native_palette(scheme, Default::default(), false, 2.);
+        let strong = native_palette(scheme, Default::default(), true, 2.);
         assert_eq!(standard.theme, Palette::for_scheme(scheme).theme);
         assert_eq!(strong.scale_factor, 2.);
         assert_eq!((strong.ink, strong.paper), (standard.ink, standard.paper));
@@ -681,17 +739,10 @@ impl Render for Host {
         }
         #[cfg(target_os = "macos")]
         if !window.is_fullscreen() {
-            let left = self.chrome(window).edge
-                + px(
-                    if window.viewport_size().width <= px(pell_design::placement::COMPACT_WIDTH) {
-                        5.
-                    } else {
-                        8.
-                    },
-                );
-            if self.lights != Some(left) {
-                self.lights = Some(left);
-                window.set_traffic_light_position(gpui::point(left, px(24.)));
+            let position = chrome::Chrome::traffic_light_position(window.viewport_size().width);
+            if self.lights != Some(position.x) {
+                self.lights = Some(position.x);
+                window.set_traffic_light_position(position);
             }
         }
         let workspace_gallery = self.showing_workspace();
@@ -734,15 +785,18 @@ impl Render for Host {
                 if let Some(request) = &mut host.opening {
                     request.key_down();
                 }
-                if host.launch_keys.suppress(host.opening.is_some(), event) {
+                if host.sidebar.holds_file_key(&event.keystroke.key)
+                    || host.launch_keys.suppress(host.opening.is_some(), event)
+                {
                     // X11 checks propagation before forwarding key_char to
                     // the text handler, independently of the default action.
                     window.prevent_default();
                     cx.stop_propagation();
                 }
             }))
-            .capture_key_up(cx.listener(|host, event: &gpui::KeyUpEvent, _, _| {
+            .capture_key_up(cx.listener(|host, event: &gpui::KeyUpEvent, window, cx| {
                 host.launch_keys.release(&event.keystroke.key);
+                host.tree_key_up(event, window, cx);
             }))
             // Native caption presses fall outside the client hitbox.
             .on_mouse_down_out(cx.listener(clear_focus_cues))
@@ -869,7 +923,17 @@ impl Host {
         }
         let Some((body, p, controls)) = self.screen_content(p, window, cx) else {
             let body = self.empty_window(p, window, cx);
-            return (self.empty_more(body, p, window, cx), p);
+            let body = self.sidebar_backdrop(body, cx);
+            let body = self.empty_files(body, p, window, cx);
+            // More draws its open menu too, which goes in front of Files.
+            let body = if self.tabs.menu.is_some() {
+                let body = self.sidebar_layer(body, p, window, cx);
+                self.empty_more(body, p, window, cx)
+            } else {
+                let body = self.empty_more(body, p, window, cx);
+                self.sidebar_layer(body, p, window, cx)
+            };
+            return (body, p);
         };
         // Decisions keep the header, and with it the title.
         let body = if self.files.is_some() {

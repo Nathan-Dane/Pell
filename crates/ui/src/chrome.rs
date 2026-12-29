@@ -11,6 +11,7 @@ use pell_platform::Caption;
 
 const HEIGHT: f32 = 48.;
 const LIGHTS: f32 = 60.;
+const LIGHT_CENTER_Y: f32 = TOP + GROUP / 2.;
 
 #[derive(Default, Copy, Clone, PartialEq, Eq)]
 pub(super) struct Islands {
@@ -55,6 +56,7 @@ pub(super) type CaptionKey = (gpui::Size<Pixels>, f32, bool, bool, Islands, bool
 pub(super) struct Chrome {
     panel_open: bool,
     pub trailing: Pixels,
+    trailing_gap: Pixels,
     pub leading: Pixels,
     pub show_identity: bool,
     pub depth: Pixels,
@@ -105,7 +107,11 @@ impl Chrome {
     }
 
     pub(super) fn new_left(self) -> Pixels {
-        (self.leading + self.gap).max(self.edge)
+        if self.leading > px(0.) {
+            self.leading + self.gap
+        } else {
+            self.edge
+        }
     }
 
     pub(super) fn file_island_width(self) -> Pixels {
@@ -170,11 +176,7 @@ impl Chrome {
             self.leading
         };
         let trailing = if islands.identity || islands.view {
-            if self.leading > px(0.) {
-                self.edge
-            } else {
-                self.gap
-            }
+            self.trailing_gap
         } else {
             px(0.)
         };
@@ -224,12 +226,25 @@ impl Chrome {
         .filter(|(left, top, right, bottom)| left < right && top < bottom)
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn traffic_light_position(width: Pixels) -> gpui::Point<Pixels> {
+        let edge = placement::header(width.into()).edge;
+        let inset = if width <= px(placement::COMPACT_WIDTH) {
+            5.
+        } else {
+            8.
+        };
+        // GPUI takes the inset to the 14 pt AppKit frame. The accessibility
+        // bounds used for the fade extend one point beyond it on each side.
+        gpui::point(px(edge + inset), px(LIGHT_CENTER_Y - 7.))
+    }
+
     /// Where macOS draws its window buttons, or none when they are elsewhere.
     pub(super) fn lights(caption: Caption, width: Pixels) -> Option<Bounds<Pixels>> {
         let edge = px(placement::header(width.into()).edge);
         (caption == Caption::TrafficLights).then(|| {
             Bounds::new(
-                gpui::point(edge, px(HEIGHT / 2. - 8.)),
+                gpui::point(edge, px(LIGHT_CENTER_Y - 8.)),
                 gpui::size(px(LIGHTS), px(16.)),
             )
         })
@@ -255,6 +270,11 @@ impl Chrome {
         Self {
             panel_open: false,
             trailing,
+            trailing_gap: px(if matches!(caption, Caption::Overlay { .. }) {
+                gap
+            } else {
+                edge
+            }),
             edge: px(edge),
             gap: px(gap),
             button: px(button),
@@ -343,6 +363,27 @@ fn traffic_light_shield(p: Palette, workspace_gallery: bool) -> Div {
     div().when(workspace_gallery, |shield| {
         surfaces::paint(shield, surfaces::recipe(p, SurfaceRole::Window))
     })
+}
+
+#[test]
+fn traffic_lights_and_fade_follow_the_header_center_across_widths() {
+    for (width, x) in [
+        (430., 9.),
+        (630., 9.),
+        (630.25, 16.),
+        (876., 16.),
+        (930., 16.),
+        (930.25, 16.),
+        (1080., 16.),
+    ] {
+        let width = px(width);
+        let position = Chrome::traffic_light_position(width);
+        let fade = Chrome::lights(Caption::TrafficLights, width).expect("traffic lights");
+        assert_eq!(position, gpui::point(px(x), px(18.)));
+        assert_eq!(fade.size.height, px(16.));
+        assert_eq!(fade.center().y, position.y + px(7.));
+        assert_eq!(fade.center().y, px(TOP + GROUP / 2.));
+    }
 }
 
 #[test]
@@ -449,7 +490,7 @@ fn native_decorations_reserve_no_client_space() {
     for width in [430., 740., 5120.] {
         let frame = Chrome::layout(Caption::System, px(width));
         assert_eq!((frame.leading, frame.depth), (px(0.), px(0.)));
-        assert_eq!((frame.leading + frame.gap).max(frame.edge), frame.edge);
+        assert_eq!(frame.new_left(), frame.edge);
         #[cfg(target_os = "windows")]
         assert!(!frame.show_identity);
     }
@@ -460,9 +501,9 @@ fn header_buttons_follow_window_width_without_affecting_the_document() {
     for (width, edge, gap, button) in [
         (430., 4., 3., 26.),
         (630., 4., 3., 26.),
-        (631., 10., 7., 30.),
-        (930., 10., 7., 30.),
-        (931., 14., 10., 32.),
+        (631., 8., 7., 28.),
+        (930., 8., 7., 28.),
+        (931., 8., 10., 28.),
     ] {
         for caption in [Caption::TrafficLights, Caption::System] {
             let frame = Chrome::layout(caption, px(width));
@@ -529,7 +570,14 @@ impl super::Host {
             } else {
                 key.4
             };
-            let mut layout = Chrome::layout(Caption::System, width);
+            // The native API measures trailing offsets from the overlay buttons.
+            let mut layout = Chrome::layout(
+                Caption::Overlay {
+                    right: px(0.),
+                    height: px(0.),
+                },
+                width,
+            );
             layout.panel_open = key.5;
             let band = layout.drag(islands);
             let caption = pell_platform::extend_caption(window, band);
@@ -599,8 +647,8 @@ fn drag_clears_whole_islands_and_reclaims_absent_controls() {
                     view: !identity,
                     workspace: None,
                 });
-                assert_eq!(band.top, px(11.));
-                assert_eq!(band.bottom, px(51.));
+                assert_eq!(band.top, px(8.));
+                assert_eq!(band.bottom, px(42.));
                 assert_eq!(band.leading_start, frame.new_left());
                 assert_eq!(band.leading_end, frame.new_left() + single);
                 assert_eq!(band.trailing_start + offset, frame.trailing);
@@ -647,19 +695,19 @@ fn empty_space_above_and_beside_islands_drags_without_covering_controls() {
         };
         for x in [
             frame.new_left(),
-            frame.new_left() + px(33.),
+            frame.new_left() + px(31.),
             px(430.) - frame.trailing - frame.file_island_width(),
             px(430.) - frame.trailing - px(1.),
         ] {
-            assert!(drag(x, 9.));
-            assert!(!drag(x, 11.));
-            assert!(!drag(x, 50.));
+            assert!(drag(x, 7.));
+            assert!(!drag(x, 8.));
+            assert!(!drag(x, 41.));
         }
         let buttons = px(if win { 410. } else { 22. });
         assert!(!drag(buttons, 18.));
-        assert!(drag(buttons, 49.));
+        assert_eq!(drag(buttons, 41.), win);
         assert!(drag(px(175.), 31.));
-        assert!(!drag(px(175.), 51.));
+        assert!(!drag(px(175.), 42.));
     }
 }
 
@@ -720,6 +768,7 @@ fn empty_more_and_table_controls_clear_native_buttons_and_leave_drag_space() {
                 assert!(!draggable(chrome, islands, center, 30.));
             }
             assert!(draggable(chrome, empty, left - px(1.), 30.));
+            assert!(!draggable(chrome, empty, left, 30.));
             assert!(!draggable(chrome, document, px(brush.start + 1.), 30.));
             for (l, r) in [
                 (header.files.end, header.strip.start),

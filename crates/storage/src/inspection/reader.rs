@@ -49,6 +49,7 @@ struct First {
 pub struct Reader(Arc<Held>);
 
 struct Held {
+    file: Option<Arc<File>>,
     read: Box<ReadAt>,
     current: Box<dyn Fn() -> Result<Stamp, Failure> + Send + Sync>,
     stamp: Stamp,
@@ -82,7 +83,8 @@ impl Reader {
     pub(crate) fn from_file(file: File) -> Result<Self, Failure> {
         let file = Arc::new(file);
         let held = file.clone();
-        Self::from_source(
+        Self::with_file(
+            Some(file.clone()),
             move || stamp(&held),
             move |offset, bytes| {
                 let mut source = At {
@@ -100,8 +102,23 @@ impl Reader {
         current: impl Fn() -> Result<Stamp, Failure> + Send + Sync + 'static,
         read: impl Fn(u64, &mut [u8]) -> Result<usize, Failure> + Send + Sync + 'static,
     ) -> Result<Self, Failure> {
+        Self::with_file(None, current, read)
+    }
+
+    /// Compare the file being paged, including while a page is in flight.
+    pub fn same_listed(&self, listed: &crate::listing::ListedFile) -> io::Result<bool> {
+        let file = self.0.file.as_ref().ok_or(io::ErrorKind::Unsupported)?;
+        listed.matches_handle(&crate::handle::Handle::strict(file.try_clone()?)?)
+    }
+
+    fn with_file(
+        file: Option<Arc<File>>,
+        current: impl Fn() -> Result<Stamp, Failure> + Send + Sync + 'static,
+        read: impl Fn(u64, &mut [u8]) -> Result<usize, Failure> + Send + Sync + 'static,
+    ) -> Result<Self, Failure> {
         let stamp = current()?;
         Ok(Self(Arc::new(Held {
+            file,
             read: Box::new(read),
             current: Box::new(current),
             stamp,

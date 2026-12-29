@@ -2,8 +2,7 @@
 //!
 //! Every function reads one canonical stream: the leftmost nonoverlapping
 //! matches from the start of the text. In [`Case::Exact`] that is the stream
-//! `str::match_indices` yields. `next` and `previous` select from that stream,
-//! so they never disagree with `all`. Neither mode normalizes or treats line
+//! `str::match_indices` yields. Neither mode normalizes or treats line
 //! endings as equivalent. An empty needle matches nothing. Every range is a
 //! span of original text bytes on scalar boundaries.
 //!
@@ -21,10 +20,10 @@
 //! unit consumed while scanning, or one fallback step in either phase. The call
 //! polls `cancelled` before starting the unit that would exceed [`POLL_BYTES`]
 //! units since the last poll, so a long needle with deep repeated prefixes
-//! cannot delay cancellation beyond that bound. Memory grows with the needle,
-//! never with the text. A cancelled call returns no partial result.
-//! Scheduling, query identity and session checks belong to the caller, which
-//! compares the returned revision with its current snapshot.
+//! cannot delay cancellation beyond that bound. Scratch space grows with the
+//! needle, independently of text length. A cancelled call returns no partial result.
+//! Scheduling, query identity and session checks belong to the caller.
+//! [`all`] also reports the revision of the snapshot it searched.
 
 use pell_document::{Rejection, Revision, TextSnapshot};
 use std::ops::{ControlFlow, Range};
@@ -47,7 +46,7 @@ pub const POLL_BYTES: usize = 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Cancelled,
-    /// `from` is past the end or inside a scalar.
+    /// Snapshot range rejected.
     Range(Rejection),
 }
 
@@ -55,14 +54,6 @@ impl From<Rejection> for Error {
     fn from(rejection: Rejection) -> Self {
         Self::Range(rejection)
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Found {
-    pub revision: Revision,
-    pub range: Range<usize>,
-    /// The search crossed the end (`next`) or start (`previous`) of the text.
-    pub wrapped: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,11 +72,12 @@ pub fn all(
     needle: &str,
     case: Case,
     limit: usize,
-    cancelled: impl FnMut() -> bool,
+    mut cancelled: impl FnMut() -> bool,
 ) -> Result<Matches, Error> {
     let mut ranges = Vec::new();
     let mut more = false;
-    scan(text, needle, case, cancelled, |range| {
+    let mut matcher = Needle::prepare(needle, case, text.len_bytes(), &mut cancelled)?;
+    matcher.scan(text.chunks(0..text.len_bytes())?, &mut cancelled, |range| {
         if ranges.len() == limit {
             more = true;
             ControlFlow::Break(())
@@ -101,169 +93,169 @@ pub fn all(
     })
 }
 
-/// The first match starting at or after `from`. With `wrap`, fall back to the
-/// first match of the text.
-pub fn next(
-    text: &TextSnapshot,
-    needle: &str,
-    case: Case,
-    from: usize,
-    wrap: bool,
-    cancelled: impl FnMut() -> bool,
-) -> Result<Option<Found>, Error> {
-    text.chunks(from..from)?.for_each(drop);
-    let mut first = None;
-    let mut found = None;
-    scan(text, needle, case, cancelled, |range| {
-        if range.start >= from {
-            found = Some(range);
-            return ControlFlow::Break(());
-        }
-        if wrap && first.is_none() {
-            first = Some(range);
-        }
-        ControlFlow::Continue(())
-    })?;
-    Ok(select(
-        text,
-        found.map(|r| (r, false)).or(first.map(|r| (r, true))),
-    ))
+/// Reuse the failure table and scalar offset ring. Each string starts
+/// a new stream, even after an early match or a cancelled scan.
+pub struct Needle<'a> {
+    pattern: Pattern<'a>,
+    fail: Vec<usize>,
+    budget: Budget,
 }
 
-/// The last match ending at or before `from`. With `wrap`, fall back to the
-/// last match of the text.
-pub fn previous(
-    text: &TextSnapshot,
-    needle: &str,
-    case: Case,
-    from: usize,
-    wrap: bool,
-    cancelled: impl FnMut() -> bool,
-) -> Result<Option<Found>, Error> {
-    text.chunks(from..from)?.for_each(drop);
-    let mut before = None;
-    let mut last = None;
-    scan(text, needle, case, cancelled, |range| {
-        if range.end <= from {
-            before = Some(range);
-            ControlFlow::Continue(())
-        } else if wrap && before.is_none() {
-            last = Some(range);
-            ControlFlow::Continue(())
-        } else {
+enum Pattern<'a> {
+    Empty,
+    Bytes(&'a [u8]),
+    Folded {
+        units: Vec<char>,
+        starts: Vec<usize>,
+    },
+}
+
+impl<'a> Needle<'a> {
+    pub fn new(
+        needle: &'a str,
+        case: Case,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Self, Error> {
+        Self::prepare(needle, case, usize::MAX, &mut cancelled)
+    }
+
+    fn prepare(
+        needle: &'a str,
+        case: Case,
+        max_units: usize,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<Self, Error> {
+        let mut matcher = Self {
+            pattern: Pattern::Empty,
+            fail: Vec::new(),
+            budget: Budget(POLL_BYTES),
+        };
+        if needle.is_empty() {
+            return Ok(matcher);
+        }
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        matcher.pattern = match case {
+            Case::Exact => {
+                if needle.len() > max_units {
+                    return Ok(matcher);
+                }
+                matcher.fail = failure_table(needle.as_bytes(), &mut matcher.budget, cancelled)?;
+                Pattern::Bytes(needle.as_bytes())
+            }
+            Case::Insensitive => {
+                // A scalar always occupies at least one source byte.
+                let mut units = Vec::new();
+                for scalar in needle.chars() {
+                    if units.len() == max_units {
+                        return Ok(matcher);
+                    }
+                    matcher.budget.spend(cancelled)?;
+                    units.push(fold::fold(scalar));
+                }
+                matcher.fail = failure_table(&units, &mut matcher.budget, cancelled)?;
+                Pattern::Folded {
+                    starts: vec![0; units.len()],
+                    units,
+                }
+            }
+        };
+        Ok(matcher)
+    }
+
+    pub fn contains(
+        &mut self,
+        text: &str,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<bool, Error> {
+        let mut matched = false;
+        self.string(text, &mut cancelled, |_| {
+            matched = true;
             ControlFlow::Break(())
+        })?;
+        Ok(matched)
+    }
+
+    pub fn ranges(
+        &mut self,
+        text: &str,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<Range<usize>>, Error> {
+        let mut ranges = Vec::new();
+        self.string(text, &mut cancelled, |range| {
+            ranges.push(range);
+            ControlFlow::Continue(())
+        })?;
+        Ok(ranges)
+    }
+
+    fn string(
+        &mut self,
+        text: &str,
+        cancelled: &mut impl FnMut() -> bool,
+        found: impl FnMut(Range<usize>) -> ControlFlow<()>,
+    ) -> Result<(), Error> {
+        if cancelled() {
+            return Err(Error::Cancelled);
         }
-    })?;
-    Ok(select(
-        text,
-        before.map(|r| (r, false)).or(last.map(|r| (r, true))),
-    ))
-}
+        self.scan([text], cancelled, found)
+    }
 
-fn select(text: &TextSnapshot, hit: Option<(Range<usize>, bool)>) -> Option<Found> {
-    hit.map(|(range, wrapped)| Found {
-        revision: text.revision(),
-        range,
-        wrapped,
-    })
-}
-
-/// Stream each match to `found` until it breaks. Knuth-Morris-Pratt state
-/// carries across chunk seams, and a match resets it so matches never overlap.
-fn scan(
-    text: &TextSnapshot,
-    needle: &str,
-    case: Case,
-    mut cancelled: impl FnMut() -> bool,
-    found: impl FnMut(Range<usize>) -> ControlFlow<()>,
-) -> Result<(), Error> {
-    if needle.is_empty() {
-        return Ok(());
-    }
-    if cancelled() {
-        return Err(Error::Cancelled);
-    }
-    let mut budget = Budget(POLL_BYTES);
-    match case {
-        Case::Exact => scan_bytes(text, needle.as_bytes(), &mut budget, &mut cancelled, found),
-        Case::Insensitive => scan_folded(text, needle, &mut budget, &mut cancelled, found),
-    }
-}
-
-/// Exact mode compares bytes, so a match spans exactly the needle's length.
-fn scan_bytes(
-    text: &TextSnapshot,
-    needle: &[u8],
-    budget: &mut Budget,
-    cancelled: &mut impl FnMut() -> bool,
-    mut found: impl FnMut(Range<usize>) -> ControlFlow<()>,
-) -> Result<(), Error> {
-    if needle.len() > text.len_bytes() {
-        return Ok(());
-    }
-    let fail = failure_table(needle, budget, cancelled)?;
-    let (mut state, mut at) = (0, 0);
-    for chunk in text.chunks(0..text.len_bytes())? {
-        for &byte in chunk.as_bytes() {
-            budget.spend(cancelled)?;
-            at += 1;
-            if advance(needle, &fail, &mut state, byte, budget, cancelled)?
-                && found(at - needle.len()..at).is_break()
-            {
-                return Ok(());
+    // KMP state spans chunk seams but never crosses strings.
+    fn scan<'t>(
+        &mut self,
+        chunks: impl IntoIterator<Item = &'t str>,
+        cancelled: &mut impl FnMut() -> bool,
+        mut found: impl FnMut(Range<usize>) -> ControlFlow<()>,
+    ) -> Result<(), Error> {
+        let (mut state, mut at) = (0, 0);
+        let budget = &mut self.budget;
+        match &mut self.pattern {
+            Pattern::Empty => {}
+            Pattern::Bytes(bytes) => {
+                let bytes = *bytes;
+                for chunk in chunks {
+                    for &byte in chunk.as_bytes() {
+                        budget.spend(cancelled)?;
+                        at += 1;
+                        if advance(bytes, &self.fail, &mut state, byte, budget, cancelled)?
+                            && found(at - bytes.len()..at).is_break()
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Pattern::Folded { units, starts } => {
+                let mut slot = 0;
+                for chunk in chunks {
+                    for scalar in chunk.chars() {
+                        budget.spend(cancelled)?;
+                        starts[slot] = at;
+                        slot += 1;
+                        if slot == starts.len() {
+                            slot = 0;
+                        }
+                        at += scalar.len_utf8();
+                        // A full match has overwritten every slot since reset.
+                        if advance(
+                            units,
+                            &self.fail,
+                            &mut state,
+                            fold::fold(scalar),
+                            budget,
+                            cancelled,
+                        )? && found(starts[slot]..at).is_break()
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
-}
-
-/// Insensitive mode compares folded scalars. A match's source length can
-/// differ from the needle's, so a ring keeps the start offsets of the last
-/// needle-length scalars.
-fn scan_folded(
-    text: &TextSnapshot,
-    needle: &str,
-    budget: &mut Budget,
-    cancelled: &mut impl FnMut() -> bool,
-    mut found: impl FnMut(Range<usize>) -> ControlFlow<()>,
-) -> Result<(), Error> {
-    // Every scalar takes at least one byte, so a needle with more scalars than
-    // the text has bytes cannot match. Its byte length proves nothing.
-    let mut pattern = Vec::new();
-    for scalar in needle.chars() {
-        if pattern.len() == text.len_bytes() {
-            return Ok(());
-        }
-        budget.spend(cancelled)?;
-        pattern.push(fold::fold(scalar));
-    }
-    let fail = failure_table(&pattern, budget, cancelled)?;
-    let mut starts = vec![0; pattern.len()];
-    let (mut state, mut slot, mut at) = (0, 0, 0);
-    for chunk in text.chunks(0..text.len_bytes())? {
-        for scalar in chunk.chars() {
-            budget.spend(cancelled)?;
-            starts[slot] = at;
-            slot += 1;
-            if slot == starts.len() {
-                slot = 0;
-            }
-            at += scalar.len_utf8();
-            // After a full match the oldest retained start is at `slot`.
-            if advance(
-                &pattern,
-                &fail,
-                &mut state,
-                fold::fold(scalar),
-                budget,
-                cancelled,
-            )? && found(starts[slot]..at).is_break()
-            {
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Feed one unit to the matcher. Returns whether it completed a match, in

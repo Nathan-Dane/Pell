@@ -132,7 +132,7 @@ impl Menu {
                 })
             })
             .when(selected, |b| {
-                b.bg(rgb(if dark { 0x5b6d88 } else { p.selected }))
+                b.bg(rgb(crate::controls::panel::raised(p)))
                     .shadow_sm()
                     .when(contrast, |b| b.border_1().border_color(rgb(p.accent)))
             })
@@ -242,11 +242,7 @@ impl Menu {
             .h(px(28.))
             .p(px(2.))
             .rounded(px(8.))
-            .bg(gpui::rgba(if p.theme.scheme == ColorScheme::Dark {
-                0xa8caff21
-            } else {
-                0x35578e14
-            }))
+            .bg(rgb(p.hover))
             .when(p.theme.borders == BorderPolicy::HighContrast, |d| {
                 d.border_1().border_color(rgb(p.line)).p(px(1.))
             });
@@ -308,6 +304,7 @@ impl Menu {
         l: &Layout<'_>,
         (w, h): Point,
         p: Palette,
+        base: &crate::surfaces::Layer,
         cx: &Context<Host>,
     ) -> Stateful<Div> {
         let toolbar = self.target.part == Part::Toolbar;
@@ -336,7 +333,8 @@ impl Menu {
             .flex()
             .flex_col()
             .size_full();
-        let mut height = 16.;
+        let inset = pell_design::appearance::MENU_INSET;
+        let mut height = 2. * inset;
         for (i, &line) in self.lines.iter().enumerate() {
             height += line.height();
             body = match line {
@@ -381,6 +379,14 @@ impl Menu {
         } else {
             x
         };
+        let preview = self.preview(l, g, p);
+        // The preview is drawn after the grid. Never sample through an
+        // unrecorded insertion line or destructive wash.
+        let layer = if preview.is_some() {
+            crate::surfaces::Layer::default()
+        } else {
+            base.above()
+        };
         div()
             .id("structure-dismiss")
             .absolute()
@@ -391,9 +397,14 @@ impl Menu {
                 cx.stop_propagation();
             }))
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .children(self.preview(l, g, p))
+            .children(preview)
             .child(
-                div()
+                layer
+                    .floating_shell(
+                        p,
+                        pell_design::appearance::SurfaceRole::Menu,
+                        p.theme.shape.surface_radius,
+                    )
                     .id("table-structure")
                     .role(Role::Group)
                     .aria_label(SharedString::from(title))
@@ -403,13 +414,8 @@ impl Menu {
                     .top(px(y.clamp(8., (h - height - 8.).max(8.))))
                     .w(px(width))
                     .h(px(height))
-                    .p(px(7.))
-                    .bg(rgb(p.card))
+                    .p(px(inset))
                     .text_color(rgb(p.ink))
-                    .border_1()
-                    .border_color(rgb(p.line).opacity(0.35))
-                    .rounded(px(12.))
-                    .shadow_lg()
                     .occlude()
                     .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                     .child(body),

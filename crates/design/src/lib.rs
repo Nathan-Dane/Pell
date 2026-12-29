@@ -3,10 +3,10 @@ pub mod appearance;
 pub mod placement;
 pub mod table;
 
-pub const CONTROL_HEIGHT: f32 = 32.;
-pub const CONTROL_RADIUS: f32 = 8.;
-pub const ISLAND_INSET: f32 = 4.;
-pub const ISLAND_RADIUS: f32 = 12.;
+pub const CONTROL_HEIGHT: f32 = 28.;
+pub const CONTROL_RADIUS: f32 = 7.;
+pub const ISLAND_INSET: f32 = 3.;
+pub const ISLAND_RADIUS: f32 = 10.;
 pub const LABEL_SIZE: f32 = 13.;
 pub const NOTE_SIZE: f32 = 17.;
 pub const NOTE_LINE_HEIGHT: f32 = 27.;
@@ -15,13 +15,21 @@ pub const SOURCE_LINE_HEIGHT: f32 = 24.;
 
 #[derive(Clone, Copy)]
 pub struct Palette {
+    pub scheme: appearance::ColorScheme,
     pub paper: u32,
     pub card: u32,
     pub ink: u32,
     pub quiet: u32,
+    pub shortcut: u32,
     pub disabled: u32,
     pub line: u32,
     pub accent: u32,
+    /// Opaque selection tint for consumers without an underlying surface.
+    pub accent_soft: u32,
+    pub accent_solid: u32,
+    pub accent_solid_over: u32,
+    pub on_accent_solid: u32,
+    /// Foreground for legacy fills that use accent ink directly.
     pub on_accent: u32,
     pub focus: u32,
     pub hover: u32,
@@ -31,43 +39,49 @@ pub struct Palette {
     pub selection: u32,
 }
 
-pub const LIGHT: Palette = Palette {
-    paper: 0xf1f5fb,
-    card: 0xfafdff,
-    ink: 0x202737,
-    quiet: 0x4c5d76,
-    disabled: 0x65738a,
-    line: 0xd1dbea,
-    accent: 0x294fa8,
-    on_accent: 0xffffff,
-    focus: 0x315fc5,
-    hover: 0xe7eef8,
-    pressed: 0xd7e3f6,
-    selected: 0xffffff,
-    danger: 0xa1273c,
-    selection: 0xbdd5ff,
-};
+impl Palette {
+    /// Opaque background for the current row in a list.
+    pub fn current_row(&self) -> u32 {
+        match self.scheme {
+            appearance::ColorScheme::Light => self.selection,
+            appearance::ColorScheme::Dark => self.accent_soft,
+        }
+    }
+}
 
-pub const DARK: Palette = Palette {
-    paper: 0x161c27,
-    card: 0x212a39,
-    ink: 0xeff4ff,
-    quiet: 0xb8c6dc,
-    disabled: 0x929fb5,
-    line: 0x3c4b62,
-    accent: 0xabcaff,
-    on_accent: 0x142444,
-    focus: 0xa5c7ff,
-    hover: 0x2d394e,
-    pressed: 0x354563,
-    selected: 0x303f58,
-    danger: 0xffb3bc,
-    selection: 0x3e6095,
-};
+pub use appearance::{DARK, LIGHT};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_row_follows_scheme_and_accent() {
+        use appearance::{Accent, ColorScheme, Theme};
+
+        for accent in [
+            Accent::Lagoon,
+            Accent::Ember,
+            Accent::Rose,
+            Accent::Fern,
+            Accent::Nether,
+        ] {
+            for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+                let p = Theme {
+                    scheme,
+                    accent,
+                    ..Theme::default()
+                }
+                .palette();
+                let expected = match scheme {
+                    ColorScheme::Light => p.selection,
+                    ColorScheme::Dark => p.accent_soft,
+                };
+                assert_eq!(p.current_row(), expected);
+                contrast(p.ink, p.current_row(), 4.5);
+            }
+        }
+    }
 
     fn luminance(color: u32) -> f64 {
         let channel = |shift: u32| {

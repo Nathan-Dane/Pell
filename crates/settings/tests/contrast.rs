@@ -6,10 +6,12 @@ use pell_settings::{
 const ALWAYS_ON: Settings = Settings {
     contrast: ContrastChoice::AlwaysOn,
     theme: pell_settings::ThemeChoice::FollowSystem,
+    accent: pell_settings::AccentChoice::Lagoon,
     transparency: pell_settings::TransparencyChoice::FollowSystem,
     line_spacing: pell_settings::LineSpacing::Standard,
     status_counts: pell_settings::StatusCounts::WordsAndCharacters,
     folders_first: false,
+    draft_recovery: pell_settings::DraftRecovery::Default,
 };
 
 fn parse(text: &str) -> Result<SettingsDocument, SettingsError> {

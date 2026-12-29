@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use pell_actions::draft::{DraftIdentity, DraftStore, RestoreError};
+use pell_actions::draft::{DraftIdentity, DraftStore};
 use pell_actions::{EDITABLE_LIMIT, Edit, Session};
 use pell_views::{
     operations::{
@@ -9,8 +9,8 @@ use pell_views::{
     },
     presentation::{CloseAnswer, Content, Direction, Presenter, SourceCommand, files::Files},
 };
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::{fs, io::ErrorKind};
 
 struct Folder(PathBuf);
 
@@ -131,7 +131,7 @@ fn command(presenter: &mut Presenter, action: SourceCommand) {
 fn verify_restored_save(name: &str, prefix: &'static str, body: &str, newline: &str) {
     let root = Folder::new(name);
     let drafts = root.0.join("drafts");
-    let store = DraftStore::open(&drafts, 4).expect("draft store");
+    let store = DraftStore::open(&drafts, 1).expect("draft store");
     let original = original(&store, prefix, body);
     let journal = first_checkpoint(&drafts, original);
     let before = fs::read(&journal).expect("original journal");
@@ -140,23 +140,21 @@ fn verify_restored_save(name: &str, prefix: &'static str, body: &str, newline: &
         .modified()
         .expect("mtime");
     let restored = store.restore(original).expect("restore");
-    let mut worker = restored.worker;
-    let copy_id = worker.draft().expect("durable recovered checkpoint");
-    assert_ne!(copy_id, original);
     let mut presenter = Presenter::restored(restored.session);
     let exact = format!("{prefix}{body}");
 
-    let other = DraftStore::open(&drafts, 4).expect("independent store handle");
-    assert!(matches!(
-        other.restore(copy_id),
-        Err(RestoreError::Read(error)) if error.kind() == ErrorKind::WouldBlock
-    ));
+    let other = DraftStore::open(&drafts, 1).expect("independent store handle");
     let concurrent = other
         .restore(original)
         .expect("original lease is available");
     assert_eq!(concurrent.source, restored.source);
     assert_unsaved(&Presenter::restored(concurrent.session), &exact);
-    drop(concurrent.worker);
+    assert_eq!(
+        fs::read_dir(&drafts)
+            .expect("only lock and original")
+            .count(),
+        2
+    );
 
     assert_unsaved(&presenter, &exact);
     let initial = presenter.present();
@@ -172,17 +170,9 @@ fn verify_restored_save(name: &str, prefix: &'static str, body: &str, newline: &
         SourceCommand::DocumentEdge(Direction::Next, false),
     );
     command(&mut presenter, SourceCommand::Newline);
-    assert!(
-        worker.serve_next(&store),
-        "Presenter edits reach the recovered capture worker"
-    );
     let edited = format!("{exact}{newline}");
     assert_unsaved(&presenter, &edited);
     command(&mut presenter, SourceCommand::Undo);
-    assert!(
-        worker.serve_next(&store),
-        "Presenter Undo reaches the same worker"
-    );
     assert_unsaved(&presenter, &exact);
     assert_protected_close(&mut presenter);
 
@@ -226,17 +216,21 @@ fn verify_restored_save(name: &str, prefix: &'static str, body: &str, newline: &
     assert!(!presenter.file_identity().expect("saved file").modified);
     assert!(presenter.request_close().is_none());
     command(&mut presenter, SourceCommand::Newline);
-    assert!(worker.serve_next(&store), "capture continues after Save As");
     assert!(presenter.file_identity().expect("edited file").modified);
     assert!(presenter.request_close().is_some());
     assert_eq!(fs::read(path).expect("last saved bytes"), exact.as_bytes());
 
-    drop((presenter, worker));
-    let replayed = other.restore(copy_id).expect("recover the edited copy");
-    assert_eq!(replayed.source.sequence, 4);
-    assert_eq!(replayed.source.stopped, None);
-    assert_unsaved(&Presenter::restored(replayed.session), &edited);
-    assert!(first_checkpoint(&drafts, copy_id).is_file());
+    drop(presenter);
+    assert_eq!(
+        fs::read_dir(&drafts)
+            .expect("only lock and original")
+            .count(),
+        2
+    );
+    assert_unsaved(
+        &Presenter::restored(other.restore(original).expect("original").session),
+        &exact,
+    );
     assert_eq!(fs::read(&journal).expect("original after Save As"), before);
     assert_eq!(
         fs::metadata(journal)
@@ -306,7 +300,6 @@ fn late_first_save_as_receipt_sets_only_the_written_baseline() {
     let store = DraftStore::open(&root.0.join("drafts"), 4).expect("draft store");
     let original = original(&store, "\u{feff}", "recovered\r");
     let restored = store.restore(original).expect("restore");
-    let mut worker = restored.worker;
     let mut presenter = Presenter::restored(restored.session);
     let exact = "\u{feff}recovered\r";
     let path = root.0.join("saved.txt");
@@ -327,7 +320,6 @@ fn late_first_save_as_receipt_sets_only_the_written_baseline() {
         SourceCommand::DocumentEdge(Direction::Next, false),
     );
     command(&mut presenter, SourceCommand::Newline);
-    assert!(worker.serve_next(&store));
     let edited = "\u{feff}recovered\r\r";
     assert!(presenter.file_identity().expect("unsaved copy").modified);
     assert!(presenter.destination().is_none());
@@ -347,15 +339,24 @@ fn late_first_save_as_receipt_sets_only_the_written_baseline() {
     assert_eq!(presenter.destination(), Some(path.as_path()));
     assert!(presenter.can_save());
     assert!(presenter.file_identity().expect("later edit").modified);
-    let pending = flow.take_decision().expect("close did not proceed");
+    assert!(flow.decision().is_none() && presenter.pending_close().is_none());
+    let Transition::Confirm(fresh) = Decision::start(&mut presenter, Continuation::Close) else {
+        panic!("the newer edit needs its own close decision");
+    };
+    let current = fresh.request();
+    let Transition::Confirm(fresh) = fresh.answer(&mut presenter, request, CloseAnswer::Discard)
+    else {
+        panic!("the old answer must not discard the newer edit");
+    };
+    assert!(presenter.pending_close() == Some(current));
     assert!(matches!(
-        pending.answer(&mut presenter, request, CloseAnswer::Cancel),
+        fresh.answer(&mut presenter, current, CloseAnswer::Cancel),
         Transition::Stay
     ));
+    assert!(presenter.pending_close().is_none());
     assert_eq!(presenter.draft().expect("newer draft").text(), edited);
 
     command(&mut presenter, SourceCommand::Undo);
-    assert!(worker.serve_next(&store));
     assert_eq!(presenter.draft().expect("undone draft").text(), exact);
     assert!(!presenter.file_identity().expect("saved baseline").modified);
     assert!(presenter.request_close().is_none());

@@ -785,7 +785,7 @@ fn access(metadata: &Metadata) -> Access {
     metadata.permissions().readonly()
 }
 
-fn preserve_permissions(file: &File, metadata: &Metadata) -> io::Result<()> {
+fn preserve_permissions(file: &File, metadata: &Metadata, expected: &mut Access) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, fchown};
@@ -794,15 +794,34 @@ fn preserve_permissions(file: &File, metadata: &Metadata) -> io::Result<()> {
         let group = (staged.gid() != metadata.gid()).then_some(metadata.gid());
         if owner.is_some() || group.is_some() {
             fchown(file, owner, group)?;
+            if let Some(uid) = owner {
+                expected.1 = uid;
+            }
+            if let Some(gid) = group {
+                expected.2 = gid;
+            }
         }
     }
     #[cfg(all(test, unix))]
     tests::inject("ownership", file)?;
     #[cfg(target_os = "macos")]
-    pell_file_metadata::preserve_flags(file, access(metadata).3)?;
+    {
+        let flags = access(metadata).3;
+        pell_file_metadata::preserve_flags(file, flags)?;
+        expected.3 = flags;
+    }
     #[cfg(all(test, target_os = "macos"))]
     tests::inject("flags", file)?;
-    file.set_permissions(metadata.permissions())
+    file.set_permissions(metadata.permissions())?;
+    #[cfg(unix)]
+    {
+        expected.0 = access(metadata).0;
+    }
+    #[cfg(windows)]
+    {
+        *expected = access(metadata);
+    }
+    Ok(())
 }
 
 #[derive(PartialEq, Eq)]
@@ -871,20 +890,23 @@ fn mac_attributes(file: &File) -> io::Result<MacAttributes> {
 }
 
 #[cfg(target_os = "macos")]
-fn preserve_mac_attributes(file: &File, original: &MacAttributes) -> io::Result<()> {
+fn preserve_mac_attributes(
+    file: &File,
+    original: &MacAttributes,
+    expected: &mut MacAttributes,
+) -> io::Result<()> {
     use rustix::fs::{XattrFlags, fsetxattr};
 
     // The system can supply attributes when creating the sibling. Leave an
     // exact match intact, and let the final comparison reject unexpected ones.
-    let staged = mac_attributes(file)?;
     for (name, value) in original {
-        if staged
-            .binary_search_by(|(candidate, _)| candidate.cmp(name))
-            .is_ok_and(|index| staged[index].1 == *value)
-        {
-            continue;
-        }
+        let index = match expected.binary_search_by(|(candidate, _)| candidate.cmp(name)) {
+            Ok(index) if expected[index].1 == *value => continue,
+            Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+            Err(index) => index,
+        };
         fsetxattr(file, name.as_c_str(), value, XattrFlags::CREATE)?;
+        expected.insert(index, (name.clone(), value.clone()));
         #[cfg(test)]
         tests::inject("attribute", file)?;
     }
@@ -1053,15 +1075,22 @@ impl StageMetadata {
         Self::read(file)
     }
 
+    // Advance the cleanup baseline only for operations that succeeded.
+    // Even an original value is foreign before we have written it.
     fn preserve(
+        &mut self,
         writer: &File,
         reader: &File,
         original: &Version,
         metadata: &Metadata,
     ) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
-        preserve_mac_attributes(writer, &original.attributes)?;
-        preserve_permissions(writer, metadata)?;
+        preserve_mac_attributes(
+            writer,
+            &original.attributes,
+            Arc::make_mut(&mut self.attributes),
+        )?;
+        preserve_permissions(writer, metadata, &mut self.access)?;
         #[cfg(test)]
         tests::inject("permissions", writer)?;
         let finished = Self::read(reader)?;
@@ -1077,41 +1106,6 @@ impl StageMetadata {
             return Err(ErrorKind::Unsupported.into());
         }
         Ok(finished)
-    }
-
-    // Ownership, flags and mode are separate operations. Attributes are
-    // created one at a time and never replace a value present at creation.
-    fn partial_copy(&self, start: &Self, original: &Version) -> bool {
-        #[cfg(unix)]
-        {
-            let (mode, uid, gid, flags) = self.access;
-            if ![start.access.0, original.access.0].contains(&mode)
-                || ![start.access.1, original.access.1].contains(&uid)
-                || ![start.access.2, original.access.2].contains(&gid)
-                || ![start.access.3, original.access.3].contains(&flags)
-            {
-                return false;
-            }
-        }
-        #[cfg(windows)]
-        if self.security != start.security
-            || (self.access != start.access && self.access != original.access)
-        {
-            return false;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            start
-                .attributes
-                .iter()
-                .all(|pair| self.attributes.binary_search(pair).is_ok())
-                && self.attributes.iter().all(|pair| {
-                    start.attributes.binary_search(pair).is_ok()
-                        || original.attributes.binary_search(pair).is_ok()
-                })
-        }
-        #[cfg(not(target_os = "macos"))]
-        true
     }
 
     fn read(file: &File) -> io::Result<Self> {
@@ -1153,7 +1147,7 @@ impl Drop for StageCleanup<'_> {
     fn drop(&mut self) {
         if let Some(count) = self.count {
             // Preserve the save error and leave uncertain names alone.
-            let _ = self.remove_owned(count, None);
+            let _ = self.remove_owned(count);
         }
     }
 }
@@ -1175,7 +1169,7 @@ impl StageCleanup<'_> {
         Ok(file)
     }
 
-    fn remove_owned(&self, count: usize, original: Option<&Version>) -> io::Result<()> {
+    fn remove_owned(&self, count: usize) -> io::Result<()> {
         if count > self.text.len_bytes() {
             return Ok(());
         }
@@ -1202,9 +1196,7 @@ impl StageCleanup<'_> {
         }
         check_parent(dir, &self.parent)?;
         let latest = self.open_owned()?;
-        let observed = StageMetadata::read(latest.as_file())?;
-        if (observed != self.baseline
-            && !original.is_some_and(|version| observed.partial_copy(&self.baseline, version)))
+        if StageMetadata::read(latest.as_file())? != self.baseline
             || stamp(&latest.as_file().metadata()?)? != stamp(&current.metadata)?
         {
             return Ok(());
@@ -1289,6 +1281,7 @@ fn discard_empty(
     baseline: Option<&StageMetadata>,
 ) -> io::Result<()> {
     let dir = parent_path(stage.path())?;
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let name = stage.path().file_name().ok_or(ErrorKind::InvalidInput)?;
     let file = stage.as_file();
     if let Some(start) = baseline
@@ -1297,9 +1290,21 @@ fn discard_empty(
         return Ok(());
     }
     check_parent(dir, parent)?;
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use rustix::fs::{AtFlags, fstat, statat, unlinkat};
+        // An empty data fork says nothing about extended attributes. An
+        // inherited macOS ACL can block admission even with no other data.
+        if rustix::fs::flistxattr_query(file)? != 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if !matches!(
+            rustix::fs::fgetxattr_query(file, "com.apple.ResourceFork"),
+            Err(rustix::io::Errno::NOATTR)
+        ) {
+            return Ok(());
+        }
         let held = fstat(file)?;
         let entry = statat(parent.as_file(), name, AtFlags::SYMLINK_NOFOLLOW)?;
         if (held.st_dev, held.st_ino) == (entry.st_dev, entry.st_ino)
@@ -1313,6 +1318,7 @@ fn discard_empty(
     if pell_file_metadata::stage_name(file)? == dir.canonicalize()?.join(name)
         && check_file(file)?.len() == 0
     {
+        pell_file_metadata::check_default_stream(file)?;
         pell_file_metadata::delete_stage(file)?;
     }
     Ok(())
@@ -1336,10 +1342,12 @@ fn staged_version(
     }
     let writer = stage.written.as_file();
     if let Some((original, metadata)) = original {
-        let finished = StageMetadata::preserve(writer, file.as_file(), original, metadata)
+        let finished = stage
+            .baseline
+            .preserve(writer, file.as_file(), original, metadata)
             .inspect_err(|_| {
                 if count == Some(text.len_bytes()) {
-                    let _ = stage.remove_owned(text.len_bytes(), Some(original));
+                    let _ = stage.remove_owned(text.len_bytes());
                 }
             })?;
         stage.baseline = finished;

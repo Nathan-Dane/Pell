@@ -32,6 +32,13 @@ struct DescriptorBuffer([u8; 68 * 1024]);
 /// The returned self-relative descriptor can be compared byte for byte with a
 /// sibling's descriptor. The handle must have been opened with READ_CONTROL.
 pub fn metadata(file: &File) -> io::Result<Vec<u8>> {
+    check_default_stream(file)?;
+    security_descriptor(file.as_raw_handle())
+}
+
+/// Require ordinary disk file attributes and only the default data stream
+/// without depending on access to the security descriptor.
+pub fn check_default_stream(file: &File) -> io::Result<()> {
     let handle = file.as_raw_handle();
     // SAFETY: The borrowed File keeps this handle live throughout the call.
     if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
@@ -43,8 +50,7 @@ pub fn metadata(file: &File) -> io::Result<Vec<u8>> {
         return Err(unsupported("unsupported Windows file attributes"));
     }
 
-    require_default_stream(handle)?;
-    security_descriptor(handle)
+    require_default_stream(handle)
 }
 
 fn require_default_stream(handle: HANDLE) -> io::Result<()> {

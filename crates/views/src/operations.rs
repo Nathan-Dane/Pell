@@ -312,7 +312,7 @@ pub struct FileJob {
 }
 
 pub struct FileDelivery {
-    failure: Option<(crate::presentation::files::SaveAttempt, bool)>,
+    failure: Option<crate::presentation::files::SaveAttempt>,
     formats: &'static [Builtin],
     id: u64,
     path: PathBuf,
@@ -1050,15 +1050,14 @@ impl FileJob {
         };
         let failure = match &result {
             Completed::Write(job, WriteResult::Failed(error), _) if error.offers_copy() => {
-                let attempt = crate::presentation::files::SaveAttempt {
+                Some(crate::presentation::files::SaveAttempt {
                     id: self.id,
                     owner: active,
                     snapshot: job.draft.snapshot(),
                     error: *error,
                     destination: self.path.clone(),
                     suggestion: pell_actions::files::suggest_copy(&self.path),
-                };
-                Some((attempt, job.draft.create_only))
+                })
             }
             _ => None,
         };
@@ -1177,6 +1176,8 @@ impl WriteJob {
             ) {
                 return review;
             }
+            // The chosen spelling may be an alias of the missing bound file.
+            self.draft.recreated_binding = true;
         }
         match checked.publish(path, None, self.draft.parts()).execute() {
             Err(error)

@@ -2590,7 +2590,7 @@ fn unclear_save_survives_cancel_stale_picker_retry_and_copy() {
     );
     let refusal = p.save_refusal().expect("refusal");
     assert_eq!(refusal.unclear[0], original);
-    assert_eq!(refusal.message(), labels::COPY_UNCLEAR);
+    assert_eq!(refusal.message(), labels::SAVED_UNCLEAR);
     assert!(!refusal.message().contains("unchanged"));
     assert!(Document(&p).retry().is_none());
 }
@@ -2732,7 +2732,7 @@ fn cancel_during_copy_restores_the_window_origin_and_keeps_the_parked_receipt() 
     assert_eq!(p.save_status(), labels::MODIFIED);
     let refusal = p.save_refusal().expect("original remains unclear");
     assert_eq!(refusal.name(), "original.md");
-    assert_eq!(refusal.message(), labels::COPY_UNCLEAR);
+    assert_eq!(refusal.message(), labels::SAVED_UNCLEAR);
     assert!(matches!(
         Decision::start(p, Continuation::Close),
         Transition::Confirm(_)
@@ -2855,5 +2855,196 @@ fn failed_worker_delivers_a_ready_picker_hint_and_refreshes_it_on_collision() {
             unreachable!()
         };
         fixture.create = |_, _| Err(ErrorKind::AlreadyExists.into());
+    }
+}
+
+#[test]
+fn cancel_close_ignores_a_late_save_as_answer() {
+    DISK.set(Disk::default());
+    let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    insert(editor(w.active_mut()), "draft");
+    let Transition::Confirm(d) = Decision::start(editor(w.active_mut()), Continuation::Close)
+    else {
+        panic!("dirty")
+    };
+    let request = d.request();
+    let mut flow = FileLifecycle::default();
+    flow.set_decision(d);
+    flow.open_menu();
+    let picker = flow
+        .start_picker(FileKind::SaveAs, w.file_source())
+        .expect("picker");
+    assert!(matches!(
+        flow.answer_leave(&mut w, request, CloseAnswer::Cancel),
+        Some(Transition::Stay)
+    ));
+    assert!(
+        flow.picked(picker, w.file_source(), Ok::<_, ()>(Some("late".into())))
+            .is_none()
+    );
+    let p = editor(w.active_mut());
+    assert_eq!(p.destination(), None);
+    assert_eq!(p.draft().expect("draft").text(), "draft");
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+}
+
+#[test]
+fn refusal_during_save_as_invalidates_the_picker_even_without_an_edit() {
+    let mut p = opened();
+    insert(&mut p, "mine ");
+    let mut pending = FileLifecycle::default();
+    let job = save(&mut pending, &p);
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let picker = flow
+        .start_picker(FileKind::SaveAs, Document(&p))
+        .expect("picker");
+    DISK.with_borrow_mut(|disk| disk.deny = true);
+    assert!(matches!(
+        finish(&mut pending, &mut p, job),
+        FileCompletion::Failed
+    ));
+    install("taken", "other");
+    assert!(matches!(
+        flow.picked(picker, Document(&p), Ok::<_, ()>(Some("taken".into()))),
+        Some(PickerCompletion::Failed)
+    ));
+    assert_eq!(failure(&flow), Some(FileError::Stale));
+    assert!(flow.confirm_replace(Document(&p)).is_none());
+    assert_eq!(on_disk("taken").as_deref(), Some("other"));
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+    assert!(Document(&p).retry().is_some());
+}
+
+#[test]
+fn ordinary_save_keeps_the_earlier_unclear_attempt_at_the_same_path() {
+    let mut p = opened();
+    insert(&mut p, "mine ");
+    let mut flow = FileLifecycle::default();
+    let first = save(&mut flow, &p);
+    assert!(matches!(
+        flow.deliver_document(first.execute(uncertain_files()), &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    let attempt = Document(&p).retry().expect("unclear").clone();
+    let retry = save(&mut flow, &p);
+    assert!(matches!(
+        finish(&mut flow, &mut p, retry),
+        FileCompletion::Saved
+    ));
+    let feedback = p.save_refusal().expect("earlier attempt");
+    assert_eq!(feedback.unclear, [attempt]);
+    assert!(feedback.retry().is_none());
+    assert_eq!(
+        feedback.detail(),
+        "bound · Saved. Pell cannot confirm an earlier save. Check the file before you close."
+    );
+}
+
+fn denied_create() -> Files {
+    let mut files = FILES;
+    let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
+        unreachable!()
+    };
+    fixture.create = |_, _| Err(ErrorKind::PermissionDenied.into());
+    files
+}
+
+#[test]
+fn untitled_retry_has_no_original_at_either_name() {
+    for name in ["first", "other"] {
+        DISK.set(Disk::default());
+        let mut p = Presenter::untitled();
+        insert(&mut p, "draft");
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let first = select(&mut flow, &p, "first");
+        assert!(matches!(
+            flow.deliver_document(first.execute(denied_create()), &mut p),
+            Some(FileCompletion::Failed)
+        ));
+        assert_eq!(failure(&flow), Some(FileError::Denied));
+        let retry = select(&mut flow, &p, name);
+        assert!(matches!(
+            finish(&mut flow, &mut p, retry),
+            FileCompletion::Saved
+        ));
+        assert_eq!(p.destination(), Some(Path::new(name)));
+        assert_eq!(on_disk(name).as_deref(), Some("draft"));
+        assert!(p.save_refusal().is_none());
+    }
+}
+
+#[test]
+fn denied_save_as_distinguishes_the_bound_name_before_and_after_switching_tabs() {
+    for parked in [false, true] {
+        DISK.set(Disk::default());
+        install("a/Note", INITIAL);
+        let Some(Opened::Editable(p)) = FILES.open("a/Note".into()) else {
+            panic!("editable")
+        };
+        let mut w = WindowSessions::new(Screen::Example(p));
+        let owner = w.active_id().expect("owner");
+        let other = w.add_background(Screen::Example(Presenter::untitled()));
+        insert(editor(w.active_mut()), "draft");
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let first = select(&mut flow, editor(w.active_mut()), "b/Note");
+        let work = w.start_write(&mut flow, first).expect("write");
+        if parked {
+            assert!(w.activate(other));
+        }
+        assert!(matches!(
+            w.deliver_write(&mut flow, work.execute(denied_create())),
+            Some((_, FileCompletion::Failed))
+        ));
+        if parked {
+            assert_eq!(
+                w.take_parked_failure(owner),
+                Some(("b/Note".into(), FileKind::SaveAs, FileError::Denied))
+            );
+            assert!(w.activate(owner));
+        }
+        for _ in 0..2 {
+            let feedback = editor(w.active_mut()).save_refusal().expect("refusal");
+            assert_eq!(feedback.notice_name(), "b/Note");
+            assert_eq!(
+                feedback.detail(),
+                labels::save_reason("b/Note", labels::DENIED)
+            );
+            assert!(w.activate(other));
+            assert!(w.activate(owner));
+        }
+    }
+}
+
+#[test]
+fn retry_after_denied_save_as_reports_only_a_copy_away_from_the_bound_file() {
+    for name in ["bound", "BOUND", "new"] {
+        let mut p = opened();
+        insert(&mut p, "mine ");
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let first = select(&mut flow, &p, "denied");
+        assert!(matches!(
+            flow.deliver_document(first.execute(denied_create()), &mut p),
+            Some(FileCompletion::Failed)
+        ));
+        if name != "new" {
+            DISK.with_borrow_mut(|disk| disk.files.clear());
+        }
+        let retry = select(&mut flow, &p, name);
+        assert!(matches!(
+            finish(&mut flow, &mut p, retry),
+            FileCompletion::Saved
+        ));
+        if name == "new" {
+            assert_eq!(
+                p.save_refusal().expect("copy").detail(),
+                "bound · Copy saved. Pell did not change the original."
+            );
+        } else {
+            assert!(p.save_refusal().is_none());
+        }
     }
 }

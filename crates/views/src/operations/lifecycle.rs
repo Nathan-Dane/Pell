@@ -305,10 +305,10 @@ impl FileLifecycle {
     ) -> Option<FileCompletion> {
         let failure = delivery.failure.take();
         let result = self.finish(delivery, FileSource::Document(presenter))?;
-        if let Some((attempt, copying)) = failure
+        if let Some(attempt) = failure
             && matches!(&result, Err(error) if *error == attempt.error)
         {
-            presenter.note_save_failure(attempt, copying);
+            presenter.note_save_failure(attempt);
         }
         Some(self.complete(result, Some(presenter)))
     }

@@ -608,9 +608,12 @@ system picker offers **Replace**. If the name is taken, choose another one.
 Cancel keeps the draft open. Canceling a close request does not stop a write
 that has already started.
 
-If Pell cannot confirm a save, check the named file before closing. A new copy
-saves only the text captured for that copy. It cannot tell you what happened to
-the original. The warning belongs to the open tab. Closing the tab after saving
+After a refused save, Pell tells you when it saved a copy without changing
+the original. An untitled note has no original.
+
+If Pell cannot confirm a save, check each named file before closing. A later
+save confirms only the text captured for that save, even at the same path.
+The warning belongs to the open tab. Closing the tab after saving
 a copy can lose that reminder without another question.
 
 - **Modified after saving?** If you kept typing while a save ran, the file

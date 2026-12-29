@@ -398,9 +398,9 @@ pub mod file {
     pub fn earlier_save(reason: &str, name: &str) -> String {
         format!("{reason} Earlier saves to check before closing · {name}")
     }
-    pub const COPY_UNCLEAR: &str =
-        "Copy saved. Pell cannot confirm the earlier save. Check the file before you close.";
-    pub const COPY_SAVED: &str = "Copy saved. The original was not changed.";
+    pub const SAVED_UNCLEAR: &str =
+        "Saved. Pell cannot confirm an earlier save. Check the file before you close.";
+    pub const COPY_SAVED: &str = "Copy saved. Pell did not change the original.";
     pub const NO_SPACE: &str = "Not enough space here. Your edits are still open. Use Save As.";
     pub const DENIED: &str = "Pell cannot write here. Your edits are still open. Use Save As.";
     pub const IN_USE: &str = "This file is in use. Try again or use Save As.";

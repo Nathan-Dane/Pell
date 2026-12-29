@@ -286,12 +286,10 @@ impl SaveAttempt {
 
 /// Latest feedback and unsettled destinations have different lifetimes.
 /// Only another unclear attempt at the same path supersedes its evidence.
-#[derive(Default)]
 pub struct SaveRefusal {
-    original: PathBuf,
+    original: Option<PathBuf>,
     pub latest: Option<SaveAttempt>,
     pub unclear: Vec<SaveAttempt>,
-    pub copied: bool,
 }
 
 impl SaveRefusal {
@@ -299,15 +297,18 @@ impl SaveRefusal {
         self.latest
             .as_ref()
             .or_else(|| self.unclear.last())
-            .map_or(&self.original, |a| &a.destination)
+            .map(|a| a.destination.as_path())
+            .or(self.original.as_deref())
+            .expect("copy feedback without a failed attempt names the original")
     }
 
     pub fn name(&self) -> String {
         let path = self.destination();
         if self
-            .unclear
+            .original
             .iter()
-            .any(|a| a.destination != path && a.destination.file_name() == path.file_name())
+            .chain(self.unclear.iter().map(|a| &a.destination))
+            .any(|other| other != path && other.file_name() == path.file_name())
         {
             CloseRequest::native_label(path.as_os_str())
         } else {
@@ -350,12 +351,10 @@ impl SaveRefusal {
     pub fn message(&self) -> &'static str {
         if let Some(latest) = &self.latest {
             latest.error.message()
-        } else if !self.copied {
-            labels::UNCLEAR_SAVE
         } else if self.unclear.is_empty() {
             labels::COPY_SAVED
         } else {
-            labels::COPY_UNCLEAR
+            labels::SAVED_UNCLEAR
         }
     }
 
@@ -372,14 +371,19 @@ impl Presenter {
         }
     }
 
-    pub(crate) fn note_save_failure(&mut self, attempt: SaveAttempt, copying: bool) {
+    pub(crate) fn note_save_failure(&mut self, attempt: SaveAttempt) {
         let Model::Editor(e) = &mut self.0 else {
             return;
         };
-        let refusal = e.session.save_refusal.get_or_insert_with(Default::default);
-        if !copying {
-            refusal.original = attempt.destination.clone();
-        }
+        let original = e.session.saved.as_ref().map(|saved| saved.path.clone());
+        let refusal = e.session.save_refusal.get_or_insert_with(|| {
+            Box::new(SaveRefusal {
+                original: None,
+                latest: None,
+                unclear: Vec::new(),
+            })
+        });
+        refusal.original = original;
         if attempt.may_have_published() {
             refusal
                 .unclear
@@ -387,12 +391,12 @@ impl Presenter {
             refusal.unclear.push(attempt.clone());
         }
         refusal.latest = Some(attempt);
-        refusal.copied = false;
     }
 }
 
 pub struct Draft {
     pub(crate) create_only: bool,
+    pub(crate) recreated_binding: bool,
     target: DraftTarget,
     prefix: &'static str,
     content: SavedText,
@@ -521,6 +525,7 @@ impl Presenter {
         DRAFT_CAPTURES.set(DRAFT_CAPTURES.get() + 1);
         Ok(Draft {
             create_only: false,
+            recreated_binding: false,
             target: DraftTarget::new(e),
             prefix: e.session.prefix(),
             content: e.session.actions.capture()?,
@@ -614,20 +619,25 @@ impl Presenter {
             _ => return false,
         };
         let recognized = resolve(&path, formats);
+        if let Some(refusal) = &mut e.session.save_refusal {
+            let copy = draft.create_only
+                && !draft.recreated_binding
+                && refusal
+                    .original
+                    .as_deref()
+                    .is_some_and(|original| original != path);
+            if copy || !refusal.unclear.is_empty() {
+                refusal.latest = None;
+            } else {
+                e.session.save_refusal = None;
+            }
+        }
         e.session.set_saved(Saved {
             path,
             snapshot: draft.target.snapshot,
             recognized,
             content,
         });
-        if let Some(refusal) = &mut e.session.save_refusal {
-            if draft.create_only || !refusal.unclear.is_empty() {
-                refusal.copied = draft.create_only;
-                refusal.latest = None;
-            } else {
-                e.session.save_refusal = None;
-            }
-        }
         e.session.write_gate.retire();
         e.session.write_gate = Arc::default();
         e.session.disk_conflict = None;

@@ -1367,9 +1367,7 @@ impl Host {
         if matches!(result, FileCompletion::Saved)
             && let Some((_, Screen::Example(p))) =
                 self.sessions.items().find(|(id, _)| *id == owner)
-            && let Some(refusal) = p
-                .save_refusal()
-                .filter(|r| r.copied || !r.unclear.is_empty())
+            && let Some(refusal) = p.save_refusal()
         {
             self.file_notice.replace(Some(save_notice(refusal)));
         }

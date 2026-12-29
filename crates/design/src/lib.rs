@@ -19,9 +19,16 @@ pub struct Palette {
     pub card: u32,
     pub ink: u32,
     pub quiet: u32,
+    pub shortcut: u32,
     pub disabled: u32,
     pub line: u32,
     pub accent: u32,
+    /// Opaque selection tint for consumers without an underlying surface.
+    pub accent_soft: u32,
+    pub accent_solid: u32,
+    pub accent_solid_over: u32,
+    pub on_accent_solid: u32,
+    /// Foreground for legacy fills that use accent ink directly.
     pub on_accent: u32,
     pub focus: u32,
     pub hover: u32,
@@ -31,39 +38,7 @@ pub struct Palette {
     pub selection: u32,
 }
 
-pub const LIGHT: Palette = Palette {
-    paper: 0xf1f5fb,
-    card: 0xfafdff,
-    ink: 0x202737,
-    quiet: 0x4c5d76,
-    disabled: 0x65738a,
-    line: 0xd1dbea,
-    accent: 0x294fa8,
-    on_accent: 0xffffff,
-    focus: 0x315fc5,
-    hover: 0xe7eef8,
-    pressed: 0xd7e3f6,
-    selected: 0xffffff,
-    danger: 0xa1273c,
-    selection: 0xbdd5ff,
-};
-
-pub const DARK: Palette = Palette {
-    paper: 0x161c27,
-    card: 0x212a39,
-    ink: 0xeff4ff,
-    quiet: 0xb8c6dc,
-    disabled: 0x929fb5,
-    line: 0x3c4b62,
-    accent: 0xabcaff,
-    on_accent: 0x142444,
-    focus: 0xa5c7ff,
-    hover: 0x2d394e,
-    pressed: 0x354563,
-    selected: 0x303f58,
-    danger: 0xffb3bc,
-    selection: 0x3e6095,
-};
+pub use appearance::{DARK, LIGHT};
 
 #[cfg(test)]
 mod tests {

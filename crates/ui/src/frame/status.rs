@@ -1014,7 +1014,7 @@ mod tests {
         // The range is wider than the heading and ends at the compact lane limit.
         let scale = 110. / 96.;
         let range_width = 250.25;
-        for (client_width, expected_lines) in [(442.25, 3.), (740., 2.)] {
+        for (client_width, expected_lines) in [(440.25, 3.), (442.25, 2.), (740., 2.)] {
             let layout = inspection_notice_layout(
                 client_width,
                 134.,
@@ -1082,8 +1082,15 @@ mod tests {
     #[test]
     fn the_narrowest_docked_pane_fits_every_lower_control() {
         use placement::{browser, panels::MAX_WIDTH};
-        let pane = browser::place((735., 390.), 0., MAX_WIDTH).pane.width();
-        assert_eq!(pane, 405.);
+        let dock = browser::place((735., 390.), 0., MAX_WIDTH);
+        let pane = dock.pane.width();
+        // The 316 px panel leaves 411 px with the responsive 8 px edge.
+        assert_eq!(pane, 735. - dock.panel.left - 316.);
+        assert_lower_controls_fit(pane);
+        assert_lower_controls_fit(411.);
+    }
+
+    fn assert_lower_controls_fit(pane: f32) {
         let inside = |bounds: LowerBounds| {
             bounds.left >= placement::EDGE - 0.01
                 && bounds.left + bounds.width <= pane - placement::EDGE + 0.01

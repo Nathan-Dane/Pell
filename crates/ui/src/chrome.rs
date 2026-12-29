@@ -55,6 +55,7 @@ pub(super) type CaptionKey = (gpui::Size<Pixels>, f32, bool, bool, Islands, bool
 pub(super) struct Chrome {
     panel_open: bool,
     pub trailing: Pixels,
+    trailing_gap: Pixels,
     pub leading: Pixels,
     pub show_identity: bool,
     pub depth: Pixels,
@@ -105,7 +106,11 @@ impl Chrome {
     }
 
     pub(super) fn new_left(self) -> Pixels {
-        (self.leading + self.gap).max(self.edge)
+        if self.leading > px(0.) {
+            self.leading + self.gap
+        } else {
+            self.edge
+        }
     }
 
     pub(super) fn file_island_width(self) -> Pixels {
@@ -170,11 +175,7 @@ impl Chrome {
             self.leading
         };
         let trailing = if islands.identity || islands.view {
-            if self.leading > px(0.) {
-                self.edge
-            } else {
-                self.gap
-            }
+            self.trailing_gap
         } else {
             px(0.)
         };
@@ -255,6 +256,11 @@ impl Chrome {
         Self {
             panel_open: false,
             trailing,
+            trailing_gap: px(if matches!(caption, Caption::Overlay { .. }) {
+                gap
+            } else {
+                edge
+            }),
             edge: px(edge),
             gap: px(gap),
             button: px(button),
@@ -449,7 +455,7 @@ fn native_decorations_reserve_no_client_space() {
     for width in [430., 740., 5120.] {
         let frame = Chrome::layout(Caption::System, px(width));
         assert_eq!((frame.leading, frame.depth), (px(0.), px(0.)));
-        assert_eq!((frame.leading + frame.gap).max(frame.edge), frame.edge);
+        assert_eq!(frame.new_left(), frame.edge);
         #[cfg(target_os = "windows")]
         assert!(!frame.show_identity);
     }
@@ -529,7 +535,14 @@ impl super::Host {
             } else {
                 key.4
             };
-            let mut layout = Chrome::layout(Caption::System, width);
+            // The native API measures trailing offsets from the overlay buttons.
+            let mut layout = Chrome::layout(
+                Caption::Overlay {
+                    right: px(0.),
+                    height: px(0.),
+                },
+                width,
+            );
             layout.panel_open = key.5;
             let band = layout.drag(islands);
             let caption = pell_platform::extend_caption(window, band);
@@ -720,6 +733,7 @@ fn empty_more_and_table_controls_clear_native_buttons_and_leave_drag_space() {
                 assert!(!draggable(chrome, islands, center, 30.));
             }
             assert!(draggable(chrome, empty, left - px(1.), 30.));
+            assert!(!draggable(chrome, empty, left, 30.));
             assert!(!draggable(chrome, document, px(brush.start + 1.), 30.));
             for (l, r) in [
                 (header.files.end, header.strip.start),

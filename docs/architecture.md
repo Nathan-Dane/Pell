@@ -32,6 +32,7 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 | views | Portable pane state, presentation, intent routing, file lifecycle, the folder each window browses and what tools, file types and icons mean |
 | design, ui | Portable tokens and placement rules in design, GPUI composition, controls and icon shapes in the kit |
 | platform | Activation, window geometry and native capabilities |
+| appkit | macOS accessibility focus forwarding for native windows and panels |
 | windows-caption, clipboard | Isolated native caption and plain-text clipboard bridges |
 | apps/desktop, apps/gallery | Product composition and isolated production control examples |
 | formats/core, families, adapters | Format identity, shared semantics and dialect defaults |
@@ -816,6 +817,14 @@ constraints. Add missing controls to the kit before using them in either app.
 The kit consumes portable state and typed intents from the views presentation
 API. Never expose native builders, styles or arbitrary child content to
 features. The layout crate is reserved for configurable island layout.
+
+Before the application runs, Platform asks the AppKit bridge to add
+`accessibilityFocusedUIElement` to GPUIWindow and GPUIPanel on the main thread.
+The content view hosts the accessibility adapter. When it returns no focused
+element or the view is missing, the superclass answers. The bridge never
+replaces a method defined by GPUI. Installation failures go to stderr and
+startup continues.
+
 Platform owns window lifetime, caption constraints, geometry and native
 capabilities. Each desktop and gallery host owns one `WindowMaterials`. On macOS
 it reads Reduce Transparency and Increase Contrast at creation and once a second,

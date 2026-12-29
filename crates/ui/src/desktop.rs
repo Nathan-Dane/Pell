@@ -350,7 +350,18 @@ impl Host {
                     self.restore_file_review(review, window, cx);
                 }
             }
+            CloseStep::Changed(id) => {
+                self.sessions.end_attempt(&mut self.file_lifecycle);
+                if self.sessions.active_id() == Some(id) {
+                    self.focus_screen(window, cx);
+                } else {
+                    self.mount_tab(id, Mount::Automatic, window, cx);
+                }
+                self.file_failure = Some(text::CLOSE_CHANGED);
+                cx.notify();
+            }
             CloseStep::Stale => {
+                self.sessions.end_attempt(&mut self.file_lifecycle);
                 self.focus_screen(window, cx);
                 cx.notify();
             }

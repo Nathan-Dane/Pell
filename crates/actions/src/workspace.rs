@@ -42,14 +42,17 @@ struct Answer {
 }
 
 impl Answer {
-    fn accepts(&self, (snapshot, evidence, needs_confirmation): (Snapshot, u64, bool)) -> bool {
-        self.snapshot == snapshot
-            && self.evidence == evidence
-            && match self.choice {
-                Choice::Clean | Choice::Saved => !needs_confirmation,
-                Choice::Discard => true,
-                Choice::Pending => false,
-            }
+    fn refusal(
+        &self,
+        (snapshot, evidence, needs_confirmation): (Snapshot, u64, bool),
+    ) -> Option<CloseStep> {
+        if self.choice == Choice::Pending {
+            return Some(CloseStep::Stale);
+        }
+        if self.snapshot != snapshot || self.evidence != evidence {
+            return Some(CloseStep::Changed(self.owner));
+        }
+        (needs_confirmation && self.choice != Choice::Discard).then_some(CloseStep::Stale)
     }
 }
 
@@ -61,6 +64,8 @@ pub enum CloseStep {
     Window,
     Review(OpenId),
     Removed(OpenId),
+    /// The first tab in display order whose answer no longer applies.
+    Changed(OpenId),
     Stale,
 }
 
@@ -291,11 +296,13 @@ impl<T> Workspace<T> {
         for (id, item) in &self.items {
             if (close.window || Some(*id) == close.reviewing)
                 && let Some(live) = state(item)
-                && !answers
-                    .next()
-                    .is_some_and(|a| a.owner == *id && a.accepts(live))
             {
-                return CloseStep::Stale;
+                let Some(answer) = answers.next().filter(|a| a.owner == *id) else {
+                    return CloseStep::Stale;
+                };
+                if let Some(step) = answer.refusal(live) {
+                    return step;
+                }
             }
         }
         if answers.next().is_some() {

@@ -3500,7 +3500,8 @@ fn new_evidence_retires_pending_accepted_and_initially_clean_answers() {
         assert!(w.activate(second));
         assert!(w.finish_recheck(reply));
         discard(&mut w);
-        assert_eq!(w.finish_close(), CloseStep::Stale);
+        let first = w.at(0).expect("first").0;
+        assert_eq!(w.finish_close(), CloseStep::Changed(first));
         assert_eq!(w.count(), 2);
         assert!(w.at(0).expect("first").1.needs_confirmation());
     }
@@ -3760,7 +3761,12 @@ fn edits_switches_and_opens_invalidate_a_close_attempt() {
             }
             _ => {}
         }
-        assert_eq!(w.finish_close(), CloseStep::Stale, "{action}");
+        let expected = if action == "edit" {
+            CloseStep::Changed(owner)
+        } else {
+            CloseStep::Stale
+        };
+        assert_eq!(w.finish_close(), expected, "{action}");
         assert_eq!(w.active_id(), Some(owner));
         assert!(w.active().expect("open").needs_confirmation());
     }

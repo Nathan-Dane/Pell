@@ -402,6 +402,8 @@ pub mod file {
     pub fn earlier_save(reason: &str, name: &str) -> String {
         format!("{reason} Earlier saves to check before closing · {name}")
     }
+    pub const CLOSE_CHANGED: &str =
+        "This note changed while you were closing. Close again to check it.";
     pub const CHECK_SAVE: &str = "Check before closing";
     pub const ORIGINAL_UNAVAILABLE: &str = "The original file is unavailable.";
     pub const UNCLEAR_DOCUMENT: &str = "Pell couldn't confirm whether your changes were saved.";

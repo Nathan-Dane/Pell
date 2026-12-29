@@ -299,7 +299,7 @@ fn final_check_includes_the_first_answer_and_initially_clean_items() {
         revision: crate::Document::new("").revision(),
     };
     let state = |s: &(Snapshot, u64, bool)| Some(*s);
-    for changed in [None, Some(0), Some(1), Some(2)] {
+    for changed in [&[][..], &[0], &[1], &[2], &[2, 1], &[2, 0, 1]] {
         let mut w = Workspace::new((snapshot, 0, true));
         w.add_background((
             Snapshot {
@@ -324,18 +324,13 @@ fn final_check_includes_the_first_answer_and_initially_clean_items() {
         assert!(w.activate(last));
         let current = w.active().expect("last").0;
         w.accept_close(current, 0, true);
-        if let Some(index) = changed {
+        for &index in changed {
             w.iter_mut().nth(index).expect("tab").1.1 += 1;
         }
-        let step = w.finish_close_checked(state);
-        assert_eq!(
-            step,
-            if changed.is_some() {
-                CloseStep::Stale
-            } else {
-                CloseStep::Window
-            }
-        );
+        let expected = changed.iter().min().map_or(CloseStep::Window, |&index| {
+            CloseStep::Changed(w.at(index).expect("changed tab").0)
+        });
+        assert_eq!(w.finish_close_checked(state), expected);
         assert_eq!(w.count(), 3);
     }
 }

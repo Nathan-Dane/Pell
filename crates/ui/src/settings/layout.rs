@@ -1,14 +1,22 @@
 use super::*;
+use gpui::SharedString;
 use pell_design::appearance::MENU_INSET;
+use pell_views::preferences::PreviewKind;
+use std::collections::HashMap;
+
+pub(super) mod sample;
 
 pub(super) fn item_height(touch: bool) -> f32 {
     if touch { 46. } else { 34. }
 }
 
 pub(super) type Layout = pell_design::placement::ModalPanel;
-pub(super) fn preview_height(fit: Layout, view: &Presentation<'_>) -> Option<f32> {
-    (fit.height >= 360. && view.query.trim().is_empty() && view.selected != Destination::Changed)
-        .then_some(if fit.narrow() { 138. } else { 172. })
+
+/// Views decides which pages have an example. The panel only checks its room.
+pub(super) fn preview(fit: Layout, view: &Presentation<'_>) -> Option<(PreviewKind, f32)> {
+    view.preview
+        .filter(|_| fit.height >= 360.)
+        .map(|kind| (kind, if fit.narrow() { 138. } else { 172. }))
 }
 pub(super) fn menu(
     fit: Layout,
@@ -50,10 +58,56 @@ pub(super) fn menu(
     }
 }
 
-pub(super) fn measure(w: &Window, label: &'static str) -> f32 {
+/// Padding and border on both sides of an option's label.
+pub(super) const OPTION_CHROME: f32 = 24.;
+
+/// Label widths at the control size, shaped once per label in a frame. GPUI
+/// already keeps shaped lines between frames.
+pub(super) struct Widths(HashMap<&'static str, f32>);
+
+impl Widths {
+    pub fn measure<'a>(
+        rows: impl Iterator<Item = &'a Row>,
+        mut shape: impl FnMut(&'static str) -> f32,
+    ) -> Self {
+        let mut widths = HashMap::new();
+        for row in rows {
+            let options = match &row.control {
+                Control::Choice(options) | Control::Menu(options) => options.as_slice(),
+                Control::Switch { .. } | Control::Stepper { .. } | Control::Description { .. } => {
+                    &[]
+                }
+            };
+            for label in options.iter().map(|o| o.label).chain([row.name]) {
+                widths.entry(label).or_insert_with(|| shape(label));
+            }
+        }
+        Self(widths)
+    }
+
+    pub fn of(&self, label: &'static str) -> f32 {
+        *self.0.get(label).expect("visible labels are measured")
+    }
+
+    /// Whether the options of an inline choice fit beside its name.
+    pub fn inline(&self, row: &Row, room: f32) -> bool {
+        let Control::Choice(options) = &row.control else {
+            return true;
+        };
+        let width = options
+            .iter()
+            .map(|o| self.of(o.label) + OPTION_CHROME + 1.)
+            .sum::<f32>()
+            + 6.;
+        width <= room * 0.62 && width + self.of(row.name) + 72. <= room
+    }
+}
+
+pub(super) fn shape(w: &Window, label: impl Into<SharedString>, size: f32) -> f32 {
+    let label = label.into();
     let run = w.text_style().to_run(label.len());
     w.text_system()
-        .shape_line(label.into(), px(13.), &[run], None)
+        .shape_line(label, px(size), &[run], None)
         .width
         .ceil()
         .into()
@@ -77,20 +131,47 @@ mod tests {
             assert!(fit.width <= 780. && fit.left >= 8. && fit.top >= 44.);
             assert_eq!(fit.height, if rail == 0. { 404. } else { 470. });
         }
-        let panel = Panel::new(Catalog::new(Settings::default(), Access::Editable));
-        assert_eq!(
-            preview_height(Layout::fit(320., 411.), &panel.present()),
-            None
-        );
-        assert_eq!(
-            preview_height(Layout::fit(320., 412.), &panel.present()),
-            Some(138.)
-        );
-        assert_eq!(
-            preview_height(Layout::fit(820., 432.), &panel.present()),
-            Some(172.)
-        );
+        let mut panel = Panel::new(Catalog::new(Settings::default(), Access::Editable));
+        let height = |panel: &Panel, width, height| {
+            preview(Layout::fit(width, height), &panel.present()).map(|(_, height)| height)
+        };
+        assert_eq!(height(&panel, 320., 411.), None);
+        assert_eq!(height(&panel, 320., 412.), Some(138.));
+        assert_eq!(height(&panel, 820., 432.), Some(172.));
+        let changed = panel
+            .present()
+            .offer(Target::Page(Destination::Changed))
+            .expect("Changed");
+        panel.dispatch(&changed, Input::Activate);
+        assert_eq!(height(&panel, 820., 660.), None);
     }
+    #[test]
+    fn folding_shapes_each_label_once_and_settles_after_one_projection() {
+        use pell_views::preferences::fixture;
+        let mut panel = Panel::new(fixture::catalog());
+        for width in [320., 600., 820.] {
+            let fit = Layout::fit(width, 660.);
+            let folds = |panel: &Panel| {
+                let view = panel.present();
+                let mut shaped = Vec::new();
+                let widths = Widths::measure(paint::visible_rows(&view), |label| {
+                    shaped.push(label);
+                    label.len() as f32 * 7.
+                });
+                let folded = view.needs_fold(|row| widths.inline(row, fit.room()));
+                let calls = shaped.len();
+                shaped.sort_unstable();
+                shaped.dedup();
+                assert_eq!(shaped.len(), calls);
+                folded
+            };
+            let folded = folds(&panel);
+            panel.set_layout(fit.narrow(), folded);
+            // The answer cannot depend on the current fold.
+            assert_eq!(folds(&panel), folded);
+        }
+    }
+
     #[test]
     fn rail_and_content_share_the_card_width() {
         for (width, inset, room) in [(320., 0., 268.), (740., 8., 484.), (1200., 10., 492.)] {

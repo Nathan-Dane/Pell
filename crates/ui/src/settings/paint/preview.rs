@@ -1,5 +1,7 @@
 use super::*;
-use pell_views::preferences::{ContrastChoice, LineSpacing, StatusCounts};
+use crate::settings::layout::sample::{self, Sample};
+use gpui::SharedString;
+use pell_views::preferences::{ContrastChoice, StatusCounts};
 
 // Alphabetical order stays stable within each kind. Animate the same five
 // entries between slots so the selected document moves with its highlight.
@@ -14,44 +16,21 @@ fn counts(text: &str, mode: StatusCounts) -> Option<String> {
     }
 }
 
-fn leading(spacing: LineSpacing, slim: bool) -> f32 {
-    let normal = if slim { 16. } else { 19. };
-    match spacing {
-        LineSpacing::Compact => normal - 3.,
-        LineSpacing::Standard => normal,
-        LineSpacing::Relaxed => normal + 3.,
-    }
-}
-
-impl Frame<'_> {
-    fn sample_files(&self, w: &Window, slim: bool) -> Div {
-        let p = self.p;
-        let folders = self.ui.state.values.folders_first;
-        let t = self
-            .ui
-            .previous
-            .filter(|(_, old)| old.folders_first != folders && !self.ui.style.reduced_motion)
-            .map_or(1., |(start, _)| progress(start, 240., w));
-        let grouped = if folders { t } else { 1. - t };
-        let step = if slim { 21. } else { 24. };
-        let width = if self.fit.room() < 310. {
-            90.
-        } else if slim {
-            104.
-        } else {
-            134.
-        };
+impl Scene<'_> {
+    fn sample_files(&self, sample: Sample) -> Div {
+        let p = self.palette();
+        let step = if sample.slim { 21. } else { 24. };
         let mut files = div()
             .relative()
             .flex_none()
-            .w(px(width))
+            .w(px(sample.files))
             .h(px(5. * step + 8.))
             .rounded(px(9.))
             .bg(rgb(p.paper))
             .text_size(px(11.))
             .line_height(px(15.));
         for (i, name) in labels::PREVIEW_ENTRIES.into_iter().enumerate() {
-            let slot = i as f32 + grouped * (FOLDERS_FIRST[i] as f32 - i as f32);
+            let slot = i as f32 + self.grouped * (FOLDERS_FIRST[i] as f32 - i as f32);
             let icon = match i {
                 1 | 3 => Icon::Folder,
                 4 => Icon::Table,
@@ -87,46 +66,48 @@ impl Frame<'_> {
     }
 
     pub(super) fn preview(&self, w: &Window, height: f32) -> Div {
-        let s = self.ui.state.values;
-        let p = self.p;
+        let s = self.values;
+        let p = self.palette();
         let solid = s.transparency.solid(
-            self.ui.style.reduced_transparency || !cfg!(target_os = "macos"),
-            self.ui.style.increased_contrast || s.contrast == ContrastChoice::AlwaysOn,
+            self.style.reduced_transparency || !cfg!(target_os = "macos"),
+            self.style.increased_contrast || s.contrast == ContrastChoice::AlwaysOn,
         );
-        let slim = self.fit.narrow();
-        let inset = if self.fit.room() < 360. {
-            8.
-        } else if slim {
-            16.
-        } else {
-            34.
-        };
-        let paragraph = labels::preview_paragraph();
-        let chip = counts(&paragraph, s.status_counts);
+        let border = if self.high_contrast() { 1. } else { 0. };
+        let sample = Sample::new(self.fit, height, border, s.line_spacing);
+        let paragraph = SharedString::from(labels::preview_paragraph());
+        let chip = counts(&paragraph, s.status_counts).map(|label| {
+            (
+                layout::shape(w, label.clone(), 10.) + 2. * sample::CHIP_PADDING,
+                label,
+            )
+        });
+        let wrapped = sample::wrap(w, paragraph.clone(), sample.text_size, sample.text_width());
+        let clamp = sample.clamp(&wrapped, chip.as_ref().map(|(width, _)| *width));
         let paper = div()
             .absolute()
-            .left(px(inset))
-            .right(px(inset))
-            .top(px(if slim { 10. } else { 16. }))
+            .left(px(sample.inset))
+            .right(px(sample.inset))
+            .top(px(sample.top))
             .bottom(px(-14.))
             .rounded(px(12.))
             .shadow_sm()
             .bg(gpui::rgba((p.card << 8) | if solid { 255 } else { 213 }))
             .flex()
             .p(px(8.))
-            .gap(px(if slim { 8. } else { 14. }))
-            .child(self.sample_files(w, slim))
+            .gap(px(sample.gap))
+            .child(self.sample_files(sample))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .max_w(px(266.))
-                    .pt(px(if slim { 1. } else { 5. }))
+                    .pt(px(sample.text_pad))
                     .pr(px(6.))
                     .whitespace_normal()
-                    .text_size(px(if slim { 11. } else { 12. }))
-                    .line_height(px(leading(s.line_spacing, slim)))
-                    .child(gpui::Text::new_inaccessible(paragraph.into())),
+                    .text_size(px(sample.text_size))
+                    .line_height(px(sample.leading))
+                    .when_some(clamp, |d, lines| d.line_clamp(lines).text_ellipsis())
+                    .child(gpui::Text::new_inaccessible(paragraph)),
             );
         // All sample text is decorative. The controls own the accessible values.
         div()
@@ -159,20 +140,19 @@ impl Frame<'_> {
                     .bg(gpui::rgba(0x398f9e99)),
             )
             .child(paper)
-            .when_some(chip, |d, label| {
+            .when_some(chip, |d, (width, label)| {
                 d.child(
                     div()
                         .absolute()
-                        .right(px(if self.fit.room() < 310. {
-                            5.
-                        } else {
-                            inset + 8.
-                        }))
-                        .bottom(px(8.))
+                        .right(px(sample.chip_right))
+                        .bottom(px(sample::CHIP_BOTTOM))
+                        .when(width > sample.chip_limit(), |chip| {
+                            chip.w(px(sample.chip_limit())).truncate()
+                        })
                         .rounded_full()
                         .bg(rgb(p.card))
                         .shadow_sm()
-                        .px(px(8.))
+                        .px(px(sample::CHIP_PADDING))
                         .py(px(3.))
                         .text_color(rgb(p.quiet))
                         .text_size(px(10.))
@@ -199,26 +179,9 @@ mod tests {
         assert!(full.contains(&words) && full.contains(&characters));
     }
     #[test]
-    fn grouping_preserves_files_and_spacing_fits_four_lines() {
+    fn grouping_preserves_files_and_their_order() {
         let mut indices = [0, 1, 2, 3, 4];
         indices.sort_by_key(|i| FOLDERS_FIRST[*i]);
         assert_eq!(indices, [1, 3, 0, CURRENT, 4]);
-        for slim in [false, true] {
-            let [compact, standard, relaxed] = [
-                LineSpacing::Compact,
-                LineSpacing::Standard,
-                LineSpacing::Relaxed,
-            ]
-            .map(|s| leading(s, slim));
-            assert!(compact < standard && standard < relaxed);
-            assert!(
-                4. * relaxed
-                    <= if slim {
-                        138. - 19. - 27.
-                    } else {
-                        172. - 29. - 27.
-                    }
-            );
-        }
     }
 }

@@ -1,20 +1,31 @@
 use super::*;
+use pell_views::preferences::PageIcon;
+
 pub(in crate::settings) fn trigger(view: &Presentation<'_>, t: Target) -> bool {
     t == Target::Selector
-        || view
-            .sections
-            .iter()
-            .flat_map(|s| &s.groups)
-            .flat_map(|g| &g.rows)
-            .any(|row| t == Target::Control(row.id) && view.is_menu(row))
+        || visible_rows(view).any(|row| t == Target::Control(row.id) && view.is_menu(row))
 }
-fn popup_row<'a>(v: &'a Presentation<'_>) -> Option<&'a Row> {
-    v.sections
-        .iter()
-        .flat_map(|s| &s.groups)
-        .flat_map(|g| &g.rows)
-        .copied()
-        .find(|r| v.popup == Some(Target::Control(r.id)))
+fn popup_row<'a>(v: &Presentation<'a>) -> Option<&'a Row> {
+    visible_rows(v).find(|r| v.popup == Some(Target::Control(r.id)))
+}
+
+/// The kit's drawing for each page role that Views declares.
+pub(super) fn page_icon(icon: PageIcon) -> Icon {
+    match icon {
+        PageIcon::Appearance => Icon::Light,
+        PageIcon::Reading => Icon::TextDetails,
+        PageIcon::Files => Icon::Folder,
+        PageIcon::Settings => Icon::Settings,
+        PageIcon::Changed => Icon::Reset,
+    }
+}
+
+/// One entry of the open list, including entries that cannot be chosen.
+pub(super) struct Entry {
+    pub target: Target,
+    /// Why this entry is here but cannot be chosen.
+    pub unavailable: Option<&'static str>,
+    face: OptionFace,
 }
 
 #[derive(Clone, Copy)]
@@ -24,30 +35,10 @@ struct OptionFace {
     selected: bool,
     active: bool,
     check: bool,
+    enabled: bool,
 }
 
 impl OptionFace {
-    fn new(
-        v: &Presentation<'_>,
-        index: usize,
-        (target, name, selected): (Target, &'static str, bool),
-    ) -> Self {
-        // Counts is the dedicated menu. Folded segments and the page picker
-        // keep their usual selection marks.
-        let counts = popup_row(v).is_some_and(|r| matches!(r.control, Control::Menu(_)));
-        Self {
-            name,
-            selected,
-            active: v.focus == target,
-            check: selected && !counts,
-            icon: if let Target::Page(dest) = target {
-                Some(category_icon(dest, index))
-            } else {
-                None
-            },
-        }
-    }
-
     fn content(self, p: Palette) -> Div {
         line()
             .flex_1()
@@ -55,6 +46,7 @@ impl OptionFace {
                 d.font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(p.accent))
             })
+            .when(!self.enabled, |d| d.text_color(rgb(p.disabled)))
             .when_some(self.icon, |b, i| b.child(icon::lead(i, p.quiet)))
             .child(
                 div()
@@ -65,35 +57,64 @@ impl OptionFace {
     }
 }
 
-fn options(v: &Presentation<'_>) -> Vec<(Target, &'static str, bool)> {
-    match v.popup {
-        Some(Target::Selector) => v
+pub(super) fn entries(v: &Presentation<'_>) -> Vec<Entry> {
+    let entry = |target, name, icon, selected, check, unavailable| Entry {
+        target,
+        unavailable,
+        face: OptionFace {
+            name,
+            icon,
+            selected,
+            active: v.focus == target,
+            check: selected && check,
+            enabled: v.offer(target).is_some(),
+        },
+    };
+    if v.popup == Some(Target::Selector) {
+        return v
             .navigation
             .iter()
             .map(|n| {
-                (
+                let name = accessibility::compact(n.destination, n.name);
+                let icon = Some(page_icon(n.icon));
+                let selected = n.destination == v.selected;
+                entry(
                     Target::Page(n.destination),
-                    accessibility::compact(n.destination, n.name),
-                    n.destination == v.selected,
+                    name,
+                    icon,
+                    selected,
+                    true,
+                    None,
                 )
             })
-            .collect(),
-        Some(Target::Control(id)) => popup_row(v)
-            .and_then(|r| match &r.control {
-                Control::Menu(opts) | Control::Choice(opts) => Some(
-                    opts.iter()
-                        .map(|c| (Target::Choice(id, c.id), c.label, c.selected))
-                        .collect(),
-                ),
-                _ => None,
-            })
-            .unwrap_or_default(),
-        _ => vec![],
+            .collect();
     }
+    let Some(row) = popup_row(v) else {
+        return vec![];
+    };
+    // A dedicated menu marks its selection by color. Folded segments and the
+    // page picker keep their usual selection marks.
+    let (options, check) = match &row.control {
+        Control::Menu(options) => (options, false),
+        Control::Choice(options) => (options, true),
+        Control::Switch { .. } | Control::Stepper { .. } | Control::Description { .. } => {
+            return vec![];
+        }
+    };
+    options
+        .iter()
+        .map(|c| {
+            let target = Target::Choice(row.id, c.id);
+            entry(target, c.label, None, c.selected, check, c.unavailable)
+        })
+        .collect()
 }
+
+/// Letters, Home and End skip entries that cannot be chosen.
 pub(in crate::settings) fn jump(v: &Presentation<'_>, key: &str) -> Option<Target> {
-    let items = options(v);
-    let current = items.iter().position(|i| i.0 == v.focus)?;
+    let mut items = entries(v);
+    items.retain(|i| i.face.enabled);
+    let current = items.iter().position(|i| i.target == v.focus)?;
     let entry = match key {
         "home" | "pageup" => items.first(),
         "end" | "pagedown" => items.last(),
@@ -102,10 +123,10 @@ pub(in crate::settings) fn jump(v: &Presentation<'_>, key: &str) -> Option<Targe
             .cycle()
             .skip(current + 1)
             .take(items.len())
-            .find(|i| i.1.to_lowercase().starts_with(&key.to_lowercase())),
+            .find(|i| i.face.name.to_lowercase().starts_with(&key.to_lowercase())),
         _ => None,
     };
-    entry.map(|i| i.0)
+    entry.map(|i| i.target)
 }
 
 // Retain the geometry actually shown, even if dismissal interrupts opening.
@@ -116,7 +137,7 @@ pub(in crate::settings) struct ListFrame {
 }
 
 impl ListFrame {
-    fn opening(
+    pub fn opening(
         (x, y, width, height): (f32, f32, f32, f32),
         opacity: f32,
         touch: bool,
@@ -134,90 +155,68 @@ impl ListFrame {
             opacity,
         }
     }
-
-    fn fading(self, t: f32) -> Self {
-        Self {
-            opacity: self.opacity * (1. - t),
-            ..self
-        }
-    }
 }
 
-impl Frame<'_> {
-    // When the list opens, the trigger is hidden with the rest of the card.
-    // Expose Collapse on the visible list and use the same offer as Escape.
-    fn disclosure(
-        &self,
-        face: Stateful<Div>,
-        offer: Offer,
-        expanded: bool,
-        cx: &Context<SettingsPanel>,
-    ) -> Stateful<Div> {
-        use gpui::accesskit::Action;
-        let owner = cx.weak_entity();
-        let fit = self.fit;
-        face.aria_expanded(expanded).on_a11y_action(
-            if expanded {
-                Action::Collapse
-            } else {
-                Action::Expand
-            },
-            move |_, w, cx| {
-                let _ = owner.update(cx, |ui, cx| {
-                    if w.is_window_active()
-                        && shell::layout(w, ui.style.caption) == fit
-                        && ui.panel.present().popup.is_some() == expanded
-                    {
-                        ui.cue = true;
-                        ui.send(
-                            &offer,
-                            if expanded {
-                                Input::Escape
-                            } else {
-                                Input::Activate
-                            },
-                            w,
-                            cx,
-                        );
-                    }
-                });
-            },
-        )
-    }
+// When the list opens, the trigger is hidden with the rest of the card.
+// Expose Collapse on the visible list and use the same offer as Escape.
+pub(super) fn disclosure(
+    face: Stateful<Div>,
+    offer: Offer,
+    expanded: bool,
+    fit: Layout,
+    cx: &Context<SettingsPanel>,
+) -> Stateful<Div> {
+    use gpui::accesskit::Action;
+    let owner = cx.weak_entity();
+    face.aria_expanded(expanded).on_a11y_action(
+        if expanded {
+            Action::Collapse
+        } else {
+            Action::Expand
+        },
+        move |_, w, cx| {
+            let _ = owner.update(cx, |ui, cx| {
+                if w.is_window_active()
+                    && shell::layout(w, ui.style.caption) == fit
+                    && ui.panel.present().popup.is_some() == expanded
+                {
+                    ui.cue = true;
+                    ui.send(
+                        &offer,
+                        if expanded {
+                            Input::Escape
+                        } else {
+                            Input::Activate
+                        },
+                        w,
+                        cx,
+                    );
+                }
+            });
+        },
+    )
+}
 
+impl Scene<'_> {
     pub(super) fn dropdown(
         &self,
         t: Target,
         label: &'static str,
         width: f32,
-        cx: &Context<SettingsPanel>,
+        help: Option<&'static str>,
     ) -> Div {
-        let b = self
-            .button(t, cx)
+        let p = self.palette();
+        let face = self
+            .face(t)
             .relative()
             .w_full()
             .justify_between()
             .px(px(if label.is_empty() { 0. } else { 7. }))
-            .when(t != Target::Selector, |b| b.bg(rgb(self.p.hover)))
-            .when_some(self.view.offer(t), |b, offer| {
-                self.disclosure(b, offer, false, cx)
-                    .when(t == Target::Selector, |b| {
-                        b.aria_description(self.view.title)
-                    })
-            })
-            .when_some(
-                self.view
-                    .sections
-                    .iter()
-                    .flat_map(|s| &s.groups)
-                    .flat_map(|g| &g.rows)
-                    .find(|row| t == Target::Control(row.id))
-                    .and_then(|r| r.unavailable.or(r.help)),
-                |b, h| b.aria_description(h),
-            )
+            .when(t != Target::Selector, |b| b.bg(rgb(p.hover)))
+            .when_some(help, |b, h| b.aria_description(h))
             .child(div().min_w_0().py(px(4.)).child(label))
-            .child(icon::lead(Icon::ChevronDown, self.p.quiet));
-        let slot = self.ui.anchors.clone();
+            .child(icon::lead(Icon::ChevronDown, p.quiet));
+        let slot = self.anchors.clone();
         let open = self.view.popup == Some(t);
         div()
             .relative()
@@ -225,9 +224,9 @@ impl Frame<'_> {
             .w(px(width))
             .rounded(px(8.))
             .when(self.high_contrast(), |b| {
-                b.border_1().border_color(rgb(self.p.ink))
+                b.border_1().border_color(rgb(p.ink))
             })
-            .child(b)
+            .child(self.ports.mount(t, face))
             .child(
                 gpui::canvas(
                     move |bounds, w, _| {
@@ -244,81 +243,56 @@ impl Frame<'_> {
                 .inset_0(),
             )
     }
-    pub(super) fn list(&self, w: &Window, cx: &Context<SettingsPanel>) -> Stateful<Div> {
-        let items = options(&self.view);
-        let touch = self.ui.style.touch;
-        let bounds = layout::menu(
-            self.fit,
-            self.ui
-                .anchors
-                .borrow()
-                .iter()
-                .find(|(t, _)| Some(*t) == self.view.popup)
-                .map(|(_, b)| *b),
-            items.len(),
-            touch,
-        );
-        let t = self.ui.list.map_or(1., |s| {
-            progress(
-                s,
-                if self.ui.style.reduced_motion {
-                    80.
-                } else {
-                    150.
-                },
-                w,
-            )
-        });
-        let shown = ListFrame::opening(bounds, t, touch, self.ui.style.reduced_motion);
-        self.ui.list_frame.set(Some(shown));
+
+    pub(super) fn entry(&self, entry: &Entry) -> Stateful<Div> {
+        let p = self.palette();
+        let face = entry.face;
+        self.ports.mount(
+            entry.target,
+            self.face(entry.target)
+                .role(Role::ListBoxOption)
+                .aria_selected(face.selected)
+                .when_some(entry.unavailable, |b, reason| b.aria_description(reason))
+                .px(px(8.))
+                .flex_none()
+                .h(px(layout::item_height(self.style.touch)))
+                .when(face.active, |b| b.bg(rgb(p.selected)))
+                .when(face.enabled, |b| b.hover(|b| b.bg(rgb(p.hover))))
+                .child(face.content(p)),
+        )
+    }
+}
+
+impl Frame<'_> {
+    pub(super) fn list(&self, shown: ListFrame) -> Stateful<Div> {
+        let (ui, view, cx) = (self.live.ui, self.scene.view, self.live.cx);
+        let fit = self.scene.fit;
         let (x, y, width, height) = shown.bounds;
-        let clearance = self.fit.clearance;
-        let mut menu = modal::menu_card("settings-menu", self.p)
+        let entries = entries(view);
+        if ui.focus_due
+            && let Some(i) = entries.iter().position(|e| e.face.active)
+        {
+            ui.menu_scroll.scroll_to_item(i)
+        }
+        let menu = modal::menu_card("settings-menu", self.scene.palette())
             .absolute()
             .left(px(x))
-            .top(px(y - clearance))
+            .top(px(y - fit.clearance))
             .w(px(width))
             .h(px(height))
             .occlude()
             .capture_any_mouse_down(cx.listener(SettingsPanel::down))
             .role(Role::ListBox)
-            .aria_label(popup_row(&self.view).map_or(labels::PAGE, |r| r.name))
-            .track_scroll(&self.ui.menu_scroll)
-            .opacity(shown.opacity);
-        for (i, (target, name, selected)) in items.into_iter().enumerate() {
-            let face = OptionFace::new(&self.view, i, (target, name, selected));
-            if face.active && self.ui.focus_due {
-                self.ui.menu_scroll.scroll_to_item(i)
-            }
-            let choice = self.view.offer(target).expect("enabled menu choice");
-            menu = menu.child(
-                self.button(target, cx)
-                    .role(Role::ListBoxOption)
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(move |ui, e: &gpui::MouseUpEvent, w, cx| {
-                            if ui
-                                .pointer
-                                .take_drag(e.position, shell::layout(w, ui.style.caption))
-                            {
-                                ui.send(&choice, Input::Activate, w, cx)
-                            }
-                        }),
-                    )
-                    .aria_selected(selected)
-                    .px(px(8.))
-                    .flex_none()
-                    .h(px(layout::item_height(touch)))
-                    .when(face.active, |b| b.bg(rgb(self.p.selected)))
-                    .hover(|b| b.bg(rgb(self.p.hover)))
-                    .child(face.content(self.p)),
-            );
-        }
-        let offer = self
-            .view
-            .offer(self.view.focus)
-            .expect("open list has focus");
-        let menu = self.disclosure(menu, offer.clone(), true, cx);
+            .aria_label(popup_row(view).map_or(labels::PAGE, |r| r.name))
+            .track_scroll(&ui.menu_scroll)
+            .opacity(shown.opacity)
+            .children(entries.iter().map(|e| self.scene.entry(e)));
+        // Only the focused entry can close the list or collapse it.
+        let offer = view.offer(view.focus);
+        let menu = match &offer {
+            Some(offer) => disclosure(menu, offer.clone(), true, fit, cx),
+            None => menu,
+        };
         // Keep the list inside a named modal while its sibling card is hidden.
         div()
             .id("settings-popup")
@@ -333,7 +307,9 @@ impl Frame<'_> {
                 MouseButton::Left,
                 cx.listener(move |ui, _, w, cx| {
                     cx.stop_propagation();
-                    ui.send(&offer, Input::Escape, w, cx)
+                    if let Some(offer) = &offer {
+                        ui.send(offer, Input::Escape, w, cx)
+                    }
                 }),
             ))
             .child(menu)
@@ -342,61 +318,60 @@ impl Frame<'_> {
 /// Only paint survives dismissal. In particular no offer or focus handle
 /// outlives the displayed list.
 pub(in crate::settings) struct RetiredList {
-    start: Instant,
+    fade: Option<motion::Transition<1>>,
     shown: ListFrame,
     items: Vec<OptionFace>,
     scroll: Pixels,
 }
 impl RetiredList {
     pub(in crate::settings) fn capture(ui: &SettingsPanel, v: &Presentation<'_>) -> Option<Self> {
-        let shown = ui.list_frame.get()?;
-        let items = options(v);
         Some(Self {
-            start: Instant::now(),
-            shown,
+            fade: None,
+            shown: ui.list_frame?,
             scroll: ui.menu_scroll.offset().y,
-            items: items
-                .into_iter()
-                .enumerate()
-                .map(|(i, item)| OptionFace::new(v, i, item))
-                .collect(),
+            items: entries(v).into_iter().map(|e| e.face).collect(),
         })
     }
-    pub(super) fn paint(&self, w: &Window, style: Appearance, clearance: f32) -> Option<Div> {
-        let t = progress(self.start, if style.reduced_motion { 60. } else { 90. }, w);
-        if t >= 1. {
-            return None;
-        }
-        let frame = self.shown.fading(t);
-        let (x, y, width, height) = frame.bounds;
+
+    /// Fade from the opacity last shown, even if opening was interrupted.
+    /// Returns false once nothing is left to paint.
+    pub(super) fn advance(&mut self, clock: &motion::Clock) -> bool {
+        let shown = self.shown.opacity;
+        let fade = self
+            .fade
+            .get_or_insert_with(|| motion::Transition::new([shown], [0.], clock.fade(90., 60.)));
+        [self.shown.opacity] = fade.frame(clock);
+        fade.moving()
+    }
+
+    pub(super) fn paint(&self, style: Appearance, clearance: f32) -> Div {
+        let (x, y, width, height) = self.shown.bounds;
         let p = style.palette;
-        Some(
-            surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Menu))
-                .absolute()
-                .left(px(x))
-                .top(px(y - clearance))
-                .w(px(width))
-                .h(px(height))
-                .p(px(pell_design::appearance::MENU_INSET))
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .opacity(frame.opacity)
-                .occlude()
-                .children(self.items.iter().map(|face| {
-                    line()
-                        .relative()
-                        .top(self.scroll)
-                        .flex_none()
-                        .rounded(px(7.))
-                        .border_2()
-                        .border_color(gpui::transparent_black())
-                        .px(px(8.))
-                        .h(px(layout::item_height(style.touch)))
-                        .when(face.active, |d| d.bg(rgb(p.selected)))
-                        .child(face.content(p))
-                })),
-        )
+        surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Menu))
+            .absolute()
+            .left(px(x))
+            .top(px(y - clearance))
+            .w(px(width))
+            .h(px(height))
+            .p(px(pell_design::appearance::MENU_INSET))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .opacity(self.shown.opacity)
+            .occlude()
+            .children(self.items.iter().map(|face| {
+                line()
+                    .relative()
+                    .top(self.scroll)
+                    .flex_none()
+                    .rounded(px(7.))
+                    .border_2()
+                    .border_color(gpui::transparent_black())
+                    .px(px(8.))
+                    .h(px(layout::item_height(style.touch)))
+                    .when(face.active, |d| d.bg(rgb(p.selected)))
+                    .child(face.content(p))
+            }))
     }
 }
 
@@ -405,6 +380,7 @@ mod tests {
     use super::*;
     #[test]
     fn early_escape_fades_from_the_displayed_list_position_and_opacity() {
+        use std::time::{Duration, Instant};
         for (touch, reduced, top) in [
             (false, false, 103.),
             (true, false, 112.),
@@ -412,10 +388,22 @@ mod tests {
         ] {
             let shown = ListFrame::opening((8., 100., 228., 112.), 0.25, touch, reduced);
             assert_eq!(shown.bounds.1, top);
-            assert_eq!(shown.fading(0.), shown);
-            assert_eq!(shown.fading(0.5).bounds, shown.bounds);
-            assert_eq!(shown.fading(0.5).opacity, 0.125);
-            assert_eq!(shown.fading(1.).opacity, 0.);
+            let mut list = RetiredList {
+                fade: None,
+                shown,
+                items: vec![],
+                scroll: px(0.),
+            };
+            let start = Instant::now();
+            let at = |ms| motion::Clock::new(start + Duration::from_millis(ms), reduced);
+            assert!(list.advance(&at(0)));
+            assert_eq!(list.shown, shown);
+            assert!(list.advance(&at(20)));
+            assert_eq!(list.shown.bounds, shown.bounds);
+            assert!(list.shown.opacity > 0. && list.shown.opacity < 0.25);
+            let end = at(90);
+            assert!(!list.advance(&end) && !end.needs_frame());
+            assert_eq!(list.shown.opacity, 0.);
         }
     }
     #[test]
@@ -436,11 +424,7 @@ mod tests {
         let open = v.offer(Target::Control(row.id)).expect("counts dropdown");
         panel.dispatch(&open, Input::Activate);
         let v = panel.present();
-        let faces: Vec<_> = options(&v)
-            .into_iter()
-            .enumerate()
-            .map(|(i, item)| OptionFace::new(&v, i, item))
-            .collect();
+        let faces: Vec<_> = entries(&v).into_iter().map(|e| e.face).collect();
         assert_eq!(faces.len(), 3);
         assert_eq!(faces.iter().filter(|face| face.selected).count(), 1);
         assert!(faces.iter().all(|face| !face.check));
@@ -487,11 +471,11 @@ mod tests {
         panel.dispatch(&selector, Input::Activate);
         let view = panel.present();
         let changed = Target::Page(Destination::Changed);
-        let (_, visible, _) = options(&view)
+        let visible = entries(&view)
             .into_iter()
-            .find(|(t, _, _)| *t == changed)
+            .find(|e| e.target == changed)
             .expect("Changed");
-        assert_eq!(visible, labels::CHANGED_SHORT);
+        assert_eq!(visible.face.name, labels::CHANGED_SHORT);
         assert_eq!(view.label(changed), Some(labels::CHANGED));
     }
 }

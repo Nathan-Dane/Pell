@@ -178,11 +178,11 @@ pub struct PickerFailed;
 pub fn pick_file(
     cx: &App,
     save: bool,
-    suggestion: Option<(&std::path::Path, &str)>,
+    suggestion: Option<(&std::path::Path, Option<&str>)>,
 ) -> impl Future<Output = Result<Option<std::path::PathBuf>, PickerFailed>> + use<> {
     // The caller checks the suggested folder off the input thread.
     let save_rx = save.then(|| match suggestion {
-        Some((folder, name)) => cx.prompt_for_new_path(folder, Some(name)),
+        Some((folder, name)) => cx.prompt_for_new_path(folder, name),
         None => cx.prompt_for_new_path(&std::env::home_dir().unwrap_or_default(), None),
     });
     let open = (!save).then(|| pick_existing(cx, false));

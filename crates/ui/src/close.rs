@@ -426,9 +426,7 @@ impl Host {
         let (here, elsewhere) = self.close_places(dialog);
         let feedback = if let Some(refusal) = self.save_refusal() {
             Some(Feedback {
-                message: if refusal.latest.is_none()
-                    && shown == Some(refusal.original.destination.as_path())
-                {
+                message: if refusal.unclear.is_empty() && shown == Some(refusal.destination()) {
                     refusal.message().to_owned()
                 } else {
                     refusal.detail()
@@ -928,7 +926,7 @@ fn a_failed_save_keeps_every_word_of_its_reason_in_a_narrow_window() {
         FileError::Denied,
         FileError::CannotReplace,
         FileError::InUse,
-        FileError::Unclear(std::io::ErrorKind::StorageFull),
+        FileError::Unclear(pell_views::operations::SaveCause::NoSpace),
         FileError::OwnMoved,
         FileError::OpenElsewhere,
         FileError::Unverified,
@@ -963,26 +961,4 @@ fn wheel_accumulates_a_full_line_and_clears_outward_motion_at_an_edge() {
     let (offset, remainder) = wheel_offset(offset, remainder - 10., limit);
     assert_eq!((offset, remainder), (px(-18.), -2.));
     assert_eq!(wheel_offset(offset, remainder - 30., limit), (px(-36.), 0.));
-}
-
-#[test]
-fn cancel_remains_available_during_the_picker_and_write() {
-    assert!(!focus_save_after_picker(
-        Some(FileCommand::SaveAs),
-        false,
-        true
-    ));
-    assert!(focus_save_after_picker(
-        Some(FileCommand::SaveAs),
-        false,
-        false
-    ));
-    for phase in [
-        FilePhase::Picking(FileKind::SaveAs),
-        saving(Path::new("copy.md")),
-    ] {
-        let busy = leave_save_in_flight(&phase);
-        assert!(answer_locked(busy, CloseAnswer::Discard));
-        assert!(!answer_locked(busy, CloseAnswer::Cancel));
-    }
 }

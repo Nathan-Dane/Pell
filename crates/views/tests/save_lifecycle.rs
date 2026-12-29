@@ -2,7 +2,7 @@ use pell_views::{
     operations::{
         Continuation, Decision, FileCommand, FileCompletion, FileError, FileJob, FileKind,
         FileLifecycle, FilePhase, FileSource, FileSource::Document, OpenId, OpenResult, OpenWork,
-        PickerCompletion, Transition,
+        PickerCompletion, SaveCause, Transition,
     },
     presentation::{
         CloseAnswer, Inspection, Presenter, ReadError, SourceCommand, SourcePage, SourceSpan,
@@ -441,7 +441,7 @@ fn mismatched_write_result_cannot_replace_the_baseline() {
         assert!(matches!(
             flow.phase(),
             FilePhase::Failed {
-                error: FileError::Unclear(ErrorKind::InvalidData),
+                error: FileError::Unclear(SaveCause::Other(ErrorKind::InvalidData)),
                 ..
             }
         ));
@@ -2490,7 +2490,7 @@ fn refusal_retry_cannot_replace_even_if_taken_after_the_picker() {
     assert_eq!(
         menu.commands(source.target(flow.scope()), source, flow.scope())
             .collect::<Vec<_>>(),
-        [FileCommand::SaveAs, FileCommand::Save]
+        [FileCommand::Save, FileCommand::SaveAs]
     );
     let copy = select(&mut flow, &p, "Note 2.md");
     install("Note 2.md", "other writer");
@@ -2543,8 +2543,8 @@ fn unclear_save_survives_cancel_stale_picker_retry_and_copy() {
         flow.deliver_document(reply, &mut p),
         Some(FileCompletion::Failed)
     ));
-    let original = p.save_refusal().expect("refusal").original.clone();
-    assert_eq!(original.error, FileError::Unclear(ErrorKind::StorageFull));
+    let original = p.save_refusal().expect("refusal").unclear[0].clone();
+    assert_eq!(original.error, FileError::Unclear(SaveCause::NoSpace));
     assert_eq!(original.id, attempt);
     assert_eq!(original.owner, owner);
     assert_eq!(original.name(), "bound");
@@ -2565,7 +2565,7 @@ fn unclear_save_survives_cancel_stale_picker_retry_and_copy() {
         Some(PickerCompletion::Failed)
     ));
     assert_eq!(failure(&flow), Some(FileError::Stale));
-    assert_eq!(p.save_refusal().expect("refusal").original, original);
+    assert_eq!(p.save_refusal().expect("refusal").unclear[0], original);
     DISK.with_borrow_mut(|disk| disk.deny = true);
     let retry = save(&mut flow, &p);
     assert!(matches!(
@@ -2573,7 +2573,7 @@ fn unclear_save_survives_cancel_stale_picker_retry_and_copy() {
         FileCompletion::Failed
     ));
     let refusal = p.save_refusal().expect("refusal");
-    assert_eq!(refusal.original, original);
+    assert_eq!(refusal.unclear[0], original);
     assert_ne!(
         refusal.latest.as_ref().expect("denied retry").snapshot,
         original.snapshot
@@ -2589,7 +2589,7 @@ fn unclear_save_survives_cancel_stale_picker_retry_and_copy() {
         Some(p.draft().expect("draft").text())
     );
     let refusal = p.save_refusal().expect("refusal");
-    assert_eq!(refusal.original, original);
+    assert_eq!(refusal.unclear[0], original);
     assert_eq!(refusal.message(), labels::COPY_UNCLEAR);
     assert!(!refusal.message().contains("unchanged"));
     assert!(Document(&p).retry().is_none());
@@ -2609,7 +2609,7 @@ fn parked_uncertainty_stays_with_its_owner_through_repeated_close_and_cancel() {
     );
     assert_eq!(
         w.take_parked_error(owner),
-        Some((FileKind::Save, FileError::Unclear(ErrorKind::StorageFull)))
+        Some((FileKind::Save, FileError::Unclear(SaveCause::NoSpace)))
     );
     assert_eq!(w.take_parked_error(owner), None);
     assert!(w.file_source().retry().is_none());
@@ -2659,54 +2659,156 @@ fn parked_uncertainty_stays_with_its_owner_through_repeated_close_and_cancel() {
 }
 
 #[test]
-fn cancel_during_copy_retires_only_the_close_after_an_unclear_create() {
-    let mut p = Presenter::untitled();
-    insert(&mut p, "draft");
+fn cancel_during_copy_restores_the_window_origin_and_keeps_the_parked_receipt() {
+    use pell_views::CloseStep;
+    let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    let owner = w.active_id().expect("owner");
+    insert(editor(w.active_mut()), "draft");
+    let origin = w.add(Screen::Example(Presenter::untitled()));
+    insert(editor(w.active_mut()), "keep this too");
+    w.begin_window_close();
+    let Transition::Confirm(first) = Decision::start(editor(w.active_mut()), Continuation::Close)
+    else {
+        panic!("first decision")
+    };
+    let request = first.request();
+    assert!(matches!(
+        w.answer_decision(first, request, CloseAnswer::Discard),
+        Transition::Proceed(_)
+    ));
+    assert_eq!(w.finish_close(), CloseStep::Review(owner));
+    assert!(w.activate(owner));
     let mut flow = FileLifecycle::default();
-    let Transition::Confirm(d) = Decision::start(&mut p, Continuation::Close) else {
-        panic!("dirty")
+    let Transition::Confirm(d) = Decision::start(editor(w.active_mut()), Continuation::Close)
+    else {
+        panic!("second decision")
     };
     let request = d.request();
     flow.set_decision(d);
     flow.open_menu();
-    let job = select(&mut flow, &p, "original.md");
+    let job = select(&mut flow, editor(w.active_mut()), "original.md");
     let mut files = FILES;
     let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
         unreachable!()
     };
     fixture.create =
         |_, _| Err(pell_actions::files::SaveError::Unclear(ErrorKind::AlreadyExists.into()).into());
+    let work = w.start_write(&mut flow, job).expect("first attempt");
     assert!(matches!(
-        flow.deliver_document(job.execute(files), &mut p),
-        Some(FileCompletion::Failed)
+        w.deliver_write(&mut flow, work.execute(files)),
+        Some((_, FileCompletion::Failed))
     ));
     assert_eq!(
         failure(&flow),
-        Some(FileError::Unclear(ErrorKind::AlreadyExists))
+        Some(FileError::Unclear(SaveCause::NameTaken))
     );
     assert!(flow.review().is_none());
-    assert!(p.pending_close() == Some(request));
-    let copy = select(&mut flow, &p, "copy.md");
+    let copy = select(&mut flow, editor(w.active_mut()), "copy.md");
+    let work = w.start_write(&mut flow, copy).expect("admitted copy");
     assert!(matches!(
-        flow.take_decision()
-            .expect("pending close")
-            .answer(&mut p, request, CloseAnswer::Cancel),
+        w.answer_decision(
+            flow.take_decision().expect("pending close"),
+            request,
+            CloseAnswer::Cancel
+        ),
         Transition::Stay
     ));
     flow.dismiss();
-    insert(&mut p, "later ");
-    assert!(matches!(
-        finish(&mut flow, &mut p, copy),
-        FileCompletion::Saved
-    ));
+    insert(editor(w.active_mut()), "later ");
+    assert_eq!(w.cancel_close(), Some(origin));
+    assert!(w.activate(origin));
+    assert!(
+        matches!(w.deliver_write(&mut flow, work.execute(FILES)), Some((id, FileCompletion::Saved)) if id == owner)
+    );
+    assert_eq!(w.active_id(), Some(origin));
+    assert_eq!(w.finish_close(), CloseStep::Stale);
+    assert_eq!(
+        editor(w.active_mut()).draft().expect("other draft").text(),
+        "keep this too"
+    );
+    assert!(w.activate(owner));
+    let p = editor(w.active_mut());
     assert_eq!(p.destination(), Some(Path::new("copy.md")));
     assert_eq!(on_disk("copy.md").as_deref(), Some("draft"));
     assert_eq!(p.save_status(), labels::MODIFIED);
     let refusal = p.save_refusal().expect("original remains unclear");
-    assert_eq!(refusal.original.name(), "original.md");
+    assert_eq!(refusal.name(), "original.md");
     assert_eq!(refusal.message(), labels::COPY_UNCLEAR);
     assert!(matches!(
-        Decision::start(&mut p, Continuation::Close),
+        Decision::start(p, Continuation::Close),
         Transition::Confirm(_)
     ));
+}
+
+#[test]
+fn parked_save_as_keeps_both_unclear_destinations_after_denial_or_success() {
+    for denied in [true, false] {
+        let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+        let owner = w.active_id().expect("owner");
+        let other = w.add_background(Screen::Example(Presenter::untitled()));
+        insert(editor(w.active_mut()), "mine");
+        let mut flow = FileLifecycle::default();
+        let mut files = FILES;
+        let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
+            unreachable!()
+        };
+        fixture.create = |_, _| {
+            Err(pell_actions::files::SaveError::Unclear(ErrorKind::ResourceBusy.into()).into())
+        };
+        for path in ["a/Note.md", "b/Note.md", "b/Note.md"] {
+            flow.open_menu();
+            let job = select(&mut flow, editor(w.active_mut()), path);
+            let work = w.start_write(&mut flow, job).expect("admitted");
+            let id = flow.generation();
+            assert!(w.activate(other));
+            assert!(
+                matches!(w.deliver_write(&mut flow, work.execute(files)), Some((tab, FileCompletion::Failed)) if tab == owner)
+            );
+            assert_eq!(
+                w.take_parked_error(owner),
+                Some((FileKind::SaveAs, FileError::Unclear(SaveCause::InUse)))
+            );
+            assert!(w.file_source().retry().is_none());
+            assert!(w.activate(owner));
+            let retry = w.file_source().retry().expect("save retry");
+            assert_eq!(retry.destination, Path::new(path));
+            assert_eq!(retry.owner, owner);
+            assert_eq!(retry.id, id);
+            assert_eq!(
+                editor(w.active_mut())
+                    .save_refusal()
+                    .expect("refusal")
+                    .unclear
+                    .last()
+                    .expect("latest")
+                    .id,
+                id
+            );
+        }
+        let mut files = FILES;
+        if denied {
+            let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
+                unreachable!()
+            };
+            fixture.create = |_, _| Err(ErrorKind::PermissionDenied.into());
+        }
+        flow.open_menu();
+        let job = select(&mut flow, editor(w.active_mut()), "c.md");
+        let work = w.start_write(&mut flow, job).expect("third destination");
+        let (_, result) = w
+            .deliver_write(&mut flow, work.execute(files))
+            .expect("receipt");
+        assert_eq!(matches!(result, FileCompletion::Failed), denied);
+        let refusal = editor(w.active_mut())
+            .save_refusal()
+            .expect("unclear saves");
+        assert_eq!(refusal.unclear.len(), 2);
+        assert_eq!(refusal.retry().is_some(), denied);
+        let detail = refusal.detail().replace(std::path::MAIN_SEPARATOR, "/");
+        assert!(
+            detail.contains("a/Note.md") && detail.contains("b/Note.md"),
+            "{detail}"
+        );
+        assert!(!detail.contains("not changed"));
+    }
 }

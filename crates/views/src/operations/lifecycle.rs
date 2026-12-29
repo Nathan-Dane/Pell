@@ -274,43 +274,15 @@ impl FileLifecycle {
     /// attempt. Keep the decision available until an exact receipt completes it.
     pub fn deliver_document(
         &mut self,
-        delivery: FileDelivery,
+        mut delivery: FileDelivery,
         presenter: &mut Presenter,
     ) -> Option<FileCompletion> {
-        let failed = match &delivery.result {
-            super::Completed::Write(job, super::WriteResult::Failed(error), _) => Some((
-                delivery.owner,
-                job.draft.snapshot(),
-                *error,
-                job.draft.create_only,
-            )),
-            _ => None,
-        };
+        let failure = delivery.failure.take();
         let result = self.finish(delivery, FileSource::Document(presenter))?;
-        if let Some((owner, snapshot, error, copying)) = failed
-            && matches!(&result, Err(actual) if *actual == error)
-            && matches!(
-                error,
-                FileError::Write
-                    | FileError::Denied
-                    | FileError::NoSpace
-                    | FileError::InUse
-                    | FileError::UnsupportedTarget
-                    | FileError::CannotReplace
-                    | FileError::Unclear(_)
-                    | FileError::Exists
-            )
+        if let Some((attempt, copying)) = failure
+            && matches!(&result, Err(error) if *error == attempt.error)
         {
-            presenter.note_save_failure(
-                crate::presentation::files::SaveAttempt {
-                    id: self.generation,
-                    owner,
-                    snapshot,
-                    error,
-                    destination: self.phase.path()?.to_owned(),
-                },
-                copying,
-            );
+            presenter.note_save_failure(attempt, copying);
         }
         Some(self.complete(result, Some(presenter)))
     }

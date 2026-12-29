@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use pell_actions::{OpenId, files::suggest_copy};
+pub use pell_actions::OpenId;
 mod lifecycle;
 pub use lifecycle::{FileCompletion, FileKind, FileLifecycle, FilePhase, PickerCompletion};
 pub use lifecycle::{OpenReply, OpenResult, OpenWork, RecheckReply, RecheckWork, WriteWork};
@@ -123,11 +123,7 @@ impl FileMenu {
         source: FileSource<'_>,
         scope: FileScope,
     ) -> impl Iterator<Item = FileCommand> {
-        let mut commands = FileCommand::ALL;
-        if source.retry().is_some() {
-            commands.swap(FileCommand::Save.index(), FileCommand::SaveAs.index());
-        }
-        commands.into_iter().filter(move |&command| {
+        FileCommand::ALL.into_iter().filter(move |&command| {
             let belongs = match self {
                 Self::Leading => matches!(command, FileCommand::New | FileCommand::Open),
                 Self::LeadingFallback => true,
@@ -316,7 +312,7 @@ pub struct FileJob {
 }
 
 pub struct FileDelivery {
-    owner: OpenId,
+    failure: Option<(crate::presentation::files::SaveAttempt, bool)>,
     formats: &'static [Builtin],
     id: u64,
     path: PathBuf,
@@ -465,7 +461,7 @@ impl WriteResult {
     ) -> Self {
         match result {
             Ok(version) if draft.verify_write(&version) => Self::Saved(Some(version)),
-            Ok(_) => Self::Failed(FileError::Unclear(ErrorKind::InvalidData)),
+            Ok(_) => Self::Failed(FileError::Unclear(SaveCause::Other(ErrorKind::InvalidData))),
             Err(error) => Self::Failed(FileError::publication(error)),
         }
     }
@@ -493,6 +489,31 @@ impl CreateReceipt {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveCause {
+    NoSpace,
+    Denied,
+    InUse,
+    CannotReplace,
+    NameTaken,
+    Other(ErrorKind),
+}
+
+impl From<ErrorKind> for SaveCause {
+    fn from(kind: ErrorKind) -> Self {
+        match kind {
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::NoSpace,
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Self::Denied,
+            ErrorKind::ResourceBusy | ErrorKind::ExecutableFileBusy | ErrorKind::WouldBlock => {
+                Self::InUse
+            }
+            ErrorKind::Unsupported => Self::CannotReplace,
+            ErrorKind::AlreadyExists => Self::NameTaken,
+            _ => Self::Other(kind),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileError {
     Busy,
     Unavailable,
@@ -508,7 +529,7 @@ pub enum FileError {
     InUse,
     CannotReplace,
     /// Publication started. Keep the underlying cause even when the outcome is unknown.
-    Unclear(ErrorKind),
+    Unclear(SaveCause),
     Exists,
     Conflict,
     /// The compared or bound file is no longer at its path.
@@ -536,28 +557,37 @@ impl FileError {
         }
     }
 
+    fn offers_copy(self) -> bool {
+        matches!(
+            self,
+            Self::Write
+                | Self::Denied
+                | Self::NoSpace
+                | Self::InUse
+                | Self::UnsupportedTarget
+                | Self::CannotReplace
+                | Self::Unclear(_)
+                | Self::Exists
+        )
+    }
+
     fn publication(error: pell_actions::files::SaveError) -> Self {
         if error.may_have_published() {
-            return Self::Unclear(error.kind());
+            Self::Unclear(error.kind().into())
+        } else {
+            Self::write(error.kind())
         }
-        #[cfg(windows)]
-        if matches!(error.cause().raw_os_error(), Some(32 | 33)) {
-            return Self::InUse;
-        }
-        Self::write(error.kind())
     }
 
     fn write(kind: ErrorKind) -> Self {
-        match kind {
-            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::NoSpace,
-            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Self::Denied,
-            ErrorKind::ResourceBusy | ErrorKind::ExecutableFileBusy | ErrorKind::WouldBlock => {
-                Self::InUse
-            }
-            ErrorKind::Unsupported => Self::CannotReplace,
-            ErrorKind::AlreadyExists => Self::Exists,
-            ErrorKind::InvalidData => Self::Invalid,
-            _ => Self::Write,
+        match SaveCause::from(kind) {
+            SaveCause::NoSpace => Self::NoSpace,
+            SaveCause::Denied => Self::Denied,
+            SaveCause::InUse => Self::InUse,
+            SaveCause::CannotReplace => Self::CannotReplace,
+            SaveCause::NameTaken => Self::Exists,
+            SaveCause::Other(ErrorKind::InvalidData) => Self::Invalid,
+            SaveCause::Other(_) => Self::Write,
         }
     }
 
@@ -576,7 +606,11 @@ impl FileError {
             Self::Denied => labels::DENIED,
             Self::InUse => labels::IN_USE,
             Self::CannotReplace => labels::UNSAFE_REPLACE,
-            Self::Unclear(ErrorKind::AlreadyExists) => labels::UNCLEAR_COLLISION,
+            Self::Unclear(SaveCause::NameTaken) => labels::UNCLEAR_COLLISION,
+            Self::Unclear(SaveCause::NoSpace) => labels::UNCLEAR_SPACE,
+            Self::Unclear(SaveCause::Denied) => labels::UNCLEAR_DENIED,
+            Self::Unclear(SaveCause::InUse) => labels::UNCLEAR_IN_USE,
+            Self::Unclear(SaveCause::CannotReplace) => labels::UNCLEAR_REPLACE,
             Self::Unclear(_) => labels::UNCLEAR_SAVE,
             Self::Exists => labels::EXISTS,
             Self::Conflict => labels::CONFLICT,
@@ -1014,8 +1048,22 @@ impl FileJob {
                 Completed::Write(job, result, lease)
             }
         };
+        let failure = match &result {
+            Completed::Write(job, WriteResult::Failed(error), _) if error.offers_copy() => {
+                let attempt = crate::presentation::files::SaveAttempt {
+                    id: self.id,
+                    owner: active,
+                    snapshot: job.draft.snapshot(),
+                    error: *error,
+                    destination: self.path.clone(),
+                    suggestion: pell_actions::files::suggest_copy(&self.path),
+                };
+                Some((attempt, job.draft.create_only))
+            }
+            _ => None,
+        };
         FileDelivery {
-            owner: active,
+            failure,
             formats: files.formats,
             id: self.id,
             path: self.path,
@@ -1348,7 +1396,8 @@ fn save_causes_survive_an_unclear_publication() {
             reason
         );
         let unclear = FileError::publication(SaveError::Unclear(kind.into()));
-        assert_eq!(unclear, FileError::Unclear(kind));
-        assert_eq!(unclear.message(), labels::UNCLEAR_SAVE);
+        assert_eq!(unclear, FileError::Unclear(kind.into()));
+        assert!(unclear.message().ends_with(labels::UNCLEAR_SAVE));
+        assert_ne!(unclear.message(), labels::UNCLEAR_SAVE);
     }
 }

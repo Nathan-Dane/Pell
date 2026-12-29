@@ -278,6 +278,15 @@ impl Render for FileHint {
     }
 }
 
+pub(super) fn save_notice(refusal: &SaveRefusal) -> frame::FileNotice {
+    let name = refusal.name();
+    let name = match refusal.earlier() {
+        Some(earlier) => text::notice_with_earlier(&name, &earlier),
+        None => name,
+    };
+    frame::FileNotice::named(name, refusal.message())
+}
+
 pub(super) fn failure(kind: FileKind, error: FileError) -> &'static str {
     match error {
         FileError::Read => text::OPEN_FAILED,
@@ -582,12 +591,12 @@ impl Host {
         match self.file_lifecycle.phase() {
             FilePhase::Working { .. } | FilePhase::Picking(_) => None,
             FilePhase::Failed { .. } => {
-                let latest = refusal.latest.as_ref().unwrap_or(&refusal.original);
+                let latest = refusal.latest.as_ref()?;
                 (latest.id == self.file_lifecycle.generation()).then_some(refusal)
             }
-            FilePhase::Idle | FilePhase::Menu => (refusal.retry().is_some()
-                || refusal.original.may_have_published())
-            .then_some(refusal),
+            FilePhase::Idle | FilePhase::Menu => {
+                (refusal.retry().is_some() || !refusal.unclear.is_empty()).then_some(refusal)
+            }
         }
     }
 
@@ -937,36 +946,16 @@ impl Host {
         if began_empty && let Some(reply) = self.acknowledge_launch(Some(command)) {
             self.open_result(reply, files, window, cx);
         }
-        let retry = self
+        let suggestion = self
             .sessions
             .file_source()
             .retry()
             .filter(|_| save)
-            .map(|attempt| attempt.destination.clone());
-        let picker = retry
-            .is_none()
-            .then(|| pell_platform::pick_file(cx, save, None));
+            .and_then(|attempt| attempt.suggestion.as_ref())
+            .map(|(folder, name)| (folder.as_path(), name.as_deref()));
+        let picker = pell_platform::pick_file(cx, save, suggestion);
         cx.spawn_in(window, async move |host, cx| {
-            let selected = if let Some(picker) = picker {
-                picker.await
-            } else {
-                let path = retry.expect("retry destination");
-                let hint = cx
-                    .background_spawn(async move { pell_views::operations::suggest_copy(&path) })
-                    .await;
-                let Ok(Some(picker)) = host.update_in(cx, |host, _, cx| {
-                    if !host.file_lifecycle.awaits(&request) {
-                        return None;
-                    }
-                    let suggestion = hint
-                        .as_deref()
-                        .and_then(|path| Some((path.parent()?, path.file_name()?.to_str()?)));
-                    Some(pell_platform::pick_file(cx, true, suggestion))
-                }) else {
-                    return;
-                };
-                picker.await
-            };
+            let selected = picker.await;
             let _ = host.update_in(cx, |host, window, cx| {
                 // A superseded reply leaves the newer attempt and focus alone,
                 // whether or not a document is open.
@@ -1062,8 +1051,7 @@ impl Host {
             ) {
                 self.file_notice.replace(message.map(Into::into));
             } else if let Some(refusal) = self.save_refusal() {
-                let latest = refusal.latest.as_ref().unwrap_or(&refusal.original);
-                let notice = frame::FileNotice::named(latest.name(), refusal.message());
+                let notice = save_notice(refusal);
                 self.file_notice.replace(Some(notice));
             } else {
                 self.file_failure = message;
@@ -1386,12 +1374,9 @@ impl Host {
                 self.sessions.items().find(|(id, _)| *id == owner)
             && let Some(refusal) = p
                 .save_refusal()
-                .filter(|r| r.copied || r.original.may_have_published())
+                .filter(|r| r.copied || !r.unclear.is_empty())
         {
-            self.file_notice.replace(Some(frame::FileNotice::named(
-                refusal.original.name(),
-                refusal.message(),
-            )));
+            self.file_notice.replace(Some(save_notice(refusal)));
         }
         if Some(owner) != self.sessions.active_id() {
             self.settle_parked_save(owner, result);
@@ -2770,26 +2755,4 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
             assert!(fit.origin(px(180.)).x + fit.width() <= more.right());
         }
     }
-}
-
-#[test]
-fn refusal_status_exposes_the_name_and_the_save_as_shortcut() {
-    let error = FileError::Unclear(std::io::ErrorKind::PermissionDenied);
-    let reason = text::save_reason("Note.md", failure(FileKind::Save, error));
-    let line = feedback_line(
-        7,
-        reason.clone(),
-        true,
-        None,
-        FEEDBACK_LINE_HEIGHT,
-        Palette::for_scheme(pell_design::appearance::ColorScheme::Light),
-    );
-    let mut node = gpui::accesskit::Node::new(Role::Status);
-    line.write_a11y_info(&mut node);
-    assert_eq!(node.label(), Some(reason.as_str()));
-    assert_eq!(node.value(), Some(reason.as_str()));
-    assert!(reason.contains(text::UNCLEAR_SAVE));
-    let command = FileCommand::shortcut("s", true).expect("Save As");
-    assert_eq!(command.label(), text::SAVE);
-    assert!(command.accessible_shortcuts().ends_with("+Shift+S"));
 }

@@ -267,6 +267,7 @@ pub struct SaveAttempt {
     pub destination: PathBuf,
     pub snapshot: Snapshot,
     pub error: FileError,
+    pub suggestion: Option<(PathBuf, Option<String>)>,
 }
 
 impl SaveAttempt {
@@ -283,45 +284,76 @@ impl SaveAttempt {
     }
 }
 
-/// Keep the original through the copy picker and any collisions. A later
-/// refusal can explain the next action without erasing an earlier uncertainty.
+/// Latest feedback and unsettled destinations have different lifetimes.
+/// Only another unclear attempt at the same path supersedes its evidence.
+#[derive(Default)]
 pub struct SaveRefusal {
-    pub original: SaveAttempt,
+    original: PathBuf,
     pub latest: Option<SaveAttempt>,
+    pub unclear: Vec<SaveAttempt>,
     pub copied: bool,
 }
 
 impl SaveRefusal {
-    pub fn detail(&self) -> String {
-        let attempt = self.latest.as_ref().unwrap_or(&self.original);
-        let reason = labels::save_reason(&attempt.name(), self.message());
-        if self.latest.is_some() && self.original.may_have_published() {
-            labels::earlier_save(&reason, &self.original.name())
+    pub fn destination(&self) -> &Path {
+        self.latest
+            .as_ref()
+            .or_else(|| self.unclear.last())
+            .map_or(&self.original, |a| &a.destination)
+    }
+
+    pub fn name(&self) -> String {
+        let path = self.destination();
+        if self
+            .unclear
+            .iter()
+            .any(|a| a.destination != path && a.destination.file_name() == path.file_name())
+        {
+            CloseRequest::native_label(path.as_os_str())
         } else {
-            reason
+            CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()))
+        }
+    }
+
+    pub fn earlier(&self) -> Option<String> {
+        let current = self.destination();
+        let names: Vec<_> = self
+            .unclear
+            .iter()
+            .filter(|a| {
+                a.destination != current
+                    || self
+                        .latest
+                        .as_ref()
+                        .is_some_and(|last| !last.may_have_published())
+            })
+            .map(|a| CloseRequest::native_label(a.destination.as_os_str()))
+            .collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    }
+
+    pub fn detail(&self) -> String {
+        let reason = labels::save_reason(&self.name(), self.message());
+        match self.earlier() {
+            Some(names) => labels::earlier_save(&reason, &names),
+            None => reason,
         }
     }
 
     pub fn message(&self) -> &'static str {
         if let Some(latest) = &self.latest {
             latest.error.message()
-        } else if self.copied {
-            if self.original.may_have_published() {
-                labels::COPY_UNCLEAR
-            } else {
-                labels::COPY_SAVED
-            }
+        } else if !self.copied {
+            labels::UNCLEAR_SAVE
+        } else if self.unclear.is_empty() {
+            labels::COPY_SAVED
         } else {
-            self.original.error.message()
+            labels::COPY_UNCLEAR
         }
     }
 
     pub fn retry(&self) -> Option<&SaveAttempt> {
-        if self.copied {
-            self.latest.as_ref()
-        } else {
-            Some(&self.original)
-        }
+        self.latest.as_ref()
     }
 }
 
@@ -337,18 +369,18 @@ impl Presenter {
         let Model::Editor(e) = &mut self.0 else {
             return;
         };
-        let refusal = &mut e.session.save_refusal;
-        if let Some(prior) = refusal
-            && (prior.original.may_have_published() || (copying && !attempt.may_have_published()))
-        {
-            prior.latest = Some(attempt);
-        } else {
-            *refusal = Some(Box::new(SaveRefusal {
-                original: attempt,
-                latest: None,
-                copied: false,
-            }));
+        let refusal = e.session.save_refusal.get_or_insert_with(Default::default);
+        if !copying {
+            refusal.original = attempt.destination.clone();
         }
+        if attempt.may_have_published() {
+            refusal
+                .unclear
+                .retain(|a| a.destination != attempt.destination);
+            refusal.unclear.push(attempt.clone());
+        }
+        refusal.latest = Some(attempt);
+        refusal.copied = false;
     }
 }
 
@@ -582,8 +614,8 @@ impl Presenter {
             content,
         });
         if let Some(refusal) = &mut e.session.save_refusal {
-            if draft.create_only || refusal.original.may_have_published() {
-                refusal.copied |= draft.create_only;
+            if draft.create_only || !refusal.unclear.is_empty() {
+                refusal.copied = draft.create_only;
                 refusal.latest = None;
             } else {
                 e.session.save_refusal = None;

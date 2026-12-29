@@ -244,6 +244,12 @@ impl SaveError {
     }
 
     pub fn kind(&self) -> ErrorKind {
+        // Windows sharing and lock violations may otherwise become generic
+        // access failures. Classify them before either publication outcome.
+        #[cfg(windows)]
+        if matches!(self.cause().raw_os_error(), Some(32 | 33)) {
+            return ErrorKind::ResourceBusy;
+        }
         self.cause().kind()
     }
 
@@ -408,40 +414,25 @@ fn publish_replacement<'a>(
     Ok(version)
 }
 
-/// A picker hint only. Bound the scan even in very large folders. Publication
-/// must still use exclusive creation, including on case-insensitive volumes.
-pub fn suggest_copy(path: &Path) -> Option<PathBuf> {
-    let entries = fs::read_dir(parent_path(path).ok()?).ok()?;
-    copy_hint(path, entries.map(|entry| entry.map(|e| e.file_name())))
+/// A hint from the failed write worker. The picker may open much later,
+/// so exclusive publication must still reject any intervening creation.
+pub fn suggest_copy(path: &Path) -> Option<(PathBuf, Option<String>)> {
+    let dir = parent_path(path).ok()?;
+    dir.is_dir().then(|| (dir.to_owned(), copy_name(path, dir)))
 }
 
-fn copy_hint(
-    path: &Path,
-    entries: impl Iterator<Item = io::Result<std::ffi::OsString>>,
-) -> Option<PathBuf> {
-    const LIMIT: usize = 8192;
-    let dir = path.parent()?;
+fn copy_name(path: &Path, dir: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     let suffix = match path.extension() {
         Some(ext) => format!(".{}", ext.to_str()?),
         None => String::new(),
     };
-    let mut names = std::collections::HashSet::new();
-    for entry in entries.take(LIMIT) {
-        let name = entry.ok()?;
-        if let Some(name) = name.to_str() {
-            names.insert(name.to_lowercase());
-        }
-    }
-    for n in 2..=LIMIT + 2 {
+    for n in 2..=20 {
         let name = format!("{stem} {n}{suffix}");
-        if !names.contains(&name.to_lowercase()) {
-            let candidate = dir.join(name);
-            match fs::symlink_metadata(&candidate) {
-                Err(error) if error.kind() == ErrorKind::NotFound => return Some(candidate),
-                Err(_) => return None,
-                Ok(_) => (),
-            }
+        match fs::symlink_metadata(dir.join(&name)) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Some(name),
+            Err(_) => return None,
+            Ok(_) => (),
         }
     }
     None
@@ -1536,18 +1527,35 @@ mod tests {
     }
 
     #[test]
-    fn copy_hint_skips_case_variants_and_final_publication_never_clobbers() -> io::Result<()> {
+    fn copy_hint_respects_volume_case_and_stops_at_twenty_without_clobbering() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path().canonicalize()?;
         let path = dir.join("Note.md");
-        assert_eq!(suggest_copy(&path), Some(dir.join("Note 2.md")));
-        // Simulate a case-sensitive directory even on the default macOS volume.
-        let names = [Ok("NOTE 2.MD".into())].into_iter();
-        assert_eq!(copy_hint(&path, names), Some(dir.join("Note 3.md")));
+        let hint = |name: &str| Some((dir.clone(), Some(name.to_owned())));
+        assert_eq!(suggest_copy(&path), hint("Note 2.md"));
         fs::write(dir.join("NOTE 2.MD"), "other")?;
-        fs::create_dir(dir.join("Note 3.md"))?;
-        let hint = suggest_copy(&path).expect("free suggestion");
-        assert_eq!(hint, dir.join("Note 4.md"));
+        let expected = if dir.join("Note 2.md").exists() {
+            "Note 3.md"
+        } else {
+            "Note 2.md"
+        };
+        assert_eq!(suggest_copy(&path), hint(expected));
+        for n in 2..=20 {
+            let item = dir.join(format!("Note {n}.md"));
+            if !item.exists() {
+                fs::create_dir(item)?;
+            }
+        }
+        assert_eq!(suggest_copy(&path), Some((dir.clone(), None)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(
+                suggest_copy(&dir.join(std::ffi::OsStr::from_bytes(b"bad\xff"))),
+                Some((dir.clone(), None))
+            );
+        }
+        let hint = dir.join("race.md");
         let (stage, mut cleanup) =
             stage_in(&dir, Arc::new(directory(&dir)?), SaveText::Flat("ours"))?;
         cleanup.write_all(b"ours")?;

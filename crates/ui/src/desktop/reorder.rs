@@ -1,6 +1,6 @@
 //! Moving the header's tabs by keyboard and pointer. `WindowSessions` owns the
 //! order. This names the tabs involved, then keeps focus and reports the result.
-use super::{MAX_TAB, TAB_PADDING, TAB_TITLE_SIZE};
+use super::{MAX_TAB, TAB_PADDING, TAB_TITLE_SIZE, Tabs};
 use crate::{ButtonKind, Host, Palette, island, surfaces};
 use gpui::{
     App, Context, Div, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -348,10 +348,19 @@ impl Host {
             .values()
             .any(|focus| focus.is_focused(window))
     }
+}
 
-    /// Mounted before the first move so that screen readers hear each change.
-    pub(super) fn move_status(&self) -> Stateful<Div> {
-        tab_move_status(self.tabs.moved.clone())
+impl Tabs {
+    /// Keep the status mounted whenever the header is accessible.
+    pub(super) fn move_status(&mut self, passive: bool) -> Option<Stateful<Div>> {
+        if passive {
+            // VoiceOver announces an old live value again when the status remounts.
+            if cfg!(target_os = "macos") {
+                self.moved = None;
+            }
+            return None;
+        }
+        Some(tab_move_status(self.moved.clone()))
     }
 }
 
@@ -401,6 +410,33 @@ mod tests {
         assert_eq!(empty.0, moved.0);
         assert_eq!(moved, render(Some(2)));
         assert_ne!(moved.1, render(Some(3)).1);
+    }
+
+    #[test]
+    fn cancelling_a_close_decision_does_not_replay_the_move_on_macos() {
+        use gpui::{Element, accesskit::Node};
+        let result = text::moved_tab("Note", 2, 3);
+        let mut tabs = Tabs {
+            moved: Some(result.clone().into()),
+            ..Default::default()
+        };
+        let live = |tabs: &mut Tabs| {
+            let face = tabs.move_status(false).expect("live header");
+            let mut node = Node::new(Role::Status);
+            face.write_a11y_info(&mut node);
+            node
+        };
+        let moved = live(&mut tabs);
+        assert_eq!(live(&mut tabs), moved);
+        assert!(tabs.move_status(true).is_none());
+        let restored = live(&mut tabs);
+        if cfg!(target_os = "macos") {
+            assert_eq!(moved.value(), Some(result.as_str()));
+            assert_eq!(restored.value(), None);
+            assert_eq!(restored.label(), None);
+        } else {
+            assert_eq!(restored, moved);
+        }
     }
 
     #[test]

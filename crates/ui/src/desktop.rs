@@ -2010,7 +2010,7 @@ impl Host {
             .child(strip)
             .child(trailing)
             .children(self.check_notice(p, cx))
-            .when(!passive, |root| root.child(self.move_status()));
+            .children(self.tabs.move_status(passive));
         if self.style_open() {
             return root;
         }

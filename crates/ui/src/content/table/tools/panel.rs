@@ -230,7 +230,11 @@ impl<F: Dispatch> Toolbar<'_, F> {
         let target = layout.targets[i];
         let top = self.top;
         let left = self.left;
-        let face = surfaces::paint(div(), surfaces::recipe(self.p, SurfaceRole::Popup));
+        let face = self.layer.floating_shell(
+            self.p,
+            SurfaceRole::Popup,
+            self.p.theme.shape.surface_radius,
+        );
         let base = shield(place(face.id("table-popup"), bounds))
             .role(Role::Dialog)
             .aria_label(label)

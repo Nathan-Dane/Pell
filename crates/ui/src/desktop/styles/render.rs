@@ -178,13 +178,15 @@ impl Host {
             }
         }
 
-        let body = kit::surface(p)
+        let body = div()
+            .flex()
+            .flex_col()
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .text_color(rgb(p.ink))
             .size_full()
             .rounded(px(16.))
             .overflow_hidden()
-            .p_0()
-            .gap_0()
-            .bg(rgb(kit::ground(p)))
             .id("style-panel")
             .occlude()
             .track_focus(&focus)
@@ -326,7 +328,13 @@ impl Host {
         }
         self.tabs.styles.viewport = Some(viewport);
         self.tabs.styles.stops = stops;
-        body.into_any_element()
+        self.local
+            .layer
+            .floating_shell(p, pell_design::appearance::SurfaceRole::Popup, 16.)
+            .relative()
+            .size_full()
+            .child(body)
+            .into_any_element()
     }
 
     fn style_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {

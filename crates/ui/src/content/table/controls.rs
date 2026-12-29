@@ -665,7 +665,7 @@ impl Host {
                 |d| d.on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()),
             )
         });
-        let overlay = scene.structure_overlay(&live, (width, height), p, cx);
+        let overlay = scene.structure_overlay(&live, (width, height), p, &self.local.layer, cx);
         let table = table
             .on_mouse_down(MouseButton::Right, cx.listener(context_menu))
             .track_focus(&self.grid_focus)

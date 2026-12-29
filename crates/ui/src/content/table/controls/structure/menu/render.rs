@@ -304,6 +304,7 @@ impl Menu {
         l: &Layout<'_>,
         (w, h): Point,
         p: Palette,
+        base: &crate::surfaces::Layer,
         cx: &Context<Host>,
     ) -> Stateful<Div> {
         let toolbar = self.target.part == Part::Toolbar;
@@ -377,6 +378,14 @@ impl Menu {
         } else {
             x
         };
+        let preview = self.preview(l, g, p);
+        // The preview is drawn after the grid. Never sample through an
+        // unrecorded insertion line or destructive wash.
+        let layer = if preview.is_some() {
+            crate::surfaces::Layer::default()
+        } else {
+            base.above()
+        };
         div()
             .id("structure-dismiss")
             .absolute()
@@ -387,26 +396,28 @@ impl Menu {
                 cx.stop_propagation();
             }))
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .children(self.preview(l, g, p))
+            .children(preview)
             .child(
-                crate::surfaces::paint(
-                    div(),
-                    crate::surfaces::recipe(p, pell_design::appearance::SurfaceRole::Menu),
-                )
-                .id("table-structure")
-                .role(Role::Group)
-                .aria_label(SharedString::from(title))
-                .track_focus(&self.root)
-                .absolute()
-                .left(px(x.clamp(8., (w - width - 8.).max(8.))))
-                .top(px(y.clamp(8., (h - height - 8.).max(8.))))
-                .w(px(width))
-                .h(px(height))
-                .p(px(8.))
-                .text_color(rgb(p.ink))
-                .occlude()
-                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                .child(body),
+                layer
+                    .floating_shell(
+                        p,
+                        pell_design::appearance::SurfaceRole::Menu,
+                        p.theme.shape.surface_radius,
+                    )
+                    .id("table-structure")
+                    .role(Role::Group)
+                    .aria_label(SharedString::from(title))
+                    .track_focus(&self.root)
+                    .absolute()
+                    .left(px(x.clamp(8., (w - width - 8.).max(8.))))
+                    .top(px(y.clamp(8., (h - height - 8.).max(8.))))
+                    .w(px(width))
+                    .h(px(height))
+                    .p(px(8.))
+                    .text_color(rgb(p.ink))
+                    .occlude()
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                    .child(body),
             )
     }
 }

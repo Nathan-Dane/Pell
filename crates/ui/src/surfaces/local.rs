@@ -733,9 +733,18 @@ impl Layer {
     }
 
     pub(crate) fn shell(&self, p: Palette) -> Div {
-        match self.backdrop(p, SurfaceRole::Island, p.theme.shape.surface_radius) {
-            Some(face) => div().rounded(px(p.theme.shape.surface_radius)).child(face),
-            None => super::paint(div(), recipe(p, SurfaceRole::Island)),
+        self.floating_shell(p, SurfaceRole::Island, p.theme.shape.surface_radius)
+    }
+
+    /// Keep the shadow outside the scrolling content and paint exactly one face.
+    pub(crate) fn floating_shell(&self, p: Palette, role: SurfaceRole, radius: f32) -> Div {
+        match self.backdrop(p, role, radius) {
+            Some(face) => div().rounded(px(radius)).child(face),
+            None => {
+                let mut opaque = recipe(p, role);
+                opaque.geometry.radius = radius;
+                super::paint(div(), opaque)
+            }
         }
     }
 
@@ -1139,6 +1148,32 @@ mod tests {
             Bounds::new(point(px(10.), px(12.)), size(px(100.), px(80.))),
             2.,
         )
+    }
+
+    #[test]
+    fn popup_and_toolbar_share_one_live_backdrop_without_a_solid_parent() {
+        let p = Palette::for_scheme(pell_design::appearance::ColorScheme::Light);
+        let cache = Rc::new(RefCell::new(Cache {
+            blur: Blur::new(Arc::new(gpui::NoopTextSystem)),
+            images: Images::default(),
+            reuse: Default::default(),
+        }));
+        let layer = Layer::new(cache.clone());
+        let bounds = source().clip;
+        let mut ink = Source::new(bounds, 1.);
+        ink.rect(bounds, p.ink, 1.);
+        layer.publish(ink);
+        let indices = [SurfaceRole::Island, SurfaceRole::Popup].map(|role| {
+            let mut live = layer.floating_shell(p, role, 10.);
+            assert!(live.style().background.is_none());
+            let mut fallback = Layer::default().floating_shell(p, role, 10.);
+            assert!(fallback.style().background.is_some());
+            layer.register(bounds, p.theme.local_surface(role), p, 1.)
+        });
+        for index in indices {
+            assert!(matches!(layer.face(index), Face::Image { .. }));
+        }
+        assert_eq!(cache.borrow().blur.passes, 1);
     }
 
     #[test]

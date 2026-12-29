@@ -70,7 +70,6 @@ impl FileType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::CloseRequest;
 
     #[test]
     fn the_last_extension_picks_the_type_in_any_case() {
@@ -110,6 +109,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_readable_form_of_a_native_name_keeps_its_type() {
+        use crate::presentation::CloseRequest;
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
         let label = |bytes| CloseRequest::native_label(OsStr::from_bytes(bytes));
         assert_eq!(FileType::of(&label(b"stops\xff.csv")), FileType::Table);

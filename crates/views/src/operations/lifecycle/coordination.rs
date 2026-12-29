@@ -151,6 +151,7 @@ impl WindowSessions {
             return Err(flow.refuse(FileError::Busy));
         }
         self.cancel_close_check();
+        self.abort_close_wait();
         self.rechecks.retire(owner);
         Ok(WriteWork {
             job,
@@ -178,6 +179,7 @@ impl WindowSessions {
             return None;
         };
         let previous = flow.decision().map(Decision::request);
+        let copying_conflict = delivery.kind() == FileKind::SaveAs && presenter.original_conflict();
         let result = flow.deliver_document(delivery, presenter)?;
         if matches!(
             result,
@@ -194,6 +196,9 @@ impl WindowSessions {
         if let Some(previous) = previous
             && Some(owner) == active
         {
+            if copying_conflict && matches!(result, FileCompletion::Saved) {
+                self.withhold_copies(std::iter::once(owner));
+            }
             self.renew_after_save(flow, previous, std::time::Instant::now());
         }
         if Some(owner) != active && matches!(result, FileCompletion::Failed) {

@@ -8,12 +8,12 @@ use pell_actions::{
 use pell_views::{
     CloseStep,
     operations::{
-        CloseCheck, ClosePoll, CloseScope, Continuation, Decision, FileCompletion, FileLifecycle,
-        Transition,
+        CloseCheck, ClosePoll, CloseScope, Continuation, Decision, FileCommand, FileCompletion,
+        FileLifecycle, FileMenu, OpenResult, Transition,
     },
     presentation::{
         CloseAnswer, CloseRequest, Inspection, Presenter, SourceCommand, SourcePage, SourceSpan,
-        files::{CheckedFiles, DiskVersion, Files, Opened},
+        files::{CheckedFiles, DiskVersion, Files},
     },
     window::{Screen, WindowSessions},
 };
@@ -658,23 +658,50 @@ fn unavailable_recovery_and_replacements_never_offer_a_copy() {
                 outstanding(&mut w)
             }
             let owner = w.active_id().expect("owner");
+            let mut flow = FileLifecycle::default();
+            flow.open_menu();
+            let source = w.file_source();
+            let scope = flow.scope();
+            let command = if new {
+                FileCommand::New
+            } else {
+                FileCommand::Open
+            };
+            assert!(
+                FileMenu::Leading
+                    .commands(source.target(scope), source, scope)
+                    .any(|offered| offered == command)
+            );
             let next = if new {
+                w.yield_focus();
+                flow.dismiss();
                 Continuation::New
             } else {
-                Continuation::Open(Opened::Editable(Presenter::untitled()))
+                let job = flow
+                    .open_path(source, "b".into())
+                    .expect("picker selection");
+                let work = w.start_open(&mut flow, job).expect("admitted open");
+                let OpenResult::Opened(opened, true) = w.finish_open(work.execute(FILES)) else {
+                    panic!("foreground open")
+                };
+                Continuation::Open(opened)
             };
+            // Mounting the result belongs to the native host. Neither
+            // portable command may consume the previous document.
+            assert_eq!(w.active_id(), Some(owner));
+            assert!(w.active().expect("original").needs_confirmation());
+            assert!(editor(&mut w).pending_close().is_none());
             let Transition::Confirm(d) = Decision::start(editor(&mut w), next) else {
                 panic!("protected")
             };
-            assert!(!d.request().offers_close_anyway());
-            w.cancel_close();
-            w.add(if new {
-                Screen::Example(Presenter::untitled())
-            } else {
-                note("b")
-            });
-            assert_eq!(w.count(), 2);
-            assert!(w.activate(owner));
+            let request = d.request();
+            assert!(!request.offers_close_anyway());
+            flow.set_decision(d);
+            assert!(matches!(
+                flow.answer_leave(&mut w, request, CloseAnswer::Cancel),
+                Some(Transition::Stay)
+            ));
+            assert_eq!(w.active_id(), Some(owner));
             assert!(w.active().expect("original").needs_confirmation());
         }
     }
@@ -736,4 +763,81 @@ fn an_exact_copy_waits_for_the_other_read_and_is_reused_after_retry() {
     assert_ne!(old.id(), new.id());
     assert!(w.close_anyway_enabled(new));
     w.end_attempt(&mut flow);
+}
+
+#[test]
+fn abandoned_renewal_cannot_clear_the_next_question_on_the_same_flow() {
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    for switch in [false, true] {
+        let (store, mut w) = Store::new(|| Ok(Setting::On));
+        let other = w.add_background(Screen::Example(Presenter::untitled()));
+        edit(&mut w);
+        store.check(&mut w, CloseScope::Tab);
+        let (mut flow, old) = question(&mut w);
+        assert!(matches!(
+            write(&mut w, &mut flow, FILES),
+            FileCompletion::Saved
+        ));
+        let late = flow.renewal_deadline().expect("pending renewal");
+        if switch {
+            assert!(w.activate(other));
+        }
+        edit(&mut w);
+        let now = Instant::now();
+        let check = w
+            .begin_close_check(CloseScope::Tab, now)
+            .expect("next attempt");
+        assert!(matches!(
+            w.poll_close_check(check, check.deadline()),
+            ClosePoll::Ready
+        ));
+        let Transition::Confirm(next) = w.close_decision() else {
+            panic!("next question")
+        };
+        let request = next.request();
+        assert_ne!(request.id(), old.id());
+        flow.set_decision(next);
+        assert!(!flow.answer_locked(CloseAnswer::Discard));
+        assert_eq!(w.poll_renewal(&mut flow, late), None);
+        assert_eq!(
+            flow.decision().expect("still displayed").request().id(),
+            request.id()
+        );
+        assert!(matches!(
+            flow.answer_leave(&mut w, request, CloseAnswer::Cancel),
+            Some(Transition::Stay)
+        ));
+    }
+}
+
+#[test]
+fn ordinary_write_retires_verification_before_the_worker_replies() {
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let (store, mut w) = Store::new(|| Ok(Setting::On));
+    outstanding(&mut w);
+    let check = store.check(&mut w, CloseScope::Window);
+    accept(&mut w);
+    let now = Instant::now();
+    assert_eq!(w.poll_finish_close(check, now), None);
+    let mut flow = FileLifecycle::default();
+    let job = flow.start_save(w.file_source()).expect("ordinary save");
+    let work = w.start_write(&mut flow, job).expect("admitted");
+    assert_eq!(w.verification_deadline(), None);
+    assert_eq!(w.close_origin(), None);
+    assert_eq!(w.poll_finish_close(check, now), Some(CloseStep::Stale));
+    assert!(matches!(
+        w.deliver_write(&mut flow, work.execute(FILES)),
+        Some((_, FileCompletion::Saved))
+    ));
+    assert_eq!(w.poll_finish_close(check, now), Some(CloseStep::Stale));
+    assert_eq!(w.count(), 1);
+    let next = w
+        .begin_close_check(CloseScope::Window, now)
+        .expect("new attempt");
+    assert!(matches!(
+        w.poll_close_check(next, next.deadline()),
+        ClosePoll::Ready
+    ));
+    assert!(!question(&mut w).1.offers_close_anyway());
+    w.cancel_close();
 }

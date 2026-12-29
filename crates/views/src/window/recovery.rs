@@ -300,11 +300,13 @@ impl WindowSessions {
             .is_some_and(|d| d.renewal.is_some() || d.verification.is_some())
     }
 
-    pub(crate) fn renew_checkpoint(
-        &mut self,
-        previous: CloseRequest,
-        request: CloseRequest,
-    ) -> bool {
+    pub(crate) fn withhold_copies(&mut self, owners: impl Iterator<Item = OpenId>) {
+        if let Some(drafts) = &mut self.close_drafts {
+            drafts.withheld.extend(owners);
+        }
+    }
+
+    pub(crate) fn renew_checkpoint(&mut self, request: CloseRequest) -> bool {
         let Some(id) = self.active_id() else {
             return false;
         };
@@ -314,11 +316,6 @@ impl WindowSessions {
         let Some(Screen::Example(p)) = self.workspace.active_mut() else {
             return false;
         };
-        // An unsettled Save As can rebind the document and clear the
-        // presenter's staged check. That does not clear this walk's finding.
-        if previous.has_check_reason() {
-            drafts.withheld.insert(id);
-        }
         if drafts.withheld.contains(&id)
             || !p.recovery_candidate()
             || drafts.eligible(id, p).is_some()

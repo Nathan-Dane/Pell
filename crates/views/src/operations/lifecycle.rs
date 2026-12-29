@@ -82,8 +82,6 @@ pub struct FileLifecycle {
     generation: u64,
     phase: FilePhase,
     decision: Option<Decision>,
-    // Keep the old question busy until the renewed one can be displayed.
-    renewing: Option<(Instant, CloseRequest)>,
     review: Option<FileReview>,
     // A missing original or expired comparison requires a fresh name
     // through every picker in this attempt, even if the original returns.
@@ -92,7 +90,7 @@ pub struct FileLifecycle {
 
 impl FileLifecycle {
     pub fn renewal_deadline(&self) -> Option<Instant> {
-        self.renewing.map(|(deadline, _)| deadline)
+        self.decision()?.renewing.map(|(deadline, _)| deadline)
     }
 
     pub fn generation(&self) -> u64 {
@@ -150,7 +148,7 @@ impl FileLifecycle {
     }
 
     fn cancel_only(&self) -> bool {
-        self.renewing.is_some()
+        self.renewal_deadline().is_some()
             || matches!(
                 self.phase,
                 FilePhase::Picking(_) | FilePhase::Working { .. }
@@ -166,7 +164,7 @@ impl FileLifecycle {
         if self.answer_locked(answer) {
             return None;
         }
-        if let Some((_, renewed)) = self.renewing {
+        if let Some((_, renewed)) = self.decision()?.renewing {
             if self.decision()?.request() != request || !sessions.renewing(renewed) {
                 return None;
             }
@@ -198,7 +196,7 @@ impl FileLifecycle {
     }
 
     pub fn refresh_decision(&mut self, presenter: &mut Presenter) {
-        if self.renewing.is_some() {
+        if self.renewal_deadline().is_some() {
             return;
         }
         self.retire_changed_review(FileSource::Document(presenter));
@@ -250,7 +248,9 @@ impl FileLifecycle {
     }
 
     pub fn start_save(&mut self, source: FileSource<'_>) -> Result<FileJob, FileError> {
-        if self.renewing.is_some() || !matches!(self.phase, FilePhase::Idle | FilePhase::Menu) {
+        if self.renewal_deadline().is_some()
+            || !matches!(self.phase, FilePhase::Idle | FilePhase::Menu)
+        {
             return Err(FileError::Stale);
         }
         let presenter = source
@@ -277,7 +277,7 @@ impl FileLifecycle {
     }
 
     pub fn confirm_replace(&mut self, source: FileSource<'_>) -> Option<FileJob> {
-        if self.renewing.is_some() {
+        if self.renewal_deadline().is_some() {
             return None;
         }
         self.retire_changed_review(source);
@@ -306,7 +306,7 @@ impl FileLifecycle {
     }
 
     pub fn start_picker(&mut self, kind: FileKind, source: FileSource<'_>) -> Option<Picker> {
-        if self.renewing.is_some()
+        if self.renewal_deadline().is_some()
             || kind == FileKind::Save
             || !matches!(self.phase, FilePhase::Menu | FilePhase::Failed { .. })
             || (self.review.is_some() && kind != FileKind::SaveAs)
@@ -575,8 +575,8 @@ impl WindowSessions {
         if d.is_replacement() || d.request == previous || !self.workspace.is_closing() {
             return;
         }
-        if self.renew_checkpoint(previous, d.request) {
-            flow.renewing = Some((now + close_check::CHECK_BUDGET, d.request));
+        if self.renew_checkpoint(d.request) {
+            d.renewing = Some((now + close_check::CHECK_BUDGET, d.request));
             d.request = previous;
         } else {
             self.offer_copy(d);
@@ -586,9 +586,8 @@ impl WindowSessions {
     /// Poll on Keeper notifications and at the returned deadline. Cancel
     /// remains available against the displayed question throughout.
     pub fn poll_renewal(&mut self, flow: &mut FileLifecycle, now: Instant) -> Option<Instant> {
-        let (deadline, request) = flow.renewing?;
+        let (deadline, request) = flow.decision()?.renewing?;
         if !self.renewing(request) {
-            flow.renewing = None;
             flow.decision = None;
             return None;
         }
@@ -604,8 +603,8 @@ impl WindowSessions {
             return Some(deadline);
         }
         self.end_renewal();
-        flow.renewing = None;
         let d = flow.decision.as_mut()?;
+        d.renewing = None;
         d.request = request;
         self.refresh_file_decision(flow);
         if let Some(d) = &mut flow.decision {
@@ -619,7 +618,6 @@ impl WindowSessions {
     pub fn end_attempt(&mut self, flow: &mut FileLifecycle) {
         self.cancel_close();
         flow.decision = None;
-        flow.renewing = None;
         flow.create_only = false;
     }
 

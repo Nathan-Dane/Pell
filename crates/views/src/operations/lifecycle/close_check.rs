@@ -298,6 +298,15 @@ impl WindowSessions {
             }
         }
         let attempt = self.checking.take().expect("validated attempt");
+        // Save As can rebind a note and clear its warnings. Keep this
+        // attempt's original findings independently of the current path.
+        self.withhold_copies(attempt.tabs.iter().filter_map(|tab| {
+            matches!(
+                tab.result,
+                Some(Standing::Missing | Standing::Changed | Standing::Unknown)
+            )
+            .then_some(tab.owner)
+        }));
         for (tab, (_, screen)) in attempt.tabs.into_iter().zip(self.workspace.iter_mut()) {
             if let (Some(result), Screen::Example(p)) = (tab.result, screen) {
                 p.apply_close_check(result);

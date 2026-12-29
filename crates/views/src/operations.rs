@@ -1416,6 +1416,8 @@ pub enum Continuation {
 
 pub struct Decision {
     request: CloseRequest,
+    // Only this displayed question can wait for its replacement.
+    renewing: Option<(std::time::Instant, CloseRequest)>,
     next: Continuation,
 }
 
@@ -1441,7 +1443,11 @@ impl Decision {
         } else {
             Continuation::Close
         };
-        Some(Self { request, next })
+        Some(Self {
+            request,
+            next,
+            renewing: None,
+        })
     }
 
     pub fn start(presenter: &mut Presenter, next: Continuation) -> Transition {
@@ -1455,7 +1461,11 @@ impl Decision {
             Continuation::Open(_) => presenter.request_open(),
         };
         match request {
-            Some(request) => Transition::Confirm(Self { request, next }),
+            Some(request) => Transition::Confirm(Self {
+                request,
+                next,
+                renewing: None,
+            }),
             None => Transition::Proceed(next),
         }
     }
@@ -1487,6 +1497,7 @@ impl Decision {
         if fresh != request {
             return Transition::Confirm(Self {
                 request: fresh,
+                renewing: None,
                 next: self.next,
             });
         }

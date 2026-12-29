@@ -234,10 +234,6 @@ impl CloseRequest {
 
     pub const CLOSE_ANYWAY: &str = en::CLOSE_ANYWAY;
 
-    pub(crate) fn has_check_reason(self) -> bool {
-        self.check_reason.is_some()
-    }
-
     pub(crate) fn matches_evidence(self, p: &Presenter) -> bool {
         p.save_evidence() == Some(self.evidence)
     }

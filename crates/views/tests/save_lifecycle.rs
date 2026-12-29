@@ -5268,21 +5268,30 @@ fn unsettled_save_as_cannot_clear_a_close_check_conflict() {
         .expect("temporary directory")
         .join(format!("pell-close-conflict-{}", std::process::id()));
     std::fs::create_dir(&root).expect("fresh directory");
-    for changed in [true, false] {
+    for finding in ["changed", "unknown", "missing", "already missing"] {
         let keeper = Keeper::start(root.join("drafts"), || Ok(Setting::On), || {}).expect("keeper");
         let mut w = WindowSessions::new_with_keeper(Screen::Example(opened()), keeper);
-        if changed {
-            install("bound", INITIAL)
-        } else {
-            DISK.with_borrow_mut(|d| d.deny_probe = true)
+        match finding {
+            "changed" => install("bound", INITIAL),
+            "unknown" => DISK.with_borrow_mut(|d| d.deny_probe = true),
+            _ => {
+                take_file("bound");
+                if finding == "already missing" {
+                    assert!(recheck(&mut w));
+                }
+            }
         }
-        checked_close(&mut w, CloseScope::Window, 1);
+        checked_close(
+            &mut w,
+            CloseScope::Window,
+            usize::from(finding != "already missing"),
+        );
         DISK.with_borrow_mut(|d| {
             d.deny_probe = false;
             d.unsettled = true
         });
         let Transition::Confirm(d) = w.close_decision() else {
-            panic!("copy only")
+            panic!("original needs review")
         };
         let mut flow = FileLifecycle::default();
         flow.set_decision(d);
@@ -5293,7 +5302,8 @@ fn unsettled_save_as_cannot_clear_a_close_check_conflict() {
             w.deliver_write(&mut flow, reply),
             Some((_, FileCompletion::Saved))
         ));
-        assert!(flow.renewal_deadline().is_none());
+        assert!(flow.renewal_deadline().is_none(), "{finding}");
+        assert_eq!(on_disk("copy").as_deref(), Some(INITIAL));
         assert!(
             !flow
                 .decision()

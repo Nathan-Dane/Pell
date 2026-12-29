@@ -86,14 +86,18 @@ impl Presenter {
             .is_some_and(|s| s.still_secured(attempt, id, copy))
     }
 
+    pub(crate) fn original_conflict(&self) -> bool {
+        self.original_unavailable()
+            || matches!(&self.0, Model::Editor(e)
+            if e.session.disk_notice.is_some() || e.session.disk_conflict.is_some())
+    }
+
     /// An ordinary comparison can change this without invalidating Discard.
     pub(crate) fn recovery_candidate(&self) -> bool {
         matches!(&self.0, Model::Editor(e)
             if e.pane.composition.is_none()
-            && e.session.disk_notice.is_none()
-            && e.session.disk_conflict.is_none()
             && !self.close_copy_only()
             && e.session.save_refusal.as_ref().is_some_and(|s| !s.entries.is_empty()))
-            && !self.original_unavailable()
+            && !self.original_conflict()
     }
 }

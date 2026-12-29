@@ -7,7 +7,7 @@ use pell_format_tabular::Delimited;
 use pell_views::{
     CloseStep, SAMPLE,
     commands::{Command, Pending, offers},
-    operations::{FileCompletion, FileLifecycle, OpenResult},
+    operations::{ClosePoll, CloseScope, FileCompletion, FileLifecycle, OpenResult},
     presentation::{
         Content, Inspection, Presenter, ReadError, SourcePage, SourceSpan, files::Files,
     },
@@ -58,6 +58,12 @@ impl Drop for File {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+fn begin_close(w: &mut WindowSessions, scope: CloseScope) {
+    let now = std::time::Instant::now();
+    let check = w.begin_close_check(scope, now).expect("close");
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
 }
 
 fn note() -> Screen {
@@ -177,7 +183,7 @@ fn stale_and_closed_targets_leave_redo_intact() {
     edit(&mut w, id, insert("a"));
     edit(&mut w, id, Edit::Undo);
     let current = read(&mut w, id);
-    w.begin_tab_close();
+    begin_close(&mut w, CloseScope::Tab);
     for snapshot in [original.snapshot, peer.snapshot] {
         assert_eq!(
             w.document_port(id, HostInput::Idle)
@@ -196,7 +202,7 @@ fn stale_and_closed_targets_leave_redo_intact() {
     edit(&mut w, id, Edit::Redo);
     assert_eq!(read(&mut w, id).text, "a");
     edit(&mut w, id, Edit::Undo);
-    w.begin_tab_close();
+    begin_close(&mut w, CloseScope::Tab);
     assert!(matches!(w.finish_close(), CloseStep::Removed(tab) if tab == id));
     {
         let mut port = w.document_port(id, HostInput::Idle);
@@ -290,7 +296,7 @@ fn window_close_protects_clean_background_tabs_until_cancel() {
     edit(&mut w, front, insert("dirty"));
     let id = w.add_background(note());
     let before = read(&mut w, id);
-    w.begin_window_close();
+    begin_close(&mut w, CloseScope::Window);
     assert_eq!(
         w.document_port(id, HostInput::Idle)
             .edit(before.snapshot, insert("x")),
@@ -299,7 +305,7 @@ fn window_close_protects_clean_background_tabs_until_cancel() {
     assert_eq!(read(&mut w, id), before);
     assert_eq!(w.cancel_close(), Some(front));
     edit(&mut w, id, insert("x"));
-    w.begin_window_close();
+    begin_close(&mut w, CloseScope::Window);
     assert!(matches!(w.finish_close(), CloseStep::Review(tab) if tab == id));
 }
 

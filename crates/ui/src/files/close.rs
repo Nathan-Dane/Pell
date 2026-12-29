@@ -135,7 +135,7 @@ fn close_checks_the_front_note_even_with_an_earlier_comparison_in_flight() {
 }
 
 #[test]
-fn close_survives_idle_frames_and_a_new_reading_position() {
+fn close_survives_idle_frames_focus_loss_and_a_new_reading_position() {
     use pell_views::presentation::{Affinity, Anchor};
     let _guard = READS.lock().expect("readers");
     let (dir, front, _) = notes();
@@ -147,6 +147,10 @@ fn close_survives_idle_frames_and_a_new_reading_position() {
         panic!("read")
     };
     for byte in [0, 0, 2, 2] {
+        assert_eq!(crate::editor::retire_source(&mut sessions), None);
+        sessions.cancel_table_move();
+        sessions.window_returned();
+        assert!(sessions.start_recheck().is_none());
         let Some(Screen::Example(p)) = sessions.active() else {
             panic!("note")
         };

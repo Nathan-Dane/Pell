@@ -307,9 +307,17 @@ fn build_host(
         if let Some(Screen::Example(presenter)) = host.sessions.active_mut()
             && let Some(decision) = pell_views::operations::Decision::at_launch(presenter)
         {
-            // The supplied presenter may already be waiting to close.
-            host.sessions.begin_window_close();
-            host.show_confirmation(decision, window, cx);
+            if decision.is_replacement() {
+                host.show_confirmation(decision, window, cx);
+            } else {
+                // A supplied question has no owning window walk. Retire only
+                // that request before checking the newly mounted window.
+                let _ = presenter.answer_close(
+                    &decision.request(),
+                    pell_views::presentation::CloseAnswer::Cancel,
+                );
+                host.request_close(window, cx);
+            }
         } else if matches!(host.sessions.active(), Some(Screen::Example(presenter)) if presenter.source_capture().is_some())
         {
             host.focus_editor(window, cx);
@@ -780,7 +788,13 @@ impl Render for Host {
             (body, None)
         };
         let content = pointer_focus(interactive, cx)
+            .capture_any_mouse_down(cx.listener(|host, _: &gpui::MouseDownEvent, window, cx| {
+                host.check_pointer_activity(window, cx);
+            }))
             .capture_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
+                if host.check_key_activity(event, window, cx) {
+                    return;
+                }
                 host.settings_key(event, window, cx);
                 if let Some(request) = &mut host.opening {
                     request.key_down();
@@ -1090,6 +1104,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_check(cx);
         if self.dialog.is_some() || self.control_blocked(intent) || self.showing_pattern() {
             return;
         }

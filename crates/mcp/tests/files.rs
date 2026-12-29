@@ -4,7 +4,7 @@ use pell_actions::{
 };
 use pell_mcp::files::{Client, Grant, Refusal, Request};
 use pell_views::{
-    operations::{OpenResult, OpenWork},
+    operations::{ClosePoll, CloseScope, OpenResult, OpenWork},
     presentation::{Presenter, files::Files, sidebar::Target},
     surface::{Builtin, PLAIN_TEXT},
     window::{HostInput, Screen, WindowSessions, browser::Browser},
@@ -241,9 +241,13 @@ fn empty_and_closing_windows_cannot_install_a_late_result() -> io::Result<()> {
     let grant = folder.browse(&mut w);
     let note = target(&mut w, &grant, "note.txt");
     let request = start(&mut w, &grant, note);
-    w.begin_tab_close();
+    let now = std::time::Instant::now();
+    assert!(w.begin_close_check(CloseScope::Tab, now).is_none());
     assert!(matches!(w.finish_close(), CloseStep::Stale));
-    w.begin_window_close();
+    let check = w
+        .begin_close_check(CloseScope::Window, now)
+        .expect("close window");
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
     deliver(&mut w, &request);
     assert_eq!(
         Client::new(&grant, w.files_port()).outcome(&request),
@@ -251,7 +255,10 @@ fn empty_and_closing_windows_cannot_install_a_late_result() -> io::Result<()> {
     );
     assert_eq!(w.count(), 1);
     w.cancel_close();
-    w.begin_tab_close();
+    let check = w
+        .begin_close_check(CloseScope::Tab, now)
+        .expect("close tab");
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
     assert!(matches!(w.finish_close(), CloseStep::Removed(_)));
     assert!(matches!(
         Client::new(&grant, w.files_port()).open_listed(note),

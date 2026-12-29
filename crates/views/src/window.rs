@@ -367,9 +367,7 @@ impl WindowSessions {
             .remove(&id)
             .filter(|flow| flow.review().is_some())
     }
-    /// Temporary unchecked entry for the desktop until it drives close checks.
-    /// Make private when migrating those callers.
-    pub fn begin_tab_close(&mut self) {
+    pub(crate) fn begin_tab_close(&mut self) {
         if self.checking.is_some() {
             return;
         }
@@ -379,9 +377,7 @@ impl WindowSessions {
             self.workspace.capture_close(Screen::close_state);
         }
     }
-    /// Temporary unchecked entry for the desktop until it drives close checks.
-    /// Make private when migrating those callers.
-    pub fn begin_window_close(&mut self) {
+    pub(crate) fn begin_window_close(&mut self) {
         if self.checking.is_none()
             && !self.workspace.is_closing()
             && self.pending_review().is_none()

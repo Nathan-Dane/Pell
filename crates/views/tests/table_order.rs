@@ -1,4 +1,5 @@
 use pell_views::{
+    operations::{ClosePoll, CloseScope},
     presentation::{
         Presenter,
         gallery_table::{COMMA, small_session, synthetic},
@@ -362,7 +363,14 @@ fn closed_replaced_and_source_round_trip_reject_late_replies() {
         match action {
             "close" => {
                 let table = sessions.active_id().expect("table");
-                sessions.begin_tab_close();
+                let now = std::time::Instant::now();
+                let check = sessions
+                    .begin_close_check(CloseScope::Tab, now)
+                    .expect("close");
+                assert!(matches!(
+                    sessions.poll_close_check(check, now),
+                    ClosePoll::Ready
+                ));
                 assert_eq!(
                     sessions.finish_close(),
                     pell_views::CloseStep::Removed(table)

@@ -360,11 +360,14 @@ impl Host {
                     self.mount_tab(id, Mount::Automatic, window, cx);
                 }
                 self.file_failure = Some(text::CLOSE_CHANGED);
+                self.recheck_file(cx);
                 cx.notify();
             }
             CloseStep::Stale => {
                 self.sessions.end_attempt(&mut self.file_lifecycle);
                 self.focus_screen(window, cx);
+                self.file_failure = Some(text::CLOSE_CHANGED);
+                self.recheck_file(cx);
                 cx.notify();
             }
         }
@@ -1197,6 +1200,53 @@ impl Host {
         cx.notify();
     }
 
+    // Header action slots are shared with the press guard. Wait until
+    // capture finishes so another press of the active X keeps its check.
+    pub(super) fn check_pointer_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(check) = self.tabs.checking.as_ref().map(|pending| pending.check) else {
+            return;
+        };
+        cx.defer_in(window, move |host, _, cx| {
+            if host
+                .tabs
+                .checking
+                .as_ref()
+                .is_some_and(|pending| pending.check == check)
+                && host.modal_press.map(|press| press.target())
+                    != Some(modal::Target::Desktop(host.tabs.epoch, CLOSE_TAB))
+            {
+                host.cancel_check(cx);
+            }
+        });
+    }
+
+    pub(super) fn check_key_activity(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.tabs.checking.is_none() || close_request(event, true).is_some() {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        if key == "escape" && self.cancel_visible_check(cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
+        if matches!(key, "enter" | "space")
+            && self
+                .buttons
+                .get(&("desktop", CLOSE_TAB))
+                .is_some_and(|focus| focus.is_focused(window))
+        {
+            return false;
+        }
+        self.cancel_check(cx);
+        false
+    }
+
     pub(super) fn desktop_key(
         &mut self,
         event: &KeyDownEvent,
@@ -1208,11 +1258,6 @@ impl Host {
         }
         let k = &event.keystroke;
         let m = k.modifiers;
-        if k.key == "escape" && self.cancel_visible_check(cx) {
-            window.prevent_default();
-            cx.stop_propagation();
-            return true;
-        }
         if let Some(close) = close_request(event, true) {
             if close {
                 self.close_tab(window, cx);
@@ -1801,7 +1846,7 @@ impl Host {
                         .child(select);
                     if tab.active {
                         face = surfaces::paint(face, layer.selected(p)).child(
-                            control(1, Tool::CloseTab.label().into(), Action::Close)
+                            control(CLOSE_TAB, Tool::CloseTab.label().into(), Action::Close)
                                 .when(movable, |el| reorder::drop_target(el, id, p, cx))
                                 .size(px(TAB_CLOSE_FACE))
                                 .min_w(px(TAB_CLOSE_FACE))
@@ -1977,7 +2022,8 @@ pub(super) fn passive_face(mut button: Stateful<Div>) -> Stateful<Div> {
 
 /// Recent files the plus menu lists before it links to the rest.
 const RECENT_ROWS: usize = 3;
-/// Header controls after Files and Close tab. Tabs follow them.
+/// Header controls after Files. Tabs follow them.
+const CLOSE_TAB: usize = 1;
 const OVERFLOW: usize = 2;
 const MORE: usize = 3;
 const VIEW: usize = 4;

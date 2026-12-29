@@ -185,7 +185,7 @@ mod tests {
     fn closing_abandons_the_first_generation_even_if_its_worker_is_still_out() {
         let (launch, read) = FileLaunch::prepare("first".into());
         let (_, mut sessions, pending) = crate::desktop_start(Some(launch));
-        sessions.begin_window_close();
+        crate::close::checked_close(&mut sessions, pell_views::operations::CloseScope::Window);
         sessions.cancel_close();
         assert!(sessions.queue_system_open("later".into()));
         let later = sessions.start_system_open().expect("new batch");

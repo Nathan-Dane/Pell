@@ -1500,6 +1500,11 @@ fn close_work(w: &mut WindowSessions, check: CloseCheck, now: Instant) -> CloseW
     work
 }
 
+fn check_bound_file(w: &mut WindowSessions, scope: CloseScope) {
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    checked_close(w, scope, 1);
+}
+
 fn checked_close(w: &mut WindowSessions, scope: CloseScope, reads: usize) {
     let now = Instant::now();
     let check = w.begin_close_check(scope, now).expect("close admitted");
@@ -1547,7 +1552,7 @@ fn missing_unchanged_note_requires_front_question_and_parked_review() {
     }
 
     w.add(Screen::Example(Presenter::untitled()));
-    w.begin_window_close();
+    checked_close(&mut w, CloseScope::Window, 0);
     assert_eq!(
         (question.is_some(), w.finish_close()),
         (true, pell_views::CloseStep::Review(note))
@@ -1799,7 +1804,7 @@ fn recheck_answers_reach_only_their_own_window_and_open_tab() {
 
     // Closing the tab does not wait for the read.
     let work = w.start_recheck().expect("the earlier return");
-    w.begin_tab_close();
+    checked_close(&mut w, CloseScope::Tab, 0);
     discard(&mut w);
     assert_eq!(w.finish_close(), pell_views::CloseStep::Removed(id));
     assert!(!w.finish_recheck(work.execute(FILES)));
@@ -1924,7 +1929,7 @@ fn concurrent_open_bounds_pending_work_and_rejects_foreign_delivery() {
         OpenResult::Activate(_, false)
     ));
     let abandoned = request(&mut w, &mut flow, "bound").expect("pending at quit");
-    w.begin_window_close();
+    check_bound_file(&mut w, CloseScope::Window);
     assert!(!w.opening());
     assert_eq!(w.cancel_close(), w.active_id());
     let latest = request(&mut w, &mut flow, "bound").expect("after cancel");
@@ -1986,10 +1991,9 @@ fn parked_save_conflict_stays_with_its_tab_until_reviewed() {
     assert!(matches!(flow.phase(), FilePhase::Idle));
     assert_eq!(w.pending_review(), Some(owner));
     assert!(w.take_review(owner).is_none());
-    w.begin_window_close();
-    assert_eq!(w.finish_close(), pell_views::CloseStep::Stale);
     let now = Instant::now();
     assert!(w.begin_close_check(CloseScope::Window, now).is_none());
+    assert_eq!(w.finish_close(), pell_views::CloseStep::Stale);
     checked_close(&mut w, CloseScope::Tab, 0);
     assert_eq!(w.finish_close(), pell_views::CloseStep::Removed(current));
     assert_eq!(w.active_id(), Some(owner));
@@ -2107,7 +2111,7 @@ fn workspace_cancel_on_second_dirty_tab_restores_all_three_drafts() {
         let ticket = d.request();
         w.answer_decision(d, ticket, answer)
     };
-    w.begin_window_close();
+    checked_close(&mut w, CloseScope::Window, 0);
     assert!(matches!(
         decide(&mut w, CloseAnswer::Discard),
         Transition::Proceed(Continuation::Close)
@@ -2227,7 +2231,7 @@ fn moved_tabs_refuse_closed_targets_and_an_undecided_close() {
     let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
     let first = w.active_id().expect("active item");
     let second = w.add(Screen::Example(Presenter::untitled()));
-    w.begin_tab_close();
+    checked_close(&mut w, CloseScope::Tab, 0);
     assert!(!w.move_tab(first, second));
     assert!(!w.shift_tab(first, Shift::Later));
     assert!(matches!(w.finish_close(), pell_views::CloseStep::Removed(id) if id == second));
@@ -2243,7 +2247,7 @@ fn workspace_last_tab_leaves_only_after_its_save_succeeds() {
     let only = w.active_id().expect("active item");
     insert(editor(w.active_mut()), "mine");
     let mut flow = FileLifecycle::default();
-    w.begin_tab_close();
+    checked_close(&mut w, CloseScope::Tab, 0);
     let Transition::Confirm(decision) =
         Decision::start(editor(w.active_mut()), Continuation::Close)
     else {
@@ -2280,7 +2284,7 @@ fn workspace_without_a_document_refuses_file_work_begun_for_one() {
     let mut w = WindowSessions::new(Screen::Example(opened()));
     let mut opening = FileLifecycle::default();
     let abandoned = request(&mut w, &mut opening, "bound").expect("pending at quit");
-    w.begin_window_close();
+    check_bound_file(&mut w, CloseScope::Window);
     assert!(w.cancel_close().is_some());
 
     // Both jobs were chosen while the document was open, then it closed.
@@ -2296,7 +2300,7 @@ fn workspace_without_a_document_refuses_file_work_begun_for_one() {
     else {
         panic!("open job")
     };
-    w.begin_tab_close();
+    check_bound_file(&mut w, CloseScope::Tab);
     assert!(matches!(w.finish_close(), CloseStep::Removed(_)));
     assert!(w.active().is_none() && matches!(w.file_source(), FileSource::Empty));
 
@@ -2315,14 +2319,14 @@ fn workspace_without_a_document_refuses_file_work_begun_for_one() {
     ));
     DISK.with_borrow(|disk| assert_eq!(disk.writes, 0));
 
-    w.begin_window_close();
+    checked_close(&mut w, CloseScope::Window, 0);
     assert_eq!(w.finish_close(), CloseStep::Window);
 }
 
 /// A window whose only document has closed.
 fn emptied() -> WindowSessions {
     let mut w = WindowSessions::new(Screen::Example(opened()));
-    w.begin_tab_close();
+    check_bound_file(&mut w, CloseScope::Tab);
     assert!(matches!(
         w.finish_close(),
         pell_views::CloseStep::Removed(_)
@@ -2482,7 +2486,7 @@ fn empty_window_ignores_replies_to_a_superseded_picker() {
                 .start_picker(FileKind::Open, w.file_source())
                 .expect("old picker");
             if from_document {
-                w.begin_tab_close();
+                check_bound_file(&mut w, CloseScope::Tab);
                 assert!(matches!(
                     w.finish_close(),
                     pell_views::CloseStep::Removed(_)
@@ -2553,7 +2557,7 @@ fn empty_window_drops_an_open_that_finishes_after_it_closes() {
     let mut w = emptied();
     let mut flow = FileLifecycle::default();
     let pending = request(&mut w, &mut flow, "bound").expect("pending");
-    w.begin_window_close();
+    checked_close(&mut w, CloseScope::Window, 0);
     assert_eq!(w.finish_close(), pell_views::CloseStep::Window);
     assert!(matches!(
         w.finish_open(pending.execute(FILES)),
@@ -2762,7 +2766,7 @@ fn parked_copy(first: &str, saved: &str) {
     insert(editor(w.active_mut()), "draft");
     let origin = w.add(Screen::Example(Presenter::untitled()));
     insert(editor(w.active_mut()), "keep this too");
-    w.begin_window_close();
+    checked_close(&mut w, CloseScope::Window, 0);
     let Transition::Confirm(initial) = Decision::start(editor(w.active_mut()), Continuation::Close)
     else {
         panic!("first decision")
@@ -3401,7 +3405,7 @@ fn discarding_a_denied_tab_removes_its_feedback_with_it() {
         flow.save_feedback(p, None).expect("restored").message(),
         labels::DENIED
     );
-    w.begin_tab_close();
+    checked_close(&mut w, CloseScope::Tab, 0);
     let Transition::Confirm(d) = Decision::start(editor(w.active_mut()), Continuation::Close)
     else {
         panic!("dirty")
@@ -3518,13 +3522,17 @@ fn new_evidence_retires_pending_accepted_and_initially_clean_answers() {
         if edited {
             insert(editor(w.active_mut()), "mine");
         }
-        let work = w.start_recheck().expect("comparison");
-        take_file("bound");
-        let reply = work.execute(FILES);
         let mut other = Presenter::untitled();
         insert(&mut other, "second");
         let second = w.add_background(Screen::Example(other));
-        w.begin_window_close();
+        if edited {
+            checked_close(&mut w, CloseScope::Window, 0);
+        } else {
+            check_bound_file(&mut w, CloseScope::Window);
+        }
+        let work = w.start_recheck().expect("comparison");
+        take_file("bound");
+        let reply = work.execute(FILES);
         if pending {
             let p = editor(w.active_mut());
             let d = ask(p, Continuation::Close);
@@ -3752,7 +3760,7 @@ fn cancel_after_two_answers_keeps_three_tabs_and_the_completed_save() {
         w.add_background(Screen::Example(p))
     });
     let mut flow = FileLifecycle::default();
-    w.begin_window_close();
+    checked_close(&mut w, CloseScope::Window, 0);
     flow.set_decision(ask(editor(w.active_mut()), Continuation::Close));
     let job = flow.start_save(w.file_source()).expect("save");
     let work = w.start_write(&mut flow, job).expect("writer");
@@ -3791,7 +3799,7 @@ fn edits_switches_and_opens_invalidate_a_close_attempt() {
         let other = w.add_background(Screen::Example(Presenter::untitled()));
         take_file("bound");
         assert!(recheck(&mut w));
-        w.begin_tab_close();
+        checked_close(&mut w, CloseScope::Tab, 0);
         if action != "unanswered" {
             discard(&mut w);
         }
@@ -3867,7 +3875,7 @@ fn missing_and_unclear_are_independent_even_when_a_copy_reuses_the_name() {
         1
     );
     assert!(p.needs_confirmation());
-    w.begin_tab_close();
+    checked_close(&mut w, CloseScope::Tab, 0);
     discard(&mut w);
     assert!(matches!(
         w.finish_close(),
@@ -3911,9 +3919,9 @@ fn unavailable_front_and_parked_notes_keep_every_exit_pending_until_answered() {
             }
             for window in [false, true] {
                 if window {
-                    w.begin_window_close();
+                    checked_close(&mut w, CloseScope::Window, 0);
                 } else {
-                    w.begin_tab_close();
+                    checked_close(&mut w, CloseScope::Tab, 0);
                 }
                 let decision = ask(editor(w.active_mut()), Continuation::Close);
                 let request = decision.request();
@@ -3926,7 +3934,7 @@ fn unavailable_front_and_parked_notes_keep_every_exit_pending_until_answered() {
                 assert_eq!(w.active_id(), Some(note));
             }
             let front = w.add(Screen::Example(Presenter::untitled()));
-            w.begin_window_close();
+            checked_close(&mut w, CloseScope::Window, 0);
             assert_eq!(w.finish_close(), CloseStep::Review(note));
             assert!(w.activate(note));
             assert_eq!(w.active().expect("original").dirty(), edited);
@@ -4025,7 +4033,7 @@ fn newer_input_ends_the_window_walk_and_keeps_the_edited_save_status() {
     insert(editor(w.active_mut()), "one");
     DISK.with_borrow_mut(|d| d.unsettled = true);
     let mut flow = FileLifecycle::default();
-    w.begin_window_close();
+    checked_close(&mut w, CloseScope::Window, 0);
     flow.set_decision(ask(editor(w.active_mut()), Continuation::Close));
     let job = flow.start_save(w.file_source()).expect("save");
     let reply = w
@@ -4061,7 +4069,7 @@ fn the_original_returning_ends_a_clean_question_without_closing() {
         if edited {
             insert(editor(w.active_mut()), "new");
         }
-        w.begin_window_close();
+        checked_close(&mut w, CloseScope::Window, 0);
         let decision = ask(editor(w.active_mut()), Continuation::Close);
         let old = decision.request();
         let mut flow = FileLifecycle::default();
@@ -4099,7 +4107,7 @@ fn a_recheck_retires_the_whole_walk_when_the_only_reason_ends() {
     let mut w = WindowSessions::new(Screen::Example(opened()));
     let original = take_file("bound");
     assert!(recheck(&mut w));
-    w.begin_window_close();
+    checked_close(&mut w, CloseScope::Window, 0);
     let mut flow = FileLifecycle::default();
     flow.set_decision(ask(editor(w.active_mut()), Continuation::Close));
     put_file("bound", original);
@@ -4257,7 +4265,7 @@ fn a_refusal_after_newer_input_ends_the_attempt_but_keeps_the_reason() {
             let mut w = WindowSessions::new(Screen::Example(opened()));
             insert(editor(w.active_mut()), "first");
             if matches!(next, Continuation::Close) {
-                w.begin_window_close();
+                checked_close(&mut w, CloseScope::Window, 0);
             }
             let mut flow = FileLifecycle::default();
             let d = ask(editor(w.active_mut()), next);
@@ -4360,7 +4368,7 @@ fn cancel_without_files_allows_discard_after_another_edit() {
     let mut flow = FileLifecycle::default();
     for answer in [CloseAnswer::Cancel, CloseAnswer::Discard] {
         insert(editor(w.active_mut()), "more");
-        w.begin_window_close();
+        checked_close(&mut w, CloseScope::Window, 0);
         let decision = ask(editor(w.active_mut()), Continuation::Close);
         let request = decision.request();
         flow.set_decision(decision);
@@ -4388,9 +4396,11 @@ fn closing_save_keeps_a_missing_recheck_for_the_other_tab() {
     };
     insert(&mut note, "edit ");
     let second = w.add_background(Screen::Example(note));
+    check_bound_file(&mut w, CloseScope::Window);
+    // The original disappears after preflight. A later comparison during
+    // the close walk must still invalidate the captured answer.
     take_file("bound");
     let check = w.start_recheck().expect("checking the clean first note");
-    w.begin_window_close();
     assert_eq!(w.finish_close(), CloseStep::Review(second));
     assert!(w.activate(second));
     assert!(
@@ -4453,7 +4463,7 @@ fn canceling_save_as_from_a_missing_original_keeps_the_same_close_create_only() 
     insert(editor(w.active_mut()), "edit ");
     let original = take_file("bound");
     assert!(recheck(&mut w));
-    w.begin_window_close();
+    checked_close(&mut w, CloseScope::Window, 0);
     let mut flow = FileLifecycle::default();
     flow.set_decision(ask(editor(w.active_mut()), Continuation::Close));
     flow.open_menu();
@@ -4499,7 +4509,7 @@ fn a_pending_note_that_becomes_clean_during_another_question_reports_changed() {
     let mut other = Presenter::untitled();
     insert(&mut other, "second");
     w.add(Screen::Example(other));
-    w.begin_window_close();
+    checked_close(&mut w, CloseScope::Window, 0);
     let mut flow = FileLifecycle::default();
     let d = ask(editor(w.active_mut()), Continuation::Close);
     let request = d.request();

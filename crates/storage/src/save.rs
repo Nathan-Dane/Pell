@@ -1506,6 +1506,21 @@ mod tests {
         Err(ErrorKind::TimedOut.into())
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn document_lock_fixture(version: &Version) -> io::Result<bool> {
+        let file = version.file.as_file();
+        let supported = lock::document_volume(file)?;
+        #[cfg(target_os = "macos")]
+        assert!(supported, "expected a local Mac volume for the lock test");
+        #[cfg(target_os = "linux")]
+        {
+            let kind = rustix::fs::fstatfs(file)?.f_type;
+            let action = if supported { "running" } else { "skipping" };
+            eprintln!("{action} document lock test on filesystem type {kind:#x}");
+        }
+        Ok(supported)
+    }
+
     // A successful test harness exit could mean --exact matched zero tests.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     const EXIT_LOCKED: i32 = 41;
@@ -1548,7 +1563,7 @@ mod tests {
         let dir = temp.path().canonicalize()?;
         let path = dir.join("note");
         let original = create(&path, "old")?;
-        if !lock::document_volume(original.file.as_file())? {
+        if !document_lock_fixture(&original)? {
             return Ok(());
         }
         run_document_lock_child(&path, true)?;
@@ -1615,7 +1630,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let path = temp.path().canonicalize()?.join("note");
         let old = create(&path, "old")?;
-        if !lock::document_volume(old.file.as_file())? {
+        if !document_lock_fixture(&old)? {
             return Ok(());
         }
         let released = |version: &Version| -> io::Result<()> {
@@ -1666,7 +1681,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let path = temp.path().canonicalize()?.join("settings");
         let old = create(&path, "old")?;
-        if !lock::document_volume(old.file.as_file())? {
+        if !document_lock_fixture(&old)? {
             return Ok(());
         }
         old.file.as_file().try_lock()?;

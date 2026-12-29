@@ -85,7 +85,7 @@ impl Cache {
     ) -> Option<()> {
         budget.filter = budget
             .filter
-            .checked_sub(grid.pixels.len() * (grid.x.weights.len() + grid.y.weights.len()))?;
+            .checked_sub(grid.pixels.len() * 2 * grid.weights.len())?;
         let mut draws = Vec::new();
         for (i, primitive) in source.into_iter().enumerate() {
             if i >= 512 {
@@ -155,9 +155,16 @@ impl Cache {
         // Leave out rows that cannot reach this one before charging for them.
         // Allow a line of vertical offset within the row, plus the glyph itself.
         let line = f32::from(height.max(layout.ascent + layout.descent)).max(em);
-        let above = f32::from(baseline) - line - grid.clip.bottom();
-        let below = grid.clip.top() - f32::from(baseline) - line;
-        let distance = above.max(below);
+        let distance = grid
+            .clips
+            .iter()
+            .filter(|clip| !clip.is_empty())
+            .map(|clip| {
+                let above = f32::from(baseline) - line - clip.bottom();
+                let below = clip.top() - f32::from(baseline) - line;
+                above.max(below)
+            })
+            .fold(f32::INFINITY, f32::min);
         // Masks stop at 256 device pixels, so nothing taller is ever sampled.
         if distance > (256. / scale).max(4. * em) {
             return Some(());
@@ -179,11 +186,13 @@ impl Cache {
             for glyph in &run.glyphs {
                 let x = f32::from(origin.x + glyph.position.x);
                 let y = f32::from(baseline + glyph.position.y);
-                if x + reach.width < grid.clip.left()
-                    || x - reach.width > grid.clip.right()
-                    || y + reach.height < grid.clip.top()
-                    || y - reach.height > grid.clip.bottom()
-                {
+                if !grid.clips.iter().any(|clip| {
+                    !clip.is_empty()
+                        && x + reach.width >= clip.left()
+                        && x - reach.width <= clip.right()
+                        && y + reach.height >= clip.top()
+                        && y - reach.height <= clip.bottom()
+                }) {
                     continue;
                 }
                 budget.visits = budget.visits.checked_sub(1)?;

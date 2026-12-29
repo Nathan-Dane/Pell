@@ -12,7 +12,9 @@ use gpui::{
 use pell_design::appearance::{Color, LocalSurface, SurfaceRecipe, SurfaceRole};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
+mod batch;
 mod reuse;
+use batch::Batch;
 use reuse::{Face, Request, Reuse};
 
 #[derive(Default)]
@@ -42,11 +44,15 @@ impl Local {
             }
             return root;
         }
+        // Deferred hints still need this frame’s ink after ordinary root paint.
         let layer = self.layer.clone();
         root.child(
-            canvas(|_, _, _| (), move |_, (), _, _| layer.close())
-                .absolute()
-                .inset_0(),
+            gpui::deferred(
+                canvas(|_, _, _| (), move |_, (), _, _| layer.close())
+                    .absolute()
+                    .inset_0(),
+            )
+            .priority(usize::MAX),
         )
     }
 
@@ -69,6 +75,7 @@ impl Local {
             Rc::new(Frame {
                 cache: cache.clone(),
                 source: RefCell::new(Coverage::Pending),
+                batch: RefCell::default(),
             })
         }));
     }
@@ -80,20 +87,44 @@ pub(crate) struct Layer(Option<Rc<Frame>>);
 struct Frame {
     cache: Rc<RefCell<Cache>>,
     source: RefCell<Coverage>,
+    batch: RefCell<Batch>,
 }
 
 impl Frame {
-    fn face(
+    fn register(
         &self,
         bounds: Bounds<Pixels>,
         local: Option<LocalSurface>,
         p: Palette,
         scale: f32,
-    ) -> Face {
-        let mut cache = self.cache.borrow_mut();
-        self.source
-            .borrow()
-            .face(&mut cache, bounds, local, p, scale)
+    ) -> Option<usize> {
+        let request = local
+            .and_then(|local| {
+                Some(Request {
+                    bounds,
+                    scale,
+                    paper: p.paper,
+                    fill: local.recipe.fill,
+                    backdrop: local.recipe.backdrop?,
+                    limits: Limits {
+                        low: local.min_rgb,
+                        high: local.max_rgb,
+                        gain: local.ink_gain,
+                    },
+                })
+            })
+            .filter(|_| scale == p.scale_factor);
+        self.batch.borrow_mut().register(request)
+    }
+
+    fn face(&self, index: Option<usize>) -> Face {
+        let mut batch = self.batch.borrow_mut();
+        match (&*self.source.borrow(), index) {
+            (Coverage::Complete(source), Some(index)) => {
+                batch.face(&mut self.cache.borrow_mut(), source, index)
+            }
+            _ => Face::Opaque,
+        }
     }
 }
 
@@ -110,46 +141,6 @@ impl Coverage {
         } else {
             Self::Closed
         };
-    }
-
-    fn face(
-        &self,
-        cache: &mut Cache,
-        bounds: Bounds<Pixels>,
-        local: Option<LocalSurface>,
-        p: Palette,
-        scale: f32,
-    ) -> Face {
-        let Self::Complete(source) = self else {
-            return Face::Opaque;
-        };
-        let Some(local) = local else {
-            return Face::Opaque;
-        };
-        let Some(backdrop) = local.recipe.backdrop else {
-            return Face::Opaque;
-        };
-        if scale != source.scale || scale != p.scale_factor {
-            return Face::Opaque;
-        }
-        let request = Request {
-            bounds,
-            scale,
-            paper: p.paper,
-            fill: local.recipe.fill,
-            backdrop,
-            limits: Limits {
-                low: local.min_rgb,
-                high: local.max_rgb,
-                gain: local.ink_gain,
-            },
-        };
-        let Cache {
-            blur,
-            images,
-            reuse,
-        } = cache;
-        reuse.face(blur, images, source, request)
     }
 }
 
@@ -223,10 +214,9 @@ impl Layer {
             let mut coverage = frame.source.borrow_mut();
             coverage.publish(source);
             let mut cache = frame.cache.borrow_mut();
-            if let Coverage::Complete(source) = &*coverage {
+            if matches!(*coverage, Coverage::Complete(_)) {
                 cache.blur.begin_frame();
                 cache.images.used = 0;
-                cache.reuse.begin(source);
             } else {
                 cache.reuse = Reuse::default();
             }
@@ -239,7 +229,7 @@ impl Layer {
             if !matches!(*coverage, Coverage::Closed) {
                 let mut cache = frame.cache.borrow_mut();
                 if matches!(*coverage, Coverage::Complete(_)) {
-                    cache.reuse.end();
+                    frame.batch.borrow_mut().close(&mut cache);
                 } else {
                     // Nothing was published, so nothing vouches for the last frame.
                     cache.reuse = Reuse::default();
@@ -293,14 +283,15 @@ impl Layer {
         p: Palette,
         role: SurfaceRole,
         radius: f32,
-    ) -> Option<Canvas<()>> {
+    ) -> Option<Canvas<Option<usize>>> {
         let frame = self.0.clone()?;
         let (opaque, local) = faces(p, role, radius);
+        let prepaint = frame.clone();
         Some(
             canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _| {
-                    let face = frame.face(bounds, local, p, window.scale_factor());
+                move |bounds, window, _| prepaint.register(bounds, local, p, window.scale_factor()),
+                move |bounds, index, window, _| {
+                    let face = frame.face(index);
                     paint(opaque, local, bounds, face, window);
                 },
             )
@@ -315,16 +306,21 @@ impl Layer {
 
     /// The image and shadow primitives are axis-aligned. Sample a shallow
     /// rotation in device-pixel steps, sharing one blur across all the strips.
-    pub(crate) fn floating(&self, p: Palette, radius: f32, drop: f32) -> Canvas<()> {
+    pub(crate) fn floating(&self, p: Palette, radius: f32, drop: f32) -> Canvas<Option<usize>> {
         let frame = self.0.clone();
         let (opaque, local) = faces(p, SurfaceRole::Island, radius);
+        let prepaint = frame.clone();
         canvas(
-            |_, _, _| (),
-            move |bounds, (), window, _| {
+            move |bounds, window, _| {
+                prepaint
+                    .as_ref()
+                    .and_then(|frame| frame.register(bounds, local, p, window.scale_factor()))
+            },
+            move |bounds, index, window, _| {
                 let scale = window.scale_factor();
                 let face = frame
                     .as_ref()
-                    .map_or(Face::Opaque, |frame| frame.face(bounds, local, p, scale));
+                    .map_or(Face::Opaque, |frame| frame.face(index));
                 let steps = (drop.abs() * scale).round() as usize;
                 if steps == 0 {
                     paint(opaque, local, bounds, face, window);
@@ -371,20 +367,25 @@ impl Layer {
         capabilities: pell_platform::MaterialCapabilities,
         radius: f32,
         covered: impl Fn(&App) -> bool + 'static,
-    ) -> Option<Canvas<()>> {
+    ) -> Option<Canvas<Option<usize>>> {
         let glass = docked_face(p, capabilities, radius);
         let frame = self.0.clone();
         if glass.is_none() && frame.is_none() {
             return None;
         }
         let (opaque, local) = faces(p, SurfaceRole::Space, radius);
+        let prepaint = frame.clone();
         Some(
             canvas(
-                |_, _, _| (),
-                move |bounds, (), window, cx| {
-                    let face = frame.as_ref().map_or(Face::Opaque, |frame| {
-                        frame.face(bounds, local, p, window.scale_factor())
-                    });
+                move |bounds, window, _| {
+                    prepaint
+                        .as_ref()
+                        .and_then(|frame| frame.register(bounds, local, p, window.scale_factor()))
+                },
+                move |bounds, index, window, cx| {
+                    let face = frame
+                        .as_ref()
+                        .map_or(Face::Opaque, |frame| frame.face(index));
                     match glass.filter(|_| shows_window(&face, || covered(cx))) {
                         Some(glass) => paint_glass(glass, bounds, window),
                         None => paint(opaque, local, bounds, face, window),
@@ -652,18 +653,15 @@ mod tests {
             let layer = Layer(Some(Rc::new(Frame {
                 cache: cache.clone(),
                 source: RefCell::new(Coverage::Pending),
+                batch: RefCell::default(),
             })));
             for source in sources {
                 layer.publish(source);
             }
             let bounds = Bounds::new(point(px(20.), px(20.)), size(px(60.), px(40.)));
-            let face = layer.0.as_ref().expect("frame").source.borrow().face(
-                &mut cache.borrow_mut(),
-                bounds,
-                p.theme.local_surface(SurfaceRole::Island),
-                p,
-                2.,
-            );
+            let frame = layer.0.as_ref().expect("frame");
+            let index = frame.register(bounds, p.theme.local_surface(SurfaceRole::Island), p, 2.);
+            let face = frame.face(index);
             layer.close();
             (face, cache.borrow().reuse.is_empty())
         };

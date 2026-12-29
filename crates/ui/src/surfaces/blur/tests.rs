@@ -155,7 +155,7 @@ fn ordinary_ink_densities_reach_different_faces_through_the_whole_filter() {
             let view = area.dilate(200.);
             let mut grid = Grid::new(area, view, p.paper, effect.blur).expect("island");
             grid.rect(view, Color { rgb: p.ink, alpha }).expect("ink");
-            grid.touched = true;
+            grid.touched.fill(true);
             let limits = Limits {
                 low: local.min_rgb,
                 high: local.max_rgb,
@@ -204,16 +204,13 @@ fn a_full_sidebar_is_sampled_more_coarsely_within_the_same_limits() {
         assert_eq!(grid.is_some(), fits, "{width} {height}");
         let Some(grid) = grid else { continue };
         assert!(grid.pixels.len() <= 48_000);
-        assert!(grid.x.step <= 10. && grid.y.step <= 10.);
+        assert!(grid.step <= 10.);
         // The tile and its guard texels fit the atlas.
-        assert!(grid.x.count <= 510 && grid.y.count <= 510);
+        assert!(grid.tiles[0].x.count <= 510 && grid.tiles[0].y.count <= 510);
     }
     let island = rect(0., 0., 600., 40.);
     let grid = Grid::new(island, island, 0, ISLAND).expect("island");
-    assert!(
-        grid.x.step <= ISLAND / 3.,
-        "small surfaces keep full detail"
-    );
+    assert!(grid.step <= ISLAND / 3., "small surfaces keep full detail");
 }
 
 #[test]
@@ -223,7 +220,7 @@ fn text_behind_the_traffic_lights_reaches_the_island_beside_them() {
     let corner = rect(70., 20., 18., 28.);
     assert!(grid.cost(corner) > 0);
     grid.rect(corner, BLACK).expect("halo");
-    assert!(grid.touched);
+    assert!(grid.touched.contains(&true));
 }
 
 /// Fixed metrics and solid glyphs, so admission does not depend on a font.
@@ -567,5 +564,70 @@ fn long_paragraphs_and_mixed_scripts_keep_every_surface_filtered() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn sparse_storage_and_both_filter_axes_ignore_empty_gaps_and_overlap() {
+    let a = rect(16., 16., 80., 40.);
+    let b = rect(7016., 7016., 80., 40.);
+    let view = rect(0., 0., 8000., 8000.);
+    let single = Grid::new(a, view, 0, 24.).expect("single");
+    let mut grid = Grid::union(&[a, b, a], view, 0, 24.).expect("sparse");
+    assert_eq!(grid.input.len, 2 * single.input.len);
+    assert_eq!(grid.cost(rect(500., 500., 6000., 6000.)), 0);
+    let pad = (grid.weights.len() / 2) as i32;
+    assert_eq!(
+        Plane::new(&grid.tiles, 0, pad).len,
+        2 * Plane::new(&single.tiles, 0, pad).len
+    );
+    grid.rect(view, BLACK).expect("sparse paint");
+    let filtered = grid.filter();
+    assert_eq!(filtered.plane.len, 2 * Plane::new(&single.tiles, 0, 0).len);
+    assert_eq!(filtered.active, [true, true, true]);
+}
+
+#[test]
+fn fractional_overlapping_faces_match_independent_window_aligned_samples() {
+    let view = rect(-100., -100., 600., 500.);
+    let areas = [
+        rect(-23.25, 8., 200., 47.),
+        rect(50., 23.75, 89., 92.),
+        rect(34., -10., 160., 80.),
+    ];
+    let filter = |areas: &[Bounds<f32>]| {
+        let mut grid = Grid::union(areas, view, 0xffffff, 24.).expect("grid");
+        grid.rect(rect(38., 12., 32., 80.), BLACK).expect("ink");
+        grid.rect(
+            rect(10., -23., 64., 77.),
+            Color {
+                rgb: 0x00ff00,
+                alpha: 0.6,
+            },
+        )
+        .expect("selection");
+        grid.filter()
+    };
+    let pixels = |filtered: &Filtered, index| {
+        let Output::Image { bgra, .. } = filtered.face(
+            index,
+            CLEAR,
+            Backdrop {
+                blur: 24.,
+                saturation: 1.3,
+            },
+            Limits {
+                low: [0; 3],
+                high: [255; 3],
+                gain: 1.,
+            },
+        ) else {
+            panic!("ink")
+        };
+        bgra
+    };
+    let shared = filter(&areas);
+    for (i, area) in areas.into_iter().enumerate() {
+        assert!(pixels(&shared, i) == pixels(&filter(&[area]), 0));
     }
 }

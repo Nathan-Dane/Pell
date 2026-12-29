@@ -3904,3 +3904,52 @@ fn parked_tab_mark_and_unsaved_filter_follow_protection_without_an_edit() {
     assert!(list.replace(w.items().map(|(id, s)| (id, s.details())), note));
     assert_eq!(list.rows().count(), 0);
 }
+
+#[test]
+fn missing_discovered_by_save_as_survives_denial_and_a_racing_creation() {
+    for race in [false, true] {
+        let mut p = opened();
+        take_file("bound");
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let job = select(&mut flow, &p, "bound");
+        let mut files = denied_create();
+        if race {
+            let CheckedFiles::Fixture(f) = &mut files.checked else {
+                unreachable!()
+            };
+            f.create = |_, _| {
+                install("bound", INITIAL);
+                Err(ErrorKind::AlreadyExists.into())
+            };
+        }
+        assert!(matches!(
+            flow.deliver_document(job.execute(files), &mut p),
+            Some(FileCompletion::Failed)
+        ));
+        assert_eq!(
+            failure(&flow),
+            Some(if race {
+                FileError::Exists
+            } else {
+                FileError::Denied
+            })
+        );
+        assert!(flow.review().is_none());
+        assert!(flow.confirm_replace(Document(&p)).is_none());
+        assert!(p.original_unavailable());
+        assert!(!p.file_identity().expect("unchanged").modified);
+        let d = ask(&mut p, Continuation::Close);
+        let request = d.request();
+        assert_eq!(
+            p.close_files(request),
+            [("bound".into(), labels::ORIGINAL_UNAVAILABLE)]
+        );
+        assert!(matches!(
+            d.answer(&mut p, request, CloseAnswer::Cancel),
+            Transition::Stay
+        ));
+        assert_eq!(p.draft().expect("last copy").text(), INITIAL);
+        assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+    }
+}

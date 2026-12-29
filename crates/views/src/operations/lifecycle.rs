@@ -372,10 +372,10 @@ impl FileLifecycle {
             unreachable!("only accepted file work can deliver a result");
         };
         let completion = match result {
-            Ok(DeliveryOutcome::Refused(attempt, expected)) => {
+            Ok(DeliveryOutcome::Refused(attempt, expected, found_missing)) => {
                 let error = attempt.error;
                 if let Some(presenter) = presenter {
-                    presenter.note_save_failure(attempt, expected);
+                    presenter.note_save_failure(attempt, expected, found_missing);
                 }
                 Err(error)
             }

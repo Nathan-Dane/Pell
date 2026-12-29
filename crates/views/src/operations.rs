@@ -349,7 +349,7 @@ pub enum FileOutcome {
 }
 
 enum DeliveryOutcome {
-    Refused(SaveAttempt, Option<DiskVersion>),
+    Refused(SaveAttempt, Option<DiskVersion>, bool),
     Activate(OpenId),
     Finished(FileOutcome),
     Review(FileReview),
@@ -1224,6 +1224,8 @@ impl WriteJob {
                 .execute();
             if matches!(&result, Err(error) if !error.may_have_published() && matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound))
             {
+                self.draft.found_missing =
+                    bound && matches!(&result, Err(error) if error.kind() == ErrorKind::NotFound);
                 return WriteResult::conflict(checked, path, bound);
             }
             return WriteResult::written(result, &mut self.draft);
@@ -1241,6 +1243,10 @@ impl WriteJob {
             ) {
                 return review;
             }
+            // A later refusal or a competitor taking the name cannot undo
+            // this finding or turn this creation into a replacement.
+            self.draft.found_missing = true;
+            self.draft.create_only = true;
         }
         match checked.publish(path, None, self.draft.parts()).execute() {
             Err(error)
@@ -1286,7 +1292,7 @@ impl FileDelivery {
     ) -> Option<Result<FileOutcome, FileError>> {
         self.finish_for_lifecycle(id, path, current)
             .map(|result| match result? {
-                DeliveryOutcome::Refused(attempt, _) => Err(attempt.error),
+                DeliveryOutcome::Refused(attempt, ..) => Err(attempt.error),
                 DeliveryOutcome::Activate(_) => Err(FileError::Stale),
                 DeliveryOutcome::Finished(outcome) => Ok(outcome),
                 DeliveryOutcome::Review(review) => Err(review.error()),
@@ -1360,6 +1366,7 @@ impl FileDelivery {
                             suggestion: self.suggestion,
                         },
                         job.replace,
+                        job.draft.found_missing,
                     ))
                 }
                 _ => Err(FileError::Stale),

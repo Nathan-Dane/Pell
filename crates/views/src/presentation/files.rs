@@ -542,12 +542,17 @@ impl Presenter {
         &mut self,
         attempt: SaveAttempt,
         expected: Option<DiskVersion>,
+        found_missing: bool,
     ) {
         let Model::Editor(e) = &mut self.0 else {
             return;
         };
         let bound = e.session.saved.as_ref().map(|saved| saved.path.clone());
         let refusal = e.session.save_refusal.get_or_insert_with(Default::default);
+        if found_missing {
+            e.session.disk_conflict = Some(DiskConflict::Missing);
+            refusal.set_missing(true);
+        }
         refusal.id = attempt.id;
         refusal.bound = bound;
         if attempt.may_have_published() {
@@ -578,6 +583,8 @@ pub(crate) struct WriteIdentity {
 pub struct Draft {
     pub(crate) write: Option<WriteIdentity>,
     pub(crate) create_only: bool,
+    /// The worker found the bound path missing before the write finished.
+    pub(crate) found_missing: bool,
     target: DraftTarget,
     prefix: &'static str,
     content: SavedText,
@@ -707,6 +714,7 @@ impl Presenter {
         Ok(Draft {
             write: None,
             create_only: false,
+            found_missing: false,
             target: DraftTarget::new(e),
             prefix: e.session.prefix(),
             content: e.session.actions.capture()?,
@@ -868,7 +876,7 @@ impl Presenter {
             e.session.write_gate.retire();
             e.session.write_gate = Arc::default();
             e.session.disk_conflict = Some(conflict);
-            if conflict == DiskConflict::Missing {
+            if conflict == DiskConflict::Missing || draft.found_missing {
                 e.session
                     .save_refusal
                     .get_or_insert_with(Default::default)

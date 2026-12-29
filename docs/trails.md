@@ -36,8 +36,12 @@ The window keeps inactive notes alive. Returning to a tab should restore its
 history and viewport without accepting input meant for the previous tab.
 
 1. [Local staging](../packaging/stage.py) declares macOS document types,
-   a Windows Open With command and a Linux desktop entry. Check the inventory
-   and quoting with `python3 -B packaging/test_stage.py`, then follow the
+   a Windows Open With command and a Linux desktop entry. On macOS it signs
+   the staged app ad hoc and verifies the seal on both the staged app and
+   a fresh extraction. Run `python3 -B packaging/test_stage.py` to check the
+   archive inventory, quoting and seal. Follow the
+   [staging guide](../CONTRIBUTING.md#stage-a-local-desktop-package) to
+   compare build and package checksums before the
    [native checks](../CONTRIBUTING.md#check-file-delivery).
    [Desktop entry](../apps/desktop/src/main.rs) starts document resources
    and accepts paths in argument order. For the first path, [file launch](../crates/ui/src/launch.rs)

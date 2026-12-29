@@ -119,15 +119,7 @@ impl Host {
         if selection.count() == 0 {
             return;
         }
-        let Some(records) = (0..g.display_rows())
-            .map(|r| g.file_record(r))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return;
-        };
-        let Ok(data) = g.clipboard(records) else {
-            return;
-        };
+        let data = g.clipboard_snapshot();
         let clipboard = Clipboard::for_window(w);
         let token = Arc::new(());
         let ticket = Arc::downgrade(&token);
@@ -244,9 +236,7 @@ fn grid_transfer_budget_and_cut_plan_respect_the_native_clipboard() {
     let mut sessions = crate::gallery::table::sample(Default::default());
     let mut g = grid(&mut sessions).expect("sample");
     g.set_selected(Some((2, 0)));
-    let data = g
-        .clipboard((0..g.display_rows()).collect())
-        .expect("file order");
+    let data = g.clipboard_snapshot();
     let ticket = Arc::new(());
     let planned = plan(
         data,

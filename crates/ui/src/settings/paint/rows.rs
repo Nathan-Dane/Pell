@@ -184,15 +184,36 @@ impl Scene<'_> {
             ))
     }
 
-    /// An action shows its text as a button. Plain text has no role or stop.
-    fn description(&self, row: &Row, text: &str, action: &Option<Action>) -> gpui::AnyElement {
+    /// The visible name. Controls repeat it in their own names, so only plain
+    /// text needs it read on its own.
+    fn name(&self, row: &Row) -> Stateful<Div> {
+        let base = div().id("settings-name").min_w_0();
+        if matches!(row.control, Control::Description { action: None, .. }) {
+            self.ports
+                .text(accessibility::text(base, self.view, row.name))
+        } else {
+            base.child(row.name)
+        }
+    }
+
+    /// An action shows its text as a button. Plain text is only read.
+    fn description(
+        &self,
+        row: &Row,
+        text: &'static str,
+        action: &Option<Action>,
+    ) -> gpui::AnyElement {
         let p = self.palette();
         let width = px(self.fit.room() * 0.62);
         if action.is_none() {
-            return div()
+            let base = div()
+                .id("settings-text")
                 .max_w(width)
                 .text_color(rgb(p.quiet))
-                .child(text.to_owned())
+                .when_some(row.unavailable.or(row.help), |b, h| b.aria_description(h));
+            return self
+                .ports
+                .text(accessibility::text(base, self.view, text))
                 .into_any_element();
         }
         let target = Target::Control(row.id);
@@ -245,7 +266,7 @@ impl Scene<'_> {
     pub(super) fn row(&self, row: &Row) -> Stateful<Div> {
         let p = self.palette();
         let touch = self.style.touch;
-        let mut name = line().flex_1().child(div().min_w_0().child(row.name));
+        let mut name = line().flex_1().child(self.name(row));
         if let Some(t) = self.motion.departing(row.id) {
             name = name.child(reset_turn(t, self.style.reduced_motion, p.quiet));
         } else if row.reset.is_some() {

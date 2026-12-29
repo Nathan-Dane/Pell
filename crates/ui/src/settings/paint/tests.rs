@@ -7,17 +7,28 @@ use pell_views::preferences::{LineSpacing, ProfileIssue, StatusCounts, ThemeChoi
 use std::time::Duration;
 
 #[derive(Default)]
-struct Recorder(RefCell<Vec<(Target, Node)>>);
+struct Recorder {
+    faces: RefCell<Vec<(Target, Node)>>,
+    texts: RefCell<Vec<Node>>,
+}
+
+fn written(face: &Stateful<Div>) -> Node {
+    let mut node = Node::new(face.a11y_role().unwrap_or(Role::Unknown));
+    face.write_a11y_info(&mut node);
+    node
+}
 
 impl Ports for Recorder {
     fn mount(&self, target: Target, face: Stateful<Div>) -> Stateful<Div> {
-        let mut node = Node::new(face.a11y_role().unwrap_or(Role::Unknown));
-        face.write_a11y_info(&mut node);
-        self.0.borrow_mut().push((target, node));
+        self.faces.borrow_mut().push((target, written(&face)));
         face
     }
     fn explain(&self, _: RowId, icon: Stateful<Div>) -> Stateful<Div> {
         icon
+    }
+    fn text(&self, face: Stateful<Div>) -> Stateful<Div> {
+        self.texts.borrow_mut().push(written(&face));
+        face
     }
 }
 
@@ -32,8 +43,13 @@ fn style(touch: bool) -> Appearance {
     }
 }
 
-/// Compose every visible row and the open list, as the panel does.
 fn compose(panel: &Panel, touch: bool) -> Vec<(Target, Node)> {
+    record(panel, touch).faces.into_inner()
+}
+
+/// Compose the whole body except its example, and the open list, as the panel
+/// does.
+fn record(panel: &Panel, touch: bool) -> Recorder {
     let view = panel.present();
     let fit = Layout::fit(if view.narrow { 430. } else { 820. }, 660.);
     let widths = layout::Widths::measure(visible_rows(&view), |label| label.len() as f32 * 7.);
@@ -53,13 +69,13 @@ fn compose(panel: &Panel, touch: bool) -> Vec<(Target, Node)> {
         anchors: &Default::default(),
         ports: &ports,
     };
-    for row in visible_rows(&view) {
-        scene.row(row);
+    for block in scene::blocks(&view, fit) {
+        scene.block(block, |_, _| div().into_any_element());
     }
     for entry in menu::entries(&view) {
         scene.entry(&entry);
     }
-    ports.0.into_inner()
+    ports
 }
 
 /// Every target that visible rows and the open list could offer. The header,
@@ -196,6 +212,82 @@ fn stepper_limits_and_plain_descriptions_offer_nothing() {
 }
 
 #[test]
+fn text_outside_controls_is_read_once_without_a_stop() {
+    let read = |panel: &Panel| -> Vec<(Role, String)> {
+        let view = panel.present();
+        let recorder = record(panel, false);
+        let texts = recorder.texts.into_inner();
+        for node in &texts {
+            for action in [Action::Click, Action::Focus, Action::SetValue] {
+                assert!(!node.supports_action(action));
+            }
+            // Plain text states its content, which some readers take as the
+            // value and others as the name.
+            if node.role() == Role::Label {
+                assert_eq!(node.value(), node.label());
+            }
+        }
+        for row in visible_rows(&view) {
+            if let Control::Description { action: None, .. } = row.control {
+                let target = Target::Control(row.id);
+                assert!(view.offer(target).is_none());
+                assert!(recorder.faces.borrow().iter().all(|(t, _)| *t != target));
+            }
+        }
+        texts
+            .iter()
+            .filter_map(|node| Some((node.role(), node.label()?.to_owned())))
+            .collect()
+    };
+    let expect = |items: &[(Role, &str)]| -> Vec<(Role, String)> {
+        items.iter().map(|(r, t)| (*r, (*t).to_owned())).collect()
+    };
+    let mut panel = Panel::new(fixture::catalog());
+    let example = expect(&[
+        (Role::Heading, "Text"),
+        (Role::Label, "Adjust the sample text."),
+        (Role::Label, "Information"),
+        (Role::Label, "Changes affect this example."),
+        (Role::Heading, "Display"),
+        (Role::Label, "Choose a palette."),
+    ]);
+    assert_eq!(read(&panel), example);
+
+    // An open list covers all of it.
+    let menu = {
+        let view = panel.present();
+        visible_rows(&view)
+            .map(|row| Target::Control(row.id))
+            .find(|t| trigger(&view, *t))
+            .expect("palette")
+    };
+    act(&mut panel, menu, Input::Activate);
+    assert!(read(&panel).is_empty());
+    let focus = panel.present().focus;
+    act(&mut panel, focus, Input::Escape);
+    assert_eq!(read(&panel), example);
+
+    // Results name their page, and an empty page says why.
+    act(
+        &mut panel,
+        Target::Search,
+        Input::Search("Information".into()),
+    );
+    let found = read(&panel);
+    assert_eq!(found[0], (Role::Heading, "Example".to_owned()));
+    let named = found.iter().filter(|(_, text)| text == "Information");
+    assert_eq!(named.count(), 1);
+    act(&mut panel, Target::Search, Input::Search("zzzz".into()));
+    assert_eq!(read(&panel), expect(&[(Role::Label, labels::NO_RESULTS)]));
+    act(
+        &mut panel,
+        Target::Page(Destination::Changed),
+        Input::Activate,
+    );
+    assert_eq!(read(&panel), expect(&[(Role::Label, labels::DEFAULTS)]));
+}
+
+#[test]
 fn an_unavailable_stepper_cannot_step_and_gives_its_reason() {
     let panel = Panel::new(fixture::catalog());
     let view = panel.present();
@@ -278,7 +370,7 @@ fn groups_are_blocks_and_reveal_counts_them() {
     let list = scene::blocks(&view, fit);
     assert!(matches!(
         list[..3],
-        [Block::Heading(..), Block::Explanation(_), Block::Row(_)]
+        [Block::Heading(..), Block::Explanation(..), Block::Row(_)]
     ));
     let headings = list.iter().filter(|b| matches!(b, Block::Heading(..)));
     assert_eq!(headings.count(), 2);

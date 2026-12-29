@@ -63,6 +63,30 @@ pub(super) fn passive(
         .a11y_synthetic_children(|b| disable(b.parent_node()))
 }
 
+/// Text that belongs to no control. It is read in place, without a keyboard
+/// stop. An open list covers it like every control.
+pub(super) fn text(
+    base: Stateful<Div>,
+    view: &Presentation<'_>,
+    text: &'static str,
+) -> Stateful<Div> {
+    base.when(view.popup.is_none(), |b| {
+        b.role(Role::Label).aria_label(text).aria_value(text)
+    })
+    .child(gpui::Text::new_inaccessible(text.into()))
+}
+
+pub(super) fn heading(
+    base: Stateful<Div>,
+    view: &Presentation<'_>,
+    name: &'static str,
+) -> Stateful<Div> {
+    base.when(view.popup.is_none(), |b| {
+        b.role(Role::Heading).aria_label(name)
+    })
+    .child(gpui::Text::new_inaccessible(name.into()))
+}
+
 /// The named group around a stepper's two buttons. An unavailable row keeps its
 /// name and value but reports that neither can change.
 pub(super) fn stepper(group: Stateful<Div>, row: &Row, value: &str) -> Stateful<Div> {

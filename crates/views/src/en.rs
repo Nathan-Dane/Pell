@@ -354,6 +354,8 @@ pub mod file {
     pub const PREVIOUS_LOCATION: &str = "Previous location";
     pub const BROWSE_FOLDER: &str = "Browse folder";
     pub const FOLDER_OPTIONS: &str = "Folder options";
+    pub const CURRENT_FILE: &str = "Current file";
+    pub const HOLDS_CURRENT_FILE: &str = "Contains the current file";
     pub const LOADING_FOLDER: &str = "Loading…";
     pub const EMPTY_FOLDER: &str = "Empty folder";
     pub const NO_MATCHES: &str = "No matches";
@@ -367,6 +369,12 @@ pub mod file {
     pub const FOLDER_UNSUPPORTED: &str = "This drive cannot be browsed";
     pub const FOLDER_FAILED: &str = "Could not read this folder";
     pub const PICKER_FAILED: &str = "Could not open the folder picker";
+    pub fn row_description(detail: Option<&str>, current: Option<&str>) -> Option<String> {
+        match (detail, current) {
+            (Some(detail), Some(current)) => Some(format!("{detail}. {current}")),
+            _ => detail.or(current).map(str::to_owned),
+        }
+    }
     pub fn listed_items(count: usize) -> String {
         let unit = if count == 1 { "item" } else { "items" };
         format!("{count} {unit} listed")

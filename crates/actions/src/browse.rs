@@ -16,6 +16,7 @@ pub use fixture::{FixtureEntry, FixtureFolder};
 mod folder;
 use folder::Folder;
 pub use folder::ListedFolder;
+pub mod organize;
 mod pinned;
 pub use pinned::PinnedFile;
 

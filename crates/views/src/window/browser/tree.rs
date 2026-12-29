@@ -1,6 +1,7 @@
 //! Folders below one browsed location. Only expanded folders cost anything
 //! here: rows are described by runs of entries, never one by one.
 use super::{
+    CloseRequest, EntryKind,
     listing::{Item, Listing},
     work::{Garbage, Load, LoadReply, LoadSource, Step, Ticket},
 };
@@ -37,6 +38,8 @@ struct Folder {
     children: Vec<RowKey>,
     expanded: bool,
     listing: Listing,
+    // Loading and failed refreshes can retain the previous sorted rows.
+    arrival_order: bool,
     state: FolderState,
     request: Option<Request>,
 }
@@ -54,6 +57,7 @@ impl Folder {
             children: Vec::new(),
             expanded: true,
             listing: Listing::new(serial),
+            arrival_order: false,
             state: FolderState::Unlisted,
             request: None,
         }
@@ -236,6 +240,49 @@ impl Tree {
         self.folders.get(&folder).map(|f| &f.listing)
     }
 
+    /// Look up the exact native name in the worker's sorted order. Grouping
+    /// splits that order into two sorted ranges. Never scan an arriving batch
+    /// on the input thread. A miss is no guarantee of availability on disk.
+    pub fn named(&self, folder: RowKey, name: &OsStr) -> Option<Spot> {
+        if self.folders.get(&folder)?.arrival_order {
+            return None;
+        }
+        let listing = self.listing(folder)?;
+        let search = CloseRequest::native_label(name).to_lowercase();
+        let mut start = 0;
+        // The insertion point from the folder search is also a lower
+        // bound for the file search, even if the name was absent.
+        let groups: &[bool] = if listing.folders_first {
+            &[true, false]
+        } else {
+            &[false]
+        };
+        for &folders in groups {
+            let mut end = listing.len();
+            while start < end {
+                let mid = start + (end - start) / 2;
+                let index = listing.index_at(mid);
+                let item = listing.item(index);
+                let group = listing.folders_first && item.kind() == EntryKind::Folder;
+                let order = folders
+                    .cmp(&group)
+                    .then_with(|| item.search.cmp(&search))
+                    .then_with(|| item.name().cmp(name));
+                match order {
+                    std::cmp::Ordering::Less => start = mid + 1,
+                    std::cmp::Ordering::Greater => end = mid,
+                    std::cmp::Ordering::Equal => {
+                        return Some(Spot {
+                            folder,
+                            key: listing.key(index),
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Only folder positions change, never their order relative to one
     /// another. Rebuild the runs without sorting children or visiting files.
     pub fn set_folders_first(&mut self, enabled: bool) -> bool {
@@ -293,6 +340,21 @@ impl Tree {
             position,
             depth: run.depth,
         })
+    }
+
+    /// Membership for a known entry without scanning layout runs on hover.
+    pub fn visible(&self, spot: Spot) -> bool {
+        let mut folder = spot.folder;
+        while folder != self.base {
+            if !self.is_expanded(folder) {
+                return false;
+            }
+            let Some(parent) = self.row_for(folder) else {
+                return false;
+            };
+            folder = parent.folder;
+        }
+        true
     }
 
     pub fn row_of(&self, spot: Spot) -> Option<usize> {
@@ -353,6 +415,25 @@ impl Tree {
             }
         }
         self.reveal_focus();
+    }
+
+    /// Include expanded descendants hidden by an earlier single collapse.
+    pub fn collapse_all(&mut self, filtered: bool) -> bool {
+        let mut changed = false;
+        for folder in self.folders.values_mut() {
+            if folder.parent.is_some() && (folder.expanded || folder.request.is_some()) {
+                folder.expanded = false;
+                folder.halt();
+                changed = true;
+            }
+        }
+        if changed {
+            self.arrange_rows();
+            if !filtered {
+                self.reveal_focus();
+            }
+        }
+        changed
     }
 
     pub fn stop(&mut self) {
@@ -433,6 +514,7 @@ impl Tree {
         match step {
             Step::More(rest) => {
                 if previous.is_none() {
+                    folder.arrival_order = true;
                     folder.listing = listing.clone();
                     self.arrange_rows();
                 }
@@ -495,6 +577,7 @@ impl Tree {
             .and_then(|spot| self.row_of(spot));
 
         let folder = self.folders.get_mut(&key)?;
+        folder.arrival_order = false;
         let replaced = mem::replace(&mut folder.listing, listing);
         if !same_rows {
             let Folder {

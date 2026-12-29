@@ -15,7 +15,7 @@ use gpui::{
     fill, point, prelude::*, px, rgb, size, uniform_list,
 };
 use pell_design::{
-    appearance::{BorderPolicy, BorderRole, Color},
+    appearance::{BorderPolicy, BorderRole, Color, Stroke, SurfaceRole},
     placement::browser::{
         self, Area, Contents, List, ListEnd, Motion, PANEL_PADDING, ROW_HEIGHT, ROW_PITCH,
         ROW_RADIUS, RowKind, SCROLL_RULE_TOP, SECTION_GAP,
@@ -25,12 +25,17 @@ use pell_views::{
     presentation::{
         field::Field,
         files::labels as text,
-        sidebar::{BrowseError, EntryKind, FolderState, Location, Move, Row, Target as Entry},
+        sidebar::{
+            ActiveState, BrowseError, EntryKind, FolderState, Location, Move, Row, Target as Entry,
+        },
     },
     tool::Tool,
-    window::browser::{Browser, PlaceTarget, Reply},
+    window::{
+        WindowSessions,
+        browser::{Browser, PlaceTarget, Reply},
+    },
 };
-use std::{cell::Cell, ops::Range, rc::Rc};
+use std::{cell::Cell, ops::Range, path::Path, rc::Rc};
 
 const SEARCH_BYTES: usize = 256;
 const LABEL_LINE: f32 = 16.;
@@ -144,19 +149,31 @@ struct RowLook {
     top: f32,
     opacity: f32,
     fill: Color,
+    /// Takes the place of the fill under the pointer.
     hover: Color,
+    /// Lies over the fill where the row is pressed.
     pressed: Color,
+    /// Lies behind the row's options under the pointer.
+    options: Color,
+    edge: Option<Stroke>,
     label: SharedString,
     label_area: Area,
     note: Option<(&'static str, Area)>,
     /// The name.
     ink: u32,
-    /// Its icon, arrow and note.
+    /// The icon beside the name.
+    icon: u32,
+    /// The arrow and note.
     mark: u32,
+    /// Whether assistive technology calls it selected. Only a file can be, so a
+    /// folder that stands in for one says nothing.
+    selected: Option<bool>,
 }
 
 impl RowLook {
-    fn new(row: &Row<'_>, width: f32, top: f32, p: Palette) -> Self {
+    /// `current` is the row that [`current_row`] found for this drawing.
+    fn new(row: &Row<'_>, width: f32, top: f32, current: Option<Entry>, p: Palette) -> Self {
+        let current = current == Some(row.target);
         let kind = if row.kind == EntryKind::Folder {
             RowKind::Folder
         } else {
@@ -165,11 +182,15 @@ impl RowLook {
         let place = browser::row(width, row.depth.into(), kind);
         let troubled =
             row.kind == EntryKind::Unavailable || matches!(row.state, Some(FolderState::Failed(_)));
-        let (ink, mark) = if troubled {
+        let quiet = p.theme.files_secondary().rgb;
+        let (ink, icon, mark) = if troubled {
             let warning = p.theme.warning().rgb;
-            (warning, warning)
+            (warning, warning, warning)
+        } else if current {
+            let strong = p.theme.file_row_foreground(true).rgb;
+            (strong, strong, quiet)
         } else {
-            (p.ink, p.theme.files_secondary().rgb)
+            (p.ink, quiet, quiet)
         };
         let note = folder_note(row).map(|note| {
             let area = Area {
@@ -183,19 +204,36 @@ impl RowLook {
         if note.is_some() {
             label_area.top = NOTED_LABEL_TOP;
         }
-        let quiet = p.theme.control(ButtonKind::Quiet);
+        let face = p.theme.control(ButtonKind::Quiet);
+        // Nothing lies over the current fill, so the pointer changes nothing.
+        let (fill, hover, pressed, options) = if current {
+            let fill = Color {
+                rgb: p.accent_soft,
+                alpha: 1.,
+            };
+            (fill, fill, face.fill, face.fill)
+        } else {
+            (face.fill, face.hover, face.pressed, face.hover)
+        };
+        let edge = (current && !troubled && high_contrast(p))
+            .then(|| p.theme.border(BorderRole::Entity))
+            .flatten();
         Self {
             place,
             top,
             opacity: 1.,
-            fill: quiet.fill,
-            hover: quiet.hover,
-            pressed: quiet.pressed,
+            fill,
+            hover,
+            pressed,
+            options,
+            edge,
             label: row.label.to_owned().into(),
             label_area,
             note,
             ink,
+            icon,
             mark,
+            selected: (row.kind == EntryKind::File).then_some(current),
         }
     }
 
@@ -239,6 +277,16 @@ impl Frame {
     }
 }
 
+/// What every row of one drawing shares.
+#[derive(Clone, Copy)]
+struct Drawing {
+    frame: Frame,
+    /// The row that stands for the document in front.
+    current: Option<Entry>,
+    live: bool,
+    p: Palette,
+}
+
 /// What the list is drawn from, besides the browser's rows.
 pub(super) struct Shown<'a> {
     pub contents: &'a Contents,
@@ -277,6 +325,20 @@ fn listing_error(browser: &Browser) -> Option<BrowseError> {
     match browser.state() {
         Some(FolderState::Failed(error)) if browser.count() > 0 => Some(error),
         _ => None,
+    }
+}
+
+/// The row of the document in front, or the closed folder that hides it. This is
+/// for drawing only and proves nothing about the file.
+fn current_row(sessions: &WindowSessions) -> Option<Entry> {
+    let path = sessions.active()?.path()?;
+    row_showing(sessions.browser(), &path)
+}
+
+fn row_showing(browser: &Browser, path: &Path) -> Option<Entry> {
+    match browser.active_state(path) {
+        ActiveState::Listed(row) | ActiveState::Collapsed(row) => Some(row),
+        ActiveState::Filtered | ActiveState::Outside | ActiveState::Missing => None,
     }
 }
 
@@ -350,6 +412,8 @@ fn row_detail(row: &Row<'_>) -> Option<&'static str> {
         (_, Some(FolderState::Loading)) => Some(text::LOADING_FOLDER),
         (EntryKind::Link, _) => Some(text::FOLDER_LINK),
         (EntryKind::Unavailable, _) => Some(text::ENTRY_UNAVAILABLE),
+        // What the current row says goes here, before the note. Neither a file
+        // nor a closed folder has one.
         _ => folder_note(row),
     }
 }
@@ -919,11 +983,18 @@ impl Host {
         // only in a list's own bottom padding, so an empty row makes that space
         // and the part of it that is too much stays below the viewport.
         let items = if count == 0 { 0 } else { count + 1 };
+        // Found again for every drawing, so it follows the rows and documents.
+        let drawing = Drawing {
+            frame,
+            current: current_row(&self.sessions),
+            live,
+            p,
+        };
         let rows = uniform_list(
             "folder-rows",
             items,
             cx.processor(move |host, range: Range<usize>, window, cx| {
-                host.tree_rows(range, frame, live, p, window, cx)
+                host.tree_rows(range, drawing, window, cx)
             }),
         )
         .track_scroll(&view.scroll)
@@ -1079,12 +1150,16 @@ impl Host {
     fn tree_rows(
         &self,
         range: Range<usize>,
-        frame: Frame,
-        live: bool,
-        p: Palette,
+        drawing: Drawing,
         window: &Window,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
+        let Drawing {
+            frame,
+            current,
+            live,
+            p,
+        } = drawing;
         let Some(view) = &self.sidebar.view else {
             return Vec::new();
         };
@@ -1110,7 +1185,7 @@ impl Host {
                     return div().h(px(ROW_PITCH)).into_any_element();
                 }
                 let focused = inside && row.focused;
-                let mut look = RowLook::new(&row, frame.width, top, p);
+                let mut look = RowLook::new(&row, frame.width, top, current, p);
                 if !frame.contrast {
                     look = look.faded(list, frame.end);
                 }
@@ -1147,11 +1222,15 @@ impl Host {
             fill,
             hover,
             pressed,
+            options: options_hover,
+            edge,
             label,
             label_area,
             note,
             ink,
+            icon: icon_ink,
             mark,
+            selected,
             ..
         } = look;
         let origin = (place.face.left, place.face.top);
@@ -1232,7 +1311,7 @@ impl Host {
                 .cursor_pointer()
                 .opacity(if shown { 1. } else { 0. })
                 .group_hover(ROW, |style| style.opacity(1.))
-                .hover(move |style| style.opacity(1.).bg(surfaces::color(hover)))
+                .hover(move |style| style.opacity(1.).bg(surfaces::color(options_hover)))
                 .tooltip(move |_, cx| {
                     cx.new(|_| Hint(p, Tool::FolderOptions.label().into()))
                         .into()
@@ -1244,9 +1323,12 @@ impl Host {
             })
         });
 
-        let face = within(div().id((ROW, id)), place.face, (0., 0.))
-            .rounded(px(ROW_RADIUS))
-            .bg(surfaces::color(fill))
+        let mut recipe = surfaces::recipe(p, SurfaceRole::FileRow { active: true });
+        recipe.fill = fill;
+        recipe.border = edge;
+        recipe.geometry.radius = ROW_RADIUS;
+        let face = within(div().id((ROW, id)), place.face, (0., 0.));
+        let face = surfaces::paint(face, recipe)
             .opacity(opacity)
             .text_size(px(pell_design::LABEL_SIZE))
             .when(reacts, |el| {
@@ -1255,7 +1337,7 @@ impl Host {
             })
             .child(target)
             .children(disclosure)
-            .child(within(div(), place.icon, origin).child(lead(row.icon(), mark)))
+            .child(within(div(), place.icon, origin).child(lead(row.icon(), icon_ink)))
             .child(name)
             .children(note)
             .children(options);
@@ -1270,6 +1352,7 @@ impl Host {
             .aria_size_of_set(row.siblings)
             .when_some(detail, |el, detail| el.aria_description(detail))
             .when_some(row.expanded, |el, expanded| el.aria_expanded(expanded))
+            .when_some(selected, |el, selected| el.aria_selected(selected))
             .when(focused, |el| el.aria_active_descendant());
         let face = self.row_action(
             face,
@@ -1416,10 +1499,13 @@ impl Ground<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        fs,
-        path::{Path, PathBuf},
+    use crate::controls::panel::{contrast_ratio, test_palettes};
+    use pell_views::{
+        operations::OpenResult,
+        presentation::{Presenter, files::Files},
+        window::Screen,
     };
+    use std::{fs, path::PathBuf};
 
     fn list(viewport: f32, rows: usize) -> List {
         List {
@@ -1945,6 +2031,260 @@ mod tests {
         finish(&mut browser);
         assert_eq!(notes(&browser), (None, None));
         assert_eq!(browser.count(), rows + 1);
+    }
+
+    fn target(browser: &Browser, label: &str) -> Entry {
+        let mut rows = browser.rows(0..browser.count());
+        let row = rows.find(|row| row.label == label);
+        row.expect("listed row").target
+    }
+
+    fn toggle(browser: &mut Browser, label: &str) {
+        let entry = target(browser, label);
+        assert!(browser.toggle(&entry));
+        finish(browser);
+    }
+
+    fn filter(browser: &mut Browser, text: &str) {
+        browser.set_filter(text);
+        finish(browser);
+    }
+
+    /// The names of the rows that are drawn as current. There is one for a row
+    /// that was found, and otherwise none.
+    fn marked(browser: &Browser, current: Option<Entry>) -> Option<String> {
+        let p = Palette::for_scheme(pell_design::appearance::ColorScheme::Light);
+        let mut labels = Vec::new();
+        for row in browser.rows(0..browser.count()) {
+            let look = RowLook::new(&row, 240., 0., current, p);
+            let filled = look.fill.alpha == 1.;
+            // Only a file is selected, and only the one that is marked.
+            let file = row.kind == EntryKind::File;
+            assert_eq!(look.selected, file.then_some(filled), "{}", row.label);
+            if filled {
+                labels.push(row.label.to_owned());
+            }
+        }
+        assert_eq!(labels.len(), usize::from(current.is_some()), "{labels:?}");
+        labels.pop()
+    }
+
+    fn marked_for(browser: &Browser, path: &Path) -> Option<String> {
+        marked(browser, row_showing(browser, path))
+    }
+
+    #[test]
+    fn the_closest_closed_folder_stands_in_for_a_hidden_file() {
+        let folder = Folder::new("current", &["other.md", "outer/inner/deep.md"]);
+        let mut browser = browse(&folder.0);
+        let path = folder.0.join("outer/inner/deep.md");
+        let shown = |browser: &Browser| marked_for(browser, &path);
+
+        // Finding it opens, reads and focuses nothing.
+        let before = labels(&browser);
+        assert_eq!(shown(&browser).as_deref(), Some("outer"));
+        assert!(browser.next_work().is_none());
+        assert_eq!(labels(&browser), before);
+        assert_eq!(
+            (browser.focused_row(), browser.selected_row()),
+            (None, None)
+        );
+
+        toggle(&mut browser, "outer");
+        assert_eq!(shown(&browser).as_deref(), Some("inner"));
+        toggle(&mut browser, "inner");
+        assert_eq!(shown(&browser).as_deref(), Some("deep.md"));
+        // Closing passes it back up, also past a folder that stays open inside.
+        toggle(&mut browser, "outer");
+        assert_eq!(shown(&browser).as_deref(), Some("outer"));
+        toggle(&mut browser, "outer");
+        assert_eq!(shown(&browser).as_deref(), Some("deep.md"));
+        toggle(&mut browser, "inner");
+        assert_eq!(shown(&browser).as_deref(), Some("inner"));
+    }
+
+    #[test]
+    fn a_filter_marks_the_file_only_while_it_matches() {
+        let folder = Folder::new("current-filter", &["other.md", "outer/deep.md"]);
+        let mut browser = browse(&folder.0);
+        let path = folder.0.join("outer/deep.md");
+        toggle(&mut browser, "outer");
+        // The filter shows a match inside a closed folder.
+        toggle(&mut browser, "outer");
+        filter(&mut browser, "deep");
+        assert_eq!(marked_for(&browser, &path).as_deref(), Some("deep.md"));
+        filter(&mut browser, "other");
+        assert_eq!(labels(&browser), ["other.md"]);
+        assert_eq!(marked_for(&browser, &path), None);
+        // The folder around it matches, but it is open and the file is left out.
+        filter(&mut browser, "outer");
+        assert!(labels(&browser).iter().any(|label| label == "outer"));
+        assert_eq!(marked_for(&browser, &path), None);
+        filter(&mut browser, "");
+        assert_eq!(marked_for(&browser, &path).as_deref(), Some("outer"));
+    }
+
+    #[test]
+    fn a_file_outside_the_folder_or_missing_from_it_marks_nothing() {
+        let folder = Folder::new("current-none", &["other.md", "outer/deep.md"]);
+        let mut browser = browse(&folder.0);
+        for path in [
+            folder.0.with_extension("away").join("other.md"),
+            folder.0.join("gone.md"),
+            // A document is never a folder.
+            folder.0.join("outer"),
+            folder.0.clone(),
+        ] {
+            assert_eq!(marked_for(&browser, &path), None, "{path:?}");
+            assert_eq!(marked_for(&Browser::default(), &path), None);
+        }
+        // Browsing further in leaves the files beside that folder outside.
+        let (other, deep) = (folder.0.join("other.md"), folder.0.join("outer/deep.md"));
+        assert_eq!(marked_for(&browser, &other).as_deref(), Some("other.md"));
+        let outer = target(&browser, "outer");
+        assert!(browser.enter(&outer));
+        finish(&mut browser);
+        assert_eq!(marked_for(&browser, &other), None);
+        assert_eq!(marked_for(&browser, &deep).as_deref(), Some("deep.md"));
+        assert!(browser.back());
+        finish(&mut browser);
+        assert_eq!(marked_for(&browser, &other).as_deref(), Some("other.md"));
+        assert_eq!(marked_for(&browser, &deep).as_deref(), Some("outer"));
+    }
+
+    #[test]
+    fn a_refresh_or_another_order_keeps_the_mark_on_the_same_file() {
+        let folder = Folder::new("current-refresh", &["m.md", "z/item.md"]);
+        let mut browser = browse(&folder.0);
+        let path = folder.0.join("m.md");
+        let place = |browser: &Browser| {
+            let label = marked_for(browser, &path)?;
+            labels(browser).iter().position(|shown| *shown == label)
+        };
+        assert_eq!(place(&browser), Some(0));
+        for name in ["a.md", "b.md"] {
+            fs::write(folder.0.join(name), "").expect("file");
+        }
+        browser.refresh();
+        assert_eq!(place(&browser), Some(0), "the earlier rows stay");
+        finish(&mut browser);
+        assert_eq!(place(&browser), Some(2));
+        browser.set_folders_first(true);
+        assert_eq!(place(&browser), Some(3));
+        fs::remove_file(&path).expect("remove");
+        browser.refresh();
+        finish(&mut browser);
+        assert_eq!(place(&browser), None);
+    }
+
+    #[test]
+    fn the_mark_follows_the_document_in_front() {
+        let folder = Folder::new("current-tabs", &["a.md", "b.md", "outer/c.md"]);
+        // A new document has no path yet.
+        let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+        let untitled = w.active_id().expect("untitled");
+        let shown = |w: &WindowSessions| marked(w.browser(), current_row(w));
+        let picker = w.browser_mut().begin_choice();
+        let picked = Some(folder.0.clone());
+        assert!(w.browser_mut().finish_choice(picker, picked));
+        finish(w.browser_mut());
+        assert_eq!(shown(&w), None);
+
+        toggle(w.browser_mut(), "outer");
+        let mut opened = Vec::new();
+        for name in ["a.md", "b.md", "c.md"] {
+            let entry = target(w.browser(), name);
+            let work = w.start_listed_open(&entry, true).expect("open");
+            let OpenResult::Opened(file, true) = w.finish_open(work.execute(Files::native(&[])))
+            else {
+                panic!("an ordinary open that takes focus")
+            };
+            w.add(file.into());
+            finish(w.browser_mut());
+            assert_eq!(shown(&w).as_deref(), Some(name));
+            opened.push(w.active_id().expect("the file"));
+        }
+        toggle(w.browser_mut(), "outer");
+        assert_eq!(shown(&w).as_deref(), Some("outer"));
+        for (id, name) in [
+            (opened[0], Some("a.md")),
+            (opened[1], Some("b.md")),
+            (untitled, None),
+            (opened[2], Some("outer")),
+        ] {
+            assert!(w.activate(id));
+            assert_eq!(shown(&w).as_deref(), name);
+        }
+        assert_eq!(current_row(&WindowSessions::empty()), None);
+        // The documents hold their files open.
+        drop(w);
+    }
+
+    #[test]
+    fn the_current_look_reads_in_every_theme_and_ignores_the_pointer() {
+        let folder = Folder::new("current-look", &["a.md", "outer/deep.md"]);
+        let browser = browse(&folder.0);
+        let file = target(&browser, "a.md");
+        let closed = target(&browser, "outer");
+        let row = |entry: Entry| {
+            let mut rows = browser.rows(0..browser.count());
+            rows.find(|row| row.target == entry).expect("row")
+        };
+        let mut accents = std::collections::HashSet::new();
+        for p in test_palettes() {
+            accents.insert(p.accent_soft);
+            let look = |row: &Row<'_>, current| RowLook::new(row, 240., 0., current, p);
+            let quiet = p.theme.control(ButtonKind::Quiet);
+            let secondary = p.theme.files_secondary().rgb;
+            for entry in [file, closed] {
+                let (plain, current) = (look(&row(entry), None), look(&row(entry), Some(entry)));
+                // At rest and hovered. A press and the options add nothing.
+                for fill in [current.fill, current.hover] {
+                    assert_eq!((fill.rgb, fill.alpha), (p.accent_soft, 1.));
+                }
+                assert_eq!((current.pressed.alpha, current.options.alpha), (0., 0.));
+                let strong = p.theme.file_row_foreground(true).rgb;
+                assert_eq!((current.ink, current.icon), (strong, strong));
+                assert_eq!(current.mark, secondary);
+                assert!(contrast_ratio(strong, p.accent_soft) >= 4.5);
+                assert!(contrast_ratio(secondary, p.accent_soft) >= 4.5);
+                assert!(contrast_ratio(p.focus, p.accent_soft) >= 3.);
+                let edge = high_contrast(p).then(|| p.theme.border(BorderRole::Entity));
+                assert_eq!(current.edge, edge.flatten());
+                assert_eq!(current.edge.is_some(), high_contrast(p));
+
+                // Everything else is the same row, and fades the same way.
+                assert_eq!((current.place, current.top), (plain.place, plain.top));
+                assert_eq!(current.label_area, plain.label_area);
+                let cut = list(ROW_HEIGHT / 2., 2);
+                let faded = current.clone().faded(cut, ListEnd::Panel);
+                assert!(faded.opacity < 1.);
+                let usual = plain.clone().faded(cut, ListEnd::Panel);
+                assert_eq!(faded.opacity, usual.opacity);
+                assert_eq!(faded.fill, current.fill);
+
+                // Other rows stay neutral while one is current.
+                let other = if entry == file { closed } else { file };
+                let beside = look(&row(entry), Some(other));
+                assert_eq!(beside, plain);
+                assert_eq!((plain.fill, plain.hover), (quiet.fill, quiet.hover));
+                assert_eq!((plain.pressed, plain.options), (quiet.pressed, quiet.hover));
+                assert_eq!((plain.ink, plain.icon), (p.ink, secondary));
+                assert_eq!(plain.edge, None);
+            }
+
+            // A closed folder that could not be read keeps its warning.
+            let mut failed = row(closed);
+            failed.state = Some(FolderState::Failed(BrowseError::Denied));
+            let (plain, current) = (look(&failed, None), look(&failed, Some(closed)));
+            let warning = p.theme.warning().rgb;
+            assert_eq!(current.fill.rgb, p.accent_soft);
+            assert_eq!([current.ink, current.icon, current.mark], [warning; 3]);
+            assert_eq!([plain.ink, plain.icon, plain.mark], [warning; 3]);
+            assert_eq!((current.edge, current.selected), (None, None));
+            assert!(contrast_ratio(warning, p.accent_soft) >= 4.5);
+        }
+        assert_eq!(accents.len(), 10, "five accents, light and dark");
     }
 
     #[test]

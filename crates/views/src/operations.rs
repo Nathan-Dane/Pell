@@ -368,13 +368,19 @@ enum Found {
 }
 
 impl Found {
-    fn probe(checked: CheckedFiles, path: &Path) -> std::io::Result<Self> {
-        match checked.probe(path) {
-            Ok(version) => Ok(Self::Text(version)),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::Missing),
-            Err(error) if error.kind() == ErrorKind::InvalidData => Ok(Self::Unreadable),
-            Err(error) => Err(error),
-        }
+    fn probe(checked: CheckedFiles, path: &Path) -> Result<Self, FileError> {
+        let error = match checked.probe(path) {
+            Ok(version) => return Ok(Self::Text(version)),
+            Err(error) => error,
+        };
+        let finding = match error.kind() {
+            ErrorKind::NotFound => Ok(Self::Missing),
+            ErrorKind::InvalidData => Ok(Self::Unreadable),
+            ErrorKind::Unsupported => Err(FileError::UnsupportedTarget),
+            _ => return Err(FileError::refused(error)),
+        };
+        let _ = worker_step(|| drop(error));
+        finding
     }
 }
 
@@ -1186,10 +1192,7 @@ impl WriteJob {
                     bound_conflict: bound,
                 };
             }
-            Err(error) if error.kind() == ErrorKind::Unsupported => {
-                return Failed(FileError::UnsupportedTarget);
-            }
-            Err(error) => return Failed(FileError::refused(error)),
+            Err(error) => return Failed(error),
         };
         // A probe supplies comparison text, but only the captured version
         // authorizes replacement of the bound destination.
@@ -1602,6 +1605,23 @@ mod stopped_writer {
         fn drop(&mut self) {
             panic!("custom error destructor");
         }
+    }
+
+    #[test]
+    fn a_missing_probe_survives_a_panicking_error_destructor() {
+        let mut backend = files();
+        let CheckedFiles::Fixture(f) = &mut backend.checked else {
+            unreachable!()
+        };
+        f.probe = |_| Err(std::io::Error::new(ErrorKind::NotFound, DropError));
+        assert!(matches!(
+            WriteResult::conflict(backend.checked, Path::new("bound"), true),
+            WriteResult::Review {
+                disk: Found::Missing,
+                expected: None,
+                bound_conflict: true
+            }
+        ));
     }
 
     #[test]

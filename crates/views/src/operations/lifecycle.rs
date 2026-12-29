@@ -429,7 +429,9 @@ impl FileLifecycle {
                         return Ok(FileCompletion::Saved);
                     }
                 }
-                Transition::Stay => unreachable!("a save cannot cancel a decision"),
+                // Keep the normal changed-document feedback, without a
+                // question or staged replacement over the newer input.
+                Transition::Stay => return Err(FileError::Stale),
             }
         } else if receipt.record(presenter) {
             return Ok(FileCompletion::Saved);

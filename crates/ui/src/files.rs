@@ -1375,6 +1375,14 @@ impl Host {
             return;
         };
         self.reset_leave_details();
+        if self.dialog.is_some()
+            && self.file_lifecycle.decision().is_none()
+            && matches!(result, FileCompletion::Failed)
+        {
+            // Keep the mounted editor and its native composition intact.
+            self.dialog = None;
+            self.focus_editor(window, cx);
+        }
         self.file_notice.publish(&self.sessions, owner, attempt);
         cx.notify();
         if save_as && matches!(result, FileCompletion::Saved) {

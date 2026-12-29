@@ -693,56 +693,64 @@ fn confirmation_is_version_bound_and_cancel_restores_the_comparison() {
 
 #[test]
 fn late_receipt_during_composition_updates_the_baseline_without_closing() {
-    let mut p = opened();
-    insert(&mut p, "X");
-    let mut flow = FileLifecycle::default();
-    let Transition::Confirm(decision) = Decision::start(&mut p, Continuation::Close) else {
-        panic!("pending close");
-    };
-    let request = decision.request();
-    flow.set_decision(decision);
-    let receipt = save(&mut flow, &p).execute(FILES);
-    let before = p.source_capture().expect("committed target");
-    let counts = p.status_metrics().expect("committed counts");
-    assert_eq!(counts.document.words, 1);
-    assert_eq!(p.save_status(), labels::MODIFIED);
+    for unsettled in [false, true] {
+        let mut p = opened();
+        DISK.with_borrow_mut(|d| d.unsettled = unsettled);
+        let status = if unsettled {
+            labels::CHECK_SAVE
+        } else {
+            labels::CLEAN
+        };
+        insert(&mut p, "X");
+        let mut flow = FileLifecycle::default();
+        let Transition::Confirm(decision) = Decision::start(&mut p, Continuation::Close) else {
+            panic!("pending close");
+        };
+        let request = decision.request();
+        flow.set_decision(decision);
+        let receipt = save(&mut flow, &p).execute(FILES);
+        let before = p.source_capture().expect("committed target");
+        let counts = p.status_metrics().expect("committed counts");
+        assert_eq!(counts.document.words, 1);
+        assert_eq!(p.save_status(), labels::MODIFIED);
 
-    // Only the mark changes. The committed revision still matches the receipt.
-    p.mark_source(&before, Some(0..1), "日 ", None)
-        .expect("start composition");
-    let marked = p.source_capture().expect("composing target");
-    assert!(matches!(
-        flow.deliver_document(receipt, &mut p),
-        Some(FileCompletion::Failed)
-    ));
-    let written = DISK.with_borrow(|disk| disk.probe(Path::new("bound")).expect("saved version"));
-    assert_eq!(written.text(), format!("{BOM}Xoriginal\r\n"));
-    assert_eq!(p.save_status(), labels::CLEAN);
-    assert_eq!(p.status_metrics(), Some(counts));
-    assert!(matches!(p.draft(), Err(pell_actions::Rejection::Stale)));
-    assert_eq!(p.source_input().expect("marked").text, "日 original\r\n");
-    assert_eq!(
-        p.cancel_source(&before),
-        Err(pell_actions::Rejection::Stale)
-    );
+        // Only the mark changes. The committed revision still matches the receipt.
+        p.mark_source(&before, Some(0..1), "日 ", None)
+            .expect("start composition");
+        let marked = p.source_capture().expect("composing target");
+        assert!(matches!(
+            flow.deliver_document(receipt, &mut p),
+            Some(FileCompletion::Failed)
+        ));
+        let written =
+            DISK.with_borrow(|disk| disk.probe(Path::new("bound")).expect("saved version"));
+        assert_eq!(written.text(), format!("{BOM}Xoriginal\r\n"));
+        assert_eq!(p.save_status(), status);
+        assert_eq!(p.status_metrics(), Some(counts));
+        assert!(matches!(p.draft(), Err(pell_actions::Rejection::Stale)));
+        assert_eq!(p.source_input().expect("marked").text, "日 original\r\n");
+        assert_eq!(
+            p.cancel_source(&before),
+            Err(pell_actions::Rejection::Stale)
+        );
 
-    let pending = flow.take_decision().expect("close did not proceed");
-    assert!(matches!(
-        pending.answer(&mut p, request, CloseAnswer::Cancel),
-        Transition::Stay
-    ));
-    p.unmark_source(&marked).expect("commit preserved mark");
-    assert_eq!(p.status_metrics().expect("edited").document.words, 2);
-    assert_eq!(p.save_status(), labels::MODIFIED);
-    p.source_command(&p.source_capture().expect("source"), SourceCommand::Undo)
-        .expect("undo composition");
-    assert_eq!(p.status_metrics(), Some(counts));
-    assert_eq!(p.save_status(), labels::CLEAN);
-    assert_eq!(p.draft().expect("restored draft").text(), written.text());
+        assert!(flow.decision().is_none() && p.pending_close().is_none());
+        assert!(!p.answer_close(&request, CloseAnswer::Discard));
+        assert_eq!(failure(&flow), Some(FileError::Stale));
+        assert_eq!(p.needs_confirmation(), unsettled);
+        p.unmark_source(&marked).expect("commit preserved mark");
+        assert_eq!(p.status_metrics().expect("edited").document.words, 2);
+        assert_eq!(p.save_status(), labels::MODIFIED);
+        p.source_command(&p.source_capture().expect("source"), SourceCommand::Undo)
+            .expect("undo composition");
+        assert_eq!(p.status_metrics(), Some(counts));
+        assert_eq!(p.save_status(), status);
+        assert_eq!(p.draft().expect("restored draft").text(), written.text());
+    }
 }
 
 #[test]
-fn permission_failure_and_late_success_preserve_decision_and_undo_baseline() {
+fn permission_failure_keeps_new_but_late_success_ends_it_and_preserves_undo() {
     let mut p = opened();
     insert(&mut p, "first ");
     let mut flow = FileLifecycle::default();
@@ -777,16 +785,13 @@ fn permission_failure_and_late_success_preserve_decision_and_undo_baseline() {
         finish(&mut flow, &mut p, retry),
         FileCompletion::Failed
     ));
-    assert!(flow.decision().expect("preserved New").request() == request);
+    assert!(flow.decision().is_none() && p.pending_close().is_none());
+    assert!(!p.answer_new(&request, CloseAnswer::Discard));
+    assert_eq!(failure(&flow), Some(FileError::Stale));
     assert_eq!(p.save_status(), labels::MODIFIED);
+    assert!(p.needs_confirmation());
     let written = DISK.with_borrow(|disk| disk.probe(Path::new("bound")).expect("saved version"));
     assert_eq!(written.text(), captured);
-    // History commands remain unavailable until the leave decision is dismissed.
-    let pending = flow.take_decision().expect("pending New");
-    assert!(matches!(
-        pending.answer(&mut p, request, CloseAnswer::Cancel),
-        Transition::Stay
-    ));
     p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
         .expect("undo");
     assert_eq!(p.save_status(), labels::CLEAN);
@@ -3952,4 +3957,37 @@ fn missing_discovered_by_save_as_survives_denial_and_a_racing_creation() {
         assert_eq!(p.draft().expect("last copy").text(), INITIAL);
         assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
     }
+}
+
+#[test]
+fn newer_input_ends_the_window_walk_and_keeps_the_edited_save_status() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    insert(editor(w.active_mut()), "one");
+    DISK.with_borrow_mut(|d| d.unsettled = true);
+    let mut flow = FileLifecycle::default();
+    w.begin_window_close();
+    flow.set_decision(ask(editor(w.active_mut()), Continuation::Close));
+    let job = flow.start_save(w.file_source()).expect("save");
+    let reply = w
+        .start_write(&mut flow, job)
+        .expect("admitted")
+        .execute(FILES);
+    insert(editor(w.active_mut()), "two");
+    assert!(matches!(
+        w.deliver_write(&mut flow, reply),
+        Some((_, FileCompletion::Failed))
+    ));
+    assert_eq!(failure(&flow), Some(FileError::Stale));
+    assert!(flow.decision().is_none());
+    let p = editor(w.active_mut());
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    assert!(p.needs_confirmation() && p.pending_close().is_none());
+    assert!(
+        p.save_refusal()
+            .expect("unsettled")
+            .current_receipt()
+            .is_some()
+    );
+    assert_eq!(w.cancel_close(), None);
+    assert_eq!(w.count(), 1);
 }

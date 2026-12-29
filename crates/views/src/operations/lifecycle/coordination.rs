@@ -171,6 +171,7 @@ impl WindowSessions {
             *flow = FileLifecycle::default();
             return None;
         };
+        let deciding = flow.decision().is_some();
         let result = flow.deliver_document(delivery, presenter)?;
         if matches!(
             result,
@@ -178,6 +179,8 @@ impl WindowSessions {
         ) && let Some((snapshot, evidence, _)) = presenter.close_state()
         {
             self.workspace.accept_close(snapshot, evidence, false);
+        } else if deciding && flow.decision().is_none() {
+            self.workspace.cancel_close();
         }
         if Some(owner) != active && matches!(result, FileCompletion::Failed) {
             self.parked.insert(owner, std::mem::take(flow));

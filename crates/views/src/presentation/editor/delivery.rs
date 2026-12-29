@@ -147,13 +147,12 @@ fn canceling_a_picker_preserves_the_decision_and_undo_invalidates_it() -> Result
     else {
         panic!("same-session write should survive undo");
     };
-    let Transition::Confirm(decision) = decision.written(&mut p, receipt) else {
-        panic!("earlier revision cannot complete Close");
-    };
     assert!(matches!(
-        decision.answer(&mut p, request, Discard),
+        decision.written(&mut p, receipt),
         Transition::Stay
     ));
+    assert!(p.pending_close().is_none());
+    assert!(!p.answer_close(&request, Discard));
     assert_eq!(p.destination(), Some(Path::new("saved")));
     assert!(p.file_identity().expect("saved identity").modified);
     assert_eq!(input(&p).text, "a");

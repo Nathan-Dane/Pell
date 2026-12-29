@@ -866,17 +866,26 @@ fn revision_twelve_written_before_edit_thirteen_sets_only_the_body_baseline() {
         p.insert_source(&p.source_input().expect("input"), None, "!")
             .expect("later edit");
         let written = receipt(delivery, 1, "fresh", &p);
-        let Transition::Confirm(decision) = decision.written(&mut p, written) else {
-            panic!("stale save cannot leave")
-        };
+        assert!(matches!(
+            decision.written(&mut p, written),
+            Transition::Stay
+        ));
+        assert!(p.pending_close().is_none());
         assert_eq!(p.destination(), Some(Path::new("fresh")));
         assert_eq!(
             p.source_input().expect("input").text,
             "\u{feff}123456789ab!"
         );
         assert!(p.file_identity().expect("note").modified);
+        let Transition::Confirm(fresh) = Decision::start(&mut p, Continuation::Close) else {
+            panic!("new edit still needs an answer")
+        };
+        let Transition::Confirm(fresh) = fresh.answer(&mut p, request, Discard) else {
+            panic!("old discard must be refused")
+        };
+        let current = fresh.request();
         assert!(matches!(
-            decision.answer(&mut p, request, Discard),
+            fresh.answer(&mut p, current, Cancel),
             Transition::Stay
         ));
         p.source_command(&p.source_input().expect("input"), SourceCommand::Undo)
@@ -1304,7 +1313,7 @@ mod lifecycle {
     }
 
     #[test]
-    fn later_edit_records_baseline_and_keeps_decision() {
+    fn later_edit_records_baseline_and_ends_the_pending_open() {
         let mut p = note("original");
         let decision = open(&mut p);
         let request = decision.request();
@@ -1325,7 +1334,12 @@ mod lifecycle {
                 ..
             }
         ));
-        assert!(flow.decision().expect("pending Open").request() == request);
+        assert!(flow.decision().is_none() && p.pending_close().is_none());
+        let next = open(&mut p);
+        assert!(matches!(
+            next.answer(&mut p, request, Discard),
+            Transition::Confirm(_)
+        ));
         assert_eq!(p.destination(), Some(Path::new("fresh")));
         assert!(p.file_identity().expect("note").modified);
     }

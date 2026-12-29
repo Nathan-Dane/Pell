@@ -213,6 +213,11 @@ impl Presenter {
         matches!(self.0, Model::Editor(_))
     }
 
+    pub(crate) fn newer_input(&self, request: CloseRequest) -> bool {
+        matches!(&self.0, Model::Editor(e) if e.session.actions.snapshot() != request.snapshot
+            || e.pane.composition.is_some())
+    }
+
     pub(crate) fn retire_close(&mut self) {
         if let Model::Editor(editor) = &mut self.0 {
             editor.close = None;

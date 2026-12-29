@@ -1472,8 +1472,12 @@ impl Decision {
         let live = presenter.pending_close() == Some(self.request);
         let exact = live && presenter.accepts_draft(&receipt.draft);
         let recorded = receipt.record_for_decision(presenter, exact);
-        if recorded && live && (exact || presenter.protected()) {
+        if recorded && live && presenter.newer_input(self.request) {
+            // Restarting the question would retire a live composition. This
+            // also drops any staged New or Open along with the old question.
             presenter.retire_close();
+            Transition::Stay
+        } else if recorded && exact {
             Self::start(presenter, self.next)
         } else {
             Transition::Confirm(self)

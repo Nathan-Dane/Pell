@@ -199,12 +199,17 @@ fn shown_alone(path: Option<&str>, files: &[(String, &'static str)]) -> bool {
     matches!((path, files), (Some(path), [(file, _)]) if file == path)
 }
 
+fn announce_card(node: &mut gpui::accesskit::Node) {
+    node.set_live(gpui::accesskit::Live::Polite);
+}
+
 fn affected_card(
     p: Palette,
     name: &str,
     state: &str,
     shown: Option<&str>,
     files: &[(String, &'static str)],
+    summary: &str,
 ) -> Stateful<Div> {
     let mut value = format!("{}\n{state}", shown.unwrap_or(name));
     // The shown file's reasons can be separated by saves to other paths.
@@ -221,15 +226,13 @@ fn affected_card(
             value.push_str(&labels::save_reason(path, reason));
         }
     }
+    value.push('\n');
+    value.push_str(summary);
     surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Card))
         .id("affected-document")
         .role(Role::Label)
         .aria_value(value)
-        .a11y_synthetic_children(|builder| {
-            builder
-                .parent_node()
-                .set_live(gpui::accesskit::Live::Polite);
-        })
+        .a11y_synthetic_children(|builder| announce_card(builder.parent_node()))
 }
 
 pub(super) struct Dialog {
@@ -243,6 +246,12 @@ pub(super) struct Dialog {
     details: ScrollHandle,
     wheel_remainder: Rc<Cell<f32>>,
     layout: DecisionLayout,
+}
+
+impl Dialog {
+    fn details_overflow(&self) -> bool {
+        self.details.max_offset().y > px(0.)
+    }
 }
 
 impl Host {
@@ -490,7 +499,7 @@ impl Host {
     ) -> Stateful<Div> {
         let decision = self.file_lifecycle.decision().expect("active confirmation");
         let request = decision.request();
-        let details_overflow = dialog.details.max_offset().y > px(0.);
+        let details_overflow = dialog.details_overflow();
         let save_command = self.leave_save_command(request);
         let can_save = save_command.is_some();
         let note_discard = !can_save
@@ -670,25 +679,13 @@ impl Host {
                 dialog
                     .layout
                     .shell("decision", p)
-                    .child(
-                        decision::attention_heading(
-                            p,
-                            title,
-                            if request.has_edits() { summary } else { "" },
-                            None,
-                            icon(Icon::Leave, IconSize::Large, p.theme.warning().rgb),
-                        )
-                        .id("leave-heading")
-                        .role(Role::Group)
-                        .a11y_synthetic_children(move |builder| {
-                            // GPUI appends this after the heading, wherever the
-                            // visible summary fits in the dialog.
-                            let id = builder.synthetic_node_id("summary");
-                            let mut text = gpui::accesskit::Node::new(Role::Label);
-                            text.set_value(summary);
-                            builder.push_child(id, text);
-                        }),
-                    )
+                    .child(decision::attention_heading(
+                        p,
+                        title,
+                        if request.has_edits() { summary } else { "" },
+                        None,
+                        icon(Icon::Leave, IconSize::Large, p.theme.warning().rgb),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -699,8 +696,8 @@ impl Host {
                                 dialog,
                                 item,
                                 files,
+                                summary,
                                 here,
-                                details_overflow,
                                 window.viewport_size().height.as_f32(),
                             ))
                             .when(!request.has_edits(), |el| {
@@ -788,11 +785,12 @@ fn affected_item(
     dialog: &Dialog,
     item: (String, &'static str, Option<&Path>),
     files: Vec<(String, &'static str)>,
+    summary: &str,
     folder: Option<String>,
-    details_overflow: bool,
     height: f32,
 ) -> Stateful<Div> {
     let (name, state, path) = item;
+    let details_overflow = dialog.details_overflow();
     let shown = path.map(|path| CloseRequest::native_label(path.as_os_str()));
     let lines = if !files.is_empty() && height >= 450. {
         6.
@@ -807,7 +805,7 @@ fn affected_item(
     let wheel_scroll = dialog.details.clone();
     let wheel_remainder = dialog.wheel_remainder.clone();
 
-    affected_card(p, &name, state, shown.as_deref(), &files)
+    affected_card(p, &name, state, shown.as_deref(), &files, summary)
         .on_scroll(move |event, window, cx| {
             let limit = wheel_scroll.max_offset().y;
             if !details_overflow || limit == px(0.) {
@@ -1135,46 +1133,60 @@ fn card_value(
     state: &str,
     shown: Option<&str>,
     files: &[(String, &'static str)],
+    summary: &str,
 ) -> String {
-    use gpui::{Element, accesskit::Node};
+    use gpui::{
+        Element,
+        accesskit::{Live, Node},
+    };
 
-    let card = affected_card(Palette::new(Default::default()), name, state, shown, files);
+    let card = affected_card(
+        Palette::new(Default::default()),
+        name,
+        state,
+        shown,
+        files,
+        summary,
+    );
     let role = card.a11y_role().expect("file card");
     let mut node = Node::new(role);
     card.write_a11y_info(&mut node);
+    // GPUI applies the parent callback after writing the element attributes.
+    announce_card(&mut node);
+    assert_eq!(node.live(), Some(Live::Polite));
     assert_eq!(role, Role::Label);
     assert_eq!(node.label(), None);
     assert_eq!(node.description(), None);
-    node.value().expect("file card text").to_owned()
+    let value = node.value().expect("file card text");
+    assert_eq!(value.matches(summary).count(), 1);
+    value.to_owned()
 }
 
 #[test]
 fn affected_files_announce_each_reason_even_at_the_same_path() {
     let path = CloseRequest::native_label("one\nnote".as_ref());
     let state = labels::CHECK_SAVE;
+    let summary = "Discard closes this document without keeping a recovery copy. It won't delete the files listed here.";
     let missing = labels::ORIGINAL_UNAVAILABLE;
     let unclear = labels::UNCLEAR_DOCUMENT;
     let other = labels::save_reason("two/note", labels::UNSETTLED_WRITE);
     let mut reasons = vec![(path.clone(), missing)];
     assert_eq!(
-        card_value("note", state, Some(&path), &reasons),
-        format!("{path}\n{state}\n{missing}"),
+        card_value("note", state, Some(&path), &reasons, summary),
+        format!("{path}\n{state}\n{missing}\n{summary}"),
     );
     reasons.push((path.clone(), unclear));
     let both = format!("{path}\n{state}\n{missing}\n{unclear}");
-    assert_eq!(card_value("note", state, Some(&path), &reasons), both);
+    assert_eq!(
+        card_value("note", state, Some(&path), &reasons, summary),
+        format!("{both}\n{summary}"),
+    );
     // Keep reasons for the shown file together, even with an intervening save.
     reasons.insert(1, ("two/note".into(), labels::UNSETTLED_WRITE));
     assert_eq!(
-        card_value("note", state, Some(&path), &reasons),
-        format!("{both}\n{other}"),
+        card_value("note", state, Some(&path), &reasons, summary),
+        format!("{both}\n{other}\n{summary}"),
     );
-    for name in ["Untitled", "Copy"] {
-        assert_eq!(
-            card_value(name, labels::UNSAVED_EDITS, None, &reasons[1..2]),
-            format!("{name}\n{}\n{other}", labels::UNSAVED_EDITS),
-        );
-    }
     let feedback = Feedback {
         message: labels::DENIED.into(),
         location: Some("name".repeat(90)),
@@ -1183,6 +1195,27 @@ fn affected_files_announce_each_reason_even_at_the_same_path() {
     let visible = feedback.visible(42., |s| s.chars().count() as f32);
     assert!(visible.ends_with(labels::DENIED));
     assert!(visible.contains('…') && feedback.full().contains(&"name".repeat(90)));
+}
+
+#[test]
+fn edited_files_end_with_the_summary_even_without_save_entries() {
+    let summary = "Discarded edits cannot be recovered.";
+    let state = labels::UNSAVED_EDITS;
+    assert_eq!(
+        card_value("note", state, Some("one/note"), &[], summary),
+        format!("one/note\n{state}\n{summary}"),
+    );
+    let files = [("two/note".into(), labels::UNSETTLED_WRITE)];
+    let other = labels::save_reason("two/note", labels::UNSETTLED_WRITE);
+    for (name, state) in [
+        ("Untitled", state),
+        ("Copy", "Temporary copy · Unsaved edits"),
+    ] {
+        assert_eq!(
+            card_value(name, state, None, &files, summary),
+            format!("{name}\n{state}\n{other}\n{summary}"),
+        );
+    }
 }
 
 #[test]
@@ -1222,7 +1255,15 @@ fn a_single_current_file_uses_its_name_but_speaks_its_path() {
     let path = "one/note";
     let files = [("one/note".to_owned(), labels::ORIGINAL_UNAVAILABLE)];
     assert!(shown_alone(Some(path), &files));
-    assert!(card_value("note", labels::CHECK_SAVE, Some(path), &files).starts_with("one/note\n"));
+    let summary = "Discarded edits cannot be recovered.";
+    assert_eq!(
+        card_value("note", labels::UNSAVED_EDITS, Some(path), &files, summary),
+        format!(
+            "{path}\n{}\n{}\n{summary}",
+            labels::UNSAVED_EDITS,
+            labels::ORIGINAL_UNAVAILABLE
+        ),
+    );
     assert!(!shown_alone(Some("two/note"), &files));
     assert!(!shown_alone(None, &files));
 }

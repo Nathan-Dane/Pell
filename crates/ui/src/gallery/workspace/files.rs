@@ -7,7 +7,7 @@ use gpui::{
     Context, Div, DragMoveEvent, KeyDownEvent, MouseButton, Pixels, Render, Role, ScrollHandle,
     Size, Stateful, Window, accesskit, div, prelude::*, px, rgb,
 };
-use pell_design::placement::{browser, panels};
+use pell_design::placement::{browser, header, panels};
 use pell_views::tool::Tool;
 
 const SPLITTER_WIDTH: f32 = 8.;
@@ -55,7 +55,7 @@ pub(super) struct Shown {
     /// Files covers the document, which stays where it was.
     pub(super) full: bool,
     pub(super) editor: panels::Bounds,
-    /// The width a dock takes, whether Files or the results fill it.
+    /// The fitted width in saved units for both Files and results.
     pub(super) docked: Option<f32>,
 }
 
@@ -99,20 +99,19 @@ impl Shown {
         };
         let docked = (files == PanelMode::Dock || results == PanelMode::Dock)
             .then_some(layout.leading)
-            .flatten();
+            .flatten()
+            .map(panels::Bounds::width);
         Self {
             files,
             results,
             full: asked.full && files != PanelMode::Closed && !asked.find,
-            editor: if docked.is_some() {
-                layout.editor
-            } else {
-                panels::Bounds {
-                    start: 0.,
-                    end: client,
-                }
+            editor: panels::Bounds {
+                start: docked.map_or(0., |width| {
+                    header(client).edge + (width - browser::SAVED_WIDTH_OFFSET)
+                }),
+                end: client,
             },
-            docked: docked.map(panels::Bounds::width),
+            docked,
         }
     }
 }
@@ -137,6 +136,11 @@ impl Resize {
             width
         }
     }
+}
+
+/// Drag, keyboard and accessibility actions all operate in saved units.
+fn splitter_width(frame: &Frame) -> f32 {
+    frame.place.panel.width + browser::SAVED_WIDTH_OFFSET
 }
 
 fn dock_width(requested: f32, max_width: f32) -> f32 {
@@ -207,7 +211,7 @@ impl Scene<'_, '_> {
     /// The sidebar's edge in the dock. A sheet keeps its width.
     pub(super) fn files_splitter(&self, frame: &Frame, window: &Window) -> Option<Stateful<Div>> {
         let area = frame.place.splitter?;
-        let width = frame.place.pane.start;
+        let width = splitter_width(frame);
         Some(
             self.splitter(width, window)
                 .absolute()
@@ -401,8 +405,22 @@ fn files_reflow_restores_the_explicit_width_and_the_editor_keeps_its_floor() {
     assert!(files.save_width(380.));
     let dock = shown(735., files.preferred);
     assert_eq!(dock.files, PanelMode::Dock);
-    assert_eq!(dock.editor.width(), 430.);
+    assert_eq!(dock.editor.width(), 436.);
     assert_eq!(dock.docked, Some(305.));
+    let frame = Frame::new(
+        (735., 720.),
+        0.,
+        super::sidebar::Width {
+            saved: files.preferred,
+            docked: dock.docked,
+            full: false,
+        },
+        false,
+        None,
+        false,
+    );
+    assert_eq!(dock.editor.start, frame.place.panel.right());
+    assert_eq!(splitter_width(&frame), 305.);
     let sheet = shown(734.75, files.preferred);
     assert_eq!(sheet.files, PanelMode::Sheet);
     assert_eq!(sheet.docked, None);
@@ -441,6 +459,8 @@ fn results_take_the_place_of_files_and_find_uncovers_the_document() {
                 assert_eq!(find.editor, before.editor);
                 let results = shown(width, true, true);
                 assert_eq!((results.files, results.results), (Closed, Dock));
+                assert_eq!(results.editor.start, 294.);
+                assert_eq!(results.docked, Some(300.));
                 if files {
                     assert_eq!(results.editor, before.editor);
                     assert_eq!(results.docked, before.docked);

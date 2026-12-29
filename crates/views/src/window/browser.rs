@@ -15,7 +15,8 @@ mod tests;
 use crate::presentation::{
     CloseRequest,
     sidebar::{
-        BrowseError, EntryKind, FolderState, ListedFile, Location, Move, Row, RowKey, Spot, Target,
+        ActiveState, BrowseError, Destination, EntryKind, FolderState, ListedFile, Location, Move,
+        Operation, Preview, Reason, Row, RowKey, Spot, Target, validate_name,
     },
 };
 use listing::Item;
@@ -24,6 +25,7 @@ use place::PlaceFolder;
 pub use place::{Place, PlaceTarget};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    ffi::OsStr,
     mem,
     ops::Range,
     path::{Path, PathBuf},
@@ -437,6 +439,15 @@ impl Browser {
         true
     }
 
+    /// Collapse the saved expansion, including branches hidden by search.
+    /// Search still shows the ancestors of its matches until cleared.
+    pub fn collapse_all(&mut self) -> bool {
+        let filtered = self.filter.shown.is_some();
+        self.tree
+            .as_mut()
+            .is_some_and(|tree| tree.collapse_all(filtered))
+    }
+
     fn request(&mut self, folder: RowKey) {
         let serial = mint();
         let Some(tree) = &mut self.tree else {
@@ -743,7 +754,223 @@ impl Browser {
     fn resolve(&self, target: &Target) -> Option<Spot> {
         let tree = self.tree.as_ref()?;
         let current = tree.base == target.base && tree.item(target.spot).is_some();
-        (current && self.row_of(target.spot).is_some()).then_some(target.spot)
+        if !current {
+            return None;
+        }
+        let visible = match &self.filter.shown {
+            Some(shown) => shown.rows.contains_key(&target.key()),
+            None => tree.visible(target.spot),
+        };
+        visible.then_some(target.spot)
+    }
+
+    /// Project a document spelling onto the displayed tree for highlighting
+    /// only. This neither proves file identity nor grants access to a path.
+    pub fn active_state(&self, path: &Path) -> ActiveState {
+        let Some(tree) = &self.tree else {
+            return ActiveState::Outside;
+        };
+        let Ok(relative) = path.strip_prefix(tree.root().path()) else {
+            return ActiveState::Outside;
+        };
+        if relative
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            return ActiveState::Outside;
+        }
+        let mut names = relative.iter().peekable();
+        for name in tree.names() {
+            if names.next() != Some(name) {
+                return ActiveState::Outside;
+            }
+        }
+        let mut folder = tree.base;
+        while let Some(name) = names.next() {
+            let Some(spot) = tree.named(folder, name) else {
+                return ActiveState::Missing;
+            };
+            let target = Target {
+                base: tree.base,
+                spot,
+            };
+            let Some(item) = tree.item(spot) else {
+                return ActiveState::Missing;
+            };
+            if self
+                .filter
+                .shown
+                .as_ref()
+                .is_some_and(|shown| !shown.rows.contains_key(&spot.key))
+            {
+                return ActiveState::Filtered;
+            }
+            match (item.kind(), names.peek()) {
+                (EntryKind::File, None) => return ActiveState::Listed(target),
+                (EntryKind::Folder, Some(_)) => {
+                    if self.filter.shown.is_none() && !tree.is_expanded(spot.key) {
+                        return ActiveState::Collapsed(target);
+                    }
+                    folder = spot.key;
+                }
+                _ => return ActiveState::Missing,
+            }
+        }
+        ActiveState::Missing
+    }
+
+    /// Every non-folder row stands for its containing folder. Never substitute
+    /// the picked root for the current location when browsing below it.
+    pub fn drop_destination(&self, target: &Target) -> Option<Destination<Target>> {
+        let tree = self.tree.as_ref()?;
+        let spot = self.resolve(target)?;
+        match tree.item(spot)?.kind() {
+            EntryKind::Folder => Some(Destination::Entry(*target)),
+            _ if spot.folder == tree.base => Some(Destination::Current),
+            _ => Some(Destination::Entry(Target {
+                base: tree.base,
+                spot: tree.row_for(spot.folder)?,
+            })),
+        }
+    }
+
+    fn displayed_item(&self, target: &Target) -> Result<&Item, Reason> {
+        let spot = self.resolve(target).ok_or(Reason::Stale)?;
+        let item = self
+            .tree
+            .as_ref()
+            .and_then(|tree| tree.item(spot))
+            .ok_or(Reason::Stale)?;
+        if item.kind() == EntryKind::Unavailable {
+            return Err(Reason::Unsupported);
+        }
+        Ok(item)
+    }
+
+    fn checked_item(&self, target: &Target) -> Result<&Item, Reason> {
+        let item = self.displayed_item(target)?;
+        if item.kind() == EntryKind::Link {
+            Err(Reason::Link)
+        } else {
+            Ok(item)
+        }
+    }
+
+    /// The picked root above a nested location has no listing in this tree.
+    fn destination_folder(&self, at: &Destination<Target>) -> Result<Option<RowKey>, Reason> {
+        let tree = self.tree.as_ref().ok_or(Reason::Stale)?;
+        match at {
+            Destination::Root if tree.is_below_root() => Ok(None),
+            Destination::Root | Destination::Current => Ok(Some(tree.base)),
+            Destination::Entry(target) => {
+                if self.checked_item(target)?.kind() != EntryKind::Folder {
+                    return Err(Reason::Unsupported);
+                }
+                Ok(Some(target.key()))
+            }
+        }
+    }
+
+    /// Preview only the constraints known from displayed tokens and loaded
+    /// names. Preparation must still verify authority, identity and conflicts.
+    pub fn check(&self, operation: &Operation<Target>) -> Result<Preview, Reason> {
+        let tree = self.tree.as_ref().ok_or(Reason::Stale)?;
+        let available = |folder: Option<RowKey>, name: &OsStr| {
+            if folder.and_then(|key| tree.named(key, name)).is_some() {
+                Err(Reason::Exists)
+            } else {
+                Ok(Preview::Ready)
+            }
+        };
+        match operation {
+            Operation::NewFile { at, name } | Operation::NewFolder { at, name } => {
+                let folder = self.destination_folder(at)?;
+                validate_name(name)?;
+                available(folder, name.as_ref())
+            }
+            Operation::Rename { entry, name } | Operation::Duplicate { entry, name } => {
+                let item = self.checked_item(entry)?;
+                let rename = matches!(operation, Operation::Rename { .. });
+                if !rename && item.kind() != EntryKind::File {
+                    return Err(Reason::Unsupported);
+                }
+                if rename && item.name().to_str().is_none() {
+                    return Err(Reason::InvalidName);
+                }
+                validate_name(name)?;
+                if rename && item.name() == OsStr::new(name) {
+                    return Ok(Preview::Unchanged);
+                }
+                available(Some(entry.spot.folder), name.as_ref())?;
+                if rename
+                    && item.kind() == EntryKind::File
+                    && Path::new(item.name()).extension() != Path::new(name).extension()
+                {
+                    return Ok(Preview::ExtensionChange);
+                }
+                Ok(Preview::Ready)
+            }
+            Operation::Move { entry, to } => {
+                let item = self.checked_item(entry)?;
+                let folder = self.destination_folder(to)?;
+                if folder == Some(entry.spot.folder) {
+                    return Ok(Preview::Unchanged);
+                }
+                if item.kind() == EntryKind::Folder
+                    && let Destination::Entry(target) = to
+                {
+                    // A never-expanded destination has a row but no cached folder.
+                    let mut ancestor = Some(target.spot);
+                    while let Some(spot) = ancestor {
+                        if spot.key == entry.key() {
+                            return Err(Reason::Cycle);
+                        }
+                        ancestor = tree.row_for(spot.folder);
+                    }
+                }
+                available(folder, item.name())
+            }
+            Operation::Trash { entry } => {
+                self.checked_item(entry)?;
+                Ok(Preview::Ready)
+            }
+            Operation::Reveal { item }
+            | Operation::CopyPath { item }
+            | Operation::CopyRelativePath { item } => {
+                if let Destination::Entry(entry) = item {
+                    self.displayed_item(entry)?;
+                }
+                Ok(Preview::Ready)
+            }
+        }
+    }
+
+    /// Suggest a sibling spelling without probing disk or parsing a label.
+    pub fn suggest_duplicate(&self, entry: &Target) -> Result<String, Reason> {
+        let item = self.checked_item(entry)?;
+        if item.kind() != EntryKind::File {
+            return Err(Reason::Unsupported);
+        }
+        let tree = self.tree.as_ref().ok_or(Reason::Stale)?;
+        let name = item.name().to_str().ok_or(Reason::InvalidName)?;
+        let stem = Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or(Reason::InvalidName)?;
+        let suffix = &name[stem.len()..];
+        // Bound repeated probes even for a directory full of numbered copies.
+        for number in 1..=100 {
+            let candidate = if number == 1 {
+                format!("{stem} copy{suffix}")
+            } else {
+                format!("{stem} copy {number}{suffix}")
+            };
+            validate_name(&candidate)?;
+            if tree.named(entry.spot.folder, candidate.as_ref()).is_none() {
+                return Ok(candidate);
+            }
+        }
+        Err(Reason::Exists)
     }
 
     // Focus and selection

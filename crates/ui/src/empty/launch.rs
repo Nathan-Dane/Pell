@@ -593,6 +593,130 @@ mod tests {
         ));
     }
 
+    /// Any path, read without a disk.
+    fn pages() -> pell_views::presentation::files::Files {
+        use pell_views::presentation::{Inspection, SourcePage, files::Files};
+        Files {
+            inspect: |_| {
+                Inspection::new(|_| {
+                    Ok(SourcePage {
+                        offset: 0,
+                        more: false,
+                        spans: Vec::new(),
+                        editable: None,
+                    })
+                })
+            },
+            ..Files::native(&[])
+        }
+    }
+
+    #[test]
+    fn a_listed_file_retires_the_keys_of_an_abandoned_launch() {
+        let exits: [fn() -> Handoff; 2] = [|| Handoff::Required, || ready_file().1.handoff];
+        for exit in exits {
+            let mut keys = LaunchKeys::default();
+            // Shift changes the first symbol, and its release never matches.
+            for key in ["!", "left", "backspace"] {
+                assert!(!keys.suppress(true, &down(key, false)));
+            }
+            keys.release("1");
+            keys.exit(&exit());
+            // Files opens and a row is chosen with a key that may repeat.
+            assert!(!keys.suppress(false, &down("enter", false)));
+            assert!(keys.suppress(false, &down("left", false)));
+            assert!(keys.acknowledge(None, None).is_none());
+            // The first file has mounted. Its editor hears each repeat.
+            for key in ["left", "backspace", "!"] {
+                assert!(!keys.suppress(false, &down(key, false)), "{key}");
+                assert!(!keys.suppress(false, &down(key, true)), "{key}");
+            }
+            // The key that chose the row stays held until its release.
+            assert!(keys.suppress(false, &down("enter", false)));
+            assert!(keys.suppress(false, &down("enter", true)));
+            keys.release("enter");
+            assert!(!keys.suppress(false, &down("enter", false)));
+            assert!(!keys.suppress(false, &down("enter", true)));
+        }
+    }
+
+    #[test]
+    fn a_listed_file_leaves_no_later_system_file_waiting() -> std::io::Result<()> {
+        use pell_views::operations::OpenWork;
+        let folder = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-launch-listed-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        std::fs::write(folder.join("listed.txt"), "listed")?;
+
+        let (launch, read) = crate::FileLaunch::prepare("first".into());
+        let (_, mut sessions, pending) = crate::desktop_start(Some(launch));
+        let id = pending.expect("launch").flow.generation();
+        let mut keys = LaunchKeys::default();
+        let mut handoff = Handoff::new("X11");
+        handoff.key_down();
+        assert!(!keys.suppress(true, &down("left", false)));
+        assert!(sessions.cancel_open(id));
+        drop(read);
+        keys.exit(&handoff);
+
+        let browser = sessions.browser_mut();
+        let picker = browser.begin_choice();
+        assert!(browser.finish_choice(picker, Some(folder.clone())));
+        while let Some(work) = browser.next_work() {
+            browser.deliver(work.run());
+        }
+        let entry = sessions.browser().row(0).expect("listed.txt").target;
+        // The slow read is accepted, which acknowledges the launch at once.
+        let listed = sessions.start_listed_open(&entry, true).expect("accepted");
+        assert!(keys.acknowledge(None, None).is_none());
+
+        // A system file is read first. Nothing holds it for Continue now.
+        let system = |sessions: &mut pell_views::window::WindowSessions, name: &str| {
+            assert!(sessions.queue_system_open(name.into()));
+            let work: OpenWork = sessions.start_system_open().expect("a free slot");
+            let reply = work.execute(pages());
+            assert!(sessions.stage_system_reply(reply).is_none());
+        };
+        system(&mut sessions, "second");
+        assert!(keys.next_handoff(&mut sessions).is_none());
+        let Some((_, OpenResult::Opened(second, _))) = sessions.next_system_result() else {
+            panic!("the system file mounts as the first document")
+        };
+        sessions.add(second.into());
+
+        // The listed file follows, after a second look if the tabs changed.
+        let mut reply = listed.execute(pell_views::presentation::files::Files::native(&[]));
+        let opened = loop {
+            match sessions.finish_open(reply) {
+                OpenResult::Retry(work) => {
+                    reply = work.execute(pell_views::presentation::files::Files::native(&[]));
+                }
+                OpenResult::Opened(opened, focus) => {
+                    assert!(!focus, "another document arrived meanwhile");
+                    break opened;
+                }
+                _ => panic!("the listed file still opens"),
+            }
+        };
+        sessions.add_background(opened.into());
+
+        // A third file is not stuck behind either of them.
+        system(&mut sessions, "third");
+        assert!(keys.next_handoff(&mut sessions).is_none());
+        let Some((_, OpenResult::Opened(third, _))) = sessions.next_system_result() else {
+            panic!("the third file is delivered")
+        };
+        sessions.add_background(third.into());
+        assert_eq!(sessions.items().count(), 3);
+        assert!(!sessions.opening());
+        // And a held key repeats in the editor again.
+        assert!(!keys.suppress(false, &down("left", false)));
+        assert!(!keys.suppress(false, &down("left", true)));
+        drop(sessions);
+        std::fs::remove_dir_all(folder)
+    }
+
     #[test]
     fn launch_only_mounts_an_editor_without_a_file() {
         let (launch, _read) = crate::FileLaunch::prepare("note".into());

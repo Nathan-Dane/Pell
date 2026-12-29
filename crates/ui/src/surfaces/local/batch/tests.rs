@@ -376,9 +376,10 @@ fn glyph_admission_can_change_inside_one_device_clip() {
     cache.blur = Blur::new(Arc::new(Blocks::default()));
     let face = request(16., 16.);
     let row = Arc::new(dense_row(0, 1));
-    let origin = point(px(32.25), px(24.));
+    // At 2x this rounds to variant zero for the unpadded Blocks raster.
+    let origin = point(px(32.05), px(24.));
     // Both masks replay to 32.5, but only the second admits the first glyph.
-    for (right, visible, passes) in [(32.1, false, 0), (32.4, true, 1), (32.4, true, 0)] {
+    for (right, visible, passes) in [(32.01, false, 0), (32.4, true, 1), (32.4, true, 0)] {
         cache.blur.begin_frame();
         cache.images.used = 0;
         let mut source = Source::new(face.bounds, 2.);

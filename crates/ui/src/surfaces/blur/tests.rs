@@ -132,7 +132,7 @@ fn ordinary_ink_densities_reach_different_faces_through_the_whole_filter() {
             ColorScheme::Light,
             SurfaceRole::SpaceSheet,
             [
-                0xffffff, 0xf7f7f7, 0xefefef, 0xe9e9e9, 0xe5e5e5, 0xe3e3e3, 0xe2e2e2,
+                0xffffff, 0xf6f6f6, 0xededed, 0xe7e7e7, 0xe4e4e4, 0xe2e2e2, 0xe2e2e2,
             ],
         ),
         (

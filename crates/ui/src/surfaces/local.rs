@@ -89,11 +89,10 @@ pub(crate) enum DialogBackdrop {
 
 impl DialogBackdrop {
     fn local(self, p: Palette) -> Option<LocalSurface> {
-        let mut local = p.theme.local_surface(SurfaceRole::Dialog)?;
-        if matches!(self, Self::Settings(_)) {
-            local.ink_gain = 2.4;
+        match self {
+            Self::Question(_) => p.theme.local_surface(SurfaceRole::Dialog),
+            Self::Settings(_) => p.theme.settings_surface(),
         }
-        Some(local)
     }
 
     fn policy(self) -> MissingPolicy {
@@ -104,12 +103,10 @@ impl DialogBackdrop {
     }
 
     fn prepare(self, layer: &Layer, client: Bounds<Pixels>, scale: f32, alpha: f32) {
-        // Advance the stack even without a scrim. Settings samples the
-        // undimmed document, while questions include the dimmed backdrop.
+        // Record the dimming before filtering. Menus inherit this same scrim.
+        let (Self::Question(scrim) | Self::Settings(scrim)) = self;
         layer.append_to(client, client, scale, |source| {
-            if let Self::Question(scrim) = self {
-                source.rect(client, scrim.rgb, scrim.alpha * alpha);
-            }
+            source.rect(client, scrim.rgb, scrim.alpha * alpha);
         });
     }
 }
@@ -255,11 +252,6 @@ impl Layer {
                 // the foreground controls, which are not recorded here.
                 let next = layer.above();
                 if next.has_requests() {
-                    if let DialogBackdrop::Settings(scrim) = backdrop {
-                        next.append_clipped(window, client, |source| {
-                            source.rect(client, scrim.rgb, scrim.alpha * alpha);
-                        });
-                    }
                     next.append(window, |source| {
                         source.panel(bounds, alpha, fill);
                         source.missing(bounds);
@@ -1207,17 +1199,33 @@ mod tests {
     }
 
     #[test]
-    fn settings_samples_document_ink_before_dimming_and_questions_keep_the_scrim() {
+    fn settings_and_questions_filter_one_scrim_with_distinct_opacities() {
         use pell_design::appearance::ColorScheme;
-        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        for (scheme, dim, settings_alpha, question_alpha, settings_green, question_green) in [
+            (ColorScheme::Light, 0.30, 0.74, 0.78, 236, 245),
+            (ColorScheme::Dark, 0.36, 0.72, 0.76, 34, 36),
+        ] {
             let p = Palette::for_scheme(scheme);
-            let scrim = Color {
-                rgb: 0,
-                alpha: 0.30,
-            };
-            let settings = DialogBackdrop::Settings(scrim);
+            let scrim = Color { rgb: 0, alpha: dim };
+            let question = p.theme.decision_scrim();
             let bounds = Bounds::new(point(px(0.), px(0.)), size(px(480.), px(240.)));
-            for backdrop in [settings, DialogBackdrop::Question(p.theme.decision_scrim())] {
+            for (backdrop, expected_scrim, alpha, green) in [
+                (
+                    DialogBackdrop::Settings(scrim),
+                    scrim,
+                    settings_alpha,
+                    settings_green,
+                ),
+                (
+                    DialogBackdrop::Question(question),
+                    question,
+                    question_alpha,
+                    question_green,
+                ),
+            ] {
+                let local = backdrop.local(p).expect("dialog");
+                assert_eq!(local.recipe.fill.alpha, alpha);
+                assert_eq!(local.ink_gain, 1.);
                 let cache = Rc::new(RefCell::new(Cache {
                     blur: Blur::new(Arc::new(gpui::NoopTextSystem)),
                     images: Images::default(),
@@ -1226,7 +1234,7 @@ mod tests {
                 let base = Layer::new(cache.clone());
                 let layer = base.above();
                 let index =
-                    layer.register_with_policy(bounds, backdrop.local(p), p, 1., backdrop.policy());
+                    layer.register_with_policy(bounds, Some(local), p, 1., backdrop.policy());
                 let mut source = Source::new(bounds, 1.);
                 source.rect(
                     Bounds::new(bounds.origin, size(px(240.), px(240.))),
@@ -1235,25 +1243,29 @@ mod tests {
                 );
                 base.publish(source);
                 backdrop.prepare(&layer, bounds, 1., 1.);
-                let Face::Image { image, .. } = layer.face(index) else {
+                let Face::Image {
+                    image,
+                    width,
+                    height,
+                } = layer.face(index)
+                else {
                     panic!("missing dialog tile")
                 };
                 assert_eq!(cache.borrow().blur.passes, 1);
+                // Sample dimmed paper away from the ink and the tile boundary.
                 let bytes = image.as_bytes(0).expect("pixels");
-                let green = bytes.chunks_exact(4).map(|p| p[1]);
-                if matches!(backdrop, DialogBackdrop::Settings(_)) {
-                    let range = green.clone().max().expect("pixels") - green.min().expect("pixels");
-                    assert!(range >= 7, "{scheme:?} shift {range}");
-                } else {
-                    let Coverage::Complete(source) =
-                        &*base.0.as_ref().expect("layer").source.borrow()
-                    else {
-                        panic!("missing source")
-                    };
-                    assert!(
-                        matches!(source.ink.last(), Some(Ink::Rect(_, color)) if *color == p.theme.decision_scrim())
-                    );
-                }
+                let pixel = (height / 2 + 1) * (width + 2) + width * 3 / 4 + 1;
+                assert_eq!(bytes[pixel as usize * 4 + 1], green, "{scheme:?}");
+                let Coverage::Complete(source) = &*base.0.as_ref().expect("layer").source.borrow()
+                else {
+                    panic!("missing source")
+                };
+                let mut scrims = source.ink.iter().filter_map(|ink| match ink {
+                    Ink::Rect(rect, color) if *rect == bounds => Some(*color),
+                    _ => None,
+                });
+                assert_eq!(scrims.next(), Some(expected_scrim));
+                assert_eq!(scrims.next(), None);
             }
         }
     }

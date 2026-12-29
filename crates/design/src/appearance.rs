@@ -318,8 +318,8 @@ impl Theme {
         // row states in Files, and small shortcuts and fields in overlays.
         let (floor, ceiling, ink_gain) = match role {
             Island => (157, 96, 2.),
-            Space | SpaceSheet if self.scheme == ColorScheme::Light => (157, 255, 2.4),
-            Space | SpaceSheet => (0, 48, 0.7),
+            Space | SpaceSheet if self.scheme == ColorScheme::Light => (169, 255, 2.4),
+            Space | SpaceSheet => (0, 45, 0.64),
             Panel | Dock(_) => (190, 91, 1.9),
             Menu | Popup | Sheet | Dialog => (192, 60, 1.),
             _ => return None,
@@ -332,10 +332,10 @@ impl Theme {
         if matches!(role, Space | SpaceSheet) {
             // Blank tiles must composite to the opaque Files face. In dark
             // mode compensate for paper at 23 and cap the result at 46 to
-            // protect pressed Ember text. In light mode let more ink through.
+            // protect pressed Ember text. The light floor keeps the thumb legible.
             recipe.fill = match self.scheme {
-                ColorScheme::Light => Color::new(0xffffff, 0.70),
-                ColorScheme::Dark => Color::new(0x2e2e2e, 0.78),
+                ColorScheme::Light => Color::new(0xffffff, 0.66),
+                ColorScheme::Dark => Color::new(0x2f2f2f, 0.74),
             };
         }
         let clear = match role {
@@ -349,6 +349,17 @@ impl Theme {
             max_rgb,
             ink_gain,
         })
+    }
+
+    /// Settings uses a lighter tint than a decision over its own dimmed backdrop.
+    pub fn settings_surface(self) -> Option<LocalSurface> {
+        let mut local = self.local_surface(SurfaceRole::Dialog)?;
+        local.recipe.fill.alpha = match self.scheme {
+            ColorScheme::Light => 0.74,
+            ColorScheme::Dark => 0.72,
+        };
+        local.clear = local.recipe.fill.over(self.palette().paper);
+        Some(local)
     }
 
     /// The native compositor controls window blur. Protect unknown desktop

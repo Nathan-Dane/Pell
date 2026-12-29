@@ -242,7 +242,7 @@ fn the_next_stack_samples_the_clipped_document_scrim_and_resolved_panel_in_order
 
 #[test]
 fn settings_blank_paper_matches_ink_hidden_entirely_by_files() {
-    use pell_design::appearance::{ColorScheme, SurfaceRole, Theme};
+    use pell_design::appearance::{ColorScheme, Theme};
     let client = Bounds::new(point(px(0.), px(0.)), size(px(876.), px(700.)));
     let files = Bounds::new(point(px(8.), px(50.)), size(px(252.), px(642.)));
     for scheme in [ColorScheme::Light, ColorScheme::Dark] {
@@ -250,7 +250,7 @@ fn settings_blank_paper_matches_ink_hidden_entirely_by_files() {
             scheme,
             ..Theme::default()
         };
-        let local = theme.local_surface(SurfaceRole::Dialog).expect("dialog");
+        let local = theme.settings_surface().expect("settings");
         let p = theme.palette();
         let mut settings = request(48., 115.);
         settings.bounds.size = size(px(780.), px(470.));
@@ -261,7 +261,7 @@ fn settings_blank_paper_matches_ink_hidden_entirely_by_files() {
         settings.limits = Limits {
             low: local.min_rgb,
             high: local.max_rgb,
-            gain: 2.4,
+            gain: local.ink_gain,
         };
         let mut cache = cache();
         let mut frame = |missing: Option<Bounds<Pixels>>, hidden: bool| {
@@ -311,10 +311,9 @@ fn settings_masks_files_and_its_kernel_but_keeps_distant_ink_at_both_widths() {
         settings.missing = MissingPolicy::Settings;
         settings.fill = Color {
             rgb: 0xfafafa,
-            alpha: 0.78,
+            alpha: 0.74,
         };
         settings.limits.low = [192; 3];
-        settings.limits.gain = 2.4;
         let mut cache = cache();
         let mut frame =
             |request: Request, missing: Option<Bounds<Pixels>>, hidden, distant, passes| {
@@ -322,6 +321,7 @@ fn settings_masks_files_and_its_kernel_but_keeps_distant_ink_at_both_widths() {
                 source.rect(client, 0, 0.10);
                 source.rect(files, hidden, 1.);
                 source.rect(area(512., 300.), distant, 1.);
+                source.rect(client, 0, 0.30);
                 if let Some(bounds) = missing {
                     source.missing(bounds);
                 }

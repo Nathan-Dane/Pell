@@ -1021,8 +1021,8 @@ fn files_backgrounds_brighten_only_the_sidebar_and_protect_pressed_rows() {
             assert_eq!(glass.surface(role).fill, Color::new(rgb, alpha));
             let local = theme.local_surface(role).expect("filtered Files");
             let (bounded, filtered) = match scheme {
-                ColorScheme::Light => (0xc0c0c0, 0x9d9d9d),
-                ColorScheme::Dark => (0x404040, 0x303030),
+                ColorScheme::Light => (0xc0c0c0, 0xa9a9a9),
+                ColorScheme::Dark => (0x404040, 0x2d2d2d),
             };
             for (fill, backdrop) in [
                 (glass.surface(role).fill, bounded),
@@ -1054,8 +1054,8 @@ fn files_shows_ink_beneath_it_and_stays_readable() {
             // Check the available range here. The raster tests cover the
             // nonlinear response to individual prose densities.
             let (limit, shift) = match scheme {
-                ColorScheme::Light => (0x9d9d9d, 29),
-                ColorScheme::Dark => (0x303030, 5),
+                ColorScheme::Light => (0xa9a9a9, 29),
+                ColorScheme::Dark => (0x2d2d2d, 5),
             };
             let ink = composite(local.recipe.fill, limit);
             assert_eq!((ink & 255).abs_diff(local.clear.rgb & 255), shift);
@@ -1080,6 +1080,34 @@ fn assert_island_controls(theme: Theme, parent: u32) {
         // History, file markers and the selection glyph.
         for icon in [p.ink, p.quiet, p.accent, p.danger] {
             contrast(icon, bg, 3.);
+        }
+    }
+}
+
+#[test]
+fn settings_keeps_dialog_contrast_with_a_lighter_local_tint() {
+    use Accent::*;
+    for (scheme, alpha) in [(ColorScheme::Light, 0.74), (ColorScheme::Dark, 0.72)] {
+        for accent in [Lagoon, Ember, Rose, Fern, Nether] {
+            let theme = Theme {
+                scheme,
+                accent,
+                ..Theme::default()
+            };
+            let local = theme.settings_surface().expect("settings");
+            assert_eq!(local.recipe.fill.alpha, alpha);
+            assert_eq!(local.clear, local.recipe.fill.over(theme.palette().paper));
+            for [r, g, b] in [local.min_rgb, local.max_rgb] {
+                for face in composite_variants(local.recipe.fill, u32::from_be_bytes([0, r, g, b]))
+                {
+                    assert_local_contrast(theme, SurfaceRole::Dialog, face);
+                }
+            }
+            let high = Theme {
+                borders: BorderPolicy::HighContrast,
+                ..theme
+            };
+            assert!(high.settings_surface().is_none());
         }
     }
 }
@@ -1135,7 +1163,7 @@ fn accents_keep_neutral_containers_and_legible_actions() {
                 use SurfaceRole::*;
                 let (light, dark) = match role {
                     Island | Menu | Popup => (0.72, 0.70),
-                    Space | SpaceSheet => (0.70, 0.78),
+                    Space | SpaceSheet => (0.66, 0.74),
                     Panel | Dock(_) => (0.80, 0.78),
                     Sheet | Dialog => (0.78, 0.76),
                     _ => panic!("unexpected local face {role:?}"),

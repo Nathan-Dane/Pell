@@ -172,67 +172,23 @@ impl Builder<'_, '_> {
             })
             .child(label)
     }
-    fn menu(&mut self, panel: &Panel, i: usize) -> Div {
+    fn menu(&mut self, commands: &[TileCommand]) -> Div {
+        use TileCommand::*;
         let mut menu = div().flex().flex_col();
-        let Some(tile) = panel.tiles.get(i) else {
-            return menu;
-        };
-        if let Some(r) = &tile.reference {
-            menu =
-                menu.child(self.item(Command::Edit, l::EDIT, Icon::Edit, Action::Edit(r.clone())));
-            if let Reference::Custom(id) = r {
-                menu = menu.child(self.item(
-                    Command::Rename,
-                    l::RENAME,
-                    Icon::RenameColumn,
-                    Action::Ask(Question::Rename(*id), tile.name.clone()),
-                ));
-            }
-            menu = menu.child(self.item(
-                Command::Duplicate,
-                l::DUPLICATE,
-                Icon::Copy,
-                Action::Duplicate(r.clone(), tile.name.clone()),
-            ));
-            if let Reference::Custom(id) = r {
-                menu = menu.child(
-                    self.item(
-                        Command::Delete,
-                        l::DELETE,
-                        Icon::TableDelete,
-                        Action::Apply(Intent::Delete(*id)),
-                    )
-                    .mt(px(8.)),
-                );
-            }
-        } else {
-            menu = menu.child(self.item(
-                Command::Edit,
-                l::EDIT,
-                Icon::Edit,
-                Action::Part(self.host.tabs.styles.last_edit.unwrap_or(Part::Table)),
-            ));
-            if matches!(panel.base, Some(Reference::Custom(_))) {
-                menu = menu.child(self.item(
-                    Command::Save,
-                    l::SAVE,
-                    Icon::Save,
-                    Action::Apply(Intent::Update),
-                ));
-            }
-            menu = menu
-                .child(self.item(
-                    Command::New,
-                    l::NEW,
-                    Icon::SaveAs,
-                    Action::Ask(Question::Name, l::MY_STYLE.into()),
-                ))
-                .child(self.item(
-                    Command::Discard,
-                    l::RESET,
-                    Icon::Undo,
-                    Action::Apply(Intent::Reset),
-                ));
+        for &command in commands {
+            let (key, label, icon) = match command {
+                Edit => (Command::Edit, l::EDIT, Icon::Edit),
+                Rename => (Command::Rename, l::RENAME, Icon::RenameColumn),
+                Duplicate => (Command::Duplicate, l::DUPLICATE, Icon::Copy),
+                Delete => (Command::Delete, l::DELETE, Icon::TableDelete),
+                Save => (Command::Save, l::SAVE, Icon::Save),
+                New => (Command::New, l::NEW, Icon::SaveAs),
+                Discard => (Command::Discard, l::RESET, Icon::Undo),
+            };
+            menu = menu.child(
+                self.item(key, label, icon, Action::Tile(command))
+                    .when(command == Delete, |e| e.mt(px(8.))),
+            );
         }
         menu
     }
@@ -494,19 +450,14 @@ impl Builder<'_, '_> {
                     )),
                 )
             }
-            Question::Options(index) => (
-                172.,
-                if panel
-                    .tiles
-                    .get(*index)
-                    .is_some_and(|tile| matches!(tile.reference, Some(Reference::BuiltIn(_))))
-                {
-                    72.
-                } else {
-                    144.
-                },
-                self.menu(panel, *index),
-            ),
+            Question::Options(id) => {
+                let commands = panel.tile_commands(id);
+                (
+                    172.,
+                    if commands.len() == 2 { 72. } else { 144. },
+                    self.menu(commands),
+                )
+            }
             _ => unreachable!(),
         };
         let w = if narrow {

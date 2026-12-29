@@ -9,7 +9,7 @@ use pell_views::{
         field::Field,
         styles::{
             self, Book, Error, Intent, Offer, Outcome, Panel, Part, Publication, Reference,
-            Revision, Step, StyleId, Target, labels as l,
+            Revision, Step, StyleId, Target, TileAction, TileCommand, TileId, labels as l,
         },
     },
     table_style::{Font, Role, Style},
@@ -43,9 +43,9 @@ pub(super) struct State {
     done_focus: bool,
     opener: Option<render::Key>,
     restore: Option<render::Key>,
-    copied: Option<String>,
+    copied: Option<TileId>,
     all: bool,
-    tile_hover: Option<(usize, bool)>,
+    tile_hover: Option<(TileId, bool)>,
     hover: Option<(styles::GroupId, styles::OptionId)>,
     anchor: Option<crate::controls::panel::Motion>,
     fonts: Vec<String>,
@@ -70,7 +70,7 @@ pub(super) struct State {
 }
 #[derive(Clone)]
 enum Question {
-    Options(usize),
+    Options(TileId),
     Inheritance,
     Name,
     Colours(Role),
@@ -93,7 +93,7 @@ enum Action {
     Adjust(Box<Style>, Option<Step>, Option<Role>),
     Compact(bool),
     Scope(bool),
-    Duplicate(Reference, String),
+    Tile(TileCommand),
     Preview(bool),
 }
 #[derive(Clone, Copy)]
@@ -235,6 +235,12 @@ impl Host {
                 Ok(panel) => state.panel = Some(Arc::new(panel)),
                 Err(_) => state.error = Some(l::FAIL),
             }
+        }
+        if let Some(Question::Options(id)) = &state.question
+            && let Some(panel) = &state.panel
+            && panel.tile_commands(id).is_empty()
+        {
+            state.dismiss(window, cx);
         }
         let Some(mut grid) = self.sessions.active_table_mut() else {
             return root;
@@ -379,10 +385,7 @@ impl Host {
                 None
             };
             let result = book.apply(&panel, intent);
-            let duplicate = duplicate.map(|name| {
-                let page = book.style_page(&panel.target, &name);
-                (name, page)
-            });
+            let duplicate = duplicate.and_then(|name| book.saved_tile(&panel.target, &name));
             (book, result, duplicate)
         });
         cx.spawn_in(window, async move |host, cx| {
@@ -450,9 +453,9 @@ impl Host {
                             }
                             if live && inside {
                                 state.done_focus = saved || setting_default;
-                                if let Some((name, page)) = duplicate {
+                                if let Some((id, page)) = duplicate {
                                     state.page = page;
-                                    state.copied = Some(name);
+                                    state.copied = Some(id);
                                 }
                             }
                         }
@@ -490,6 +493,15 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         let state = &mut self.tabs.styles;
+        if let Question::Options(id) = &ask
+            && (state.busy
+                || state
+                    .panel
+                    .as_ref()
+                    .is_none_or(|p| p.tile_commands(id).is_empty()))
+        {
+            return;
+        }
         state.dismiss(window, cx);
         state.all = state
             .panel
@@ -723,8 +735,26 @@ impl Host {
                 state.all = all;
                 state.epoch += 1;
             }
-            Action::Duplicate(reference, source) => {
-                self.write_style(Intent::Duplicate(reference, source), window, cx);
+            Action::Tile(command) => {
+                let Some(Question::Options(id)) = &state.question else {
+                    return;
+                };
+                let Some(panel) = &state.panel else { return };
+                if state.busy {
+                    return;
+                }
+                let action = match panel.tile_action(id, command) {
+                    Some(TileAction::Edit(Some(r))) => Action::Edit(r),
+                    Some(TileAction::Edit(None)) => {
+                        Action::Part(state.last_edit.unwrap_or(Part::Table))
+                    }
+                    Some(TileAction::Rename(id, name)) => Action::Ask(Question::Rename(id), name),
+                    Some(TileAction::Name) => Action::Ask(Question::Name, l::MY_STYLE.into()),
+                    Some(TileAction::Apply(intent)) => Action::Apply(intent),
+                    None => Action::Cancel,
+                };
+                self.style_action(action, window, cx);
+                return;
             }
             Action::Ask(ask, value) => self.ask_style(ask, &value, window, cx),
             Action::Submit => {

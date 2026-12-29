@@ -34,7 +34,7 @@ pub(super) enum Key {
     Discard,
     Undo,
     Preview,
-    Tile(Option<Reference>, bool),
+    Tile(TileId, bool),
     Choice(Part, Option<Role>, GroupId, OptionId),
     FontEntry(Option<Role>, Option<Font>),
     Tab(Part),
@@ -245,8 +245,8 @@ impl Host {
                                 let wanted = state
                                     .copied
                                     .as_ref()
-                                    .map_or(tile.selected, |name| name == &tile.name);
-                                wanted && &tile.reference == reference
+                                    .map_or(tile.selected, |id| id == &tile.id);
+                                wanted && &tile.id == reference
                             })
                         });
                     }
@@ -576,7 +576,7 @@ impl Builder<'_, '_> {
                     | Action::Ask(..)
                     | Action::Page(_)
                     | Action::Scope(_)
-                    | Action::Duplicate(..)
+                    | Action::Tile(_)
             )
         {
             let face = face
@@ -600,18 +600,11 @@ impl Builder<'_, '_> {
                 let Some(stop) = state.stops.iter().find(|stop| stop.key == options) else {
                     return;
                 };
-                let Some(index) = state.panel.as_ref().and_then(|panel| {
-                    panel
-                        .tiles
-                        .iter()
-                        .position(|tile| Key::Tile(tile.reference.clone(), true) == options)
-                }) else {
-                    return;
-                };
+                let Key::Tile(id, _) = &options else { return };
                 state.opener = Some(options.clone());
                 state.anchor = Some(stop.motion.clone());
                 host.style_action(
-                    Action::Ask(Question::Options(index), String::new()),
+                    Action::Ask(Question::Options(id.clone()), String::new()),
                     window,
                     cx,
                 );
@@ -822,15 +815,14 @@ impl Builder<'_, '_> {
                 .count();
             for (row_index, tiles) in panel.tiles[start..start + count].chunks(3).enumerate() {
                 let mut row = div().flex().gap(px(kit::INSET)).flex_none().h(px(85.));
-                for (column, tile) in tiles.iter().enumerate() {
-                    let index = start + row_index * 3 + column;
-                    let pick = tile.reference.clone().map_or(
+                for tile in tiles {
+                    let pick = tile.id.reference().cloned().map_or(
                         Action::Part(self.host.tabs.styles.last_edit.unwrap_or(Part::Table)),
                         |r| Action::Apply(Intent::Pick(r)),
                     );
                     let face = self
                         .keyed(
-                            Key::Tile(tile.reference.clone(), false),
+                            Key::Tile(tile.id.clone(), false),
                             l::CHOICE,
                             if tile.selected {
                                 Kind::Selected
@@ -870,11 +862,16 @@ impl Builder<'_, '_> {
                     // Each button blocks the ancestor hitbox. Listen on both
                     // siblings and ignore a late leave from the other sibling.
                     let cx = self.cx;
+                    let epoch = self.host.tabs.styles.epoch;
                     let hover = |menu: bool| {
+                        let id = tile.id.clone();
                         cx.listener(move |host, on: &bool, _, cx| {
                             let slot = &mut host.tabs.styles.tile_hover;
-                            let before = *slot;
-                            update_tile_hover(slot, (index, menu), *on);
+                            if host.tabs.styles.epoch != epoch {
+                                return;
+                            }
+                            let before = slot.clone();
+                            update_tile_hover(slot, (id.clone(), menu), *on);
                             if *slot != before {
                                 cx.notify();
                             }
@@ -883,19 +880,23 @@ impl Builder<'_, '_> {
                     let face = face.when(!self.passive, |e| e.on_hover(hover(false)));
                     let state = &self.host.tabs.styles;
                     let focused = self.host.tab_navigation && state.stops.iter().any(|stop| {
-                        let same = matches!(&stop.key, Key::Tile(reference, _) if reference == &tile.reference);
+                        let same =
+                            matches!(&stop.key, Key::Tile(reference, _) if reference == &tile.id);
                         same && stop.focus.is_focused(window)
                     });
                     let show_options = self.touch && tile.selected
                         || focused
-                        || state.tile_hover.is_some_and(|(i, _)| i == index)
-                        || matches!(state.question, Some(Question::Options(n)) if n == index);
+                        || state
+                            .tile_hover
+                            .as_ref()
+                            .is_some_and(|(id, _)| id == &tile.id)
+                        || matches!(&state.question, Some(Question::Options(id)) if id == &tile.id);
                     let menu = self
                         .keyed(
-                            Key::Tile(tile.reference.clone(), true),
+                            Key::Tile(tile.id.clone(), true),
                             l::OPTIONS,
                             Kind::Quiet,
-                            Action::Ask(Question::Options(index), String::new()),
+                            Action::Ask(Question::Options(tile.id.clone()), String::new()),
                         )
                         .aria_label(l::options(&tile.name))
                         .absolute()
@@ -1038,7 +1039,7 @@ fn toggled(value: bool) -> Toggled {
     if value { Toggled::True } else { Toggled::False }
 }
 
-fn update_tile_hover(slot: &mut Option<(usize, bool)>, target: (usize, bool), entered: bool) {
+fn update_tile_hover(slot: &mut Option<(TileId, bool)>, target: (TileId, bool), entered: bool) {
     if entered {
         *slot = Some(target);
     } else if *slot == Some(target) {
@@ -1059,7 +1060,7 @@ fn reveal_row(previous: Option<usize>, current: Option<usize>, alert_added: bool
 
 #[cfg(test)]
 mod tests {
-    use super::{reveal_row, update_tile_hover, viewport_shrank};
+    use super::{TileId, reveal_row, update_tile_hover, viewport_shrank};
     use gpui::{px, size};
 
     #[test]
@@ -1087,10 +1088,13 @@ mod tests {
     #[test]
     fn nested_faces_share_their_parent_corner_centers() {
         use super::{GroupId, Key, OptionId, Part, kit};
-        let tile = Key::Tile(None, false).radius();
+        let tile = Key::Tile(TileId::Edited, false).radius();
         assert_eq!(kit::GROUP, kit::GROUP_PAD + tile);
         assert_eq!(tile, crate::controls::BUTTON_BORDER + kit::INNER);
-        assert_eq!(tile, kit::GROUP_PAD + Key::Tile(None, true).radius());
+        assert_eq!(
+            tile,
+            kit::GROUP_PAD + Key::Tile(TileId::Edited, true).radius()
+        );
         for label in [
             GroupId::DefaultFor,
             GroupId::Style,
@@ -1106,7 +1110,10 @@ mod tests {
     fn both_tile_buttons_target_the_same_options_anchor() {
         use super::Key;
         for menu in [false, true] {
-            assert!(Key::Tile(None, menu).options_key() == Some(Key::Tile(None, true)));
+            assert!(
+                Key::Tile(TileId::Edited, menu).options_key()
+                    == Some(Key::Tile(TileId::Edited, true))
+            );
         }
         assert!(Key::Field.options_key().is_none());
     }
@@ -1114,13 +1121,13 @@ mod tests {
     #[test]
     fn tile_hover_survives_crossing_onto_options() {
         let mut slot = None;
-        update_tile_hover(&mut slot, (1, false), true);
-        assert_eq!(slot, Some((1, false)));
-        update_tile_hover(&mut slot, (1, true), true);
-        update_tile_hover(&mut slot, (1, false), false);
-        assert_eq!(slot, Some((1, true)));
-        update_tile_hover(&mut slot, (1, true), false);
-        assert_eq!(slot, None);
+        update_tile_hover(&mut slot, (TileId::Edited, false), true);
+        assert!(slot == Some((TileId::Edited, false)));
+        update_tile_hover(&mut slot, (TileId::Edited, true), true);
+        update_tile_hover(&mut slot, (TileId::Edited, false), false);
+        assert!(slot == Some((TileId::Edited, true)));
+        update_tile_hover(&mut slot, (TileId::Edited, true), false);
+        assert!(slot.is_none());
     }
     #[test]
     fn unchanged_row_is_revealed_only_on_shrink() {

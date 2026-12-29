@@ -1036,7 +1036,7 @@ fn numbered_duplicates_leave_the_file_and_advance_across_pages() {
             Intent::Duplicate(Reference::BuiltIn(key("plain")), name.clone()),
         );
         assert_eq!(current.style, grid.style);
-        let page = book.style_page(&target, &name);
+        let page = book.saved_tile(&target, &name).expect("copy").1;
         assert_eq!(page, (n - 2) / PAGE);
         assert!(
             book.panel(target.clone(), page)
@@ -1051,8 +1051,9 @@ fn numbered_duplicates_leave_the_file_and_advance_across_pages() {
         .panel(target.clone(), 1)
         .expect("second gallery page")
         .tiles[0]
-        .reference
-        .clone()
+        .id
+        .reference()
+        .cloned()
         .expect("saved style on the second page");
     apply(&mut book, &target, Intent::Pick(last.clone()));
     let reopened = dir.open();
@@ -1065,7 +1066,7 @@ fn numbered_duplicates_leave_the_file_and_advance_across_pages() {
         panel
             .tiles
             .iter()
-            .any(|tile| tile.selected && tile.reference.as_ref() == Some(&last))
+            .any(|tile| tile.selected && tile.id.reference() == Some(&last))
     );
 }
 
@@ -1171,29 +1172,87 @@ fn panel_order_and_legacy_keys_are_independent_of_gallery_order() {
     let dir = Scratch::new();
     let panel = show(&dir.open(), &dir.file("a.csv", CSV));
     let expected = [
-        ("plain", Simple),
-        ("quiet", Simple),
-        ("card", Simple),
-        ("academic", Lines),
-        ("index", Lines),
-        ("grid", Lines),
-        ("squares", Lines),
-        ("editorial", Lines),
-        ("ledger", Lines),
-        ("striped", Filled),
-        ("strips", Filled),
-        ("columns", Filled),
-        ("bold", Filled),
-        ("bars", Filled),
-        ("heat", Filled),
+        ("plain", Preset::Plain, Simple),
+        ("quiet", Preset::Quiet, Simple),
+        ("card", Preset::Card, Simple),
+        ("academic", Preset::Academic, Lines),
+        ("index", Preset::Index, Lines),
+        ("grid", Preset::Grid, Lines),
+        ("squares", Preset::Squares, Lines),
+        ("editorial", Preset::Editorial, Lines),
+        ("ledger", Preset::Ledger, Lines),
+        ("striped", Preset::Striped, Filled),
+        ("strips", Preset::Strips, Filled),
+        ("columns", Preset::Columns, Filled),
+        ("bold", Preset::Bold, Filled),
+        ("bars", Preset::Bars, Filled),
+        ("heat", Preset::Heat, Filled),
     ];
     assert_eq!(panel.tiles.len(), expected.len());
-    for (tile, (name, group)) in panel.tiles.iter().zip(expected) {
+    for p in Preset::ALL {
+        assert_eq!(
+            expected
+                .iter()
+                .filter(|(_, variant, _)| *variant == p)
+                .count(),
+            1
+        );
+    }
+    for (tile, (name, variant, group)) in panel.tiles.iter().zip(expected) {
         let k = key(name);
         let p = preset(&k).expect("legacy key");
-        assert!(tile.reference == Some(Reference::BuiltIn(k)));
+        assert_eq!(p, variant);
+        assert!(tile.id == TileId::Style(Reference::BuiltIn(k)));
         assert_eq!(tile.group, group);
         assert_eq!(tile.name, p.name());
         assert_eq!(tile.style, p.style());
     }
+}
+
+#[test]
+fn tile_commands_follow_identity_across_reorder_and_reject_retired_choices() {
+    use TileCommand::*;
+    let dir = Scratch::new();
+    let file = dir.file("choices.csv", CSV);
+    let mut book = dir.open();
+    let edited = apply(
+        &mut book,
+        &file,
+        Intent::Edit(Box::new(Preset::Grid.style()), None),
+    );
+    assert_eq!(edited.tile_commands(&TileId::Edited), [Edit, New, Discard]);
+    let mut panel = apply(&mut book, &file, Intent::Save("Mine".into()));
+    let Some(Reference::Custom(id)) = panel.base else {
+        panic!("saved")
+    };
+    let custom = TileId::Style(Reference::Custom(id));
+    let builtin = TileId::Style(Reference::BuiltIn(key("plain")));
+    assert_eq!(panel.tile_commands(&builtin), [Edit, Duplicate]);
+    assert!(panel.tile_action(&builtin, Delete).is_none());
+    assert!(panel.tile_action(&TileId::Edited, Discard).is_none());
+    for tile in &mut panel.tiles {
+        tile.name = "Same".into();
+    }
+    panel.tiles.reverse();
+    assert_eq!(
+        panel.tile_commands(&custom),
+        [Edit, Rename, Duplicate, Delete]
+    );
+    let Some(TileAction::Apply(Intent::Delete(bound))) = panel.tile_action(&custom, Delete) else {
+        panic!("delete")
+    };
+    assert!(bound == id);
+    let changed = apply(
+        &mut book,
+        &file,
+        Intent::Edit(Box::new(Preset::Card.style()), None),
+    );
+    assert_eq!(
+        changed.tile_commands(&TileId::Edited),
+        [Edit, Save, New, Discard]
+    );
+    assert_eq!(book.apply(&panel, Intent::Delete(bound)), Err(Error::Stale));
+    let after = apply(&mut book, &file, Intent::Delete(id));
+    assert!(after.tile_action(&custom, Delete).is_none());
+    assert!(after.tile_action(&TileId::Edited, Save).is_none());
 }

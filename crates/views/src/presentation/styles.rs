@@ -208,7 +208,7 @@ pub struct Panel {
 #[derive(Clone)]
 pub struct Tile {
     pub group: TileGroup,
-    pub reference: Option<Reference>,
+    pub id: TileId,
     pub name: String,
     pub style: Style,
     pub selected: bool,
@@ -346,11 +346,83 @@ impl Panel {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum TileId {
+    Edited,
+    Style(Reference),
+}
+
+impl TileId {
+    pub fn reference(&self) -> Option<&Reference> {
+        match self {
+            Self::Edited => None,
+            Self::Style(reference) => Some(reference),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileCommand {
+    Edit,
+    Rename,
+    Duplicate,
+    Delete,
+    Save,
+    New,
+    Discard,
+}
+
+pub enum TileAction {
+    Edit(Option<Reference>),
+    Rename(StyleId, String),
+    Name,
+    Apply(Intent),
+}
+
+impl Panel {
+    pub fn tile_commands(&self, id: &TileId) -> &'static [TileCommand] {
+        use TileCommand::*;
+        if !self.tiles.iter().any(|tile| &tile.id == id) {
+            return &[];
+        }
+        match id {
+            TileId::Style(Reference::BuiltIn(_)) => &[Edit, Duplicate],
+            TileId::Style(Reference::Custom(_)) => &[Edit, Rename, Duplicate, Delete],
+            TileId::Edited if matches!(self.base, Some(Reference::Custom(_))) => {
+                &[Edit, Save, New, Discard]
+            }
+            TileId::Edited => &[Edit, New, Discard],
+        }
+    }
+
+    /// Recheck the live page before binding an intent. Book::apply also
+    /// checks the submitted panel revision before any library change.
+    pub fn tile_action(&self, id: &TileId, command: TileCommand) -> Option<TileAction> {
+        use TileCommand::*;
+        if !self.tile_commands(id).contains(&command) {
+            return None;
+        }
+        let tile = self.tiles.iter().find(|tile| &tile.id == id)?;
+        Some(match (command, id.reference()) {
+            (Edit, reference) => TileAction::Edit(reference.cloned()),
+            (Rename, Some(Reference::Custom(id))) => TileAction::Rename(*id, tile.name.clone()),
+            (Delete, Some(Reference::Custom(id))) => TileAction::Apply(Intent::Delete(*id)),
+            (Duplicate, Some(r)) => {
+                TileAction::Apply(Intent::Duplicate(r.clone(), tile.name.clone()))
+            }
+            (Save, _) => TileAction::Apply(Intent::Update),
+            (New, _) => TileAction::Name,
+            (Discard, _) => TileAction::Apply(Intent::Reset),
+            _ => return None,
+        })
+    }
+}
+
 impl Tile {
     fn edited(style: &Style) -> Self {
         Self {
             group: TileGroup::Yours,
-            reference: None,
+            id: TileId::Edited,
             name: labels::EDITED.into(),
             style: style.clone(),
             selected: true,
@@ -367,7 +439,7 @@ impl Panel {
                 let Some(tile) = self
                     .tiles
                     .iter()
-                    .find(|t| t.reference.as_ref() == Some(reference))
+                    .find(|t| t.id.reference() == Some(reference))
                 else {
                     return;
                 };
@@ -387,7 +459,7 @@ impl Panel {
             }
             _ => return,
         }
-        self.tiles.retain(|t| t.reference.is_some());
+        self.tiles.retain(|t| t.id != TileId::Edited);
         if self.edited {
             self.tiles.insert(0, Tile::edited(&self.style));
         } else if self.base.is_none() {
@@ -396,9 +468,9 @@ impl Panel {
         }
         for tile in &mut self.tiles {
             tile.selected = if self.edited {
-                tile.reference.is_none()
+                tile.id == TileId::Edited
             } else {
-                tile.reference == self.base
+                tile.id.reference() == self.base.as_ref()
             };
         }
     }
@@ -472,12 +544,12 @@ impl Book {
             .unwrap_or_default()
             / PAGE
     }
-    pub fn style_page(&self, target: &Target, name: &str) -> usize {
+    pub fn saved_tile(&self, target: &Target, name: &str) -> Option<(TileId, usize)> {
         self.0
             .styles(&target.0.family)
-            .position(|(_, n, _)| n == name)
-            .unwrap_or_default()
-            / PAGE
+            .enumerate()
+            .find(|(_, (_, n, _))| *n == name)
+            .map(|(index, (id, _, _))| (TileId::Style(Reference::Custom(id)), index / PAGE))
     }
     pub fn duplicate_name(&self, target: &Target, source: &str) -> String {
         let names: std::collections::HashSet<_> = self
@@ -530,7 +602,7 @@ impl Book {
             tiles.push(Tile {
                 group,
                 selected: edited.is_none() && base.as_ref() == Some(&r),
-                reference: Some(r),
+                id: TileId::Style(r),
                 name,
                 style,
             });

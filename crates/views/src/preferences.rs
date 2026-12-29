@@ -6,7 +6,7 @@
 use crate::en::preferences as en;
 pub use crate::en::preferences as labels;
 pub use pell_actions::settings::{
-    ContrastChoice, LineSpacing, Settings, StatusCounts, SystemContrast, ThemeChoice,
+    AccentChoice, ContrastChoice, LineSpacing, Settings, StatusCounts, SystemContrast, ThemeChoice,
     TransparencyChoice,
 };
 pub mod storage;

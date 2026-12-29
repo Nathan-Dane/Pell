@@ -72,6 +72,14 @@ impl Catalog {
                     ThemeChoice::Light => en::LIGHT,
                     ThemeChoice::Dark => en::DARK,
                 }),
+            accent: options(en::ACCENT, Preview::appearance, Control::Menu,
+                AccentChoice::ALL, AccentChoice::id, |value| match value {
+                    AccentChoice::Lagoon => en::LAGOON,
+                    AccentChoice::Ember => en::EMBER,
+                    AccentChoice::Rose => en::ROSE,
+                    AccentChoice::Fern => en::FERN,
+                    AccentChoice::Nether => en::NETHER,
+                }),
             contrast: options(en::CONTRAST, Preview::appearance, Control::Choice,
                 ContrastChoice::ALL, ContrastChoice::id, |value| match value {
                     ContrastChoice::FollowSystem => en::FOLLOW,
@@ -111,7 +119,7 @@ impl Catalog {
                     en::APPEARANCE,
                     None,
                     None,
-                    [theme, contrast, transparency],
+                    [theme, accent, contrast, transparency],
                 )],
             ),
             page(

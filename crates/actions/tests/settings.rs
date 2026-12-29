@@ -16,6 +16,7 @@ use std::{
 const ALWAYS_ON: Settings = Settings {
     contrast: ContrastChoice::AlwaysOn,
     theme: pell_settings::ThemeChoice::FollowSystem,
+    accent: pell_settings::AccentChoice::Lagoon,
     transparency: pell_settings::TransparencyChoice::FollowSystem,
     line_spacing: pell_settings::LineSpacing::Standard,
     status_counts: pell_settings::StatusCounts::WordsAndCharacters,
@@ -155,6 +156,10 @@ fn documents_that_cannot_be_rewritten_stay_untouched() -> io::Result<()> {
     for (text, refusal) in [
         ("version = 1 # mine\n", RewriteRefusal::Comments),
         ("version = 2\n", RewriteRefusal::NewerVersion(2)),
+        (
+            "version=1\naccent='future'\n",
+            RewriteRefusal::UnknownValue("accent"),
+        ),
         (
             "version=1\ndraft_recovery='unknown'\n",
             RewriteRefusal::UnknownValue("draft_recovery"),
@@ -391,7 +396,7 @@ fn foreign_lock_contents_are_preserved() -> io::Result<()> {
 
 #[test]
 fn checked_changes_preserve_siblings_and_require_a_new_read_after_conflict() -> io::Result<()> {
-    use settings::{LineSpacing, StatusCounts, ThemeChoice, TransparencyChoice};
+    use settings::{AccentChoice, LineSpacing, StatusCounts, ThemeChoice, TransparencyChoice};
     let folder = Folder::new()?;
     let path = folder.file();
     let initial = settings::read(&path).expect("missing");
@@ -401,14 +406,21 @@ fn checked_changes_preserve_siblings_and_require_a_new_read_after_conflict() -> 
         status_counts: StatusCounts::Words,
         transparency: TransparencyChoice::AlwaysSolid,
         folders_first: true,
+        draft_recovery: Setting::Off,
         ..ALWAYS_ON
     };
     let written = settings::change(&initial, values).expect("create");
     let expected = settings::read(&path).expect("read");
     assert_eq!(expected.settings(), values);
+    let accented = Settings {
+        accent: AccentChoice::Nether,
+        ..values
+    };
+    let written = settings::change(&written, accented).expect("change accent");
+    assert_eq!(settings::read(&path).expect("restart").settings(), accented);
     let next = Settings {
         theme: ThemeChoice::Light,
-        ..values
+        ..accented
     };
     settings::change(&written, next).expect("replace");
     assert!(matches!(

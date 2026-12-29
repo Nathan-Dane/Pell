@@ -100,6 +100,16 @@ choices! {
 }
 
 choices! {
+    AccentChoice {
+        #[default] Lagoon => "lagoon",
+        Ember => "ember",
+        Rose => "rose",
+        Fern => "fern",
+        Nether => "nether",
+    }
+}
+
+choices! {
     /// A saved preference can never weaken a system contrast request.
     ContrastChoice {
         /// Use increased contrast exactly when the system asks for it.

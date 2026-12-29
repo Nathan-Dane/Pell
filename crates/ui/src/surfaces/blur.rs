@@ -594,9 +594,13 @@ impl Filtered {
                 }
             }
         }
-        let mut output = self.face(index, fill, backdrop, limits);
-        let Output::Image { bgra, .. } = &mut output else {
-            return Output::Opaque;
+        let mut bgra = match self.face(index, fill, backdrop, limits) {
+            Output::Opaque => return Output::Opaque,
+            // Hidden ink can activate a tile without changing any safe pixel.
+            // Apply the same guard and feather to tinted blank paper.
+            Output::Clear => tint(self.paper, self.paper, fill, backdrop.saturation, limits)
+                .repeat(x.count * y.count),
+            Output::Image { bgra, .. } => bgra,
         };
         let [_, r, g, b] = fill.rgb.to_be_bytes();
         let mut visible = false;
@@ -622,7 +626,14 @@ impl Filtered {
                 }
             }
         }
-        if visible { output } else { Output::Opaque }
+        if !visible {
+            return Output::Opaque;
+        }
+        Output::Image {
+            width: x.count as u32,
+            height: y.count as u32,
+            bgra,
+        }
     }
 
     pub(super) fn face(

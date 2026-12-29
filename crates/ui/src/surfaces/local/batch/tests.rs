@@ -241,6 +241,61 @@ fn the_next_stack_samples_the_clipped_document_scrim_and_resolved_panel_in_order
 }
 
 #[test]
+fn settings_blank_paper_matches_ink_hidden_entirely_by_files() {
+    use pell_design::appearance::{ColorScheme, SurfaceRole, Theme};
+    let client = Bounds::new(point(px(0.), px(0.)), size(px(876.), px(700.)));
+    let files = Bounds::new(point(px(8.), px(50.)), size(px(252.), px(642.)));
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        let local = theme.local_surface(SurfaceRole::Dialog).expect("dialog");
+        let p = theme.palette();
+        let mut settings = request(48., 115.);
+        settings.bounds.size = size(px(780.), px(470.));
+        settings.missing = MissingPolicy::Settings;
+        settings.paper = p.paper;
+        settings.fill = local.recipe.fill;
+        settings.backdrop = local.recipe.backdrop.expect("blur");
+        settings.limits = Limits {
+            low: local.min_rgb,
+            high: local.max_rgb,
+            gain: 2.4,
+        };
+        let mut cache = cache();
+        let mut frame = |missing: Option<Bounds<Pixels>>, hidden: bool| {
+            let mut source = Source::new(client, 2.);
+            if let Some(bounds) = missing {
+                source.missing(bounds);
+            }
+            if hidden {
+                source.rect(files, p.ink, 1.);
+            }
+            cache.blur.begin_frame();
+            cache.images.used = 0;
+            render(&mut cache, 1, &source, &[settings]).remove(0)
+        };
+        assert!(matches!(frame(None, false), Face::Clear));
+        assert!(matches!(frame(Some(client), false), Face::Opaque));
+        let Face::Image { image: blank, .. } = frame(Some(files), false) else {
+            panic!("missing guarded paper")
+        };
+        let Face::Image { image: hidden, .. } = frame(Some(files), true) else {
+            panic!("missing filtered paper")
+        };
+        let pixels = blank.as_bytes(0).expect("blank tile");
+        assert_eq!(
+            pixels,
+            hidden.as_bytes(0).expect("filtered tile"),
+            "{scheme:?}"
+        );
+        assert_eq!(pixels[1], (settings.fill.rgb & 255) as u8);
+        assert_eq!(pixels[pixels.len() - 3], (local.clear.rgb & 255) as u8);
+    }
+}
+
+#[test]
 fn settings_masks_files_and_its_kernel_but_keeps_distant_ink_at_both_widths() {
     use pell_design::placement::ModalPanel;
     for width in [740., 876.] {

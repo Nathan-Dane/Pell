@@ -119,10 +119,11 @@ pub fn create_stage(path: &std::path::Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::{
         Foundation::{GENERIC_READ, GENERIC_WRITE},
-        Storage::FileSystem::DELETE,
+        Storage::FileSystem::{DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ},
     };
     File::options()
         .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
         .write(true)
         .create_new(true)
         .open(path)

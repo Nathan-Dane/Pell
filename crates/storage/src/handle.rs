@@ -13,8 +13,29 @@ pub(crate) struct Handle {
     full: Option<pell_file_metadata::FileIdentity>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_QUERY_ON_DIRECTORY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 impl Handle {
+    #[cfg(test)]
+    pub(crate) fn fail_next_query(directory: bool) {
+        FAIL_QUERY_ON_DIRECTORY.set(Some(directory));
+    }
+
     pub(crate) fn from_file(file: File) -> io::Result<Self> {
+        Self::identify(file).map_err(opened_error)
+    }
+
+    fn identify(file: File) -> io::Result<Self> {
+        #[cfg(test)]
+        if let Some(directory) = FAIL_QUERY_ON_DIRECTORY.get()
+            && file.metadata()?.is_dir() == directory
+        {
+            FAIL_QUERY_ON_DIRECTORY.set(None);
+            return Err(io::ErrorKind::NotFound.into());
+        }
         Ok(Self {
             #[cfg(unix)]
             file: same_file::Handle::from_file(file)?,
@@ -53,6 +74,15 @@ impl Handle {
     #[cfg(all(windows, test))]
     pub(crate) fn set_full(&mut self, source: Option<&Self>) {
         self.full = source.and_then(|handle| handle.full);
+    }
+}
+
+/// A query on an open object cannot establish that its name is missing.
+pub(crate) fn opened_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::NotFound {
+        io::Error::other(error)
+    } else {
+        error
     }
 }
 

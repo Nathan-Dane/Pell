@@ -20,6 +20,21 @@ pub enum Preset {
     Heat,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum TileGroup {
+    Yours,
+    Simple,
+    Lines,
+    Filled,
+}
+
+pub(crate) struct Metadata {
+    pub key: &'static str,
+    pub group: TileGroup,
+    name: &'static str,
+    position: u8,
+}
+
 impl Preset {
     pub const ALL: [Self; 15] = [
         Self::Plain,
@@ -39,24 +54,44 @@ impl Preset {
         Self::Heat,
     ];
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Plain => "Plain",
-            Self::Quiet => "Quiet",
-            Self::Card => "Card",
-            Self::Academic => "Academic",
-            Self::Index => "Index",
-            Self::Striped => "Striped",
-            Self::Columns => "Columns",
-            Self::Strips => "Strips",
-            Self::Grid => "Grid",
-            Self::Squares => "Squares",
-            Self::Editorial => "Editorial",
-            Self::Ledger => "Ledger",
-            Self::Bold => "Bold",
-            Self::Bars => "Bars",
-            Self::Heat => "Heat map",
+    pub(crate) fn metadata(self) -> Metadata {
+        use TileGroup::*;
+        let (key, name, group, position) = match self {
+            Self::Plain => ("plain", "Plain", Simple, 0),
+            Self::Quiet => ("quiet", "Quiet", Simple, 1),
+            Self::Card => ("card", "Card", Simple, 2),
+            Self::Academic => ("academic", "Academic", Lines, 3),
+            Self::Index => ("index", "Index", Lines, 4),
+            Self::Grid => ("grid", "Grid", Lines, 5),
+            Self::Squares => ("squares", "Squares", Lines, 6),
+            Self::Editorial => ("editorial", "Editorial", Lines, 7),
+            Self::Ledger => ("ledger", "Ledger", Lines, 8),
+            Self::Striped => ("striped", "Striped", Filled, 9),
+            Self::Strips => ("strips", "Strips", Filled, 10),
+            Self::Columns => ("columns", "Columns", Filled, 11),
+            Self::Bold => ("bold", "Bold", Filled, 12),
+            Self::Bars => ("bars", "Bars", Filled, 13),
+            Self::Heat => ("heat", "Heat map", Filled, 14),
+        };
+        Metadata {
+            key,
+            name,
+            group,
+            position,
         }
+    }
+
+    pub fn name(self) -> &'static str {
+        self.metadata().name
+    }
+
+    pub(crate) fn panel_order() -> [Self; Self::ALL.len()] {
+        let mut presets = Self::ALL;
+        presets.sort_unstable_by_key(|p| {
+            let m = p.metadata();
+            (m.group, m.position)
+        });
+        presets
     }
 
     pub fn style(self) -> Style {

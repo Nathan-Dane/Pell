@@ -1164,3 +1164,36 @@ fn same_named_installed_and_builtin_faces_require_a_choice() {
     assert_eq!(entries.len(), 2);
     assert!(submitted_font(&entries, "Serif").is_none());
 }
+
+#[test]
+fn panel_order_and_legacy_keys_are_independent_of_gallery_order() {
+    use TileGroup::*;
+    let dir = Scratch::new();
+    let panel = show(&dir.open(), &dir.file("a.csv", CSV));
+    let expected = [
+        ("plain", Simple),
+        ("quiet", Simple),
+        ("card", Simple),
+        ("academic", Lines),
+        ("index", Lines),
+        ("grid", Lines),
+        ("squares", Lines),
+        ("editorial", Lines),
+        ("ledger", Lines),
+        ("striped", Filled),
+        ("strips", Filled),
+        ("columns", Filled),
+        ("bold", Filled),
+        ("bars", Filled),
+        ("heat", Filled),
+    ];
+    assert_eq!(panel.tiles.len(), expected.len());
+    for (tile, (name, group)) in panel.tiles.iter().zip(expected) {
+        let k = key(name);
+        let p = preset(&k).expect("legacy key");
+        assert!(tile.reference == Some(Reference::BuiltIn(k)));
+        assert_eq!(tile.group, group);
+        assert_eq!(tile.name, p.name());
+        assert_eq!(tile.style, p.style());
+    }
+}

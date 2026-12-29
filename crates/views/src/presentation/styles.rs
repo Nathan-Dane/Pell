@@ -1,7 +1,7 @@
 //! Portable table panel. Only worker jobs own disk access. A presented choice
 //! binds both the opaque file identity and the revision it was offered for.
 pub use crate::en::styles as labels;
-use crate::table_style::{Preset, Style};
+use crate::table_style::{Preset, Style, TileGroup};
 use crate::{
     operations::OpenId,
     surface::Builtin,
@@ -155,7 +155,7 @@ impl Target {
             family: key("tables"),
             kind: Key::new(kind).ok()?,
             file,
-            fallback: key("plain"),
+            fallback: key(Preset::Plain.metadata().key),
         }))
     }
     pub fn kind(&self) -> &str {
@@ -167,32 +167,10 @@ impl Target {
     }
 }
 
-const PRESETS: [(&str, Preset); 15] = {
-    use Preset::*;
-    [
-        ("plain", Plain),
-        ("quiet", Quiet),
-        ("card", Card),
-        ("academic", Academic),
-        ("index", Index),
-        ("grid", Grid),
-        ("squares", Squares),
-        ("editorial", Editorial),
-        ("ledger", Ledger),
-        ("striped", Striped),
-        ("strips", Strips),
-        ("columns", Columns),
-        ("bold", Bold),
-        ("bars", Bars),
-        ("heat", Heat),
-    ]
-};
-
 fn preset(k: &Key) -> Result<Preset, Error> {
-    PRESETS
-        .iter()
-        .find(|(name, _)| *name == k.as_str())
-        .map(|(_, p)| *p)
+    Preset::ALL
+        .into_iter()
+        .find(|p| p.metadata().key == k.as_str())
         .ok_or(Error::UnknownStyle)
 }
 fn decode(value: &Value) -> Result<Style, Error> {
@@ -229,7 +207,7 @@ pub struct Panel {
 }
 #[derive(Clone)]
 pub struct Tile {
-    pub group: &'static str,
+    pub group: TileGroup,
     pub reference: Option<Reference>,
     pub name: String,
     pub style: Style,
@@ -371,7 +349,7 @@ impl Panel {
 impl Tile {
     fn edited(style: &Style) -> Self {
         Self {
-            group: labels::YOURS,
+            group: TileGroup::Yours,
             reference: None,
             name: labels::EDITED.into(),
             style: style.clone(),
@@ -564,19 +542,13 @@ impl Book {
                 .styles(&target.0.family)
                 .skip(page.saturating_mul(PAGE));
             for (id, _, _) in saved.by_ref().take(PAGE) {
-                add(labels::YOURS, Reference::Custom(id))?;
+                add(TileGroup::Yours, Reference::Custom(id))?;
             }
             saved.next().is_some()
         };
-        for (i, (name, _)) in PRESETS.iter().enumerate() {
-            add(
-                match i {
-                    0..3 => labels::SIMPLE,
-                    3..9 => labels::LINES,
-                    _ => labels::FILLED,
-                },
-                Reference::BuiltIn(key(name)),
-            )?;
+        for preset in Preset::panel_order() {
+            let metadata = preset.metadata();
+            add(metadata.group, Reference::BuiltIn(key(metadata.key)))?;
         }
         let current_session = self.1.as_ref() == Some(&target);
         Ok(Panel {
@@ -602,9 +574,9 @@ impl Book {
             if trimmed.chars().count() > 24 || trimmed.is_empty() {
                 return Err(Error::Invalid);
             }
-            if PRESETS
+            if Preset::ALL
                 .iter()
-                .any(|(_, p)| p.name().eq_ignore_ascii_case(trimmed))
+                .any(|p| p.name().eq_ignore_ascii_case(trimmed))
             {
                 return Err(Error::NameTaken);
             }

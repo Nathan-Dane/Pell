@@ -953,7 +953,7 @@ impl Builder<'_, '_> {
                                 .items_center()
                                 .pl(px(4.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(group),
+                                .child(l::tile_group(group)),
                         );
                 }
                 self.push(block.child(strip));

@@ -167,3 +167,13 @@ pub fn files(kind: &str) -> String {
 pub fn reset_set(label: &str) -> String {
     format!("Reset {}", label.to_lowercase())
 }
+
+pub fn tile_group(group: crate::table_style::TileGroup) -> &'static str {
+    use crate::table_style::TileGroup::*;
+    match group {
+        Yours => YOURS,
+        Simple => SIMPLE,
+        Lines => LINES,
+        Filled => FILLED,
+    }
+}

@@ -411,20 +411,29 @@ fn publish_replacement<'a>(
 /// A picker hint only. Bound the scan even in very large folders. Publication
 /// must still use exclusive creation, including on case-insensitive volumes.
 pub fn suggest_copy(path: &Path) -> Option<PathBuf> {
-    let dir = parent_path(path).ok()?;
+    let entries = fs::read_dir(parent_path(path).ok()?).ok()?;
+    copy_hint(path, entries.map(|entry| entry.map(|e| e.file_name())))
+}
+
+fn copy_hint(
+    path: &Path,
+    entries: impl Iterator<Item = io::Result<std::ffi::OsString>>,
+) -> Option<PathBuf> {
+    const LIMIT: usize = 8192;
+    let dir = path.parent()?;
     let stem = path.file_stem()?.to_str()?;
     let suffix = match path.extension() {
         Some(ext) => format!(".{}", ext.to_str()?),
         None => String::new(),
     };
     let mut names = std::collections::HashSet::new();
-    for entry in fs::read_dir(dir).ok()?.take(8192) {
-        let name = entry.ok()?.file_name();
+    for entry in entries.take(LIMIT) {
+        let name = entry.ok()?;
         if let Some(name) = name.to_str() {
             names.insert(name.to_lowercase());
         }
     }
-    for n in 2..=8194 {
+    for n in 2..=LIMIT + 2 {
         let name = format!("{stem} {n}{suffix}");
         if !names.contains(&name.to_lowercase()) {
             let candidate = dir.join(name);
@@ -1532,6 +1541,9 @@ mod tests {
         let dir = temp.path().canonicalize()?;
         let path = dir.join("Note.md");
         assert_eq!(suggest_copy(&path), Some(dir.join("Note 2.md")));
+        // Simulate a case-sensitive directory even on the default macOS volume.
+        let names = [Ok("NOTE 2.MD".into())].into_iter();
+        assert_eq!(copy_hint(&path, names), Some(dir.join("Note 3.md")));
         fs::write(dir.join("NOTE 2.MD"), "other")?;
         fs::create_dir(dir.join("Note 3.md"))?;
         let hint = suggest_copy(&path).expect("free suggestion");

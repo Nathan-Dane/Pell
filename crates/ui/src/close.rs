@@ -36,6 +36,10 @@ fn answer_locked(busy: bool, answer: CloseAnswer) -> bool {
     busy && matches!(answer, CloseAnswer::Discard)
 }
 
+fn focus_save_after_picker(command: Option<FileCommand>, warning: bool, refused: bool) -> bool {
+    command.is_some() && !warning && !refused
+}
+
 fn detail_offset(offset: Pixels, lines: f32, limit: Pixels) -> Pixels {
     let line = (offset.as_f32() / DETAIL_LINE).round();
     px((line + lines) * DETAIL_LINE).clamp(-limit, px(0.))
@@ -349,11 +353,12 @@ impl Host {
         let Some(decision) = self.file_lifecycle.decision() else {
             return;
         };
-        // After a disk warning, saving may be refused. Return to the safe answer.
-        let focus = if self.save_refusal().is_none()
-            && self.disk_warning().is_none()
-            && self.leave_save_command(decision.request()).is_some()
-        {
+        // Returning to Cancel prevents another Return from reopening the picker.
+        let focus = if focus_save_after_picker(
+            self.leave_save_command(decision.request()),
+            self.disk_warning().is_some(),
+            self.save_refusal().is_some(),
+        ) {
             &dialog.save
         } else {
             &dialog.cancel
@@ -962,6 +967,16 @@ fn wheel_accumulates_a_full_line_and_clears_outward_motion_at_an_edge() {
 
 #[test]
 fn cancel_remains_available_during_the_picker_and_write() {
+    assert!(!focus_save_after_picker(
+        Some(FileCommand::SaveAs),
+        false,
+        true
+    ));
+    assert!(focus_save_after_picker(
+        Some(FileCommand::SaveAs),
+        false,
+        false
+    ));
     for phase in [
         FilePhase::Picking(FileKind::SaveAs),
         saving(Path::new("copy.md")),

@@ -2657,3 +2657,56 @@ fn parked_uncertainty_stays_with_its_owner_through_repeated_close_and_cancel() {
     }
     assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
 }
+
+#[test]
+fn cancel_during_copy_retires_only_the_close_after_an_unclear_create() {
+    let mut p = Presenter::untitled();
+    insert(&mut p, "draft");
+    let mut flow = FileLifecycle::default();
+    let Transition::Confirm(d) = Decision::start(&mut p, Continuation::Close) else {
+        panic!("dirty")
+    };
+    let request = d.request();
+    flow.set_decision(d);
+    flow.open_menu();
+    let job = select(&mut flow, &p, "original.md");
+    let mut files = FILES;
+    let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
+        unreachable!()
+    };
+    fixture.create =
+        |_, _| Err(pell_actions::files::SaveError::Unclear(ErrorKind::AlreadyExists.into()).into());
+    assert!(matches!(
+        flow.deliver_document(job.execute(files), &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    assert_eq!(
+        failure(&flow),
+        Some(FileError::Unclear(ErrorKind::AlreadyExists))
+    );
+    assert!(flow.review().is_none());
+    assert!(p.pending_close() == Some(request));
+    let copy = select(&mut flow, &p, "copy.md");
+    assert!(matches!(
+        flow.take_decision()
+            .expect("pending close")
+            .answer(&mut p, request, CloseAnswer::Cancel),
+        Transition::Stay
+    ));
+    flow.dismiss();
+    insert(&mut p, "later ");
+    assert!(matches!(
+        finish(&mut flow, &mut p, copy),
+        FileCompletion::Saved
+    ));
+    assert_eq!(p.destination(), Some(Path::new("copy.md")));
+    assert_eq!(on_disk("copy.md").as_deref(), Some("draft"));
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    let refusal = p.save_refusal().expect("original remains unclear");
+    assert_eq!(refusal.original.name(), "original.md");
+    assert_eq!(refusal.message(), labels::COPY_UNCLEAR);
+    assert!(matches!(
+        Decision::start(&mut p, Continuation::Close),
+        Transition::Confirm(_)
+    ));
+}

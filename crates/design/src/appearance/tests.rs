@@ -398,8 +398,8 @@ fn solid_fallback_uses_the_effective_fills_and_sizes() {
     for (role, radius, inset, light, dark) in [
         (Window, 0., 0., 0xfafafa, 0x1b1b1b),
         (Island, 10., 3., 0xffffff, 0x292929),
-        (Space, 12., 5., 0xebebeb, 0x202020),
-        (SpaceSheet, 12., 5., 0xebebeb, 0x202020),
+        (Space, 12., 5., 0xffffff, 0x292929),
+        (SpaceSheet, 12., 5., 0xffffff, 0x292929),
         (Dock(DockSide::Left), 0., 12., 0xebebeb, 0x202020),
         (Sheet, 0., 12., 0xf7f7f7, 0x252525),
         (Popup, 10., 12., 0xfdfdfd, 0x2b2b2b),
@@ -436,7 +436,7 @@ fn translucent_backdrops_keep_the_window_glass_and_frost_distinct() {
         (SurfaceRole::Panel, Color::new(0xebebeb, 0.80), 24., 1.3),
         (
             SurfaceRole::SpaceSheet,
-            Color::new(0xebebeb, 0.80),
+            Color::new(0xffffff, 0.80),
             24.,
             1.3,
         ),
@@ -538,11 +538,10 @@ fn the_sidebar_keeps_island_border_policy_with_its_own_geometry_and_shadow() {
             };
             let island = theme.surface(SurfaceRole::Island);
             let space = theme.surface(SurfaceRole::Space);
-            assert_ne!(space.fill, island.fill);
+            assert_eq!(space.fill, island.fill);
             assert_ne!(space.shadow, island.shadow);
             assert_eq!(
                 SurfaceRecipe {
-                    fill: island.fill,
                     geometry: island.geometry,
                     shadow: island.shadow,
                     shadow_details: island.shadow_details,
@@ -999,6 +998,61 @@ fn a_docked_sidebar_shows_the_desktop_through_the_window_tint_and_stays_readable
 }
 
 #[test]
+fn files_backgrounds_brighten_only_the_sidebar_and_protect_pressed_rows() {
+    use SurfaceRole::*;
+    for (scheme, rgb, panel, alpha, native, bound) in [
+        (
+            ColorScheme::Light,
+            0xffffff,
+            0xebebeb,
+            0.80,
+            0.50,
+            Underlay::Light { min_channel: 192 },
+        ),
+        (
+            ColorScheme::Dark,
+            0x292929,
+            0x202020,
+            0.78,
+            0.60,
+            Underlay::Dark { max_channel: 64 },
+        ),
+    ] {
+        let theme = Theme {
+            scheme,
+            accent: Accent::Ember,
+            ..Theme::default()
+        };
+        let glass = Theme {
+            material: Material::Translucent(bound),
+            ..theme
+        };
+        for role in [Panel, Dock(DockSide::Left), Dock(DockSide::Right)] {
+            assert_eq!(theme.surface(role).fill, Color::opaque(panel));
+            assert_eq!(glass.surface(role).fill, Color::new(panel, alpha));
+        }
+        assert_eq!(theme.blurred_surface(Space).fill, Color::new(rgb, native));
+        for role in [Space, SpaceSheet] {
+            assert_eq!(theme.surface(role).fill, Color::opaque(rgb));
+            assert_eq!(glass.surface(role).fill, Color::new(rgb, alpha));
+            let local = theme.local_surface(role).expect("filtered Files");
+            let (bounded, filtered) = match scheme {
+                ColorScheme::Light => (0xc0c0c0, 0xbebebe),
+                ColorScheme::Dark => (0x404040, 0x5b5b5b),
+            };
+            for (fill, backdrop) in [
+                (glass.surface(role).fill, bounded),
+                (local.recipe.fill, filtered),
+            ] {
+                for face in composite_variants(fill, backdrop) {
+                    assert_local_contrast(theme, role, face);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn files_shows_ink_beneath_it_and_stays_readable() {
     for (scheme, role, density, visible) in [
         (ColorScheme::Light, SurfaceRole::SpaceSheet, 0.15, 8),
@@ -1014,7 +1068,10 @@ fn files_shows_ink_beneath_it_and_stays_readable() {
         let local = theme.local_surface(role).expect("standard contrast");
         assert_eq!(
             local.recipe.fill.rgb,
-            theme.surface_recipe(role, true).fill.rgb
+            match scheme {
+                ColorScheme::Light => 0xffffff,
+                ColorScheme::Dark => 0x212121,
+            }
         );
         let low = u32::from_be_bytes([0, local.min_rgb[0], local.min_rgb[1], local.min_rgb[2]]);
         let high = u32::from_be_bytes([0, local.max_rgb[0], local.max_rgb[1], local.max_rgb[2]]);

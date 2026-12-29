@@ -326,7 +326,13 @@ impl Theme {
             ColorScheme::Light => ([floor; 3], [255; 3]),
             ColorScheme::Dark => ([0; 3], [ceiling; 3]),
         };
-        let recipe = self.surface_recipe(role, true);
+        let mut recipe = self.surface_recipe(role, true);
+        // Local blur can reach 91 per channel, above the 64 allowed for
+        // bounded glass. Keep the tinted face at or below 46 so pressed
+        // current rows retain 4.5:1 contrast with Ember text.
+        if self.scheme == ColorScheme::Dark && matches!(role, Space | SpaceSheet) {
+            recipe.fill.rgb = 0x212121;
+        }
         let clear = match role {
             Island => self.blurred_surface(Island).fill,
             _ => recipe.fill.over(self.palette().paper),
@@ -537,8 +543,10 @@ impl Theme {
             (Dark, Window) => (0x1b1b1b, 0.92),
             (Light, Island) => (0xffffff, 0.72),
             (Dark, Island) => (0x292929, 0.70),
-            (Light, Space | SpaceSheet | Panel | Dock(_)) => (0xebebeb, 0.80),
-            (Dark, Space | SpaceSheet | Panel | Dock(_)) => (0x202020, 0.78),
+            (Light, Space | SpaceSheet) => (0xffffff, 0.80),
+            (Dark, Space | SpaceSheet) => (0x292929, 0.78),
+            (Light, Panel | Dock(_)) => (0xebebeb, 0.80),
+            (Dark, Panel | Dock(_)) => (0x202020, 0.78),
             (Light, Menu | Popup) => (0xfdfdfd, 0.72),
             (Dark, Menu | Popup) => (0x2b2b2b, 0.70),
             (Light, Sheet) => (0xf7f7f7, 0.78),

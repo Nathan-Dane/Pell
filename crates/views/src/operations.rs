@@ -1405,6 +1405,9 @@ impl FileDelivery {
     }
 }
 
+/// New and Open with file support keep the previous note in its tab.
+/// Any future replacement of a file must first use the shared close check,
+/// attempt-bound recovery question and final verification.
 pub enum Continuation {
     Close,
     New,

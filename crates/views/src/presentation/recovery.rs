@@ -46,4 +46,51 @@ impl Presenter {
         };
         editor.session.actions.refresh_protection().map(Ok)
     }
+
+    fn draft_session(&mut self) -> Option<&mut pell_actions::Session> {
+        let Model::Editor(e) = &mut self.0 else {
+            return None;
+        };
+        Some(&mut e.session.actions)
+    }
+
+    pub(crate) fn secure_copy(
+        &mut self,
+        attempt: u64,
+        id: OpenId,
+    ) -> Result<SecureRequest, Rejection> {
+        let session = self.draft_session().ok_or(Rejection::Stale)?;
+        session.secure(attempt, id, session.snapshot())
+    }
+
+    pub(crate) fn secured_copy(
+        &mut self,
+        request: SecureRequest,
+    ) -> Result<Option<Secured>, Rejection> {
+        self.draft_session()
+            .ok_or(Rejection::Stale)?
+            .secured(request)
+    }
+
+    pub(crate) fn cancel_copy(&mut self, request: SecureRequest) {
+        if let Some(session) = self.draft_session() {
+            session.cancel_secure(request)
+        }
+    }
+
+    pub(crate) fn still_secured(&mut self, attempt: u64, id: OpenId, copy: Secured) -> bool {
+        self.draft_session()
+            .is_some_and(|s| s.still_secured(attempt, id, copy))
+    }
+
+    /// An ordinary comparison can change this without invalidating Discard.
+    pub(crate) fn recovery_candidate(&self) -> bool {
+        matches!(&self.0, Model::Editor(e)
+            if e.pane.composition.is_none()
+            && e.session.disk_notice.is_none()
+            && e.session.disk_conflict.is_none()
+            && !self.close_copy_only()
+            && e.session.save_refusal.as_ref().is_some_and(|s| !s.entries.is_empty()))
+            && !self.original_unavailable()
+    }
 }

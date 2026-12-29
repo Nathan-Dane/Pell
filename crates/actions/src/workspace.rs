@@ -1,6 +1,6 @@
 //! Open items outlive their activation. The host supplies the portable item
 //! type so Actions never needs to know how a note or inspection is presented.
-use crate::{OpenId, Snapshot};
+use crate::{OpenId, Snapshot, draft::Secured};
 mod jobs;
 use jobs::Jobs;
 
@@ -32,6 +32,7 @@ enum Choice {
     Pending,
     Saved,
     Discard,
+    CloseAnyway(Secured),
 }
 
 struct Answer {
@@ -52,7 +53,8 @@ impl Answer {
         if self.choice == Choice::Pending {
             return Some(CloseStep::Stale);
         }
-        (needs_confirmation && self.choice != Choice::Discard).then_some(CloseStep::Stale)
+        (needs_confirmation && !matches!(self.choice, Choice::Discard | Choice::CloseAnyway(_)))
+            .then_some(CloseStep::Stale)
     }
 }
 
@@ -258,9 +260,25 @@ impl<T> Workspace<T> {
     /// Only a live, accepted prompt may update the evidence it answered.
     /// Editing the document ends the attempt, even if its text was restored.
     pub fn accept_close(&mut self, snapshot: Snapshot, evidence: u64, discarded: bool) {
+        self.record_answer(
+            snapshot,
+            evidence,
+            if discarded {
+                Choice::Discard
+            } else {
+                Choice::Saved
+            },
+        );
+    }
+
+    pub fn accept_secured(&mut self, snapshot: Snapshot, evidence: u64, secured: Secured) -> bool {
+        self.record_answer(snapshot, evidence, Choice::CloseAnyway(secured))
+    }
+
+    fn record_answer(&mut self, snapshot: Snapshot, evidence: u64, choice: Choice) -> bool {
         let active = self.active_id();
         let Some(close) = &mut self.closing else {
-            return;
+            return false;
         };
         if close.reviewing == active
             && let Some(answer) = close.answers.iter_mut().find(|a| Some(a.owner) == active)
@@ -268,12 +286,36 @@ impl<T> Workspace<T> {
             && answer.choice == Choice::Pending
         {
             answer.evidence = evidence;
-            answer.choice = if discarded {
-                Choice::Discard
-            } else {
-                Choice::Saved
-            };
+            answer.choice = choice;
+            return true;
         }
+        false
+    }
+
+    /// A repeated close cannot start a second question after an answer.
+    pub fn reviewing_close(&self) -> bool {
+        self.closing.as_ref().is_some_and(|c| {
+            c.reviewing == self.active_id()
+                && !c.answers.iter().any(|a| {
+                    Some(a.owner) == c.reviewing
+                        && !matches!(a.choice, Choice::Clean | Choice::Pending)
+                })
+        })
+    }
+
+    /// Only the last step needs a second read, across all accepted copies.
+    pub fn verification_set(&self) -> Vec<Secured> {
+        let Some(close) = self.closing.as_ref().filter(|c| c.pending.is_empty()) else {
+            return Vec::new();
+        };
+        close
+            .answers
+            .iter()
+            .filter_map(|a| match a.choice {
+                Choice::CloseAnyway(copy) => Some(copy),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn finish_close(&mut self) -> CloseStep {
@@ -285,6 +327,14 @@ impl<T> Workspace<T> {
     pub fn finish_close_checked(
         &mut self,
         state: impl Fn(&T) -> Option<(Snapshot, u64, bool)>,
+    ) -> CloseStep {
+        self.finish_verified(state, |_, _, _| false)
+    }
+
+    pub fn finish_verified(
+        &mut self,
+        state: impl Fn(&T) -> Option<(Snapshot, u64, bool)>,
+        mut valid: impl FnMut(OpenId, &mut T, Secured) -> bool,
     ) -> CloseStep {
         if self.writer().is_some() || self.opening() {
             return CloseStep::Stale;
@@ -301,13 +351,18 @@ impl<T> Workspace<T> {
             return CloseStep::Review(next);
         }
         let mut answers = close.answers.iter();
-        for (id, item) in &self.items {
+        for (id, item) in &mut self.items {
             if (close.window || Some(*id) == close.reviewing)
                 && let Some(live) = state(item)
             {
                 let Some(answer) = answers.next().filter(|a| a.owner == *id) else {
                     return CloseStep::Stale;
                 };
+                if let Choice::CloseAnyway(copy) = answer.choice
+                    && !valid(*id, item, copy)
+                {
+                    return CloseStep::Changed(*id);
+                }
                 if let Some(step) = answer.refusal(live) {
                     return step;
                 }

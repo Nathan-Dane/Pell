@@ -13,7 +13,7 @@ use std::{
 };
 
 const READER_LIMIT: usize = 4;
-const CHECK_BUDGET: Duration = Duration::from_secs(2);
+pub(super) const CHECK_BUDGET: Duration = Duration::from_secs(2);
 static READERS: AtomicUsize = AtomicUsize::new(0);
 
 struct Slot;
@@ -58,6 +58,10 @@ pub struct CloseCheck {
 }
 
 impl CloseCheck {
+    pub(crate) fn attempt(self) -> u64 {
+        self.id
+    }
+
     pub fn deadline(self) -> Instant {
         self.deadline
     }
@@ -114,6 +118,7 @@ pub(crate) struct Checking {
     tabs: Vec<Tab>,
     next: usize,
     running: Vec<usize>,
+    announced: bool,
 }
 
 impl Checking {
@@ -210,7 +215,17 @@ impl WindowSessions {
             tabs,
             next: 0,
             running: Vec::new(),
+            announced: false,
         });
+        self.close_notice = None;
+        self.start_checkpoints(
+            check,
+            if scope == CloseScope::Tab {
+                origin
+            } else {
+                None
+            },
+        );
         Ok(check)
     }
 
@@ -223,10 +238,33 @@ impl WindowSessions {
             return false;
         }
         if !attempt.matches(self) {
-            self.checking = None;
+            self.cancel_close_check();
             return false;
         }
         true
+    }
+
+    /// Return the current notice and whether to announce it this time.
+    pub fn close_wait_notice(
+        &mut self,
+        check: CloseCheck,
+        now: Instant,
+    ) -> Option<(&'static str, bool)> {
+        let attempt = self.checking.as_mut().filter(|a| a.check == check)?;
+        if now < check.deadline - CHECK_BUDGET + Duration::from_millis(150) || now >= check.deadline
+        {
+            return None;
+        }
+        let reading = !attempt.running.is_empty()
+            || attempt.tabs[attempt.next..]
+                .iter()
+                .any(|t| t.result.is_some());
+        let label = if reading {
+            crate::en::file::CHECKING_FILES
+        } else {
+            crate::en::file::SAVING_RECOVERY
+        };
+        Some((label, !std::mem::replace(&mut attempt.announced, true)))
     }
 
     /// Keep polling while work is available. On Wait, resume after a reply
@@ -235,6 +273,7 @@ impl WindowSessions {
         if !self.live_check(check) {
             return ClosePoll::Stale;
         }
+        let securing = self.poll_checkpoints(now >= check.deadline);
         let attempt = self.checking.as_mut().expect("live check");
         if now < check.deadline {
             while let Some(tab) = attempt.tabs.get(attempt.next) {
@@ -254,7 +293,7 @@ impl WindowSessions {
                 }
                 attempt.next += 1;
             }
-            if !attempt.running.is_empty() {
+            if securing || !attempt.running.is_empty() {
                 return ClosePoll::Wait;
             }
         }

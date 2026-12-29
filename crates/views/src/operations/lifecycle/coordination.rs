@@ -150,7 +150,7 @@ impl WindowSessions {
         if self.holds_review(owner) || !self.workspace.reserve_write(job.id) {
             return Err(flow.refuse(FileError::Busy));
         }
-        self.checking = None;
+        self.cancel_close_check();
         self.rechecks.retire(owner);
         Ok(WriteWork {
             job,
@@ -177,7 +177,7 @@ impl WindowSessions {
             *flow = FileLifecycle::default();
             return None;
         };
-        let deciding = flow.decision().is_some();
+        let previous = flow.decision().map(Decision::request);
         let result = flow.deliver_document(delivery, presenter)?;
         if matches!(
             result,
@@ -185,9 +185,16 @@ impl WindowSessions {
         ) && let Some((snapshot, evidence, _)) = presenter.close_state()
         {
             self.workspace.accept_close(snapshot, evidence, false);
-        } else if deciding && flow.decision().is_none() && matches!(result, FileCompletion::Failed)
+        } else if previous.is_some()
+            && flow.decision().is_none()
+            && matches!(result, FileCompletion::Failed)
         {
             self.end_attempt(flow);
+        }
+        if let Some(previous) = previous
+            && Some(owner) == active
+        {
+            self.renew_after_save(flow, previous, std::time::Instant::now());
         }
         if Some(owner) != active && matches!(result, FileCompletion::Failed) {
             self.parked.insert(owner, std::mem::take(flow));
@@ -284,10 +291,11 @@ impl WindowSessions {
 
     fn reserve_read(&mut self, request: Request) -> Result<OpenWork, Request> {
         let foreground = request.listed.as_ref().is_none_or(|r| r.foreground);
+        self.abort_close_wait();
         if !self.workspace.reserve_read(request.id, foreground) {
             return Err(request);
         }
-        self.checking = None;
+        self.cancel_close_check();
         Ok(OpenWork {
             request,
             targets: self.targets(),
@@ -479,7 +487,10 @@ impl WindowSessions {
         request: CloseRequest,
         answer: CloseAnswer,
     ) -> Transition {
-        let Some(Screen::Example(presenter)) = self.active_mut() else {
+        if self.checking_close() || self.waiting_for_copy() {
+            return Transition::Confirm(decision);
+        }
+        let Some(Screen::Example(presenter)) = self.workspace.active_mut() else {
             return Transition::Confirm(decision);
         };
         let transition = decision.answer(presenter, request, answer);
@@ -506,7 +517,8 @@ impl WindowSessions {
         if self.system.waiting.len() >= 1024 {
             return false;
         }
-        self.checking = None;
+        self.abort_close_wait();
+        self.cancel_close_check();
         self.yield_focus();
         let origin = self.focus_origin();
         let id = super::next_generation();

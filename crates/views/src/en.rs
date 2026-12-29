@@ -29,6 +29,9 @@ pub const SAVE_BEFORE_OPEN: &str = "Save before opening another file?";
 pub const CLOSE_DOCUMENT: &str = "Close this document?";
 pub const START_NEW: &str = "Start a new note?";
 pub const OPEN_ANOTHER: &str = "Open another file?";
+pub const CLOSE_ANYWAY: &str = "Close anyway";
+pub const KEEP_RECOVERY: &str = "Close anyway keeps a recovery copy of this text. Discard doesn't.";
+pub const CHOOSE_RECOVERY: &str = "Choose Save As to keep a copy, Close anyway to keep a recovery copy, or Discard to keep neither.";
 pub const DISCARD_DOCUMENT: &str = "Discard closes this document without keeping a recovery copy. It won't delete the files listed here.";
 pub const DISCARD_UNSAVED_CHANGES: &str = "Discard unsaved changes?";
 pub const CLOSE_WARNING: &str = "Discarding edits permanently loses your unsaved changes.";
@@ -414,6 +417,9 @@ pub mod file {
     pub const CLOSE_COMPOSING: &str = "Finish entering the current text, then close again.";
     pub const CLOSE_STOPPED: &str =
         "Closing stopped because you kept working. Close again when you're ready.";
+    pub const SAVING_RECOVERY: &str = "Saving a recovery copy…";
+    pub const RECOVERY_UNCONFIRMED: &str =
+        "Nothing was closed. Pell couldn't confirm the recovery copy.";
     pub const CHECKING_FILES: &str = "Checking open files…";
     pub const CLOSE_CHANGED: &str =
         "This note changed while you were closing. Close again to check it.";

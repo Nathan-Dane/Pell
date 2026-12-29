@@ -5224,10 +5224,22 @@ fn close_check_waits_for_recovery_even_without_file_reads() {
     use pell_actions::draft::{Keeper, Setting};
     let root = std::env::temp_dir()
         .canonicalize()
-        .unwrap()
+        .expect("temporary directory")
         .join(format!("pell-close-secure-{}", std::process::id()));
     std::fs::create_dir(&root).expect("fresh directory");
-    let keeper = Keeper::start(root.join("drafts"), || Ok(Setting::On), || {}).expect("keeper");
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut first = true;
+    let keeper = Keeper::start(
+        root.join("drafts"),
+        move || {
+            if std::mem::take(&mut first) {
+                gate.recv_timeout(Duration::from_secs(10)).expect("release");
+            }
+            Ok(Setting::On)
+        },
+        || {},
+    )
+    .expect("keeper");
     let mut w = WindowSessions::new_with_keeper(Screen::Example(opened()), keeper);
     let p = editor(w.active_mut());
     insert(p, "new");
@@ -5240,7 +5252,56 @@ fn close_check_waits_for_recovery_even_without_file_reads() {
     let check = w.begin_close_check(CloseScope::Window, now).expect("check");
     let first = w.poll_close_check(check, now);
     w.cancel_close_check();
+    release.send(()).expect("release");
     drop(w);
     let _ = std::fs::remove_dir_all(root);
     assert!(matches!(first, ClosePoll::Wait));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn unsettled_save_as_cannot_clear_a_close_check_conflict() {
+    use pell_actions::draft::{Keeper, Setting};
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .expect("temporary directory")
+        .join(format!("pell-close-conflict-{}", std::process::id()));
+    std::fs::create_dir(&root).expect("fresh directory");
+    for changed in [true, false] {
+        let keeper = Keeper::start(root.join("drafts"), || Ok(Setting::On), || {}).expect("keeper");
+        let mut w = WindowSessions::new_with_keeper(Screen::Example(opened()), keeper);
+        if changed {
+            install("bound", INITIAL)
+        } else {
+            DISK.with_borrow_mut(|d| d.deny_probe = true)
+        }
+        checked_close(&mut w, CloseScope::Window, 1);
+        DISK.with_borrow_mut(|d| {
+            d.deny_probe = false;
+            d.unsettled = true
+        });
+        let Transition::Confirm(d) = w.close_decision() else {
+            panic!("copy only")
+        };
+        let mut flow = FileLifecycle::default();
+        flow.set_decision(d);
+        flow.open_menu();
+        let job = select(&mut flow, editor(w.active_mut()), "copy");
+        let reply = w.start_write(&mut flow, job).expect("copy").execute(FILES);
+        assert!(matches!(
+            w.deliver_write(&mut flow, reply),
+            Some((_, FileCompletion::Saved))
+        ));
+        assert!(flow.renewal_deadline().is_none());
+        assert!(
+            !flow
+                .decision()
+                .expect("renewed question")
+                .request()
+                .offers_close_anyway()
+        );
+        w.end_attempt(&mut flow);
+    }
+    let _ = std::fs::remove_dir_all(root);
 }

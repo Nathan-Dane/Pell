@@ -1,8 +1,15 @@
 //! The host supplies one shared keeper and drives a finite pass on each wake.
 use super::{OpenId, Presenter, Screen, WindowSessions};
-use pell_actions::draft::{Keeper, Protection, RestoredDraft, Unprotected};
-use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use crate::{CloseStep, operations::CloseCheck, presentation::CloseRequest};
+use pell_actions::{
+    Rejection,
+    draft::{Keeper, Protection, RestoredDraft, SecureRequest, Secured, Unprotected},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::mpsc::{Receiver, TryRecvError},
+    time::{Duration, Instant},
+};
 
 pub(super) struct Recovery {
     keeper: Keeper,
@@ -160,5 +167,253 @@ impl Recovery {
             first: 0,
             labels: HashMap::new(),
         }
+    }
+}
+
+const VERIFY_LIMIT: Duration = Duration::from_secs(2);
+
+enum Checkpoint {
+    Busy,
+    Pending(SecureRequest),
+    Exact(SecureRequest, Secured),
+}
+
+impl Checkpoint {
+    fn withdraw(self, p: &mut Presenter) {
+        if let Self::Pending(request) | Self::Exact(request, _) = self {
+            p.cancel_copy(request);
+        }
+    }
+
+    fn poll(&mut self, p: &mut Presenter, attempt: u64, id: OpenId) -> Result<bool, Rejection> {
+        match *self {
+            Self::Busy => match p.secure_copy(attempt, id) {
+                Ok(request) => *self = Self::Pending(request),
+                Err(Rejection::Busy) => (),
+                Err(error) => return Err(error),
+            },
+            Self::Pending(request) => {
+                if let Some(copy) = p.secured_copy(request)? {
+                    *self = Self::Exact(request, copy);
+                }
+            }
+            Self::Exact(..) => (),
+        }
+        Ok(!matches!(self, Self::Exact(..)))
+    }
+}
+
+struct Verification {
+    deadline: Instant,
+    reply: Receiver<std::io::Result<()>>,
+}
+
+pub(super) struct CloseDrafts {
+    check: CloseCheck,
+    copies: HashMap<OpenId, Checkpoint>,
+    verification: Option<Verification>,
+    renewal: Option<u64>,
+    withheld: HashSet<OpenId>,
+}
+
+impl CloseDrafts {
+    // All three gates (offer, answer and commit) require the same live facts.
+    pub(super) fn eligible(&self, id: OpenId, p: &mut Presenter) -> Option<Secured> {
+        if self.withheld.contains(&id) {
+            return None;
+        }
+        let Checkpoint::Exact(_, copy) = *self.copies.get(&id)? else {
+            return None;
+        };
+        (p.recovery_candidate() && p.still_secured(self.check.attempt(), id, copy)).then_some(copy)
+    }
+}
+
+impl WindowSessions {
+    pub(crate) fn start_checkpoints(&mut self, check: CloseCheck, only: Option<OpenId>) {
+        let mut copies = HashMap::new();
+        if self.recovery.as_ref().is_some_and(|r| !r.keeper.paused()) {
+            for (id, screen) in self.workspace.items() {
+                if only.is_none_or(|owner| owner == id)
+                    && matches!(screen, Screen::Example(p) if p.recovery_candidate())
+                {
+                    copies.insert(id, Checkpoint::Busy);
+                }
+            }
+        }
+        self.close_drafts = Some(CloseDrafts {
+            check,
+            copies,
+            verification: None,
+            renewal: None,
+            withheld: HashSet::new(),
+        });
+        self.poll_checkpoints(false);
+    }
+
+    /// Retry capacity on wakes. Never promote a late reply at the deadline.
+    pub(crate) fn poll_checkpoints(&mut self, expired: bool) -> bool {
+        let Some(drafts) = &mut self.close_drafts else {
+            return false;
+        };
+        if drafts.copies.is_empty() {
+            return false;
+        }
+        let paused = self.recovery.as_ref().is_none_or(|r| r.keeper.paused());
+        let mut waiting = false;
+        for (id, screen) in self.workspace.iter_mut() {
+            let Some(copy) = drafts.copies.get_mut(&id) else {
+                continue;
+            };
+            let Screen::Example(p) = screen else { continue };
+            if matches!(copy, Checkpoint::Exact(..)) {
+                continue;
+            }
+            if !expired
+                && !paused
+                && p.recovery_candidate()
+                && let Ok(pending) = copy.poll(p, drafts.check.attempt(), id)
+            {
+                waiting |= pending;
+            } else if let Some(copy) = drafts.copies.remove(&id) {
+                copy.withdraw(p);
+            }
+        }
+        waiting
+    }
+
+    pub(crate) fn renewing(&self, request: CloseRequest) -> bool {
+        self.close_drafts
+            .as_ref()
+            .is_some_and(|d| d.renewal == Some(request.id()))
+    }
+
+    pub(crate) fn end_renewal(&mut self) {
+        if let Some(d) = &mut self.close_drafts {
+            d.renewal = None;
+        }
+    }
+
+    pub(crate) fn waiting_for_copy(&self) -> bool {
+        self.close_drafts
+            .as_ref()
+            .is_some_and(|d| d.renewal.is_some() || d.verification.is_some())
+    }
+
+    pub(crate) fn renew_checkpoint(
+        &mut self,
+        previous: CloseRequest,
+        request: CloseRequest,
+    ) -> bool {
+        let Some(id) = self.active_id() else {
+            return false;
+        };
+        let Some(drafts) = &mut self.close_drafts else {
+            return false;
+        };
+        let Some(Screen::Example(p)) = self.workspace.active_mut() else {
+            return false;
+        };
+        // An unsettled Save As can rebind the document and clear the
+        // presenter's staged check. That does not clear this walk's finding.
+        if previous.has_check_reason() {
+            drafts.withheld.insert(id);
+        }
+        if drafts.withheld.contains(&id)
+            || !p.recovery_candidate()
+            || drafts.eligible(id, p).is_some()
+        {
+            return false;
+        }
+        if let Some(old) = drafts.copies.insert(id, Checkpoint::Busy) {
+            old.withdraw(p);
+        }
+        if !self.poll_checkpoints(false) {
+            return false;
+        }
+        self.close_drafts.as_mut().expect("active walk").renewal = Some(request.id());
+        true
+    }
+
+    pub(super) fn withdraw_checkpoints(&mut self) {
+        let Some(mut drafts) = self.close_drafts.take() else {
+            return;
+        };
+        if drafts.copies.is_empty() {
+            return;
+        }
+        for (id, screen) in self.workspace.iter_mut() {
+            if let Some(copy) = drafts.copies.remove(&id)
+                && let Screen::Example(p) = screen
+            {
+                copy.withdraw(p);
+            }
+        }
+    }
+
+    pub(crate) fn eligible_copy(&mut self, request: CloseRequest) -> Option<Secured> {
+        let id = self.active_id()?;
+        let Screen::Example(p) = self.workspace.active_mut()? else {
+            return None;
+        };
+        if p.pending_close() != Some(request)
+            || p.newer_input(request)
+            || !request.matches_evidence(p)
+        {
+            return None;
+        }
+        self.close_drafts.as_ref()?.eligible(id, p)
+    }
+
+    /// A visible button stays in its original position if authority is lost.
+    pub fn close_anyway_enabled(&mut self, request: CloseRequest) -> bool {
+        request.offers_close_anyway() && self.eligible_copy(request).is_some()
+    }
+
+    pub fn verification_deadline(&self) -> Option<Instant> {
+        Some(self.close_drafts.as_ref()?.verification.as_ref()?.deadline)
+    }
+
+    /// Poll after the last answer, on Keeper wakes and at the independent
+    /// deadline. None means wait. Old timers cannot advance another walk.
+    pub fn poll_finish_close(&mut self, check: CloseCheck, now: Instant) -> Option<CloseStep> {
+        if self.checking.is_some()
+            || !self.workspace.is_closing()
+            || matches!(self.active(), Some(Screen::Example(p)) if p.pending_close().is_some())
+            || self.close_drafts.as_ref().is_none_or(|d| d.check != check)
+        {
+            return Some(CloseStep::Stale);
+        }
+        let drafts = self.close_drafts.as_mut()?;
+        if let Some(verification) = &drafts.verification {
+            if now < verification.deadline {
+                match verification.reply.try_recv() {
+                    Ok(Ok(())) => return Some(self.commit_close(true)),
+                    Err(TryRecvError::Empty) => return None,
+                    _ => (),
+                }
+            }
+        } else {
+            let answers = self.workspace.verification_set();
+            if answers.is_empty() {
+                return Some(self.finish_close());
+            }
+            if let Some(recovery) = &self.recovery
+                && let Ok(reply) = recovery.keeper.verify_again(&answers)
+            {
+                drafts.verification = Some(Verification {
+                    deadline: now + VERIFY_LIMIT,
+                    reply,
+                });
+                return None;
+            }
+        }
+        self.cancel_close();
+        self.close_notice = Some(crate::en::file::RECOVERY_UNCONFIRMED);
+        Some(CloseStep::Stale)
+    }
+
+    pub fn take_close_notice(&mut self) -> Option<&'static str> {
+        self.close_notice.take()
     }
 }

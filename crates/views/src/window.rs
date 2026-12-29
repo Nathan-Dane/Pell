@@ -69,7 +69,7 @@ impl Screen {
         matches!(self, Self::Example(p) if p.needs_confirmation())
     }
 
-    fn close_state(&self) -> Option<(pell_actions::Snapshot, u64, bool)> {
+    pub(crate) fn close_state(&self) -> Option<(pell_actions::Snapshot, u64, bool)> {
         match self {
             Self::Example(p) => p.close_state(),
             Self::Inspection(_) => None,
@@ -100,6 +100,8 @@ pub struct WindowSessions {
     browser: Browser,
     listed: Vec<files::Pending>,
     recovery: Option<recovery::Recovery>,
+    close_drafts: Option<recovery::CloseDrafts>,
+    pub(crate) close_notice: Option<&'static str>,
 }
 
 impl WindowSessions {
@@ -121,6 +123,8 @@ impl WindowSessions {
             browser: Browser::default(),
             listed: Vec::new(),
             recovery: None,
+            close_drafts: None,
+            close_notice: None,
         }
     }
 
@@ -139,7 +143,8 @@ impl WindowSessions {
     /// Paste and table edits can start before the first revision change.
     /// Use active() to inspect the screen while waiting for a close check.
     pub fn active_mut(&mut self) -> Option<&mut Screen> {
-        self.checking = None;
+        self.cancel_close_check();
+        self.abort_close_wait();
         self.workspace.active_mut()
     }
 
@@ -161,7 +166,16 @@ impl WindowSessions {
 
     /// Retire only preflight reads, never a captured close or a live question.
     pub fn cancel_close_check(&mut self) {
-        self.checking = None;
+        if self.checking.take().is_some() {
+            self.withdraw_checkpoints();
+        }
+    }
+
+    pub(crate) fn abort_close_wait(&mut self) {
+        if self.waiting_for_copy() {
+            self.cancel_close();
+            self.close_notice = Some(crate::en::file::CLOSE_CHANGED);
+        }
     }
 
     pub fn active_id(&self) -> Option<OpenId> {
@@ -216,6 +230,7 @@ impl WindowSessions {
         let closing = self.workspace.is_closing();
         let activated = self.workspace.activate(id);
         if closing && !self.workspace.is_closing() {
+            self.withdraw_checkpoints();
             self.clear_staged_questions();
         }
         activated
@@ -239,6 +254,7 @@ impl WindowSessions {
     }
 
     fn add_labeled(&mut self, screen: Screen, label: Option<String>) -> OpenId {
+        self.abort_close_wait();
         self.invalidate_close_check();
         self.retire_question();
         self.cancel_table_move();
@@ -247,6 +263,7 @@ impl WindowSessions {
         id
     }
     pub fn add_background(&mut self, screen: Screen) -> OpenId {
+        self.abort_close_wait();
         self.invalidate_close_check();
         self.retire_question();
         let id = self.workspace.add_background(screen);
@@ -392,6 +409,7 @@ impl WindowSessions {
     }
     fn invalidate_close_check(&mut self) {
         self.checking = None;
+        self.withdraw_checkpoints();
         if self.workspace.is_closing() {
             self.clear_staged_questions();
         }
@@ -426,14 +444,33 @@ impl WindowSessions {
     /// Called only after accepting the active document. A live question
     /// cannot serve as its own answer.
     pub fn finish_close(&mut self) -> CloseStep {
+        if self.verification_deadline().is_some() || !self.workspace.verification_set().is_empty() {
+            return CloseStep::Stale;
+        }
+        self.commit_close(false)
+    }
+
+    fn commit_close(&mut self, verified: bool) -> CloseStep {
         if self.checking.is_some() {
             return CloseStep::Stale;
         }
         if matches!(self.active(), Some(Screen::Example(p)) if p.pending_close().is_some()) {
             return CloseStep::Stale;
         }
-        let step = self.workspace.finish_close_checked(Screen::close_state);
+        let drafts = self.close_drafts.as_ref();
+        let step = self
+            .workspace
+            .finish_verified(Screen::close_state, |id, screen, copy| {
+                let Screen::Example(p) = screen else {
+                    return false;
+                };
+                verified && drafts.is_some_and(|d| d.eligible(id, p) == Some(copy))
+            });
+        if matches!(step, CloseStep::Changed(_)) {
+            self.close_notice = Some(crate::en::file::CLOSE_CHANGED);
+        }
         if !self.workspace.is_closing() {
+            self.withdraw_checkpoints();
             self.clear_staged_questions();
         }
         if let CloseStep::Removed(id) = &step {

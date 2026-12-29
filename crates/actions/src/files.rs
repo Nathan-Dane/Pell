@@ -36,6 +36,11 @@ enum Evidence {
 }
 
 impl DiskVersion {
+    /// Bind an editable version only through the pin's checked descent.
+    pub fn bind(pin: &PinnedFile) -> io::Result<Self> {
+        pin.listed().bind().map(Self::native)
+    }
+
     fn native(version: save::Version) -> Self {
         Self(Arc::new(Evidence::Native(version)))
     }

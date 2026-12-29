@@ -11,6 +11,12 @@ use crate::presentation::{CloseAnswer, CloseRequest};
 use crate::window::{Screen, WindowSessions};
 use std::{collections::VecDeque, path::PathBuf};
 
+use crate::presentation::sidebar::Target;
+use pell_actions::{
+    browse::{BrowseError, ListedFile, PinnedFile},
+    command::{Access, Definition},
+};
+
 type Targets = Vec<(OpenId, OpenTarget)>;
 
 #[must_use]
@@ -26,7 +32,47 @@ impl WriteWork {
     }
 }
 
+struct ListedRequest {
+    target: Target,
+    file: ListedFile,
+    pin: Option<PinnedFile>,
+    foreground: bool,
+}
+
+impl ListedRequest {
+    fn read(
+        &mut self,
+        files: Files,
+        targets: &Targets,
+        loaded: Option<Opened>,
+    ) -> Result<ReadOutcome, FileError> {
+        if self.pin.is_none() {
+            self.pin = Some(self.file.open().map_err(|error| match error {
+                BrowseError::Missing | BrowseError::NotFolder | BrowseError::Replaced => {
+                    FileError::Gone
+                }
+                BrowseError::Unsupported => FileError::UnsupportedFile,
+                _ => FileError::Read,
+            })?);
+        }
+        let pin = self.pin.as_ref().expect("activated file");
+        if let Some(id) =
+            OpenTarget::listed_owner(pin, targets).map_err(crate::operations::owner_error)?
+        {
+            return Ok(ReadOutcome::Activate(id));
+        }
+        let item = match loaded {
+            Some(item) => item,
+            None => files
+                .open_pinned(pin)
+                .map_err(crate::operations::read_error)?,
+        };
+        Ok(ReadOutcome::Opened(item))
+    }
+}
+
 struct Request {
+    listed: Option<Box<ListedRequest>>,
     id: u64,
     path: std::path::PathBuf,
     source: ReadSource,
@@ -160,6 +206,7 @@ impl WindowSessions {
         }
         self.system.yield_focus();
         let request = Request {
+            listed: None,
             id: job.id,
             path: job.path,
             source,
@@ -171,8 +218,59 @@ impl WindowSessions {
         Ok(work)
     }
 
+    pub const OPEN_LISTED: Definition = Definition {
+        id: "files.open_listed",
+        access: &[Access::Open],
+        purpose: "Open a displayed file or return its existing tab.",
+    };
+    pub const REFRESH_FILES: Definition = Definition {
+        id: "files.refresh",
+        access: &[Access::View],
+        purpose: "Refresh the displayed folder listings.",
+    };
+
+    fn focus_origin(&self) -> Option<ReadSource> {
+        match self.file_source() {
+            super::FileSource::Document(p) => p.draft_target().map(ReadSource::Document),
+            super::FileSource::Inspection(i) => Some(ReadSource::Page(i.page_id())),
+            super::FileSource::Empty => Some(ReadSource::Empty),
+        }
+    }
+
+    pub fn start_listed_open(
+        &mut self,
+        target: &Target,
+        focus: bool,
+    ) -> Result<OpenWork, FileError> {
+        let file = self
+            .browser()
+            .resolve_file(target)
+            .ok_or(FileError::Stale)?;
+        let source = if focus {
+            self.focus_origin().ok_or(FileError::Unavailable)?
+        } else {
+            ReadSource::Empty
+        };
+        let request = Request {
+            id: super::next_generation(),
+            path: file.label(),
+            source,
+            listed: Some(Box::new(ListedRequest {
+                target: *target,
+                file,
+                pin: None,
+                foreground: focus,
+            })),
+        };
+        if focus {
+            self.system.yield_focus();
+        }
+        self.reserve_read(request).map_err(|_| FileError::Busy)
+    }
+
     fn reserve_read(&mut self, request: Request) -> Result<OpenWork, Request> {
-        if !self.workspace.reserve_open(request.id) {
+        let foreground = request.listed.as_ref().is_none_or(|r| r.foreground);
+        if !self.workspace.reserve_read(request.id, foreground) {
             return Err(request);
         }
         Ok(OpenWork {
@@ -200,7 +298,27 @@ impl WindowSessions {
         } = reply;
         let id = request.id;
         let recheck = outcome.is_ok() && !same_targets(&checked, &targets);
-        let Some(focus) = self.workspace.resolve_open(id, recheck) else {
+        let grant = self.workspace.resolve_open(id, recheck);
+        let mut request = request;
+        let mut eligible = true;
+        if (grant.is_none() || !recheck)
+            && let Some(listed) = request.listed.take()
+        {
+            let current = self.browser().current_location(listed.target);
+            eligible = listed.foreground
+                && current
+                && self.browser().resolve_file(&listed.target).is_some();
+            if let Some(pin) = listed.pin {
+                self.browser_mut().release_pin(pin);
+            }
+            if current
+                && grant.is_some()
+                && matches!(outcome, Err(FileError::Gone | FileError::UnsupportedFile))
+            {
+                self.browser_mut().refresh();
+            }
+        }
+        let Some(focus) = grant else {
             return OpenResult::Ignore;
         };
         // A competing read may have installed the very same object. Recheck
@@ -220,6 +338,7 @@ impl WindowSessions {
         let current = self.file_source();
         let focus =
             focus
+                && eligible
                 && match request.source {
                     ReadSource::System => {
                         matches!(current, super::FileSource::Empty)
@@ -246,6 +365,10 @@ fn same_targets(before: &[(OpenId, OpenTarget)], now: &[(OpenId, OpenTarget)]) -
 }
 
 impl OpenWork {
+    pub fn generation(&self) -> u64 {
+        self.request.id
+    }
+
     /// Run on the file worker, including every retry.
     pub fn execute(self, files: Files) -> OpenReply {
         let Self {
@@ -253,7 +376,11 @@ impl OpenWork {
             targets,
             loaded,
         } = self;
-        let outcome = read(files, &request.path, &targets, loaded);
+        let mut request = request;
+        let outcome = match &mut request.listed {
+            Some(listed) => listed.read(files, &targets, loaded),
+            None => read(files, &request.path, &targets, loaded),
+        };
         OpenReply {
             request,
             outcome,
@@ -345,16 +472,13 @@ impl WindowSessions {
             return false;
         }
         self.yield_focus();
-        let origin = match self.file_source() {
-            super::FileSource::Document(p) => p.draft_target().map(ReadSource::Document),
-            super::FileSource::Inspection(i) => Some(ReadSource::Page(i.page_id())),
-            super::FileSource::Empty => Some(ReadSource::Empty),
-        };
+        let origin = self.focus_origin();
         let id = super::next_generation();
         self.system.focus = origin.map(|origin| (id, origin));
         self.system.waiting.push_back(Request {
             id,
             path,
+            listed: None,
             source: ReadSource::System,
         });
         true

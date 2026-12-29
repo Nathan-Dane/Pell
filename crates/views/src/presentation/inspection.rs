@@ -116,6 +116,7 @@ impl ReadEffect {
 }
 
 pub struct Inspection {
+    held: Option<pell_actions::files::HeldWindows>,
     ticket: u64,
     index: u64,
     read: Option<Box<Reader>>,
@@ -159,6 +160,10 @@ fn page_end(page: &SourcePage) -> u64 {
 }
 
 impl Inspection {
+    pub(super) fn from_reader(reader: pell_actions::files::PageReader) -> Self {
+        Self::with_reader(Read::Native(reader))
+    }
+
     pub fn from_path(path: PathBuf) -> Self {
         let source_path = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
         let reader = pell_actions::files::PageReader::new(path);
@@ -206,6 +211,7 @@ impl Inspection {
     fn with_reader(read: Read) -> Self {
         let ticket = ticket();
         Self {
+            held: None,
             ticket,
             index: 0,
             read: Some(Box::new(Reader {
@@ -233,7 +239,9 @@ impl Inspection {
     }
 
     pub fn file_details(&self) -> Option<FileDetails<'_>> {
-        self.path.as_deref().map(FileDetails::inspection)
+        let mut details = FileDetails::inspection(self.path.as_deref()?);
+        details.reader = self.held.as_ref();
+        Some(details)
     }
 
     // A filename hint in the page UI never changes recognition of raw bytes.
@@ -393,6 +401,9 @@ impl Inspection {
             self.content.raw = self.content.raw.or(content.raw);
             self.content.oversized |= content.oversized;
         }
+        if let Read::Native(reader) = &effect.read.source {
+            self.held = reader.current().cloned();
+        }
         self.read = Some(effect.read);
         self.result = Some(result);
         true
@@ -426,6 +437,7 @@ impl Inspection {
         let presenter = copy.take()?;
         self.ticket = ticket();
         self.read = None;
+        self.held = None;
         self.path = None;
         Some(presenter)
     }

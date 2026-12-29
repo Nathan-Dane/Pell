@@ -46,7 +46,7 @@ pub enum ReadError {
 /// One cursor per inspection. Open lazily on the background worker and
 /// keep the handle across pages so a changed source can be detected.
 pub struct PageReader {
-    source: Source,
+    source: Option<Source>,
     reader: Option<HeldWindows>,
 }
 
@@ -80,7 +80,7 @@ impl PageReader {
 
     fn from_source(source: Source) -> Self {
         Self {
-            source,
+            source: Some(source),
             reader: None,
         }
     }
@@ -90,11 +90,22 @@ impl PageReader {
         Self::from_source(Source::Script(script))
     }
 
+    pub fn current(&self) -> Option<&HeldWindows> {
+        self.reader.as_ref()
+    }
+
     pub fn held(&mut self) -> Result<HeldWindows, ReadError> {
         if let Some(reader) = &self.reader {
             return Ok(reader.clone());
         }
-        let reader = HeldWindows::new(self.source.open().map_err(classify)?);
+        let reader = HeldWindows::new(
+            self.source
+                .as_ref()
+                .expect("unopened source")
+                .open()
+                .map_err(classify)?,
+        );
+        self.source = None;
         self.reader = Some(reader.clone());
         Ok(reader)
     }

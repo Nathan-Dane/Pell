@@ -402,6 +402,9 @@ pub mod file {
         "This is the file this tab opened, now renamed. Choose another name or location.";
     pub const OPEN_ELSEWHERE: &str =
         "This file is open in another tab. Choose another name or location.";
+    pub const GONE: &str = "No longer in this folder";
+    pub const EARLIER_VERSION: &str = "An earlier version is open · Close that tab first";
+    pub const OPEN_UNVERIFIED: &str = "Could not check open tabs · Try again";
     pub const UNVERIFIED: &str =
         "Could not check this file against your open tabs. Choose a new name or try again.";
     pub const UNSUPPORTED_TARGET: &str =

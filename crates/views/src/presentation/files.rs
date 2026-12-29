@@ -49,6 +49,7 @@ fn shared_text_does_not_identify_a_capture() {
 
 pub struct FileDetails<'a> {
     version: Option<&'a DiskVersion>,
+    pub(super) reader: Option<&'a pell_actions::files::HeldWindows>,
     pub identity: NoteIdentity,
     destination: Option<&'a Path>,
     read_only: bool,
@@ -57,6 +58,12 @@ pub struct FileDetails<'a> {
 
 impl FileDetails<'_> {
     pub fn open_target(&self) -> Option<OpenTarget> {
+        if let Some(reader) = self.reader {
+            return Some(OpenTarget::inspection(
+                self.destination?.to_owned(),
+                reader.clone(),
+            ));
+        }
         Some(OpenTarget::new(
             self.destination?.to_owned(),
             self.version.cloned(),
@@ -122,6 +129,7 @@ impl FileDetails<'_> {
     pub(super) fn inspection(path: &'_ Path) -> FileDetails<'_> {
         let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
         FileDetails {
+            reader: None,
             identity: NoteIdentity {
                 title: en::inspection_title(&name),
                 name,
@@ -567,6 +575,7 @@ impl Presenter {
 
     pub fn file_details(&self) -> Option<FileDetails<'_>> {
         Some(FileDetails {
+            reader: None,
             identity: self.file_identity()?,
             destination: self.destination(),
             version: match &self.0 {
@@ -657,7 +666,28 @@ impl Files {
     }
 
     pub(crate) fn open_checked(self, path: PathBuf) -> Result<Opened, ReadError> {
-        let mut i = (self.inspect)(path.clone())
+        let inspection = (self.inspect)(path.clone());
+        self.load(path, inspection, |path| self.checked.probe(path))
+    }
+
+    pub(crate) fn open_pinned(
+        self,
+        pin: &pell_actions::browse::PinnedFile,
+    ) -> Result<Opened, ReadError> {
+        self.load(
+            pin.label().to_owned(),
+            Inspection::from_reader(pin.reader()),
+            |_| DiskVersion::bind(pin),
+        )
+    }
+
+    fn load(
+        self,
+        path: PathBuf,
+        inspection: Inspection,
+        probe: impl FnOnce(&Path) -> io::Result<DiskVersion>,
+    ) -> Result<Opened, ReadError> {
+        let mut i = inspection
             .with_path(path.clone())
             .with_formats(self.formats);
         let read = i.take_read().ok_or(ReadError::Failed)?;
@@ -668,7 +698,7 @@ impl Files {
         let Some((control, _)) = i.present().edit_copy else {
             return Ok(Opened::ReadOnly(i));
         };
-        let version = match self.checked.probe(&path) {
+        let version = match probe(&path) {
             Ok(version) if i.editable_matches(version.text()) => version,
             refused => {
                 let reason = refused.map_or_else(

@@ -4,18 +4,33 @@ use super::{CheckedFiles, DiskVersion, HeldFile, OpenId, Path, PathBuf};
 pub struct OpenTarget {
     path: PathBuf,
     version: Option<DiskVersion>,
+    reader: Option<super::HeldWindows>,
 }
 
 impl OpenTarget {
     pub fn new(path: PathBuf, version: Option<DiskVersion>) -> Self {
-        Self { path, version }
+        Self {
+            path,
+            version,
+            reader: None,
+        }
     }
+    pub fn inspection(path: PathBuf, reader: super::HeldWindows) -> Self {
+        Self {
+            path,
+            version: None,
+            reader: Some(reader),
+        }
+    }
+
     /// The object this item holds, for a route that starts from another held read.
     pub fn held(&self) -> Option<HeldFile<'_>> {
         self.version.as_ref().map(HeldFile::Version)
     }
     pub fn same_binding(&self, other: &Self) -> bool {
         self.path == other.path
+            && self.reader.as_ref().map(super::HeldWindows::generation)
+                == other.reader.as_ref().map(super::HeldWindows::generation)
             && match (&self.version, &other.version) {
                 (None, None) => true,
                 (Some(old), Some(new)) => old.same_capture(new),
@@ -37,6 +52,7 @@ pub enum Intent<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResolveError {
+    EarlierVersion,
     /// An Open matches more than one item.
     Ambiguous,
     /// This item holds the selected file, now under another name.
@@ -177,5 +193,92 @@ fn save_as_refuses_mixed_evidence_from_either_comparison() {
                 .execute(host),
             Err(ResolveError::Unverified)
         );
+    }
+}
+
+fn claim(found: &mut Option<OpenId>, id: OpenId) -> Result<(), ResolveError> {
+    if found.is_some_and(|owner| owner != id) {
+        return Err(ResolveError::Ambiguous);
+    }
+    *found = Some(id);
+    Ok(())
+}
+
+impl OpenTarget {
+    /// Merge current path evidence with the actual bytes' held identity.
+    /// A rename can invalidate the path between lookup and loading.
+    pub fn loaded_owner(
+        &self,
+        tabs: &[(OpenId, Self)],
+        mut found: Option<OpenId>,
+    ) -> Result<Option<OpenId>, ResolveError> {
+        let Some(loaded) = &self.version else {
+            return Ok(found);
+        };
+        for (id, tab) in tabs {
+            if let Some(other) = &tab.version {
+                let same = loaded
+                    .version()
+                    .and_then(|v| v.same_held(other.version()?))
+                    .map_err(|_| ResolveError::Unverified)?;
+                if same {
+                    claim(&mut found, *id)?;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Resolve a checked pin on a worker. No comparison reopens its label.
+    pub fn listed_owner(
+        pin: &crate::browse::PinnedFile,
+        tabs: &[(OpenId, Self)],
+    ) -> Result<Option<OpenId>, ResolveError> {
+        let mut found = None;
+        let mut earlier = false;
+        let mut unchecked = false;
+        for (id, tab) in tabs {
+            let same_name = tab
+                .path
+                .file_name()
+                .zip(pin.label().file_name())
+                .is_some_and(|(a, b)| {
+                    a.to_string_lossy().to_uppercase() == b.to_string_lossy().to_uppercase()
+                });
+            let held = match (&tab.version, &tab.reader) {
+                (Some(v), _) => v.same_listed(pin),
+                (_, Some(r)) => r.reader.same_listed(pin.listed()),
+                _ => Ok(false),
+            }
+            .map_err(|_| ResolveError::Unverified)?;
+            if held {
+                claim(&mut found, *id)?;
+            } else if tab.version.is_some() {
+                if tab.path == pin.label()
+                    || pin
+                        .listed()
+                        .same_entry(&tab.path)
+                        .or_else(|e| if same_name { Err(e) } else { Ok(false) })
+                        .map_err(|_| ResolveError::Unverified)?
+                {
+                    claim(&mut found, *id)?;
+                }
+            } else {
+                match pin.listed().same_destination(&tab.path) {
+                    Ok(true) => earlier = true,
+                    Err(_) if same_name => unchecked = true,
+                    _ => {}
+                }
+            }
+        }
+        if found.is_none() {
+            if unchecked {
+                return Err(ResolveError::Unverified);
+            }
+            if earlier {
+                return Err(ResolveError::EarlierVersion);
+            }
+        }
+        Ok(found)
     }
 }

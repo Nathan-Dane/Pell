@@ -334,6 +334,29 @@ impl Browser {
         }
     }
 
+    /// A window returning to the foreground must not restart slow storage work.
+    pub fn refresh_if_idle(&mut self) {
+        if self.queue.is_empty()
+            && self.held.is_empty()
+            && !self
+                .running
+                .iter()
+                .any(|r| matches!(r.slot, Slot::Storage(_)))
+        {
+            self.refresh();
+        }
+    }
+
+    pub(crate) fn release_pin(&mut self, pin: pell_actions::browse::PinnedFile) {
+        self.garbage.push(Box::new(pin));
+    }
+
+    pub(crate) fn current_location(&self, target: Target) -> bool {
+        self.tree
+            .as_ref()
+            .is_some_and(|tree| tree.base == target.base)
+    }
+
     /// List one open folder again, for example after a failure. A folder that
     /// only a filter holds open counts as well.
     pub fn retry(&mut self, target: &Target) -> bool {

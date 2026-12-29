@@ -67,7 +67,12 @@ fn rename_case(case: &str, x_first: bool, competing: bool) -> io::Result<()> {
     let x_reply = picker(&mut w, &x);
     assert!(x_reply.succeeded());
     fs::rename(&x, &y)?;
-    let y_reply = picker(&mut w, &y);
+    let y_reply = if case.starts_with("listed") {
+        let target = displayed(&mut w, &dir, "y.txt");
+        listed(&mut w, &target)
+    } else {
+        picker(&mut w, &y)
+    };
     assert!(y_reply.succeeded());
     let (first, late) = if x_first {
         (x_reply, y_reply)
@@ -131,15 +136,168 @@ fn rename_case(case: &str, x_first: bool, competing: bool) -> io::Result<()> {
 
 #[test]
 fn a_rename_during_open_never_makes_a_second_session() -> io::Result<()> {
-    rename_case("y-first", false, false)
+    rename_case("y-first", false, false)?;
+    rename_case("listed-y-first", false, false)
 }
 
 #[test]
 fn delivering_the_original_name_first_preserves_the_edit() -> io::Result<()> {
-    rename_case("x-first", true, false)
+    rename_case("x-first", true, false)?;
+    rename_case("listed-x-first", true, false)
 }
 
 #[test]
 fn a_late_open_with_two_claims_installs_nothing() -> io::Result<()> {
-    rename_case("two-claims", false, true)
+    rename_case("two-claims", false, true)?;
+    rename_case("listed-two-claims", false, true)
+}
+
+fn displayed(
+    w: &mut WindowSessions,
+    dir: &Path,
+    name: &str,
+) -> pell_views::presentation::sidebar::Target {
+    let b = w.browser_mut();
+    let choice = b.begin_choice();
+    assert!(b.finish_choice(choice, Some(dir.to_owned())));
+    while let Some(work) = b.next_work() {
+        b.deliver(work.run());
+    }
+    b.rows(0..b.count())
+        .find(|row| row.label == name)
+        .expect("visible file")
+        .target
+}
+
+fn listed(w: &mut WindowSessions, target: &pell_views::presentation::sidebar::Target) -> OpenReply {
+    w.start_listed_open(target, false)
+        .expect("listed read")
+        .execute(files())
+}
+
+fn edit(w: &mut WindowSessions, cmd: SourceCommand) -> String {
+    let Some(Screen::Example(p)) = w.active_mut() else {
+        panic!("editable tab")
+    };
+    p.source_command(&p.source_input().expect("editable note"), cmd)
+        .expect("edit");
+    p.draft().expect("editable note").text().to_owned()
+}
+
+fn replacement(dir: &Path, old_path: &Path, large: bool) -> io::Result<()> {
+    let path = dir.join("note.txt");
+    let original = vec![b'a'; pell_actions::EDITABLE_LIMIT + 1];
+    fs::write(&path, &original)?;
+    let mut w = WindowSessions::empty();
+    let reply = picker(&mut w, old_path);
+    let OpenResult::Opened(Opened::ReadOnly(old), _) = settle(&mut w, reply) else {
+        panic!("expected inspection")
+    };
+    let old_id = w.add(Screen::Inspection(old));
+    let target = displayed(&mut w, dir, "note.txt");
+    let moved = dir.join("previous.txt");
+    fs::rename(&path, &moved)?;
+    let next = vec![b'b'; if large { original.len() } else { 5 }];
+    let incoming = dir.join("incoming.txt");
+    fs::write(&incoming, &next)?;
+    fs::rename(incoming, &path)?;
+    let reply = listed(&mut w, &target);
+    assert!(matches!(
+        settle(&mut w, reply),
+        OpenResult::Failed(_, FileError::EarlierVersion)
+    ));
+    assert_eq!(w.count(), 1);
+    assert_eq!(w.active_id(), Some(old_id));
+    assert_eq!(fs::read(&path)?, next);
+    assert_eq!(fs::read(&moved)?, original);
+    w.begin_tab_close();
+    assert!(matches!(w.finish_close(),pell_actions::CloseStep::Removed(id) if id == old_id));
+    assert_eq!(w.count(), 0);
+    let reply = listed(&mut w, &target);
+    if large {
+        assert!(matches!(
+            settle(&mut w, reply),
+            OpenResult::Opened(Opened::ReadOnly(_), _)
+        ));
+        assert_eq!(fs::read(&path)?, next);
+        return Ok(());
+    }
+    let id = install(&mut w, reply);
+    let draft = edit(&mut w, SourceCommand::Newline);
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let job = flow.start_save(w.file_source()).expect("save");
+    let delivery = w
+        .start_write(&mut flow, job)
+        .expect("authorized")
+        .execute(files());
+    assert!(
+        matches!(w.deliver_write(&mut flow,delivery),Some((owner,pell_views::operations::FileCompletion::Saved)) if owner==id)
+    );
+    assert_eq!(fs::read(&path)?, draft.as_bytes());
+    let reply = listed(&mut w, &target);
+    assert!(matches!(settle(&mut w,reply),OpenResult::Activate(tab,_) if tab==id));
+    assert_eq!(w.count(), 1);
+    assert_eq!(edit(&mut w, SourceCommand::Undo).as_bytes(), next);
+    assert_eq!(fs::read(&path)?, draft.as_bytes());
+    Ok(())
+}
+
+#[test]
+fn a_replaced_read_only_file_is_refused_under_any_spelling() -> io::Result<()> {
+    for large in [false, true] {
+        let dir = fixture("same")?;
+        replacement(&dir, &dir.join("note.txt"), large)?;
+        #[cfg(unix)]
+        {
+            let folder = fixture("linked")?;
+            let real = folder.join("real");
+            fs::create_dir(&real)?;
+            std::os::unix::fs::symlink(&real, folder.join("alias"))?;
+            replacement(&real, &folder.join("alias/note.txt"), large)?;
+        }
+        let folder = fixture("case")?;
+        let real = folder.join("notes");
+        fs::create_dir(&real)?;
+        if folder.join("NOTES").try_exists()? {
+            eprintln!("checking case aliases, large={large}");
+            replacement(&real, &folder.join("NOTES/note.txt"), large)?;
+            let dir = fixture("case-leaf")?;
+            replacement(&dir, &dir.join("NOTE.txt"), large)?;
+        } else {
+            eprintln!("case-sensitive directory, aliases unverified");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_path_exchange_between_lookup_and_load_reuses_the_held_file() -> io::Result<()> {
+    let dir = fixture("exchange")?;
+    let x = dir.join("x.txt");
+    let y = dir.join("y.txt");
+    fs::write(&x, b"other")?;
+    fs::write(&y, b"original")?;
+    let mut w = WindowSessions::empty();
+    let reply = picker(&mut w, &y);
+    let id = install(&mut w, reply);
+    let draft = edit(&mut w, SourceCommand::Newline);
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let job = flow.open_path(w.file_source(), x.clone()).expect("picker");
+    let work = w.start_open(&mut flow, job).expect("admitted");
+    let mut loader = files();
+    loader.inspect = |path| {
+        fs::rename(&path, path.with_file_name("previous.txt")).expect("move other");
+        fs::rename(path.with_file_name("y.txt"), &path).expect("move original");
+        pell_views::presentation::Inspection::from_path(path)
+    };
+    assert!(matches!(settle(&mut w,work.execute(loader)),OpenResult::Activate(tab,_) if tab==id));
+    assert_eq!(w.count(), 1);
+    let Some(Screen::Example(p)) = w.active_mut() else {
+        panic!("editor")
+    };
+    assert_eq!(p.draft().expect("draft").text(), draft);
+    assert_eq!(fs::read(x)?, b"original");
+    Ok(())
 }

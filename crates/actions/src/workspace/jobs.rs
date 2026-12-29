@@ -45,7 +45,15 @@ impl<T> Workspace<T> {
 
     #[must_use]
     pub fn reserve_open(&mut self, generation: u64) -> bool {
-        self.yield_focus();
+        self.reserve_read(generation, true)
+    }
+
+    /// Background clients must not take or clear a person's focus claim.
+    #[must_use]
+    pub fn reserve_read(&mut self, generation: u64, foreground: bool) -> bool {
+        if foreground {
+            self.yield_focus();
+        }
         let active = self.active_id();
         let jobs = &mut self.jobs;
         if self.closing.is_some()
@@ -57,7 +65,9 @@ impl<T> Workspace<T> {
             return false;
         }
         jobs.pending.push(generation);
-        jobs.focus = Some((generation, active));
+        if foreground {
+            jobs.focus = Some((generation, active));
+        }
         true
     }
 

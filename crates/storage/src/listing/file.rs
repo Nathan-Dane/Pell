@@ -1,15 +1,26 @@
 //! One file activated below a chosen root.
 
-use std::fs::File;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use super::{Root, native};
+use crate::{
+    handle::Handle,
+    inspection::{Failure, Reader},
+    save::{Version, same_destination_held},
+};
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use super::native;
-use crate::handle::Handle;
-use crate::inspection::{Failure, Reader};
+fn folder_handle(folder: native::Folder) -> io::Result<Handle> {
+    #[cfg(windows)]
+    let folder = File::from(folder);
+    Handle::strict(folder)
+}
 
-/// The regular file that one activation opened. It permits reading that file and
-/// nothing else, and proves nothing about its bytes.
+/// The regular file that one activation opened. A reader stays on the held file.
+/// Editing requires a separate checked binding.
 ///
 /// Clones share the open handle, which keeps the identity from being reused.
 /// Drop every clone once the file has an owner or the request is abandoned.
@@ -17,16 +28,80 @@ use crate::inspection::{Failure, Reader};
 #[derive(Clone)]
 pub struct ListedFile {
     path: PathBuf,
-    file: Arc<File>,
+    root: Root,
+    relative: PathBuf,
+    parent: Arc<Handle>,
+    file: Arc<Handle>,
     identity: native::Identity,
 }
 
 impl ListedFile {
-    pub(super) fn new(path: PathBuf, file: File, identity: native::Identity) -> Self {
-        Self {
-            path,
-            file: Arc::new(file),
+    pub(super) fn new(
+        root: Root,
+        relative: &Path,
+        parent: native::Folder,
+        file: File,
+        identity: native::Identity,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            path: root.path.join(relative),
+            relative: relative.into(),
+            root,
+            parent: Arc::new(folder_handle(parent)?),
+            file: Arc::new(Handle::strict(file)?),
             identity,
+        })
+    }
+
+    /// Recheck the picked root and each child before proving write access.
+    pub fn bind(&self) -> io::Result<Version> {
+        let above = self.relative.parent().ok_or_else(super::not_child_names)?;
+        let reached = folder_handle(self.root.descend(above)?)?;
+        Version::from_listed(&self.path, reached, &self.parent, &self.file)
+    }
+
+    /// Save's destination rule, resolving only the other tab's path.
+    pub fn same_destination(&self, bound: &Path) -> io::Result<bool> {
+        same_destination_held(bound, Some(&self.file), &self.path, || {
+            Ok(self.parent.as_ref())
+        })
+    }
+
+    /// Resolve every component from the open volume root. A temporary
+    /// replacement of an ancestor cannot redirect the leaf lookup.
+    pub fn same_entry(&self, bound: &Path) -> io::Result<bool> {
+        let volume = bound
+            .ancestors()
+            .last()
+            .filter(|p| p.is_absolute())
+            .ok_or_else(super::not_child_names)?;
+        let relative = bound
+            .strip_prefix(volume)
+            .map_err(|_| super::not_child_names())?;
+        let root = Root::open(volume)?;
+        let parent = match root.descend(relative.parent().ok_or_else(super::not_child_names)?) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(false);
+            }
+            other => other?,
+        };
+        let name = relative.file_name().ok_or_else(super::not_child_names)?;
+        match native::open_file(&parent, name) {
+            Ok((file, _)) => self.matches_handle(&Handle::strict(file)?),
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    || (e.kind() == io::ErrorKind::Unsupported
+                        && e.get_ref().is_none()
+                        && e.raw_os_error().is_none()) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -44,13 +119,13 @@ impl ListedFile {
 
     /// Query the held file directly, including all 128 identifier bits on Windows.
     pub(crate) fn matches_handle(&self, file: &Handle) -> std::io::Result<bool> {
-        Handle::strict(self.file.try_clone()?)?.same(file)
+        self.file.same(file)
     }
 
     /// Start inspecting this file, wherever it has moved. Each reader stamps the
     /// current length and time, so call this again to retry after
     /// [`Failure::Changed`]. Readers do not disturb each other's pages.
     pub fn reader(&self) -> Result<Reader, Failure> {
-        Reader::from_file(self.file.try_clone()?)
+        Reader::from_file(self.file.as_file().try_clone()?)
     }
 }

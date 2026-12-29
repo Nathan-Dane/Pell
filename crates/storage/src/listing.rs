@@ -58,6 +58,7 @@ pub enum Batch {
 /// files below it. It remembers the location and which folder was there, and
 /// holds nothing open while idle. A filesystem can give a deleted folder's
 /// identity to a new one.
+#[derive(Clone)]
 pub struct Root {
     path: PathBuf,
     identity: native::Identity,
@@ -101,9 +102,9 @@ impl Root {
     pub fn open_file(&self, relative: &Path) -> io::Result<ListedFile> {
         let name = relative.file_name().ok_or_else(not_child_names)?;
         let above = relative.parent().unwrap_or(Path::new(""));
-        let (file, identity) = native::open_file(&self.descend(above)?, name)?;
-        let path = self.path.join(above).join(name);
-        Ok(ListedFile::new(path, file, identity))
+        let parent = self.descend(above)?;
+        let (file, identity) = native::open_file(&parent, name)?;
+        ListedFile::new(self.clone(), relative, parent, file, identity)
     }
 
     /// Open a descendant folder, one checked child at a time.

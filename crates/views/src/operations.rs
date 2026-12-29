@@ -480,6 +480,8 @@ impl CreateReceipt {
 pub enum FileError {
     Busy,
     Unavailable,
+    Gone,
+    EarlierVersion,
     UnsupportedFile,
     ChangedWhileOpening,
     Ambiguous,
@@ -526,6 +528,8 @@ impl FileError {
             Self::Unavailable => labels::SAVE_UNAVAILABLE,
             Self::Ambiguous => labels::AMBIGUOUS,
             Self::Read => labels::ERROR,
+            Self::Gone => labels::GONE,
+            Self::EarlierVersion => labels::EARLIER_VERSION,
             Self::UnsupportedFile => crate::en::UNSUPPORTED,
             Self::ChangedWhileOpening => crate::en::CHANGED,
             Self::Write => labels::WRITE,
@@ -838,6 +842,7 @@ fn resolve_open(
     Resolution::new(selected, tabs, intent)
         .execute(checked)
         .map_err(|error| match error {
+            ResolveError::EarlierVersion => FileError::EarlierVersion,
             ResolveError::Unverified => FileError::Unverified,
             ResolveError::Target(ErrorKind::Unsupported) => FileError::UnsupportedTarget,
             ResolveError::Target(kind) => FileError::write(kind),
@@ -858,20 +863,46 @@ fn read(
     tabs: &[(OpenId, OpenTarget)],
     loaded: Option<Opened>,
 ) -> Result<ReadOutcome, FileError> {
-    if let Some(id) = resolve_open(files.checked, path, None, tabs, None)? {
+    let owner = resolve_open(files.checked, path, None, tabs, None)?;
+    if loaded.is_none()
+        && let Some(id) = owner
+    {
         return Ok(ReadOutcome::Activate(id));
     }
-    if let Some(item) = loaded {
-        return Ok(ReadOutcome::Opened(item));
+    let item = match loaded {
+        Some(item) => item,
+        None => files.open_checked(path.to_owned()).map_err(read_error)?,
+    };
+    let owner = match &item {
+        Opened::Editable(p) => p
+            .file_details()
+            .and_then(|d| d.open_target())
+            .ok_or(FileError::Unverified)?
+            .loaded_owner(tabs, owner)
+            .map_err(owner_error)?,
+        Opened::ReadOnly(_) => owner,
+    };
+    Ok(match owner {
+        Some(id) => ReadOutcome::Activate(id),
+        None => ReadOutcome::Opened(item),
+    })
+}
+
+fn owner_error(error: pell_actions::files::ResolveError) -> FileError {
+    use pell_actions::files::ResolveError;
+    match error {
+        ResolveError::EarlierVersion => FileError::EarlierVersion,
+        ResolveError::Ambiguous => FileError::Ambiguous,
+        _ => FileError::Unverified,
     }
-    files
-        .open_checked(path.to_owned())
-        .map(ReadOutcome::Opened)
-        .map_err(|error| match error {
-            ReadError::Failed => FileError::Read,
-            ReadError::Unsupported => FileError::UnsupportedFile,
-            ReadError::Changed => FileError::ChangedWhileOpening,
-        })
+}
+
+fn read_error(error: ReadError) -> FileError {
+    match error {
+        ReadError::Failed => FileError::Read,
+        ReadError::Unsupported => FileError::UnsupportedFile,
+        ReadError::Changed => FileError::ChangedWhileOpening,
+    }
 }
 
 impl FileJob {

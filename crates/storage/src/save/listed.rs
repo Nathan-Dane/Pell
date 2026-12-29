@@ -1,9 +1,6 @@
 //! Worker-side identity checks for opening a listed file.
-use super::{
-    EDITABLE_LIMIT, Expectation, Handle, SaveText, Version, access, capture, directory, identity,
-    parent_path, refused_kind,
-};
-use crate::listing::ListedFile;
+use super::{EDITABLE_LIMIT, Expectation, Handle, SaveText, Version, access, capture, parent_path};
+
 use std::{
     io::{self, ErrorKind},
     path::Path,
@@ -53,29 +50,9 @@ impl Version {
     }
 }
 
-impl ListedFile {
-    /// Does an editable tab's own name reach this pin without following
-    /// links? This is activation evidence only. Never resolve the pin's label.
-    pub fn same_entry(&self, bound: &Path) -> io::Result<bool> {
-        let dir = parent_path(bound)?;
-        let parent = match directory(dir) {
-            Err(error) if error.kind() == ErrorKind::NotFound || refused_kind(&error) => {
-                return Ok(false);
-            }
-            result => result?,
-        };
-        let file = match identity(bound) {
-            Err(error) if refused_kind(&error) => return Ok(false),
-            result => result?,
-        };
-        let Some(file) = file else { return Ok(false) };
-        super::check_parent(dir, &parent)?;
-        self.matches_handle(&file)
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::directory;
     use super::*;
     use crate::listing::Root;
     use std::fs;

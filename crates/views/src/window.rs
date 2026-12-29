@@ -143,6 +143,9 @@ impl WindowSessions {
     /// Paste and table edits can start before the first revision change.
     /// Use active() to inspect the screen while waiting for a close check.
     pub fn active_mut(&mut self) -> Option<&mut Screen> {
+        if self.is_terminal() {
+            return None;
+        }
         self.cancel_close_check();
         self.abort_close_wait();
         self.workspace.active_mut()
@@ -154,6 +157,9 @@ impl WindowSessions {
         input: &crate::presentation::SourceCapture,
         reading: crate::presentation::Anchor,
     ) -> Result<(), pell_actions::Rejection> {
+        if self.is_terminal() {
+            return Err(pell_actions::Rejection::Stale);
+        }
         match self.workspace.active_mut() {
             Some(Screen::Example(p)) => p.adopt_source_frame(input, reading),
             _ => Err(pell_actions::Rejection::Stale),
@@ -211,6 +217,9 @@ impl WindowSessions {
         cancelled
     }
     pub fn yield_focus(&mut self) {
+        if self.is_terminal() {
+            return;
+        }
         self.cancel_table_move();
         self.system.yield_focus();
         self.workspace.yield_focus()
@@ -220,6 +229,9 @@ impl WindowSessions {
     }
 
     pub fn activate(&mut self, id: OpenId) -> bool {
+        if self.is_terminal() {
+            return false;
+        }
         if self.writer().is_some() && self.holds_review(id) {
             return false;
         }
@@ -238,7 +250,7 @@ impl WindowSessions {
     /// Move a tab into another tab's place. Both must still be open, and no
     /// close may be waiting for a decision.
     pub fn move_tab(&mut self, id: OpenId, target: OpenId) -> bool {
-        self.checking.is_none() && self.workspace.relocate(id, target)
+        !self.is_terminal() && self.checking.is_none() && self.workspace.relocate(id, target)
     }
     /// Move a tab past one neighbor. The ends of the order refuse.
     pub fn shift_tab(&mut self, id: OpenId, shift: Shift) -> bool {
@@ -249,6 +261,7 @@ impl WindowSessions {
         let target = neighbor.and_then(|at| self.at(at)).map(|(id, _)| id);
         target.is_some_and(|target| self.move_tab(id, target))
     }
+    /// The host must check is_terminal first. Terminal windows attach no capture.
     pub fn add(&mut self, screen: Screen) -> OpenId {
         self.add_labeled(screen, None)
     }
@@ -262,6 +275,7 @@ impl WindowSessions {
         self.admit_draft(self.active_index(), label);
         id
     }
+    /// The host must check is_terminal first. Terminal windows attach no capture.
     pub fn add_background(&mut self, screen: Screen) -> OpenId {
         self.abort_close_wait();
         self.invalidate_close_check();
@@ -270,7 +284,11 @@ impl WindowSessions {
         self.admit_draft(self.count() - 1, None);
         id
     }
+    /// The host must check is_terminal first. Terminal windows attach no capture.
     pub fn replace_active(&mut self, screen: Screen) -> OpenId {
+        if let Some(id) = self.active_id() {
+            self.retire_replaced(id);
+        }
         self.invalidate_close_check();
         if let Some(id) = self.active_id() {
             self.parked.remove(&id);
@@ -284,6 +302,9 @@ impl WindowSessions {
     /// Only the front pane may request a rebuild. Opening already supplied
     /// the first index, including for background and read-only tabs.
     pub fn table_work(&mut self) -> Result<Option<TableWork>, pell_actions::Rejection> {
+        if self.is_terminal() {
+            return Ok(None);
+        }
         let Some(id) = self.active_id() else {
             return Ok(None);
         };
@@ -300,6 +321,9 @@ impl WindowSessions {
     }
 
     pub fn active_table_mut(&mut self) -> Option<GridState<'_, &mut TablePane>> {
+        if self.is_terminal() {
+            return None;
+        }
         let open = self.active_id()?;
         // Layout, hover and scrolling also borrow the pane. CloseBinding
         // validates selection, and starting an edit takes input authority.
@@ -309,6 +333,9 @@ impl WindowSessions {
     /// Apply to the originating pane without activating it. Only a visible
     /// acceptance requires the host to reveal the selection and repaint.
     pub fn deliver_order(&mut self, reply: OrderReply) -> Accepted {
+        if self.is_terminal() {
+            return Accepted::Dropped;
+        }
         let open = reply.surface.open;
         let visible = self.active_id() == Some(open);
         let Some(mut grid) = self
@@ -330,6 +357,9 @@ impl WindowSessions {
     }
 
     pub fn deliver_table(&mut self, reply: TableReply) -> Accepted {
+        if self.is_terminal() {
+            return Accepted::Dropped;
+        }
         let visible = self.active_id() == Some(reply.open());
         let Some((_, Screen::Example(p))) = self
             .workspace
@@ -342,6 +372,9 @@ impl WindowSessions {
     }
 
     pub fn deliver_page(&mut self, ticket: u64, response: Delivery) -> Option<OpenId> {
+        if self.is_terminal() {
+            return None;
+        }
         let (id, reader) = self
             .workspace
             .iter_mut()
@@ -385,6 +418,9 @@ impl WindowSessions {
             .filter(|flow| flow.review().is_some())
     }
     pub(crate) fn begin_tab_close(&mut self) {
+        if self.is_terminal() {
+            return;
+        }
         if self.checking.is_some() {
             return;
         }
@@ -395,6 +431,9 @@ impl WindowSessions {
         }
     }
     pub(crate) fn begin_window_close(&mut self) {
+        if self.is_terminal() {
+            return;
+        }
         if self.checking.is_none()
             && !self.workspace.is_closing()
             && self.pending_review().is_none()
@@ -437,20 +476,27 @@ impl WindowSessions {
     }
 
     pub fn cancel_close(&mut self) -> Option<OpenId> {
+        if self.is_terminal() {
+            return None;
+        }
         self.invalidate_close_check();
         self.retire_question();
         self.workspace.cancel_close()
     }
     /// Called only after accepting the active document. A live question
-    /// cannot serve as its own answer.
+    /// cannot serve as its own answer. A multi-window quit must defer each
+    /// window commit until no other window can still cancel the quit.
     pub fn finish_close(&mut self) -> CloseStep {
         if self.verification_deadline().is_some() || !self.workspace.verification_set().is_empty() {
             return CloseStep::Stale;
         }
-        self.commit_close(false)
+        self.commit_close(false, std::time::Instant::now())
     }
 
-    fn commit_close(&mut self, verified: bool) -> CloseStep {
+    fn commit_close(&mut self, verified: bool, now: std::time::Instant) -> CloseStep {
+        if self.is_terminal() {
+            return CloseStep::Stale;
+        }
         if self.checking.is_some() {
             return CloseStep::Stale;
         }
@@ -458,14 +504,28 @@ impl WindowSessions {
             return CloseStep::Stale;
         }
         let drafts = self.close_drafts.as_ref();
-        let step = self
-            .workspace
-            .finish_verified(Screen::close_state, |id, screen, copy| {
+        let mut receipts = Vec::new();
+        let recovering = self.recovery.is_some();
+        let step = self.workspace.finish_verified_with(
+            Screen::close_state,
+            |id, screen, copy| {
                 let Screen::Example(p) = screen else {
                     return false;
                 };
                 verified && drafts.is_some_and(|d| d.eligible(id, p) == Some(copy))
-            });
+            },
+            |_, screen, snapshot, discard| {
+                if recovering
+                    && let Screen::Example(p) = screen
+                    && let Some(result) = p.retire_closed(snapshot, discard)
+                {
+                    receipts.push((discard, result));
+                }
+            },
+        );
+        if let Some(recovery) = &mut self.recovery {
+            recovery.commit(&step, now, receipts);
+        }
         if matches!(step, CloseStep::Changed(_)) {
             self.close_notice = Some(crate::en::file::CLOSE_CHANGED);
         }

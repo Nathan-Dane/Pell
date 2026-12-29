@@ -109,7 +109,8 @@ impl DocumentPort for Port<'_> {
         let table = p
             .shown()
             .is_some_and(|shown| shown.display == Display::Table);
-        if self.window.workspace.is_closing()
+        if self.window.is_terminal()
+            || self.window.workspace.is_closing()
             || self.window.edit_blocked(self.open, table)
             || p.pending_close().is_some()
             || self.input == HostInput::Held

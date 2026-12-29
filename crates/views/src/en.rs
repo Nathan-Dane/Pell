@@ -418,6 +418,7 @@ pub mod file {
     pub const CLOSE_STOPPED: &str =
         "Closing stopped because you kept working. Close again when you're ready.";
     pub const SAVING_RECOVERY: &str = "Saving a recovery copy…";
+    pub const REMOVAL_UNKNOWN: &str = "Pell couldn't confirm that the recovery copy was removed.";
     pub const RECOVERY_UNCONFIRMED: &str =
         "Nothing was closed. Pell couldn't confirm the recovery copy.";
     pub const CHECKING_FILES: &str = "Checking open files…";

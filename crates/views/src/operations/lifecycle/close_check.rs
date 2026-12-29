@@ -143,6 +143,9 @@ impl Checking {
 
 impl WindowSessions {
     fn can_check(&self, scope: CloseScope) -> Result<(), CloseRefusal> {
+        if self.is_terminal() {
+            return Err(CloseRefusal::Changed);
+        }
         if self.writer().is_some() {
             return Err(CloseRefusal::Saving);
         }

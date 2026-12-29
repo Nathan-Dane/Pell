@@ -13,6 +13,7 @@ use std::{
 
 pub(super) struct Recovery {
     keeper: Keeper,
+    removals: Removals,
     first: usize,
     // Only failed restored admissions need metadata beyond file_identity.
     labels: HashMap<OpenId, String>,
@@ -20,6 +21,7 @@ pub(super) struct Recovery {
 
 /// A finite turn through the tabs. Start another pass after a change to tab
 /// order or membership, a keeper notification, or a requested wake.
+/// Also restart after an attempt ends without closing. Cancel has no Keeper wake.
 pub struct DraftPass {
     next: usize,
     remaining: usize,
@@ -69,6 +71,9 @@ impl WindowSessions {
     /// Ask the shared keeper to recheck settings and lift write backoff.
     /// Its notification triggers a fresh pass, including parked sessions.
     pub fn retry_drafts(&self) -> Result<(), pell_actions::Rejection> {
+        if self.is_terminal() {
+            return Err(Rejection::Stale);
+        }
         self.recovery
             .as_ref()
             .ok_or(pell_actions::Rejection::Unavailable)?
@@ -90,6 +95,7 @@ impl WindowSessions {
     }
 
     /// Keep the original label for capture only. The copy has no destination.
+    /// The host must check is_terminal first. Terminal windows attach no capture.
     pub fn add_restored(&mut self, draft: RestoredDraft) -> OpenId {
         self.add_labeled(
             Screen::Example(Presenter::restored(draft.session)),
@@ -98,7 +104,11 @@ impl WindowSessions {
     }
 
     pub(super) fn admit_draft(&mut self, index: usize, label: Option<String>) {
-        let Some(recovery) = &mut self.recovery else {
+        let Some(recovery) = self
+            .recovery
+            .as_mut()
+            .filter(|r| r.removals.deadline.is_none())
+        else {
             return;
         };
         let Some((id, Screen::Example(p))) = self.workspace.iter_mut().nth(index) else {
@@ -119,7 +129,11 @@ impl WindowSessions {
     /// Rotate first access to scarce checkpoint slots across successive passes.
     pub fn draft_pass(&mut self) -> DraftPass {
         let count = self.count();
-        let Some(recovery) = &mut self.recovery else {
+        let Some(recovery) = self
+            .recovery
+            .as_mut()
+            .filter(|r| r.removals.deadline.is_none())
+        else {
             return DraftPass {
                 next: 0,
                 remaining: 0,
@@ -136,16 +150,37 @@ impl WindowSessions {
     /// Visit at most one tab, without activating it. Keep the pass across
     /// host turns to limit work. Stop when this returns None.
     pub fn refresh_draft(&mut self, pass: &mut DraftPass) -> Option<DraftStatus> {
-        let recovery = self.recovery.as_mut()?;
+        if self.is_terminal() {
+            return None;
+        }
         pass.remaining = pass.remaining.checked_sub(1)?;
         let index = pass.next % self.workspace.count().max(1);
         pass.next = index + 1;
+        self.refresh_at(index, false)
+    }
+
+    pub(crate) fn refresh_written_draft(&mut self, owner: OpenId, renamed: bool) {
+        if self.recovery.is_some()
+            && let Some(index) = self.position(owner)
+        {
+            let _ = self.refresh_at(index, renamed);
+        }
+    }
+
+    fn refresh_at(&mut self, index: usize, renamed: bool) -> Option<DraftStatus> {
+        let writer = self.writer();
+        let recovery = self.recovery.as_mut()?;
         let (open, screen) = self.workspace.iter_mut().nth(index)?;
+        if renamed {
+            recovery.labels.remove(&open);
+        }
         let checked_at = Instant::now();
         let protection = match screen {
             Screen::Example(p) => p.refresh_draft(
                 &recovery.keeper,
                 recovery.labels.get(&open).map(String::as_str),
+                writer != Some(open) && !in_walk(self.close_drafts.as_ref(), open),
+                renamed,
             ),
             Screen::Inspection(_) => None,
         };
@@ -164,6 +199,7 @@ impl Recovery {
     fn new(keeper: Keeper) -> Self {
         Self {
             keeper,
+            removals: Removals::default(),
             first: 0,
             labels: HashMap::new(),
         }
@@ -210,6 +246,7 @@ struct Verification {
 
 pub(super) struct CloseDrafts {
     check: CloseCheck,
+    only: Option<OpenId>,
     copies: HashMap<OpenId, Checkpoint>,
     verification: Option<Verification>,
     renewal: Option<u64>,
@@ -243,6 +280,7 @@ impl WindowSessions {
         }
         self.close_drafts = Some(CloseDrafts {
             check,
+            only,
             copies,
             verification: None,
             renewal: None,
@@ -385,7 +423,7 @@ impl WindowSessions {
         if let Some(verification) = &drafts.verification {
             if now < verification.deadline {
                 match verification.reply.try_recv() {
-                    Ok(Ok(())) => return Some(self.commit_close(true)),
+                    Ok(Ok(())) => return Some(self.commit_close(true, now)),
                     Err(TryRecvError::Empty) => return None,
                     _ => (),
                 }
@@ -393,7 +431,7 @@ impl WindowSessions {
         } else {
             let answers = self.workspace.verification_set();
             if answers.is_empty() {
-                return Some(self.finish_close());
+                return Some(self.commit_close(false, now));
             }
             if let Some(recovery) = &self.recovery
                 && let Ok(reply) = recovery.keeper.verify_again(&answers)
@@ -412,5 +450,197 @@ impl WindowSessions {
 
     pub fn take_close_notice(&mut self) -> Option<&'static str> {
         self.close_notice.take()
+    }
+}
+
+fn in_walk(drafts: Option<&CloseDrafts>, id: OpenId) -> bool {
+    drafts.is_some_and(|d| d.only.is_none_or(|owner| owner == id))
+}
+
+impl WindowSessions {
+    pub(super) fn retire_replaced(&mut self, owner: OpenId) {
+        // With file support New and Open do not replace by Discard.
+        if self.recovery.is_none()
+            || self.is_terminal()
+            || self.writer() == Some(owner)
+            || in_walk(self.close_drafts.as_ref(), owner)
+        {
+            return;
+        }
+        if let Some(Screen::Example(p)) = self.workspace.active_mut()
+            && let Some((snapshot, _, _)) = p.close_state()
+        {
+            let _ = p.retire_closed(snapshot, false);
+        }
+    }
+
+    /// Permanent from window commit, even once removal polling is done.
+    pub fn is_terminal(&self) -> bool {
+        self.removal_deadline().is_some()
+    }
+
+    pub fn removal_deadline(&self) -> Option<Instant> {
+        self.recovery.as_ref()?.removals.deadline
+    }
+
+    /// Poll on wakes and on an independent timer. Close the native window
+    /// as soon as this returns true. A fallible platform close would need
+    /// a new contract before using this irreversible commit.
+    pub fn poll_removals(&mut self, now: Instant) -> bool {
+        self.recovery.as_mut().is_none_or(|r| r.removals.done(now))
+    }
+
+    /// Drain after tab closes and Keeper wakes. Announce unknown once.
+    pub fn take_discard_result(&mut self) -> Option<DiscardResult> {
+        self.recovery.as_mut()?.removals.take_result()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DiscardResult {
+    Removed,
+    Unknown,
+}
+
+impl DiscardResult {
+    pub fn notice(&self) -> Option<&'static str> {
+        (*self == Self::Unknown).then_some(crate::en::file::REMOVAL_UNKNOWN)
+    }
+}
+
+type Receipt = Receiver<std::io::Result<()>>;
+
+#[derive(Default)]
+struct Removals {
+    pending: Vec<Receipt>,
+    unknown: usize,
+    deadline: Option<Instant>,
+}
+
+impl Removals {
+    fn take_result(&mut self) -> Option<DiscardResult> {
+        if self.deadline.is_some() {
+            return None;
+        }
+        if self.unknown > 0 {
+            self.unknown -= 1;
+            return Some(DiscardResult::Unknown);
+        }
+        let (index, result) =
+            self.pending
+                .iter()
+                .enumerate()
+                .find_map(|(i, receipt)| match receipt.try_recv() {
+                    Ok(Ok(())) => Some((i, DiscardResult::Removed)),
+                    Err(TryRecvError::Empty) => None,
+                    _ => Some((i, DiscardResult::Unknown)),
+                })?;
+        self.pending.swap_remove(index);
+        Some(result)
+    }
+
+    fn done(&mut self, now: Instant) -> bool {
+        let Some(deadline) = self.deadline else {
+            return false;
+        };
+        self.pending
+            .retain(|r| now < deadline && matches!(r.try_recv(), Err(TryRecvError::Empty)));
+        self.pending.is_empty()
+    }
+
+    fn tab_discard(&mut self, result: Result<Receipt, Rejection>) {
+        if let Ok(receipt) = result
+            && self.pending.len() < 128
+        {
+            self.pending.push(receipt);
+        } else {
+            self.unknown += 1;
+        }
+    }
+}
+
+impl Recovery {
+    pub(super) fn commit(
+        &mut self,
+        step: &CloseStep,
+        now: Instant,
+        receipts: Vec<(bool, Result<Receipt, Rejection>)>,
+    ) {
+        match step {
+            CloseStep::Window => {
+                self.removals.deadline = Some(now + Duration::from_secs(2));
+                self.removals
+                    .pending
+                    .extend(receipts.into_iter().filter_map(|(_, r)| r.ok()));
+            }
+            CloseStep::Removed(_) => {
+                for (discard, result) in receipts {
+                    if discard {
+                        self.removals.tab_discard(result);
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn tab_discard_reports_each_outcome_once_and_bounds_pending_receipts() {
+        let mut removals = Removals::default();
+        let (tx, rx) = mpsc::channel();
+        removals.tab_discard(Ok(rx));
+        assert_eq!(removals.take_result(), None);
+        tx.send(Err(std::io::ErrorKind::PermissionDenied.into()))
+            .expect("receipt");
+        assert_eq!(
+            removals.take_result().expect("receipt").notice(),
+            Some("Pell couldn't confirm that the recovery copy was removed.")
+        );
+        assert_eq!(removals.take_result(), None);
+        removals.tab_discard(Ok(mpsc::channel().1));
+        assert_eq!(removals.take_result(), Some(DiscardResult::Unknown));
+        assert_eq!(removals.take_result(), None);
+
+        let mut senders = Vec::new();
+        for _ in 0..129 {
+            let (tx, rx) = mpsc::channel();
+            senders.push(tx);
+            removals.tab_discard(Ok(rx));
+        }
+        assert_eq!(removals.pending.len(), 128);
+        assert_eq!(removals.take_result(), Some(DiscardResult::Unknown));
+        assert_eq!(removals.take_result(), None);
+        senders[0].send(Ok(())).expect("receipt");
+        assert_eq!(removals.take_result(), Some(DiscardResult::Removed));
+        assert_eq!(removals.take_result(), None);
+    }
+
+    #[test]
+    fn errors_and_disconnects_finish_immediately_and_silence_uses_one_deadline() {
+        for silent in [false, true] {
+            let now = Instant::now();
+            let deadline = now + Duration::from_secs(2);
+            let mut removals = Removals::default();
+            let (held, rx) = mpsc::channel();
+            if silent {
+                removals.tab_discard(Ok(rx));
+            }
+            let (tx, failure) = mpsc::channel();
+            tx.send(Err(std::io::ErrorKind::PermissionDenied.into()))
+                .expect("receipt");
+            removals.pending.extend([failure, mpsc::channel().1]);
+            removals.deadline = Some(deadline);
+            assert_eq!(removals.done(now), !silent);
+            assert_eq!(removals.done(deadline - Duration::from_nanos(1)), !silent);
+            assert!(removals.done(deadline));
+            assert!(removals.done(deadline + Duration::from_secs(1)));
+            assert!(held.send(Ok(())).is_err() || !silent);
+        }
     }
 }

@@ -70,6 +70,9 @@ impl WindowSessions {
         query: &str,
         case: Case,
     ) -> Result<Work<Find>, Rejection> {
+        if self.is_terminal() {
+            return Err(Rejection::Stale);
+        }
         let mut episode = Find::open(query)?;
         episode.set_case(case);
         let work = self.find_scan(open, expected, &mut episode, Mode::Passive)?;
@@ -88,6 +91,9 @@ impl WindowSessions {
         episode: &mut Find,
         mode: Mode,
     ) -> Result<Work<()>, Rejection> {
+        if self.is_terminal() {
+            return Err(Rejection::Stale);
+        }
         let screen = self.find_screen(open)?;
         let surface = screen.find_surface(open, expected)?;
         let request = match (surface.display, screen) {
@@ -152,6 +158,9 @@ impl WindowSessions {
         expected: ContentKey,
         hit: Hit,
     ) -> Result<Hit, Rejection> {
+        if self.is_terminal() {
+            return Err(Rejection::Stale);
+        }
         let (_, screen) = self
             .workspace
             .iter_mut()

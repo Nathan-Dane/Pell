@@ -4,7 +4,29 @@ use pell_actions::{
     draft::{Keeper, Protection, SecureRequest, Secured, Unprotected},
 };
 
+pub(crate) type Removal = std::sync::mpsc::Receiver<std::io::Result<()>>;
+
+fn has_copy(status: Protection) -> bool {
+    status.draft.is_some() || status.pending || status.owed
+}
+
 impl Presenter {
+    fn at_rest(&self) -> bool {
+        !self.needs_confirmation() && !self.original_conflict()
+    }
+
+    pub(crate) fn retire_closed(
+        &mut self,
+        snapshot: pell_actions::Snapshot,
+        discard: bool,
+    ) -> Option<Result<Removal, Rejection>> {
+        if !discard && !self.at_rest() {
+            return None;
+        }
+        let session = self.draft_session()?;
+        has_copy(session.refresh_protection()?).then(|| session.retire_draft(snapshot))
+    }
+
     pub(crate) fn attach_draft(
         &mut self,
         keeper: &Keeper,
@@ -29,15 +51,26 @@ impl Presenter {
         &mut self,
         keeper: &Keeper,
         label: Option<&str>,
+        may_retire: bool,
+        renamed: bool,
     ) -> Option<Result<Protection, Unprotected>> {
         if !self.supports_files() {
             return None;
         }
-        let Model::Editor(editor) = &mut self.0 else {
-            return None;
-        };
-        if let Some(status) = editor.session.actions.refresh_protection() {
-            return Some(Ok(status));
+        if let Some(status) = self.draft_session()?.refresh_protection() {
+            if has_copy(status) {
+                if !may_retire || !self.at_rest() {
+                    return Some(Ok(status));
+                }
+                let session = self.draft_session()?;
+                if session.retire_draft(session.snapshot()).is_err() {
+                    return Some(Ok(status));
+                }
+            } else if renamed {
+                self.draft_session()?.keep_draft();
+            } else {
+                return Some(Ok(status));
+            }
         }
         // Admission can race a full keeper mailbox. Re-evaluate the current
         // text on attachment, including edits made while waiting for space.

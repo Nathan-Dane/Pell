@@ -586,6 +586,9 @@ impl WindowSessions {
     /// Poll on Keeper notifications and at the returned deadline. Cancel
     /// remains available against the displayed question throughout.
     pub fn poll_renewal(&mut self, flow: &mut FileLifecycle, now: Instant) -> Option<Instant> {
+        if self.is_terminal() {
+            return None;
+        }
         let (deadline, request) = flow.decision()?.renewing?;
         if !self.renewing(request) {
             flow.decision = None;
@@ -616,6 +619,9 @@ impl WindowSessions {
     /// Drop the entire leave attempt. An admitted write still belongs to
     /// its tab, as does a result that must be shown over newer input.
     pub fn end_attempt(&mut self, flow: &mut FileLifecycle) {
+        if self.is_terminal() {
+            return;
+        }
         self.cancel_close();
         flow.decision = None;
         flow.create_only = false;
@@ -623,6 +629,9 @@ impl WindowSessions {
 
     /// A recheck can end the question without authorizing the old intention.
     pub fn refresh_file_decision(&mut self, flow: &mut FileLifecycle) {
+        if self.is_terminal() {
+            return;
+        }
         if let Some(Screen::Example(p)) = self.workspace.active_mut() {
             let deciding = flow.decision.is_some();
             flow.refresh_decision(p);

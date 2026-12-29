@@ -76,6 +76,9 @@ impl WindowSessions {
     /// the front since the last call is due by itself. A running comparison or
     /// save keeps the request until the next call.
     pub fn start_recheck(&mut self) -> Option<RecheckWork> {
+        if self.is_terminal() {
+            return None;
+        }
         let front = self.active_id();
         if self.rechecks.front != front {
             self.rechecks.front = front;
@@ -118,7 +121,7 @@ impl WindowSessions {
         let Some(running) = running.take_if(|running| running.id == request.id) else {
             return false;
         };
-        if running.retired {
+        if running.retired || self.is_terminal() {
             return false;
         }
         self.workspace

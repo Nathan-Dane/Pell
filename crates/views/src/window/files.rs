@@ -25,6 +25,9 @@ impl WindowSessions {
 
     /// Take after starting an open. Execute off-thread.
     pub fn take_listed_work(&mut self) -> Option<OpenWork> {
+        if self.is_terminal() {
+            return None;
+        }
         self.listed.iter_mut().find_map(|job| job.work.take())
     }
 

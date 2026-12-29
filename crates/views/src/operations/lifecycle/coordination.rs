@@ -130,6 +130,9 @@ impl WindowSessions {
         flow: &mut FileLifecycle,
         job: FileJob,
     ) -> Result<WriteWork, FileError> {
+        if self.is_terminal() {
+            return Err(FileError::Stale);
+        }
         let JobOperation::Write(write) = &job.operation else {
             return Err(FileError::Stale);
         };
@@ -165,6 +168,9 @@ impl WindowSessions {
         flow: &mut FileLifecycle,
         delivery: FileDelivery,
     ) -> Option<(OpenId, FileCompletion)> {
+        if self.is_terminal() {
+            return None;
+        }
         if flow.generation != delivery.id || delivery.kind() == FileKind::Open {
             return None;
         }
@@ -181,14 +187,29 @@ impl WindowSessions {
         let previous = flow.decision().map(Decision::request);
         let copying_conflict = delivery.kind() == FileKind::SaveAs
             && (presenter.original_conflict() || delivery.found_missing_original());
+        let previous_name = (delivery.kind() == FileKind::SaveAs).then(|| {
+            presenter
+                .destination()
+                .and_then(std::path::Path::file_name)
+                .map(ToOwned::to_owned)
+        });
         let result = flow.deliver_document(delivery, presenter)?;
+        let renamed = previous_name.is_some_and(|old| {
+            presenter.held_file().is_some_and(|(path, version)| {
+                version.is_settled() && old.as_deref() != path.file_name()
+            })
+        });
         if matches!(
             result,
             FileCompletion::Proceed(crate::operations::Continuation::Close)
         ) && let Some((snapshot, evidence, _)) = presenter.close_state()
         {
             self.workspace.accept_close(snapshot, evidence, false);
-        } else if previous.is_some()
+        }
+        // Keep the walk's protection through the receipt, even when a
+        // failed save below ends the attempt.
+        self.refresh_written_draft(owner, renamed);
+        if previous.is_some()
             && flow.decision().is_none()
             && matches!(result, FileCompletion::Failed)
         {
@@ -225,6 +246,9 @@ impl WindowSessions {
         flow: &mut FileLifecycle,
         job: FileJob,
     ) -> Result<OpenWork, FileError> {
+        if self.is_terminal() {
+            return Err(FileError::Stale);
+        }
         if !flow.working_on(&job, FileKind::Open) || flow.decision.is_some() {
             return Err(FileError::Stale);
         }
@@ -269,6 +293,9 @@ impl WindowSessions {
         target: &Target,
         focus: bool,
     ) -> Result<OpenWork, FileError> {
+        if self.is_terminal() {
+            return Err(FileError::Stale);
+        }
         let file = self
             .browser()
             .resolve_file(target)
@@ -296,6 +323,9 @@ impl WindowSessions {
     }
 
     fn reserve_read(&mut self, request: Request) -> Result<OpenWork, Request> {
+        if self.is_terminal() {
+            return Err(request);
+        }
         let foreground = request.listed.as_ref().is_none_or(|r| r.foreground);
         self.abort_close_wait();
         if !self.workspace.reserve_read(request.id, foreground) {
@@ -493,7 +523,7 @@ impl WindowSessions {
         request: CloseRequest,
         answer: CloseAnswer,
     ) -> Transition {
-        if self.checking_close() || self.waiting_for_copy() {
+        if self.is_terminal() || self.checking_close() || self.waiting_for_copy() {
             return Transition::Confirm(decision);
         }
         let Some(Screen::Example(presenter)) = self.workspace.active_mut() else {
@@ -516,11 +546,13 @@ impl WindowSessions {
         transition
     }
 
+    /// Check is_terminal before passing any paths by value. Route the entire
+    /// batch to another window if terminal, including paths after a refusal.
     /// Capture focus eligibility at intake, before waiting for a write,
     /// close decision or worker slot. No picker or save state is changed.
     #[must_use]
     pub fn queue_system_open(&mut self, path: PathBuf) -> bool {
-        if self.system.waiting.len() >= 1024 {
+        if self.is_terminal() || self.system.waiting.len() >= 1024 {
             return false;
         }
         self.abort_close_wait();
@@ -538,7 +570,23 @@ impl WindowSessions {
         true
     }
 
+    /// Hand back arrivals during the walk once, in intake order. Earlier
+    /// reads and queued paths were abandoned when the close was admitted.
+    pub fn take_terminal_paths(&mut self) -> Vec<PathBuf> {
+        if !self.is_terminal() {
+            return Vec::new();
+        }
+        self.system
+            .waiting
+            .drain(..)
+            .map(|request| request.path)
+            .collect()
+    }
+
     pub fn start_system_open(&mut self) -> Option<OpenWork> {
+        if self.is_terminal() {
+            return None;
+        }
         let request = self.system.waiting.pop_front()?;
         match self.reserve_read(request) {
             Ok(work) => {

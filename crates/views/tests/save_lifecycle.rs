@@ -5105,6 +5105,42 @@ fn close_check_staged_copy_only_reason_survives_ordinary_missing() {
 }
 
 #[test]
+fn cancel_preflight_restores_system_opens_once_in_intake_order_without_focus() {
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let paths = ["running", "staged", "waiting"];
+    for path in paths {
+        install(path, INITIAL);
+        assert!(w.queue_system_open(path.into()));
+    }
+    let late = w.start_system_open().expect("running");
+    let staged = w.start_system_open().expect("second read").execute(FILES);
+    let retired = [late.generation(), staged.generation()];
+    assert!(w.stage_system_reply(staged).is_none());
+    let now = Instant::now();
+    let check = w.begin_close_check(CloseScope::Window, now).expect("close");
+    let _read = close_work(&mut w, check, now);
+    w.cancel_close();
+    w.cancel_close();
+    for path in paths {
+        let reply = w.start_system_open().expect("restored read").execute(FILES);
+        assert_eq!(reply.path(), Path::new(path));
+        assert!(!retired.contains(&reply.generation()));
+        assert!(w.stage_system_reply(reply).is_none());
+        assert!(matches!(
+            w.next_system_result(),
+            Some((_, OpenResult::Opened(_, false)))
+        ));
+    }
+    let old = w
+        .stage_system_reply(late.execute(FILES))
+        .expect("abandoned");
+    assert!(matches!(w.finish_open(old), OpenResult::Ignore));
+    assert!(w.start_system_open().is_none());
+    assert!(w.next_system_result().is_none());
+}
+
+#[test]
 fn close_check_admission_retires_earlier_opens_even_after_cancel() {
     let _guard = CLOSE_READERS.lock().expect("close readers");
     for cancel_first in [false, true] {

@@ -11,6 +11,9 @@ fn reply(capture: &Capture, revision: u64, result: Written) -> Reply {
         generation: capture.generation,
         revision: Revision(revision),
         result,
+        draft: None,
+        written_at: None,
+        secure: None,
     }
 }
 
@@ -18,6 +21,8 @@ fn insert(capture: &Capture, revision: u64, offset: usize, added: &str) -> Messa
     Message {
         generation: capture.generation,
         revision: Revision(revision),
+        secure: None,
+        epoch: 0,
         change: Change::Edit {
             range: offset..offset,
             added: added.into(),
@@ -135,6 +140,8 @@ fn after_a_failed_edit_the_journal_takes_nothing_until_a_checkpoint() {
         let message = Message {
             generation: capture.generation,
             revision: Revision(revision),
+            secure: None,
+            epoch: 0,
             change: Change::Edit {
                 range,
                 added: added.into(),

@@ -4,6 +4,8 @@ use std::rc::Rc;
 
 #[cfg(unix)]
 mod recovery;
+#[cfg(unix)]
+mod secure;
 
 thread_local! {
     /// Steps left before a failure, and whether every later step fails too.
@@ -887,7 +889,10 @@ fn unexpected_contents_or_a_replaced_file_refuse_before_any_removal() -> io::Res
         }),
         ("moved lease", |folder| {
             fs::rename(folder.join(LEASE), folder.join("old-lease"))?;
-            fs::write(folder.join(LEASE), "")
+            private()
+                .create_new(true)
+                .open(folder.join(LEASE))
+                .map(drop)
         }),
     ];
     // Only Unix compares file identities.

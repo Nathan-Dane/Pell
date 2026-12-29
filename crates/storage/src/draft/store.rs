@@ -344,6 +344,14 @@ impl Store {
     /// holds the root lock from making the folder until it holds the lease,
     /// so sharing that lock here keeps out of that gap.
     fn hold_lease(&self, folder: &Path) -> io::Result<Lock> {
+        let (lease, _starting) = self.open_lease(folder)?;
+        Lock::try_hold(lease)
+    }
+
+    // Keep the shared root lock until the caller has acquired or compared
+    // the lease. A live writer must never lock its own lease a second time.
+    fn open_lease(&self, folder: &Path) -> io::Result<(File, Option<Lock>)> {
+        check_folder(&self.root)?;
         // `create` makes the lock before any folder and nothing removes it, so
         // without it no draft is starting. Recovery never creates it.
         let starting = match options().open(self.root.join(LOCK)) {
@@ -357,9 +365,79 @@ impl Store {
         check_folder(folder)?;
         let lease = private().open(folder.join(LEASE))?;
         check_file(&lease)?;
-        let lease = Lock::try_hold(lease)?;
-        drop(starting);
-        Ok(lease)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if lease.metadata()?.mode() & 0o777 != 0o600 {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+        }
+        Ok((lease, starting))
+    }
+
+    /// Remove only a verified empty shell, without replaying any journals.
+    pub fn remove_empty(&self, id: DraftId) -> io::Result<()> {
+        let folder = self.folder(id);
+        let lease = self.hold_lease(&folder)?;
+        remove_lease_and_folder(&folder, &lease.0)
+    }
+
+    /// Reopen the lease by name without locking the writer out of itself.
+    /// Check privacy before putting a fresh checkpoint in an existing folder.
+    pub fn check_writer(&self, journal: &Journal) -> io::Result<()> {
+        let folder = self.folder(journal.id);
+        if folder != journal.folder {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let (lease, _starting) = self.open_lease(&folder)?;
+        check_identity(&journal._lease.0, &lease.metadata()?)?;
+        check_named(&journal._lease.0, &folder.join(LEASE))?;
+        check_empty(&journal._lease.0)
+    }
+
+    /// Reopen a writer's durable checkpoint as recovery would. The writer
+    /// keeps its exclusive lease across this read and the close decision.
+    pub fn verify(&self, journal: &Journal) -> io::Result<()> {
+        self.check_writer(journal)?;
+        let folder = &journal.folder;
+        let base = journal.base.as_ref().ok_or(ErrorKind::InvalidData)?;
+        let active = journal.active.as_ref().ok_or(ErrorKind::InvalidData)?;
+        let held: Vec<_> = [&journal.base, &journal.stale]
+            .into_iter()
+            .flatten()
+            .collect();
+        check_only(folder, &journal._lease.0, &held)?;
+        check_held(folder, &journal._lease, base)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if base.file.metadata()?.mode() & 0o077 != 0 {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+        }
+        let listing = self.list()?;
+        if listing.truncated
+            || !listing.ids.contains(&journal.id)
+            || journal
+                .stale
+                .as_ref()
+                .is_some_and(|stale| stale.start > base.start)
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let read = read_journal(folder, journal.id, base.start)?;
+        let seen = read.seen.ok_or(ErrorKind::InvalidData)?;
+        check_identity(&base.file, &seen.journal.file.metadata()?)?;
+        let prefix = read.content.map_err(invalid)?;
+        if prefix.stopped.is_some()
+            || prefix.sequence != journal.durable
+            || active.sequence != journal.durable
+            || prefix.text != active.text
+            || prefix.label != active.label
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        check_held(folder, &journal._lease, base)
     }
 
     fn folder(&self, id: DraftId) -> PathBuf {
@@ -609,6 +687,7 @@ struct Active {
     /// The last sequence written to the base journal.
     sequence: u64,
     text: String,
+    label: String,
     bytes: usize,
     records: usize,
     checksum: u32,
@@ -762,6 +841,7 @@ impl Journal {
         self.active = Some(Active {
             sequence: start,
             text: current,
+            label: label.to_owned(),
             bytes: 0,
             records: 0,
             checksum,
@@ -1044,15 +1124,23 @@ fn check_owner(file: &File) -> io::Result<()> {
 /// checked.
 fn check_named(file: &File, path: &Path) -> io::Result<()> {
     #[cfg(unix)]
+    check_identity(file, &fs::symlink_metadata(path)?)?;
+    #[cfg(not(unix))]
+    let _ = (file, path);
+    Ok(())
+}
+
+fn check_identity(file: &File, named: &Metadata) -> io::Result<()> {
+    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let (held, named) = (file.metadata()?, fs::symlink_metadata(path)?);
+        let held = file.metadata()?;
         if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
             return Err(ErrorKind::AlreadyExists.into());
         }
     }
     #[cfg(not(unix))]
-    let _ = (file, path);
+    let _ = (file, named);
     Ok(())
 }
 

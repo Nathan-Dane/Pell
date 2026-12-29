@@ -80,7 +80,7 @@ pub struct Session {
     id: u64,
     document: OwnedDocument,
     byte_limit: Option<usize>,
-    draft: Option<draft::Capture>,
+    draft: Option<Box<draft::Capture>>,
 }
 
 impl Session {
@@ -166,7 +166,23 @@ impl Session {
             return Err(draft::Unprotected::Recording);
         }
         let (capture, worker) = draft::start(self.byte_limit, prefix, self.document().revision())?;
-        self.draft = Some(capture);
+        self.draft = Some(Box::new(capture));
+        Ok(worker)
+    }
+
+    /// Start a standalone worker with an initial checkpoint owed even if
+    /// the session never receives another edit.
+    pub fn protect_modified(
+        &mut self,
+        prefix: &'static str,
+        label: &str,
+    ) -> Result<draft::Worker, draft::Unprotected> {
+        let mut worker = self.protect(prefix)?;
+        worker.set_label(label);
+        self.draft
+            .as_mut()
+            .expect("attached")
+            .resync(&self.document);
         Ok(worker)
     }
 

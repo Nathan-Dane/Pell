@@ -1,6 +1,6 @@
 //! Opt-in draft capture for bounded sessions, and the worker that writes it.
 //!
-//! A session records nothing until the host calls `Session::protect`. After
+//! Recording starts with `Keeper::protect` or `Session::protect`. After
 //! that, `Session::apply` hands every effective edit here once it succeeds, so
 //! typing, Undo, Redo and authorized MCP edits share one route. Identical
 //! edits and refusals record nothing, and the first effective edit starts the
@@ -12,12 +12,11 @@
 //! text is queued. The worker refuses queued edits after a failed checkpoint
 //! until a checkpoint succeeds. A stopped worker ends capture for the session.
 //!
-//! The worker runs wherever the host chooses and owns the only `Journal` of
-//! its draft. Dropping either side keeps the draft. Retiring it is the host's
-//! decision and nothing here does so.
+//! Keeper schedules one worker per capture. Dropping a capture preserves
+//! the draft unless the host explicitly requests retirement.
 
 use crate::resources::{OwnedDocument, SavedText};
-use crate::{Delta, EDITABLE_LIMIT};
+use crate::{Delta, EDITABLE_LIMIT, OpenId, Session, Snapshot};
 use pell_document::Revision;
 use pell_storage::draft::store::{Journal, Store};
 use std::io::{self, ErrorKind};
@@ -26,7 +25,12 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
+use std::time::{Duration, Instant, SystemTime};
 
+mod keeper;
+pub use keeper::{DraftList, Keeper, Preview, Setting};
+mod secure;
+pub use secure::{SecureRequest, Secured};
 mod restore;
 pub use restore::{RecoveryReport, RecoveryStop, RestoreError, RestoredDraft, RestoredSession};
 
@@ -43,6 +47,7 @@ pub enum Unprotected {
     TooLarge,
     /// The session already records into a draft.
     Recording,
+    Busy,
 }
 
 /// What the host can tell the person, kept as separate facts. None of them
@@ -51,6 +56,14 @@ pub enum Unprotected {
 pub struct Protection {
     /// The last sequence the store reported durable for this session's draft.
     pub durable: Option<u64>,
+    pub revision: Option<Revision>,
+    pub draft: Option<DraftIdentity>,
+    pub written_at: Option<SystemTime>,
+    /// A snapshot is needed even if recording started at this revision.
+    pub owed: bool,
+    pub pending: bool,
+    pub paused: bool,
+    pub retry_at: Option<Instant>,
     /// Effective edits made since the text that sequence holds.
     pub lag: u64,
     /// The last failed write, cleared by the next durable sequence, or
@@ -62,6 +75,8 @@ struct Message {
     generation: u64,
     revision: Revision,
     change: Change,
+    epoch: u64,
+    secure: Option<SecureRequest>,
 }
 
 enum Change {
@@ -79,13 +94,18 @@ struct Reply {
     generation: u64,
     revision: Revision,
     result: Written,
+    secure: Option<SecureRequest>,
+    draft: Option<DraftIdentity>,
+    written_at: Option<SystemTime>,
 }
 
 enum Written {
     Durable(u64),
     /// Nothing was written because the journal needs a checkpoint first.
     Refused,
+    Paused,
     Failed(ErrorKind),
+    VerificationFailed(ErrorKind),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,6 +135,15 @@ pub(crate) struct Capture {
     /// The revision whose text `durable` holds, or the one recording began at.
     covered: Revision,
     failure: Option<ErrorKind>,
+    draft: Option<DraftIdentity>,
+    written_at: Option<SystemTime>,
+    pending: usize,
+    retry_at: Option<Instant>,
+    delay: Duration,
+    request: Option<SecureRequest>,
+    secured: Option<Secured>,
+    // Dropped after the queue so the keeper wakes to see disconnection.
+    link: Option<keeper::Link>,
 }
 
 /// Start recording a session at `revision`. The worker side is returned to
@@ -149,6 +178,14 @@ pub(crate) fn start(
         durable: None,
         covered: revision,
         failure: None,
+        draft: None,
+        written_at: None,
+        pending: 0,
+        retry_at: None,
+        delay: Duration::from_secs(1),
+        request: None,
+        secured: None,
+        link: None,
     };
     let worker = Worker {
         prefix,
@@ -156,6 +193,9 @@ pub(crate) fn start(
         queue: receiver,
         journal: None,
         checkpoint_failed: false,
+        label: String::new(),
+        served: revision,
+        secured: None,
     };
     Ok((capture, worker))
 }
@@ -164,14 +204,22 @@ impl Capture {
     /// Record one effective edit that `document` now includes. Never blocks
     /// and never refuses the edit.
     pub(crate) fn observe(&mut self, document: &OwnedDocument, delta: &Delta) {
+        self.cancel();
         self.poll();
-        if self.alignment == Alignment::Aligned {
+        if self.alignment == Alignment::Idle
+            && let Some(link) = &self.link
+        {
+            link.first_edit();
+        }
+        if self.alignment == Alignment::Aligned && !self.paused() {
             let revision = document.get().revision();
             let sent = self.edit(document, delta).is_some_and(|change| {
                 self.send(Message {
                     generation: self.generation,
                     revision,
                     change,
+                    epoch: self.epoch(),
+                    secure: None,
                 })
             });
             if sent {
@@ -190,6 +238,16 @@ impl Capture {
         }
         Protection {
             durable: self.durable,
+            revision: self.durable.map(|_| self.covered),
+            draft: self.draft,
+            written_at: self.written_at,
+            owed: self.alignment == Alignment::Gapped
+                || (self.durable.is_none() && self.pending != 0),
+            pending: self.pending != 0,
+            paused: self.paused(),
+            retry_at: self
+                .retry_at
+                .filter(|_| !self.paused() && self.alignment == Alignment::Gapped),
             lag: document.get().revision().0 - self.covered.0,
             failure: self.failure,
         }
@@ -209,11 +267,17 @@ impl Capture {
         })
     }
 
-    fn resync(&mut self, document: &OwnedDocument) {
+    pub(crate) fn resync(&mut self, document: &OwnedDocument) {
         if self.alignment == Alignment::Disconnected {
             return;
         }
         self.alignment = Alignment::Gapped;
+        if self.request.is_some()
+            || self.paused()
+            || self.retry_at.is_some_and(|at| Instant::now() < at)
+        {
+            return;
+        }
         // A busy lane means protection lags. Saves keep their slots.
         let Ok(text) = document.capture_checkpoint() else {
             return;
@@ -223,6 +287,8 @@ impl Capture {
             generation: self.generation,
             revision,
             change: Change::Checkpoint { text },
+            epoch: self.epoch(),
+            secure: None,
         };
         if self.send(message) {
             self.alignment = Alignment::Aligned;
@@ -230,10 +296,20 @@ impl Capture {
         }
     }
 
+    fn epoch(&self) -> u64 {
+        self.link.as_ref().map_or(0, keeper::Link::epoch)
+    }
+
     /// A full or closed queue drops the message, including any reservation.
     fn send(&mut self, message: Message) -> bool {
         match self.queue.try_send(message) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.pending += 1;
+                if let Some(link) = &self.link {
+                    link.wake();
+                }
+                true
+            }
             Err(TrySendError::Full(_)) => false,
             Err(TrySendError::Disconnected(_)) => {
                 // The worker may have finished between poll and try_send.
@@ -245,12 +321,26 @@ impl Capture {
     }
 
     fn poll(&mut self) {
+        if self
+            .request
+            .is_some_and(|request| request.epoch != self.epoch())
+        {
+            self.cancel();
+        }
         loop {
             // Only exclusive access reads replies, so this never locks.
             match self.replies.get_mut().expect("reply receiver").try_recv() {
                 Ok(reply) => self.accept(reply),
-                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Empty) => {
+                    if self.link.as_mut().is_some_and(keeper::Link::take_retry) {
+                        self.retry_at = None;
+                    }
+                    return;
+                }
                 Err(TryRecvError::Disconnected) => {
+                    self.cancel();
+                    self.pending = 0;
+                    self.retry_at = None;
                     self.alignment = Alignment::Disconnected;
                     self.failure = Some(ErrorKind::BrokenPipe);
                     return;
@@ -265,6 +355,13 @@ impl Capture {
         if reply.generation != self.generation {
             return;
         }
+        if !matches!(reply.result, Written::VerificationFailed(_)) {
+            self.pending = self.pending.saturating_sub(1);
+        }
+        let matching = reply.secure.is_some() && self.request == reply.secure;
+        if matching && !matches!(reply.result, Written::Durable(_)) {
+            self.cancel();
+        }
         match reply.result {
             Written::Durable(sequence) => {
                 let newer = self.durable.is_none_or(|durable| sequence > durable)
@@ -273,11 +370,22 @@ impl Capture {
                     self.durable = Some(sequence);
                     self.covered = reply.revision;
                     self.failure = None;
+                    self.retry_at = None;
+                    self.delay = Duration::from_secs(1);
+                    self.draft = reply.draft;
+                    self.written_at = reply.written_at;
+                    if matching && let (Some(request), Some(draft)) = (reply.secure, reply.draft) {
+                        self.secured = Some(Secured { request, draft });
+                    }
                 }
             }
-            Written::Refused => self.unwritten(reply.revision),
-            Written::Failed(kind) => {
+            Written::Refused | Written::Paused => self.unwritten(reply.revision),
+            Written::Failed(kind) | Written::VerificationFailed(kind) => {
                 self.failure = Some(kind);
+                if self.link.is_some() {
+                    self.retry_at = Some(Instant::now() + self.delay);
+                    self.delay = (self.delay * 2).min(Duration::from_secs(60));
+                }
                 self.unwritten(reply.revision);
             }
         }
@@ -286,9 +394,10 @@ impl Capture {
     /// The worker drops every edit until the next checkpoint succeeds, so only
     /// a change at or after the last queued checkpoint needs another one.
     fn unwritten(&mut self, revision: Revision) {
-        if self
-            .checkpoint
-            .is_none_or(|checkpoint| revision.0 >= checkpoint.0)
+        if self.request.is_none()
+            && self
+                .checkpoint
+                .is_none_or(|checkpoint| revision.0 >= checkpoint.0)
         {
             self.alignment = Alignment::Gapped;
         }
@@ -326,9 +435,17 @@ pub struct Worker {
     queue: Receiver<Message>,
     journal: Option<Journal>,
     checkpoint_failed: bool,
+    label: String,
+    served: Revision,
+    secured: Option<Secured>,
 }
 
 impl Worker {
+    pub(crate) fn set_label(&mut self, label: &str) {
+        self.label =
+            label[..label.floor_char_boundary(pell_storage::draft::LABEL_BYTES)].to_owned();
+    }
+
     /// Write one queued change. Returns false immediately if none is queued.
     pub fn serve_next(&mut self, store: &DraftStore) -> bool {
         match self.queue.try_recv() {
@@ -356,7 +473,12 @@ impl Worker {
 
     fn serve(&mut self, store: &Store, message: Message) {
         let result = match message.change {
-            Change::Checkpoint { text } => self.checkpoint(store, text).map(Some),
+            Change::Checkpoint { text } => self.checkpoint(store, text).and_then(|sequence| {
+                if message.secure.is_some() {
+                    store.verify(self.journal.as_ref().ok_or(ErrorKind::NotFound)?)?;
+                }
+                Ok(Some(sequence))
+            }),
             Change::Edit { range, added } => self.append(range, &added),
         };
         let result = match result {
@@ -364,10 +486,31 @@ impl Worker {
             Ok(None) => Written::Refused,
             Err(error) => Written::Failed(error.kind()),
         };
+        self.answer(message.generation, message.revision, message.secure, result);
+    }
+
+    fn answer(
+        &mut self,
+        generation: u64,
+        revision: Revision,
+        secure: Option<SecureRequest>,
+        result: Written,
+    ) {
+        self.served.0 = self.served.0.max(revision.0);
+        let success = matches!(result, Written::Durable(_));
+        self.checkpoint_failed = !success;
+        let draft = self.draft();
+        self.secured = match (secure, draft) {
+            (Some(request), Some(draft)) if success => Some(Secured { request, draft }),
+            _ => None,
+        };
         // A closed session no longer needs the answer.
         let _ = self.replies.send(Reply {
-            generation: message.generation,
-            revision: message.revision,
+            generation,
+            revision,
+            secure,
+            draft,
+            written_at: success.then(SystemTime::now),
             result,
         });
     }
@@ -388,9 +531,11 @@ impl Worker {
 
     fn write_checkpoint(&mut self, store: &Store, full: &str) -> io::Result<u64> {
         let result = match &mut self.journal {
-            Some(journal) => journal.checkpoint(full),
+            Some(journal) => store
+                .check_writer(journal)
+                .and_then(|()| journal.checkpoint_with_label(full, &self.label)),
             None => store
-                .create(full)
+                .create_with_label(full, &self.label)
                 .map(|journal| self.journal.insert(journal).durable()),
         };
         self.checkpoint_failed = result.is_err();

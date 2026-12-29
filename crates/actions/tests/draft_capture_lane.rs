@@ -336,3 +336,82 @@ fn a_closed_worker_returns_its_checkpoint_slot() {
     drop((open, closed));
     resources.shutdown().expect("shutdown");
 }
+
+#[test]
+fn parked_modified_sessions_share_one_slot_and_verify_with_none_free() {
+    use pell_actions::OpenId;
+    use pell_actions::draft::{Keeper, Setting};
+    let _turn = serial();
+    let resources = DocumentResources::start().expect("resources");
+    let dir = tempfile::tempdir().expect("temporary root");
+    let root = dir.path().join("drafts");
+    let keeper = Keeper::start(root, || Ok(Setting::On), || {}).expect("keeper");
+    let mut sessions =
+        ["first", "second"].map(|s| Session::bounded(s.into(), 16).expect("session"));
+    let parked = fill_admission(2);
+    let held = saves(&sessions[0], TRANSIENT_SLOTS);
+    for session in &mut sessions {
+        keeper.protect(session, "", "parked", true).expect("record");
+        let p = session.refresh_protection().expect("owed");
+        assert_eq!(p.lag, 0);
+        assert!(p.owed && !p.pending);
+        assert!(p.durable.is_none());
+        assert_eq!(
+            session.secure(1, OpenId::new(), session.snapshot()),
+            Err(Rejection::Busy)
+        );
+    }
+    drop(held);
+    eventually("parked sessions catch up without typing", || {
+        let facts = sessions
+            .each_mut()
+            .map(|session| session.refresh_protection().expect("record"));
+        facts
+            .iter()
+            .all(|p| p.durable == Some(1) && !p.owed && !p.pending)
+    });
+    let mut proofs = Vec::new();
+    for session in &mut sessions {
+        let open = OpenId::new();
+        let mut request = None;
+        eventually("one slot for Secure", || {
+            request = session.secure(1, open, session.snapshot()).ok();
+            request.is_some()
+        });
+        let request = request.expect("queued");
+        eventually("read back", || {
+            if let Some(proof) = session.secured(request).expect("live") {
+                proofs.push(proof);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    let held = saves(&sessions[0], TRANSIENT_SLOTS);
+    keeper
+        .verify_again(&proofs)
+        .expect("queued")
+        .recv_timeout(Duration::from_secs(5))
+        .expect("answer")
+        .expect("no checkpoint needed");
+    let ids = sessions.each_mut().map(|session| {
+        session
+            .refresh_protection()
+            .expect("record")
+            .draft
+            .expect("draft")
+    });
+    drop((held, sessions, parked));
+    for (id, expected) in ids.into_iter().zip(["first", "second"]) {
+        eventually("lease released", || {
+            keeper
+                .restore(id)
+                .expect("queued")
+                .recv_timeout(Duration::from_secs(2))
+                .expect("reply")
+                .is_ok_and(|copy| text(&copy.session.into_parts().0) == expected)
+        });
+    }
+    resources.shutdown().expect("shutdown");
+}

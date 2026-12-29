@@ -3,7 +3,7 @@
 #[path = "draft_capture/support.rs"]
 mod support;
 
-use pell_actions::draft::{DraftIdentity, DraftStore, Protection, RecoveryStop, RestoreError};
+use pell_actions::draft::{DraftIdentity, DraftStore, RecoveryStop, RestoreError};
 use pell_actions::{EDITABLE_LIMIT, Edit, Rejection, Session};
 use std::fs;
 use std::io::ErrorKind;
@@ -50,9 +50,7 @@ fn fresh_copy_preserves_history_boundary_and_exact_bytes_after_edits() {
     let before = fs::read(journal(dir.path(), original)).expect("original bytes");
     drop(writer);
 
-    let mut restored = store.restore(original).expect("restore");
-    let new = restored.worker.draft().expect("copy checkpoint");
-    assert_ne!(original, new);
+    let restored = store.restore(original).expect("restore");
     let (mut session, prefix) = restored.session.into_parts();
     assert!(!session.document().can_undo());
     assert!(!session.document().can_redo());
@@ -66,15 +64,18 @@ fn fresh_copy_preserves_history_boundary_and_exact_bytes_after_edits() {
     assert_eq!(text(&session), body);
     assert_eq!(restored.source.sequence, 1);
     assert_eq!(restored.source.stopped, None);
+    assert_eq!(session.refresh_protection(), None);
+    assert_draft_folders(dir.path(), &[original]);
+    let mut worker = session
+        .protect_modified(prefix, &restored.label)
+        .expect("independent protection");
+    assert!(worker.serve_next(&store));
+    let new = worker.draft().expect("copy checkpoint");
+    assert_ne!(original, new);
     assert_eq!(
-        session.refresh_protection(),
-        Some(Protection {
-            durable: Some(1),
-            lag: 0,
-            failure: None
-        })
+        session.refresh_protection().expect("protected").durable,
+        Some(1)
     );
-    assert!(!restored.worker.serve_next(&store), "already checkpointed");
     assert_recovers(dir.path(), original, 1, &format!("{BOM}{body}"));
     assert!(matches!(store.restore(new), Err(RestoreError::Read(error))
         if error.kind() == ErrorKind::WouldBlock));
@@ -95,41 +96,39 @@ fn fresh_copy_preserves_history_boundary_and_exact_bytes_after_edits() {
             value: "€",
         },
     );
-    assert!(restored.worker.serve_next(&store));
+    assert!(worker.serve_next(&store));
     assert_eq!(
-        session.refresh_protection(),
-        Some(Protection {
-            durable: Some(2),
-            lag: 0,
-            failure: None
-        })
+        session.refresh_protection().expect("protected").durable,
+        Some(2)
     );
     assert!(session.document().can_undo());
     type_at_end(&mut session, "ø");
-    assert!(restored.worker.serve_next(&store));
-    drop(restored.worker);
+    assert!(worker.serve_next(&store));
+    drop(worker);
     assert_eq!(
-        session.refresh_protection(),
-        Some(Protection {
-            durable: Some(3),
-            lag: 0,
-            failure: Some(ErrorKind::BrokenPipe),
-        })
+        session.refresh_protection().expect("protected").durable,
+        Some(3)
     );
     assert_recovers(dir.path(), new, 3, "\u{feff}€\r\nα\nβ\r𝄞ø");
     assert_recovers(dir.path(), original, 1, &format!("{BOM}{body}"));
 }
 
 #[test]
-fn full_store_refuses_restore_without_touching_or_leasing_the_original() {
+fn full_store_allows_restore_without_touching_or_leasing_the_original() {
     let (dir, store) = scratch();
     let id = source(&store, "", "quota");
     let path = journal(dir.path(), id);
     let before = fs::read(&path).expect("original");
     let full = DraftStore::open(&dir.path().join("drafts"), 1).expect("one slot");
-    assert!(
-        matches!(full.restore(id), Err(RestoreError::Checkpoint(error))
-        if error.kind() == ErrorKind::QuotaExceeded)
+    let copy = full.restore(id).expect("read at quota");
+    let (mut session, prefix) = copy.session.into_parts();
+    assert_eq!(text(&session), "quota");
+    assert_eq!(session.refresh_protection(), None);
+    let mut worker = session.protect_modified(prefix, "").expect("protection");
+    assert!(worker.serve_next(&full));
+    assert_eq!(
+        session.refresh_protection().expect("recording").failure,
+        Some(ErrorKind::QuotaExceeded)
     );
     assert_draft_folders(dir.path(), &[id]);
     assert_eq!(fs::read(path).expect("original"), before);
@@ -154,9 +153,10 @@ fn torn_suffix_yields_verified_prefix_and_preserves_original() {
     let copy = store.restore(id).expect("verified prefix can be copied");
     assert_eq!(copy.source.sequence, 1);
     assert_eq!(copy.source.stopped, Some(RecoveryStop::Torn));
-    let new = copy.worker.draft().expect("new draft");
-    drop(copy);
-    assert_recovers(dir.path(), new, 1, "\u{feff}α\r\n");
+    let (session, prefix) = copy.session.into_parts();
+    assert_eq!(prefix, BOM);
+    assert_eq!(text(&session), "α\r\n");
+    assert_draft_folders(dir.path(), &[id]);
     assert_eq!(fs::read(path).expect("untouched torn original"), torn);
 }
 
@@ -167,7 +167,10 @@ fn original_recovers_when_copy_journal_is_missing_or_changed() {
         let original = source(&store, BOM, "kept");
         let before = fs::read(journal(dir.path(), original)).expect("original journal");
         let restored = store.restore(original).expect("copy");
-        let copy = restored.worker.draft().expect("fresh checkpoint");
+        let (mut session, prefix) = restored.session.into_parts();
+        let mut writer = session.protect_modified(prefix, "").expect("recording");
+        assert!(writer.serve_next(&store));
+        let copy = writer.draft().expect("fresh checkpoint");
         assert_ne!(copy, original);
         let path = journal(dir.path(), copy);
         if remove {
@@ -179,7 +182,7 @@ fn original_recovers_when_copy_journal_is_missing_or_changed() {
         }
 
         assert_recovers(dir.path(), original, 1, "\u{feff}kept");
-        drop(restored);
+        drop(writer);
         let stop = if remove {
             RecoveryStop::Torn
         } else {
@@ -215,10 +218,10 @@ fn busy_original_refuses_copy_until_its_writer_releases_the_lease() {
 
     drop(worker);
     let restored = other.restore(original).expect("copy after lease release");
-    let copy = restored.worker.draft().expect("fresh checkpoint");
+
     assert_recovers(dir.path(), original, 1, "leased");
-    drop(restored);
-    assert_recovers(dir.path(), copy, 1, "leased");
+    assert_eq!(text(&restored.session.into_parts().0), "leased");
+    assert_draft_folders(dir.path(), &[original]);
 }
 
 #[test]
@@ -231,12 +234,12 @@ fn rejected_newer_checkpoint_preserves_fallback_diagnostics() {
     torn.pop();
     fs::write(&newer, &torn).expect("incomplete newer checkpoint");
     let restored = store.restore(original).expect("copy older checkpoint");
-    let copy = restored.worker.draft().expect("fresh checkpoint");
+
     assert_eq!(restored.source.sequence, 1);
     assert_eq!(restored.source.stopped, None);
     assert_eq!(restored.source.newer_rejected, Some(RecoveryStop::Torn));
     assert_eq!(restored.source.newer_unreadable, None);
-    drop(restored);
-    assert_recovers(dir.path(), copy, 1, "verified");
+    assert_eq!(text(&restored.session.into_parts().0), "verified");
+    assert_draft_folders(dir.path(), &[original]);
     assert_eq!(fs::read(newer).expect("untouched newer checkpoint"), torn);
 }

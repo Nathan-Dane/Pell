@@ -68,6 +68,28 @@ fn document_volume(_: &File) -> io::Result<bool> {
     Ok(false)
 }
 
+#[test]
+fn document_lock_fallback_and_refusal() -> io::Result<()> {
+    let original = || Handle::from_file(tempfile::tempfile()?);
+    for volume in [Ok(false), Err(ErrorKind::PermissionDenied.into())] {
+        assert!(
+            Document::acquire_with(original()?, volume, |_| panic!("unexpected lock"))?.is_none()
+        );
+    }
+    let fail =
+        |error| Document::acquire_with(original()?, Ok(true), |_| Err(TryLockError::Error(error)));
+    assert!(fail(ErrorKind::Unsupported.into())?.is_none());
+    #[cfg(unix)]
+    assert!(fail(io::Error::from_raw_os_error(libc::EOPNOTSUPP))?.is_none());
+    let refused = fail(io::Error::new(ErrorKind::PermissionDenied, "lock denied"));
+    let Err(error) = refused else {
+        panic!("lock error ignored")
+    };
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(error.to_string(), "lock denied");
+    Ok(())
+}
+
 /// Never unlink this file. A new inode would admit a second writer.
 pub(super) struct Sibling {
     path: PathBuf,

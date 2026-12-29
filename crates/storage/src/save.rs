@@ -1506,7 +1506,7 @@ mod tests {
         Err(ErrorKind::TimedOut.into())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     #[ignore = "started by the publishing process"]
     fn document_lock_contender() -> io::Result<()> {
@@ -1515,6 +1515,14 @@ mod tests {
         };
         let path = PathBuf::from(path);
         let original = probe(&path)?;
+        assert_eq!(original.text(), "old");
+        if std::env::var_os("PELL_TEST_LOCK_EXIT").is_some() {
+            let lock = lock::Document::acquire(Handle::from_file(open_regular(&path, true)?)?)?
+                .expect("supported fixture");
+            // Leave cleanup to process exit, bypassing the guard's destructor.
+            std::mem::forget(lock);
+            return Ok(());
+        }
         replace(&path, &original, "old")?;
         let draft = Document::new("other");
         // Even a broken implementation must stop before publishing.
@@ -1528,23 +1536,21 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn document_lock_refuses_a_second_process_before_staging() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path().canonicalize()?;
         let path = dir.join("note");
         let original = create(&path, "old")?;
+        if !lock::document_volume(original.file.as_file())? {
+            return Ok(());
+        }
+        run_document_lock_child(&path, true)?;
+        original.file.as_file().try_lock()?;
+        original.file.as_file().unlock()?;
         let saved = replace_checked(&path, &original, SaveText::Flat("winner"), |stage| {
-            let status = std::process::Command::new(std::env::current_exe()?)
-                .args([
-                    "--ignored",
-                    "--exact",
-                    "save::tests::document_lock_contender",
-                ])
-                .env("PELL_TEST_LOCK_NOTE", &path)
-                .status()?;
-            assert!(status.success());
+            run_document_lock_child(&path, false)?;
             assert_eq!(fs::read(&path)?, b"old");
             assert_eq!(fs::read(&stage.path)?, b"winner");
             assert_eq!(dir.read_dir()?.count(), 2);
@@ -1558,6 +1564,104 @@ mod tests {
             ErrorKind::AlreadyExists
         );
         assert_eq!(fs::read(&path)?, b"next");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn run_document_lock_child(path: &Path, exit_locked: bool) -> io::Result<()> {
+        use std::time::{Duration, Instant};
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                "save::tests::document_lock_contender",
+            ])
+            .env("PELL_TEST_LOCK_NOTE", path)
+            .env_remove("PELL_TEST_LOCK_EXIT");
+        if exit_locked {
+            command.env("PELL_TEST_LOCK_EXIT", "1");
+        }
+        let mut child = command.spawn()?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(30) {
+            if let Some(status) = child.try_wait()? {
+                assert!(status.success());
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        child.wait()?;
+        Err(ErrorKind::TimedOut.into())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn document_lock_lasts_through_settlement_and_releases_on_every_outcome() -> io::Result<()> {
+        thread_local! {
+            static OLD: Cell<Option<File>> = const { Cell::new(None) };
+        }
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?.join("note");
+        let old = create(&path, "old")?;
+        if !lock::document_volume(old.file.as_file())? {
+            return Ok(());
+        }
+        let released = |version: &Version| -> io::Result<()> {
+            version.file.as_file().try_lock()?;
+            version.file.as_file().unlock()
+        };
+        for unwind in [false, true] {
+            let result = replace_checked(&path, &old, SaveText::Flat("new"), |_| {
+                if unwind {
+                    panic!("before publication");
+                }
+                Err(ErrorKind::PermissionDenied.into())
+            });
+            let error = SaveError::from(result.expect_err("refused"));
+            assert!(!error.may_have_published());
+            assert_eq!(
+                error.kind(),
+                if unwind {
+                    ErrorKind::Other
+                } else {
+                    ErrorKind::PermissionDenied
+                }
+            );
+            released(&old)?;
+        }
+        let saved = replace(&path, &old, "saved")?;
+        released(&old)?;
+        OLD.set(Some(open_regular(&path, true)?));
+        SYNC.set(|_| {
+            let original = OLD.take().expect("settling");
+            let busy = matches!(original.try_lock(), Err(TryLockError::WouldBlock));
+            if busy {
+                panic!("during settlement");
+            }
+            Ok(())
+        });
+        let result = replace(&path, &saved, "unclear");
+        SYNC.set(File::sync_all);
+        assert!(SaveError::from(result.expect_err("panic after rename")).may_have_published());
+        assert_eq!(fs::read(&path)?, b"unclear");
+        released(&saved)?;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn document_lock_skips_the_shared_settings_and_styles_writer() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?.join("settings");
+        let old = create(&path, "old")?;
+        if !lock::document_volume(old.file.as_file())? {
+            return Ok(());
+        }
+        old.file.as_file().try_lock()?;
+        replace_settings(&path, &old, "new")?;
+        assert_eq!(fs::read(&path)?, b"new");
         Ok(())
     }
 

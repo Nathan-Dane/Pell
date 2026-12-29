@@ -87,6 +87,49 @@ impl std::ops::Deref for Palette {
     }
 }
 
+// AppKit requires the process main thread. Run one window per invocation.
+#[cfg(feature = "native-checks")]
+#[doc(hidden)]
+pub fn native_check(name: &str) {
+    type Check = fn(&'static str);
+    let checks: [(&'static str, Check); 3] = [
+        (
+            "close_host_wakes_and_observes_occluded_controls",
+            desktop::close_host_wakes_and_observes_occluded_controls,
+        ),
+        (
+            "composing_source_survives_close_until_unmark_before_x",
+            editor::composing_source_survives_close_until_unmark_before_x,
+        ),
+        (
+            "composing_cell_survives_close_until_unmark_before_x",
+            field::composing_cell_survives_close_until_unmark_before_x,
+        ),
+    ];
+    let Some((name, run)) = checks.into_iter().find(|(candidate, _)| *candidate == name) else {
+        for (candidate, _) in checks {
+            eprintln!("{candidate}");
+        }
+        std::process::exit(2);
+    };
+    // Panics in callbacks and detached tasks must fail the whole check.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        std::process::exit(1);
+    }));
+    run(name);
+}
+
+#[cfg(feature = "native-checks")]
+fn native_pass(name: &str) {
+    use std::io::Write;
+    // AppKit can terminate the process inside quit without returning to main.
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "PASS {name}").expect("write native check result");
+    out.flush().expect("flush native check result");
+}
+
 pub fn run(presenter: Presenter) {
     launch(
         presenter.title(),

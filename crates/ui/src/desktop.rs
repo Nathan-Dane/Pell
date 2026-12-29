@@ -2380,8 +2380,9 @@ fn tab_hint(details: &FileDetails<'_>) -> String {
 
 // Exercise the same registered input client throughout the three refusals.
 // Native input methods may also finish the mark just before delivering a click.
-#[cfg(test)]
+#[cfg(feature = "native-checks")]
 pub(super) fn exercise_composing_close<T: gpui::EntityInputHandler>(
+    name: &'static str,
     mut sessions: WindowSessions,
     registered: fn(&Host, &gpui::App) -> gpui::Entity<T>,
 ) {
@@ -2580,6 +2581,7 @@ pub(super) fn exercise_composing_close<T: gpui::EntityInputHandler>(
                         .has_edits()
                 );
                 done.set(true);
+                crate::native_pass(name);
                 cx.quit();
             })
             .expect("ordinary edit");
@@ -2588,6 +2590,136 @@ pub(super) fn exercise_composing_close<T: gpui::EntityInputHandler>(
         view
     });
     assert!(completed.get());
+}
+
+#[cfg(feature = "native-checks")]
+pub(super) fn close_host_wakes_and_observes_occluded_controls(name: &'static str) {
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point};
+    use pell_views::{operations::CloseScope, presentation::files::Files};
+    use std::time::Duration;
+
+    // Leave the read unanswered using the host's no-reader path. Restore
+    // Files before rendering so its real header control remains available.
+    fn begin(host: &mut Host, window: &mut Window, cx: &mut Context<Host>) {
+        let files = host.files.take();
+        host.start_close_check(CloseScope::Window, window, cx);
+        host.files = files;
+        assert!(host.checking_close(cx));
+    }
+
+    let files = Files::native(&[]);
+    let path = std::env::current_dir().expect("folder").join("Cargo.toml");
+    let sessions = WindowSessions::new(files.open(path).expect("document").into());
+    let done = Rc::new(Cell::new(false));
+    let completed = done.clone();
+    let title = "Close checks";
+    pell_platform::run(title, move |window, cx| {
+        let mut view = crate::build_host(title, sessions, Some((files, None)), None)(window, cx);
+        begin(&mut view, window, cx);
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |host, cx| {
+            for action in ["escape", "cancel", "typing", "text", "files", "deadline"] {
+                if action != "escape" {
+                    host.update_in(cx, begin).expect("begin");
+                }
+                if action == "deadline" {
+                    executor.timer(Duration::from_millis(2300)).await;
+                    host.update_in(cx, |host, _, cx| {
+                        assert!(!host.checking_close(cx));
+                        assert!(host.dialog.is_some());
+                        completed.set(true);
+                        crate::native_pass(name);
+                        cx.quit();
+                    })
+                    .expect("deadline");
+                    return;
+                }
+                if matches!(action, "escape" | "cancel") {
+                    executor.timer(Duration::from_millis(350)).await;
+                    host.update_in(cx, |host, window, cx| {
+                        assert!(
+                            host.check_notice(crate::window_palette(window), cx)
+                                .is_some()
+                        );
+                    })
+                    .expect("notice");
+                }
+                let release = cx
+                    .update(|window, cx| {
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                        if matches!(action, "escape" | "typing") {
+                            window.dispatch_event(
+                                PlatformInput::KeyDown(KeyDownEvent {
+                                    keystroke: gpui::Keystroke::parse(if action == "escape" {
+                                        "escape"
+                                    } else {
+                                        "x"
+                                    })
+                                    .expect("key"),
+                                    is_held: false,
+                                    prefer_character_input: false,
+                                }),
+                                cx,
+                            );
+                            return None;
+                        }
+                        let size = window.viewport_size();
+                        let position = match action {
+                            "files" => host
+                                .read_with(cx, |host, _| {
+                                    let header = host.tabs.header.as_ref().expect("header");
+                                    point(px(header.files.start + 16.), px(frame::TOP + 16.))
+                                })
+                                .expect("Files"),
+                            "cancel" => point(size.width - px(46.), size.height - px(66.)),
+                            _ => point(size.width / 2., size.height / 2.),
+                        };
+                        window.dispatch_event(
+                            PlatformInput::MouseDown(MouseDownEvent {
+                                button: MouseButton::Left,
+                                position,
+                                click_count: 1,
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                        Some(position)
+                    })
+                    .expect("input");
+                if let Some(position) = release {
+                    cx.update(|window, cx| {
+                        window.dispatch_event(
+                            PlatformInput::MouseUp(MouseUpEvent {
+                                button: MouseButton::Left,
+                                position,
+                                click_count: 1,
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                    })
+                    .expect("release");
+                }
+                host.update_in(cx, |host, window, cx| {
+                    if action == "files" {
+                        assert!(host.document_pane(window).start > 0., "Files dock opened");
+                    }
+                    assert!(!host.checking_close(cx), "{action}");
+                    assert_eq!(
+                        host.file_failure,
+                        matches!(action, "text" | "typing").then_some(text::CLOSE_STOPPED),
+                        "{action}"
+                    );
+                    assert!(host.dialog.is_none());
+                })
+                .expect("canceled");
+            }
+        })
+        .detach();
+        view
+    });
+    assert!(done.get());
 }
 
 #[cfg(test)]
@@ -3382,137 +3514,6 @@ mod tests {
             tab_hint(&details),
             format!("{edited}\n{}", text::NO_DESTINATION)
         );
-    }
-
-    #[test]
-    #[ignore = "requires a desktop session with a wide window"]
-    fn close_host_wakes_and_observes_occluded_controls() {
-        use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point};
-        use pell_views::{operations::CloseScope, presentation::files::Files};
-        use std::time::Duration;
-
-        // Leave the read unanswered using the host's no-reader path. Restore
-        // Files before rendering so its real header control remains available.
-        fn begin(host: &mut Host, window: &mut Window, cx: &mut Context<Host>) {
-            let files = host.files.take();
-            host.start_close_check(CloseScope::Window, window, cx);
-            host.files = files;
-            assert!(host.checking_close(cx));
-        }
-
-        let files = Files::native(&[]);
-        let path = std::env::current_dir().expect("folder").join("Cargo.toml");
-        let sessions = WindowSessions::new(files.open(path).expect("document").into());
-        let done = Rc::new(Cell::new(false));
-        let completed = done.clone();
-        let title = "Close checks";
-        pell_platform::run(title, move |window, cx| {
-            let mut view =
-                crate::build_host(title, sessions, Some((files, None)), None)(window, cx);
-            begin(&mut view, window, cx);
-            let executor = cx.background_executor().clone();
-            cx.spawn_in(window, async move |host, cx| {
-                for action in ["escape", "cancel", "typing", "text", "files", "deadline"] {
-                    if action != "escape" {
-                        host.update_in(cx, begin).expect("begin");
-                    }
-                    if action == "deadline" {
-                        executor.timer(Duration::from_millis(2300)).await;
-                        host.update_in(cx, |host, _, cx| {
-                            assert!(!host.checking_close(cx));
-                            assert!(host.dialog.is_some());
-                            completed.set(true);
-                            cx.quit();
-                        })
-                        .expect("deadline");
-                        return;
-                    }
-                    if matches!(action, "escape" | "cancel") {
-                        executor.timer(Duration::from_millis(350)).await;
-                        host.update_in(cx, |host, window, cx| {
-                            assert!(
-                                host.check_notice(crate::window_palette(window), cx)
-                                    .is_some()
-                            );
-                        })
-                        .expect("notice");
-                    }
-                    let release = cx
-                        .update(|window, cx| {
-                            window.refresh();
-                            window.draw(cx).clear(cx);
-                            if matches!(action, "escape" | "typing") {
-                                window.dispatch_event(
-                                    PlatformInput::KeyDown(KeyDownEvent {
-                                        keystroke: gpui::Keystroke::parse(if action == "escape" {
-                                            "escape"
-                                        } else {
-                                            "x"
-                                        })
-                                        .expect("key"),
-                                        is_held: false,
-                                        prefer_character_input: false,
-                                    }),
-                                    cx,
-                                );
-                                return None;
-                            }
-                            let size = window.viewport_size();
-                            let position = match action {
-                                "files" => host
-                                    .read_with(cx, |host, _| {
-                                        let header = host.tabs.header.as_ref().expect("header");
-                                        point(px(header.files.start + 16.), px(frame::TOP + 16.))
-                                    })
-                                    .expect("Files"),
-                                "cancel" => point(size.width - px(46.), size.height - px(66.)),
-                                _ => point(size.width / 2., size.height / 2.),
-                            };
-                            window.dispatch_event(
-                                PlatformInput::MouseDown(MouseDownEvent {
-                                    button: MouseButton::Left,
-                                    position,
-                                    click_count: 1,
-                                    ..Default::default()
-                                }),
-                                cx,
-                            );
-                            Some(position)
-                        })
-                        .expect("input");
-                    if let Some(position) = release {
-                        cx.update(|window, cx| {
-                            window.dispatch_event(
-                                PlatformInput::MouseUp(MouseUpEvent {
-                                    button: MouseButton::Left,
-                                    position,
-                                    click_count: 1,
-                                    ..Default::default()
-                                }),
-                                cx,
-                            );
-                        })
-                        .expect("release");
-                    }
-                    host.update_in(cx, |host, window, cx| {
-                        if action == "files" {
-                            assert!(host.document_pane(window).start > 0., "Files dock opened");
-                        }
-                        assert!(!host.checking_close(cx), "{action}");
-                        assert_eq!(
-                            host.file_failure,
-                            matches!(action, "text" | "typing").then_some(text::CLOSE_STOPPED),
-                            "{action}"
-                        );
-                        assert!(host.dialog.is_none());
-                    })
-                    .expect("canceled");
-                }
-            })
-            .detach();
-            view
-        });
-        assert!(done.get());
     }
 
     #[test]

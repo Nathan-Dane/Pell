@@ -772,6 +772,15 @@ fn needs_input_draw(was_focused: bool, focused: bool, registered: bool) -> bool 
     focused && (!was_focused || !registered)
 }
 
+#[cfg(feature = "native-checks")]
+pub(super) fn composing_source_survives_close_until_unmark_before_x(name: &'static str) {
+    crate::desktop::exercise_composing_close(
+        name,
+        pell_views::window::WindowSessions::new(Screen::Example(Presenter::untitled())),
+        |host, _| host.editor.handler.clone().expect("registered source"),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,14 +851,5 @@ mod tests {
         assert_eq!(reported.anchor.character_index, 0);
         assert_eq!(reported.focus.node, NodeId(0));
         assert_eq!(reported.focus.character_index, 1);
-    }
-
-    #[test]
-    #[ignore = "requires an active desktop window"]
-    fn composing_source_survives_close_until_unmark_before_x() {
-        crate::desktop::exercise_composing_close(
-            pell_views::window::WindowSessions::new(Screen::Example(Presenter::untitled())),
-            |host, _| host.editor.handler.clone().expect("registered source"),
-        );
     }
 }

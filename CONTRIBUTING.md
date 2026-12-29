@@ -32,6 +32,8 @@ cargo run --locked -p pell-desktop -- formats/adapters/csv/fixtures/sample.csv
 cargo run --locked -p pell-gallery
 ```
 
+Run `cargo run --locked -p pell-ui --features native-checks --example native-checks -- <name>` once per check. Require exit 0 and one `PASS <name>` line within 60 seconds after building.
+
 ## Stage a local desktop package
 
 Use Python 3 on the target system with an existing native desktop build.

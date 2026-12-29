@@ -8,6 +8,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+native-checks = ["pell-views/test-support"]
+
+[[example]]
+name = "native-checks"
+required-features = ["native-checks"]
+
 [dependencies]
 pell-design = { path = "../design" }
 pell-platform = { path = "../platform" }

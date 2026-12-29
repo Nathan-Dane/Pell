@@ -599,6 +599,22 @@ fn submission_value(
     model.submittable()
 }
 
+#[cfg(feature = "native-checks")]
+pub(super) fn composing_cell_survives_close_until_unmark_before_x(name: &'static str) {
+    crate::desktop::exercise_composing_close(
+        name,
+        pell_views::presentation::gallery_table::small_session(),
+        |host, cx| {
+            host.table_cell_input()
+                .expect("cell")
+                .read(cx)
+                .handler
+                .clone()
+                .expect("registered cell")
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,21 +651,5 @@ mod tests {
         );
         assert_eq!(model.replace(&target, Some(0..7), "new.md"), Ok(true));
         assert_eq!(submission_value(&model, false, None), Some("new.md"));
-    }
-
-    #[test]
-    #[ignore = "requires an active desktop window"]
-    fn composing_cell_survives_close_until_unmark_before_x() {
-        crate::desktop::exercise_composing_close(
-            pell_views::presentation::gallery_table::small_session(),
-            |host, cx| {
-                host.table_cell_input()
-                    .expect("cell")
-                    .read(cx)
-                    .handler
-                    .clone()
-                    .expect("registered cell")
-            },
-        );
     }
 }

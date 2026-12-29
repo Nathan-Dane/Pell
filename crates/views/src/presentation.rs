@@ -79,6 +79,10 @@ enum Model {
 pub struct Intent(Action);
 
 impl Intent {
+    pub(crate) fn is_history(self) -> bool {
+        matches!(self.0, Action::Edit(_, EditIntent::History(_)))
+    }
+
     pub fn is_new(self) -> bool {
         matches!(self.0, Action::New(_) | Action::NewInspection(_))
     }

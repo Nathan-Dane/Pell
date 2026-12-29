@@ -655,6 +655,7 @@ fn same_commands<F>(rows: &[MenuRow<F>], next: &[(Tool, Action)]) -> bool {
             row.entry == Entry::Tool(*tool)
                 && match (&row.action, action) {
                     (Action::Table(old, _), Action::Table(new, _)) => old == new,
+                    (Action::Control(_, _, old), Action::Control(_, _, new)) => old == new,
                     _ => true,
                 }
         })
@@ -683,7 +684,7 @@ fn carry_rows<F>(
 #[derive(Clone)]
 enum Action {
     /// A control projected by the document, bound to the state it was shown for.
-    Control(ControlId, Intent),
+    Control(ControlId, Intent, Option<pell_views::surface::SurfaceKey>),
     Table(
         pell_views::surface::SurfaceKey,
         pell_views::presentation::table_tools::TableTool,
@@ -704,7 +705,7 @@ impl From<Command> for Action {
         match command {
             Command::Table(key, tool) => Self::Table(key, tool),
             Command::File(file) => Self::Command(file),
-            Command::Control(id, intent) => Self::Control(id, intent),
+            Command::Control(id, intent, key) => Self::Control(id, intent, key),
             Command::FileDetails => Self::Details,
             Command::Close => Self::Close,
             Command::Recent => Self::Page(Page::List(Section::Recent)),
@@ -718,6 +719,13 @@ impl From<Command> for Action {
 }
 
 impl Action {
+    fn allowed(&self, sessions: &WindowSessions) -> bool {
+        match self {
+            Self::Control(_, intent, key) => sessions.allows_command_control(*intent, *key),
+            _ => true,
+        }
+    }
+
     /// Whether the note must show afterwards, even if Files covers it now.
     fn shows_text(&self) -> bool {
         matches!(self, Self::Control(..) | Self::Table(..) | Self::Heading(_))
@@ -909,6 +917,9 @@ impl Host {
     }
 
     fn activate_desktop(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if !action.allowed(&self.sessions) {
+            return;
+        }
         if matches!(action, Action::Settings) {
             if self.command_focus().is_some() {
                 self.open_settings(window, cx);
@@ -953,7 +964,7 @@ impl Host {
         match action {
             Action::Table(key, tool) => self.activate_table_tool(key, tool, window, cx),
             Action::Switch(id) => self.switch_tab(id, window, cx),
-            Action::Control(id, intent) => {
+            Action::Control(id, intent, _) => {
                 self.activate(id, intent, window, cx);
                 if intent.is_document() {
                     // Return to the text, not to the control's own button.
@@ -984,13 +995,15 @@ impl Host {
     }
 
     fn command_rows(&self, page: Page) -> Option<Vec<(Tool, Action)>> {
-        command_page(
+        let mut rows = command_page(
             page,
             self.sessions.active().zip(self.sessions.active_id()),
             self.pending_commands(),
             self.tabs.header.as_ref(),
             self.settings_available(),
-        )
+        )?;
+        rows.retain(|(_, action)| action.allowed(&self.sessions));
+        Some(rows)
     }
 
     /// Resizing and finished file work change what an open menu may offer.
@@ -1634,7 +1647,7 @@ impl Host {
                 control(
                     VIEW,
                     item.label.into(),
-                    Action::Control(item.id, item.activation?),
+                    Action::Control(item.id, item.activation?, None),
                 )
                 .min_w(chrome.button)
                 .w(chrome.button)

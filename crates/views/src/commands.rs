@@ -10,7 +10,7 @@ use crate::{
         table::{GridState, TablePane},
     },
     tool::Tool,
-    window::Screen,
+    window::{Screen, WindowSessions},
 };
 
 pub use crate::en::{LOADING, UNAVAILABLE};
@@ -37,7 +37,7 @@ pub enum Pending {
 #[derive(Clone, Copy)]
 pub enum Command {
     File(FileCommand),
-    Control((&'static str, usize), Intent),
+    Control((&'static str, usize), Intent, Option<SurfaceKey>),
     Table(SurfaceKey, TableTool),
     FileDetails,
     Close,
@@ -77,14 +77,36 @@ impl Screen {
     }
 }
 
+impl WindowSessions {
+    /// Menu history binds the painted grid as well as the document edit.
+    /// A peer's detached save must not disable this tab's history.
+    pub fn allows_command_control(&self, intent: Intent, captured: Option<SurfaceKey>) -> bool {
+        if !intent.is_history() {
+            return true;
+        }
+        let Some(Screen::Example(editor)) = self.active() else {
+            return false;
+        };
+        if !editor.accepts_document_intent(intent) {
+            return false;
+        }
+        match captured {
+            Some(key) => self.table_history_authority(key).is_ok(),
+            None => editor
+                .shown()
+                .is_none_or(|shown| shown.display != crate::surface::Display::Table),
+        }
+    }
+}
+
 fn view_commands(view: &Presentation) -> impl Iterator<Item = (Home, Control)> + '_ {
     view.view_destinations()
         .filter(|item| item.activation.is_some())
         .map(|item| (Home::More, item))
 }
 
-/// The one list behind More and All actions. It holds only what the document
-/// supports now, so neither menu offers a command that cannot run.
+/// Document offers behind More and All actions. Check window-owned restrictions
+/// with [WindowSessions::allows_command_control] when composing and dispatching rows.
 pub fn offers(screen: &Screen, pending: Pending, open: OpenId) -> Vec<(Home, Tool, Command)> {
     let command = |home, command: FileCommand| (home, command.tool(), Command::File(command));
     let mut list = vec![
@@ -121,7 +143,13 @@ pub fn offers(screen: &Screen, pending: Pending, open: OpenId) -> Vec<(Home, Too
     list.extend(controls.into_iter().filter_map(|(home, item)| {
         let intent = item.activation?;
         let tool = item.tool.expect("a document control is a tool");
-        Some((home, tool, Command::Control(item.id, intent)))
+        let table = match screen {
+            Screen::Example(editor) if intent.is_history() => editor
+                .surface_key(open)
+                .filter(|key| key.display == crate::surface::Display::Table),
+            _ => None,
+        };
+        Some((home, tool, Command::Control(item.id, intent, table)))
     }));
     if let Some(grid) = screen.table(open)
         && let Ok(buttons) = table_tools::read_only(&grid, 0)
@@ -246,6 +274,141 @@ mod tests {
         presenter.replace_source(&input, "text").expect("edit");
         let listed = all(&screen);
         assert!(listed.contains(&Tool::Undo) && !listed.contains(&Tool::Redo));
+    }
+
+    #[test]
+    fn all_actions_history_follows_the_table_writer_review_and_surface() {
+        use crate::{
+            operations::{FileCompletion, FileKind, FileLifecycle, PickerCompletion},
+            presentation::files::Files,
+            surface::table::{Accepted, Direction, Order, TABLE_JOB_TEST, TableState},
+        };
+        use std::{fs, io::Write};
+        let _slot = TABLE_JOB_TEST.lock().expect("table work");
+        let mut s = gallery_table::small_session();
+        let owner = s.active_id().expect("table");
+        let history = |s: &WindowSessions, pending| {
+            offers(
+                s.active().expect("active"),
+                pending,
+                s.active_id().expect("tab"),
+            )
+            .into_iter()
+            .filter_map(|(_, tool, command)| {
+                let Command::Control(_, intent, key) = command else {
+                    return None;
+                };
+                (intent.is_history() && s.allows_command_control(intent, key))
+                    .then_some((tool, intent, key))
+            })
+            .collect::<Vec<_>>()
+        };
+        let rebuild = |s: &mut WindowSessions| {
+            let job = s.table_work().expect("slots").expect("rebuild");
+            assert_eq!(s.deliver_table(job.execute()), Accepted::Visible);
+        };
+        let switch = |p: &mut Presenter| {
+            p.activate(
+                p.present()
+                    .view_destination()
+                    .expect("other")
+                    .activation
+                    .expect("switch"),
+            );
+        };
+        s.active_table_mut()
+            .expect("grid")
+            .set_selected(Some((2, 0)));
+        let Some(Screen::Example(p)) = s.active_mut() else {
+            panic!("editor")
+        };
+        switch(p);
+        p.replace_source(&p.source_input().expect("source"), "Basil!")
+            .expect("first edit");
+        p.replace_source(&p.source_input().expect("source"), ",\"unfinished")
+            .expect("second edit");
+        switch(p);
+        rebuild(&mut s);
+        assert!(matches!(
+            s.active_table_mut().expect("grid").index().state(),
+            TableState::Stopped(_)
+        ));
+        let undo = history(&s, Pending::Nothing)[0];
+        assert_eq!(undo.0, Tool::Undo);
+        let Some(Screen::Example(p)) = s.active_mut() else {
+            panic!("editor")
+        };
+        p.activate(undo.1);
+        rebuild(&mut s);
+        assert!(!s.allows_command_control(undo.1, undo.2));
+        let sort = s
+            .active_table_mut()
+            .expect("grid")
+            .start_order(Order {
+                sort: Some((0, Direction::Ascending)),
+                filter: None,
+            })
+            .expect("pending sort");
+        let captured = history(&s, Pending::Save);
+        assert_eq!(
+            captured.iter().map(|row| row.0).collect::<Vec<_>>(),
+            [Tool::Undo, Tool::Redo]
+        );
+        let blocked = |s: &WindowSessions| {
+            assert!(history(s, Pending::Nothing).is_empty());
+            for &(_, intent, key) in &captured {
+                assert!(!s.allows_command_control(intent, key));
+            }
+        };
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .expect("temp")
+            .join(format!("pell-command-history-{}.csv", std::process::id()));
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let picker = flow
+            .start_picker(FileKind::SaveAs, s.file_source())
+            .expect("picker");
+        let Some(PickerCompletion::Job(job)) =
+            flow.picked(picker, s.file_source(), Ok::<_, ()>(Some(path.clone())))
+        else {
+            panic!("save")
+        };
+        let work = s.start_write(&mut flow, job).expect("writer");
+        blocked(&s);
+        let mut peer = gallery_table::small_session();
+        let Some(Screen::Example(p)) = peer.active_mut() else {
+            panic!("peer")
+        };
+        switch(p);
+        p.replace_source(&p.source_input().expect("source"), "Other")
+            .expect("edit peer");
+        switch(p);
+        s.add(std::mem::replace(
+            peer.active_mut().expect("peer"),
+            Screen::Example(Presenter::untitled()),
+        ));
+        rebuild(&mut s);
+        assert_eq!(history(&s, Pending::Save)[0].0, Tool::Undo);
+        fs::File::create_new(&path)
+            .expect("fresh")
+            .write_all(b"external,change\n")
+            .expect("write");
+        let delivery = work.execute(Files::native(&[]));
+        fs::remove_file(path).expect("cleanup");
+        assert!(
+            matches!(s.deliver_write(&mut flow, delivery), Some((id, FileCompletion::Failed)) if id == owner)
+        );
+        assert!(s.holds_review(owner));
+        assert!(s.activate(owner));
+        blocked(&s);
+        s.take_review(owner).expect("release review");
+        assert_eq!(history(&s, Pending::Nothing).len(), 2);
+        s.active_table_mut().expect("grid").set_compact(true);
+        for (_, intent, key) in captured {
+            assert!(!s.allows_command_control(intent, key));
+        }
+        drop(sort);
     }
 
     #[test]

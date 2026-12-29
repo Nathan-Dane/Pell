@@ -181,20 +181,24 @@ fn hidden_rows_and_retired_visits_never_authorize_an_open() -> io::Result<()> {
     ));
     w.browser_mut().set_filter("sub");
     settle(&mut w);
-    let mut client = Client::new(&grant, w.files_port());
-    let rows = client.list(0).expect("filtered").rows;
-    assert_eq!(rows.len(), 1);
-    assert!(rows[0].folder.is_some());
-    assert!(matches!(
-        client.open_listed(note),
-        Err(Refusal::Rejected(OpenFailure::Stale))
-    ));
+    {
+        let mut client = Client::new(&grant, w.files_port());
+        let rows = client.list(0).expect("filtered").rows;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].folder.is_some());
+        assert!(matches!(
+            client.open_listed(note),
+            Err(Refusal::Rejected(OpenFailure::Stale))
+        ));
+    }
     assert!(w.browser_mut().enter(&sub));
     assert!(w.browser_mut().back());
     settle(&mut w);
-    let mut retired = Client::new(&grant, w.files_port());
-    assert!(matches!(retired.list(0), Err(Refusal::Denied)));
-    assert!(matches!(retired.open_listed(note), Err(Refusal::Denied)));
+    {
+        let mut retired = Client::new(&grant, w.files_port());
+        assert!(matches!(retired.list(0), Err(Refusal::Denied)));
+        assert!(matches!(retired.open_listed(note), Err(Refusal::Denied)));
+    }
     assert!(!w.opening());
     assert_eq!(w.count(), 1);
     Ok(())
@@ -219,10 +223,12 @@ fn only_the_initiating_live_grant_can_observe_a_request() -> io::Result<()> {
         Err(Refusal::Rejected(OpenFailure::Gone))
     );
     grant.revoke();
-    let mut client = Client::new(&grant, w.files_port());
-    assert_eq!(client.outcome(&request), Err(Refusal::Denied));
-    assert!(matches!(client.open_listed(note), Err(Refusal::Denied)));
-    assert!(matches!(client.list(0), Err(Refusal::Denied)));
+    {
+        let mut client = Client::new(&grant, w.files_port());
+        assert_eq!(client.outcome(&request), Err(Refusal::Denied));
+        assert!(matches!(client.open_listed(note), Err(Refusal::Denied)));
+        assert!(matches!(client.list(0), Err(Refusal::Denied)));
+    }
     assert_eq!(w.count(), 1);
     assert!(!w.opening());
     Ok(())
@@ -359,20 +365,22 @@ fn refresh_retires_rows_even_before_the_filter_repaints() -> io::Result<()> {
     }
     assert!(browser.is_filter_pending());
     assert_eq!(browser.count(), 129);
-    let mut client = Client::new(&grant, w.files_port());
-    let first = client.list(0).expect("retired page");
-    assert!(first.rows.is_empty());
-    assert_eq!(first.next_offset, Some(128));
-    let last = client
-        .list(first.next_offset.expect("more rows"))
-        .expect("last page");
-    assert_eq!(last.rows.len(), 1);
-    assert_eq!(last.rows[0].name, "match-128.txt");
-    assert_eq!(last.next_offset, None);
-    assert!(matches!(
-        client.open_listed(note),
-        Err(Refusal::Rejected(OpenFailure::Stale))
-    ));
+    {
+        let mut client = Client::new(&grant, w.files_port());
+        let first = client.list(0).expect("retired page");
+        assert!(first.rows.is_empty());
+        assert_eq!(first.next_offset, Some(128));
+        let last = client
+            .list(first.next_offset.expect("more rows"))
+            .expect("last page");
+        assert_eq!(last.rows.len(), 1);
+        assert_eq!(last.rows[0].name, "match-128.txt");
+        assert_eq!(last.next_offset, None);
+        assert!(matches!(
+            client.open_listed(note),
+            Err(Refusal::Rejected(OpenFailure::Stale))
+        ));
+    }
     assert!(!w.opening());
     settle(&mut w);
     Ok(())

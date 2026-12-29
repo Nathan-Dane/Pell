@@ -252,13 +252,18 @@ fn public_storage_types_are_rejected() {
 
 #[test]
 fn test_support_is_dev_only() {
-    for kind in ["normal", "build", "dev"] {
-        let package = serde_json::json!({"dependencies":[{"name":"pell-actions","kind":kind,"features":["test-support"]}]});
-        assert_eq!(
-            super::check_dependencies("views", &package, "=0.3.0", &super::sample_adapters())
-                .is_ok(),
-            kind == "dev"
-        );
+    for (owner, target) in [("views", "pell-actions"), ("ui", "pell-views")] {
+        for kind in ["normal", "build", "dev"] {
+            let package = serde_json::json!({"dependencies":[{
+                "name": target, "kind": kind, "features": ["test-support"]
+            }]});
+            assert_eq!(
+                super::check_dependencies(owner, &package, "=0.3.0", &super::sample_adapters())
+                    .is_ok(),
+                kind == "dev",
+                "{owner} -> {target} ({kind})"
+            );
+        }
     }
 }
 

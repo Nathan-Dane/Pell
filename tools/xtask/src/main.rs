@@ -88,13 +88,13 @@ fn check_dependencies(
     {
         let target = dep["name"].as_str().ok_or("missing dependency name")?;
         check_edge(owner, target, adapters)?;
-        if target == "pell-actions"
+        if matches!(target, "pell-actions" | "pell-views")
             && dep["kind"] != "dev"
             && dep["features"]
                 .as_array()
                 .is_some_and(|features| features.iter().any(|name| name == "test-support"))
         {
-            return Err("Actions test-support requires a dev-dependency".into());
+            return Err(format!("{target} test-support requires a dev-dependency").into());
         }
         if target == "pell-storage" && !dep["rename"].is_null() {
             return Err("keep the storage dependency explicit".into());

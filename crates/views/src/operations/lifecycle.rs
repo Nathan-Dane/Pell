@@ -79,8 +79,8 @@ pub struct FileLifecycle {
     phase: FilePhase,
     decision: Option<Decision>,
     review: Option<FileReview>,
-    // A replacement review can expire while its File panel is still open.
-    // The next picker in that interaction must still create a fresh file.
+    // A missing original or expired comparison requires a fresh name
+    // through every picker in this attempt, even if the original returns.
     create_only: bool,
 }
 
@@ -286,11 +286,16 @@ impl FileLifecycle {
         self.retire_changed_review(source);
         let generation = next_generation();
         let mut picker = Picker::start(generation, source, kind == FileKind::SaveAs)?;
-        picker.create_only |= self.create_only
-            || self
-                .review
-                .as_ref()
-                .is_some_and(|r| r.bound_conflict && r.is_missing());
+        if kind == FileKind::SaveAs {
+            self.create_only |= source
+                .document()
+                .is_some_and(Presenter::original_unavailable)
+                || self
+                    .review
+                    .as_ref()
+                    .is_some_and(|r| r.bound_conflict && r.is_missing());
+            picker.create_only |= self.create_only;
+        }
         self.generation = generation;
         self.phase = FilePhase::Picking(kind);
         Some(picker)

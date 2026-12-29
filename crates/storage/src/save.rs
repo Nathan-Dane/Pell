@@ -1506,6 +1506,12 @@ mod tests {
         Err(ErrorKind::TimedOut.into())
     }
 
+    // A successful test harness exit could mean --exact matched zero tests.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const EXIT_LOCKED: i32 = 41;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const EXIT_REFUSED: i32 = 42;
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     #[ignore = "started by the publishing process"]
@@ -1517,11 +1523,10 @@ mod tests {
         let original = probe(&path)?;
         assert_eq!(original.text(), "old");
         if std::env::var_os("PELL_TEST_LOCK_EXIT").is_some() {
-            let lock = lock::Document::acquire(Handle::from_file(open_regular(&path, true)?)?)?
+            let _lock = lock::Document::acquire(Handle::from_file(open_regular(&path, true)?)?)?
                 .expect("supported fixture");
             // Leave cleanup to process exit, bypassing the guard's destructor.
-            std::mem::forget(lock);
-            return Ok(());
+            std::process::exit(EXIT_LOCKED);
         }
         replace(&path, &original, "old")?;
         let draft = Document::new("other");
@@ -1533,7 +1538,7 @@ mod tests {
         assert!(!error.may_have_published());
         assert!(STAGE_PATH.take().as_os_str().is_empty());
         assert!(SaveText::Snapshot("", draft.content()).matches(b"other")?);
-        Ok(())
+        std::process::exit(EXIT_REFUSED)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1586,7 +1591,12 @@ mod tests {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(30) {
             if let Some(status) = child.try_wait()? {
-                assert!(status.success());
+                let expected = if exit_locked {
+                    EXIT_LOCKED
+                } else {
+                    EXIT_REFUSED
+                };
+                assert_eq!(status.code(), Some(expected));
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(10));

@@ -193,7 +193,7 @@ fn first_edit_of_a_paused_restored_copy_notices_an_external_enable() -> io::Resu
 #[test]
 fn only_successful_missing_or_unset_settings_inherit_the_build_default() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("settings.toml");
+    let path = dir.path().canonicalize()?.join("settings.toml");
     let read = || settings::draft_recovery(settings::read(&path));
     assert_eq!(read()?, Setting::Default);
     for (text, expected) in [
@@ -214,12 +214,24 @@ fn only_successful_missing_or_unset_settings_inherit_the_build_default() -> io::
 
 #[test]
 fn failed_settings_reads_pause_writes_until_an_external_repair() -> io::Result<()> {
+    use settings::ReadError;
+
     for bytes in [b"version=".as_slice(), b"\xff"] {
         let dir = tempfile::tempdir()?;
-        let root = dir.path().join("drafts");
-        let path = dir.path().join("settings.toml");
+        let folder = dir.path().canonicalize()?;
+        let root = folder.join("drafts");
+        let path = folder.join("settings.toml");
         fs::write(&path, bytes)?;
-        let error = settings::draft_recovery(settings::read(&path)).expect_err("bad settings");
+        let read = settings::read(&path);
+        if bytes == b"version=" {
+            assert!(matches!(&read, Err(ReadError::Invalid(_))));
+        } else {
+            assert!(matches!(
+                &read,
+                Err(ReadError::Unavailable(error)) if error.kind() == ErrorKind::InvalidData
+            ));
+        }
+        let error = settings::draft_recovery(read).expect_err("bad settings");
         assert_ne!(error.kind(), ErrorKind::NotFound);
         let file = path.clone();
         let keeper = Keeper::start(
@@ -237,6 +249,7 @@ fn failed_settings_reads_pause_writes_until_an_external_repair() -> io::Result<(
         assert_eq!(fs::read(&path)?, bytes);
 
         fs::write(&path, "version=1\ndraft_recovery=true\n")?;
+        assert_eq!(settings::draft_recovery(settings::read(&path))?, Setting::On);
         keeper.check_setting();
         let protected = current(&mut session);
         fs::write(&path, "version=1\ndraft_recovery=false\n")?;

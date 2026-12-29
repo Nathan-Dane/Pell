@@ -287,6 +287,8 @@ impl SaveAttempt {
 /// Latest feedback and unsettled destinations have different lifetimes.
 /// Only another unclear attempt at the same path supersedes its evidence.
 pub struct SaveRefusal {
+    /// The receipt or failed attempt that produced this feedback.
+    pub id: u64,
     bound: Option<PathBuf>,
     pub latest: Option<SaveAttempt>,
     retry: Option<SaveAttempt>,
@@ -302,8 +304,8 @@ impl SaveRefusal {
             .expect("a successful receipt has a bound path")
     }
 
-    fn label(&self, path: &Path, parked: bool) -> String {
-        let full = parked
+    fn label(&self, path: &Path, full_path: bool) -> String {
+        let full = full_path
             || self
                 .bound
                 .iter()
@@ -318,26 +320,26 @@ impl SaveRefusal {
         })
     }
 
-    fn earlier(&self, parked: bool) -> Option<String> {
+    fn earlier(&self, full_path: bool) -> Option<String> {
         let names: Vec<_> = self
             .unclear
             .iter()
             .filter(|a| self.latest.as_ref().is_none_or(|latest| latest.id != a.id))
-            .map(|a| self.label(&a.destination, parked))
+            .map(|a| self.label(&a.destination, full_path))
             .collect();
         (!names.is_empty()).then(|| names.join(", "))
     }
 
-    pub fn notice_name(&self, parked: bool) -> String {
-        let name = self.label(self.destination(), parked);
-        match self.earlier(parked) {
+    pub fn notice_name(&self) -> String {
+        let name = CloseRequest::native_label(self.destination().as_os_str());
+        match self.earlier(true) {
             Some(earlier) => labels::notice_with_earlier(&name, &earlier),
             None => name,
         }
     }
 
-    pub fn detail(&self, message: &str) -> String {
-        let reason = labels::save_reason(&self.label(self.destination(), false), message);
+    pub fn detail(&self) -> String {
+        let reason = labels::save_reason(&self.label(self.destination(), false), self.message());
         match self.earlier(false) {
             Some(names) => labels::earlier_save(&reason, &names),
             None => reason,
@@ -370,12 +372,14 @@ impl Presenter {
         let bound = e.session.saved.as_ref().map(|saved| saved.path.clone());
         let refusal = e.session.save_refusal.get_or_insert_with(|| {
             Box::new(SaveRefusal {
+                id: attempt.id,
                 bound: None,
                 latest: None,
                 retry: None,
                 unclear: Vec::new(),
             })
         });
+        refusal.id = attempt.id;
         refusal.bound = bound;
         if attempt.may_have_published() {
             refusal
@@ -391,6 +395,7 @@ impl Presenter {
 }
 
 pub struct Draft {
+    pub(crate) write_id: u64,
     pub(crate) create_only: bool,
     target: DraftTarget,
     prefix: &'static str,
@@ -519,6 +524,7 @@ impl Presenter {
         #[cfg(test)]
         DRAFT_CAPTURES.set(DRAFT_CAPTURES.get() + 1);
         Ok(Draft {
+            write_id: 0,
             create_only: false,
             target: DraftTarget::new(e),
             prefix: e.session.prefix(),
@@ -617,6 +623,7 @@ impl Presenter {
             if refusal.unclear.is_empty() {
                 e.session.save_refusal = None;
             } else {
+                refusal.id = draft.write_id;
                 refusal.latest = None;
                 refusal.retry = None;
                 refusal.bound = Some(path.clone());

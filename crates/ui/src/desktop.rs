@@ -53,7 +53,6 @@ struct NativeState {
     rebuild: crate::content::table::Rebuild,
     scroll: ScrollHandle,
     byte_metrics: crate::content::ByteMetrics,
-    failure: Option<&'static str>,
 }
 
 impl NativeState {
@@ -61,12 +60,10 @@ impl NativeState {
         &mut self,
         scroll: &mut ScrollHandle,
         byte_metrics: &mut crate::content::ByteMetrics,
-        failure: &mut Option<&'static str>,
         viewport: impl FnOnce(&mut editor::SavedViewport),
     ) {
         std::mem::swap(&mut self.scroll, scroll);
         std::mem::swap(&mut self.byte_metrics, byte_metrics);
-        std::mem::swap(&mut self.failure, failure);
         viewport(&mut self.viewport);
     }
 }
@@ -107,14 +104,6 @@ impl Tabs {
     /// Changes when the mounted document or menu does, which retires presses.
     pub(super) fn epoch(&self) -> u64 {
         self.epoch
-    }
-
-    /// A failure without a comparison waits with its tab's native state.
-    fn set_failure(&mut self, id: OpenId, message: Option<&'static str>) {
-        self.parked
-            .get_mut(&id)
-            .expect("inactive tab keeps its native state")
-            .failure = message;
     }
 
     pub fn reset_scroll(&self, id: OpenId) {
@@ -197,7 +186,15 @@ impl Host {
         if !self.file_in_flight() {
             self.file_lifecycle.dismiss();
         }
-        reason.finish(&mut self.file_notice);
+        self.file_failure = None;
+        if matches!(reason, Mount::Choose)
+            && let Some(owner) = self.sessions.active_id()
+            && let Some(record) = self.sessions.recorded_save(owner)
+        {
+            self.file_notice.publish(&self.sessions, owner, record.id);
+        } else {
+            reason.finish(&mut self.file_notice);
+        }
         self.remember_current();
         self.recheck_file(cx);
         self.focus_screen(window, cx);
@@ -258,12 +255,9 @@ impl Host {
     fn exchange(&mut self, mut native: NativeState) -> NativeState {
         self.rebuild.unmount(self.table.take());
         std::mem::swap(&mut self.rebuild, &mut native.rebuild);
-        native.exchange(
-            &mut self.scroll,
-            &mut self.tabs.byte_metrics,
-            &mut self.file_failure,
-            |viewport| self.editor.exchange(viewport),
-        );
+        native.exchange(&mut self.scroll, &mut self.tabs.byte_metrics, |viewport| {
+            self.editor.exchange(viewport)
+        });
         native
     }
 
@@ -284,6 +278,9 @@ impl Host {
         let screen = Screen::from(opened);
         let outgoing = self.exchange(NativeState::default());
         if replace {
+            if let Some(owner) = self.sessions.active_id() {
+                self.file_notice.remove_save(owner);
+            }
             self.sessions.replace_active(screen);
         } else {
             let previous = self.sessions.active_id();
@@ -323,14 +320,8 @@ impl Host {
                 }
             }
             FileCompletion::Failed => {
-                if let Some((name, kind, error)) = self.sessions.take_parked_failure(owner) {
-                    let message = super::files::failure(kind, error);
-                    if !self.sessions.holds_review(owner) {
-                        self.tabs.set_failure(owner, Some(message));
-                    }
-                    self.file_notice
-                        .save(owner, frame::FileNotice::named(name, message));
-                }
+                // Only an outstanding review needs to retain its lifecycle.
+                let _ = self.sessions.take_parked_error(owner);
             }
             // A leave decision keeps its tab mounted. Reads never park here.
             FileCompletion::Proceed(_)
@@ -3129,12 +3120,9 @@ mod tests {
     fn native_state_follows_its_tab_and_retires_with_it() {
         // Stand in for the fields `Host` mounts, which need a window to build.
         fn mount(mounted: &mut NativeState, mut next: NativeState) -> NativeState {
-            next.exchange(
-                &mut mounted.scroll,
-                &mut mounted.byte_metrics,
-                &mut mounted.failure,
-                |viewport| std::mem::swap(viewport, &mut mounted.viewport),
-            );
+            next.exchange(&mut mounted.scroll, &mut mounted.byte_metrics, |viewport| {
+                std::mem::swap(viewport, &mut mounted.viewport)
+            });
             next
         }
         let at = |y| gpui::point(px(0.), px(y));
@@ -3145,7 +3133,6 @@ mod tests {
         mounted.viewport.offset = at(120.);
         mounted.scroll.set_offset(gpui::point(px(-87.), px(-40.)));
         mounted.byte_metrics = crate::content::ByteMetrics::fixture(first, px(850.));
-        mounted.failure = Some("first");
 
         // A new tab starts clean and leaves the previous state parked.
         let second = workspace.add(untitled());
@@ -3154,7 +3141,6 @@ mod tests {
         assert_eq!(mounted.viewport.offset, at(0.));
         assert_eq!(mounted.scroll.offset(), at(0.));
         assert_eq!(mounted.byte_metrics.width(), None);
-        assert_eq!(mounted.failure, None);
         mounted.viewport.offset = at(7.);
         mounted.viewport.follow = true;
         mounted.scroll.set_offset(at(-9.));
@@ -3168,7 +3154,6 @@ mod tests {
         assert!(!mounted.viewport.follow);
         assert_eq!(mounted.scroll.offset(), gpui::point(px(-87.), px(-40.)));
         assert_eq!(mounted.byte_metrics.width(), Some(px(850.)));
-        assert_eq!(mounted.failure, Some("first"));
 
         // Closing the mounted tab restores its successor and keeps nothing else.
         workspace.begin_tab_close();
@@ -3180,7 +3165,6 @@ mod tests {
         assert!(mounted.viewport.follow);
         assert_eq!(mounted.scroll.offset(), at(-9.));
         assert_eq!(mounted.byte_metrics.width(), Some(px(515.)));
-        assert_eq!(mounted.failure, None);
         assert!(tabs.parked.is_empty());
     }
 

@@ -3,7 +3,7 @@ use crate::presentation::{
     CloseAnswer, CloseRequest, Inspection, Intent, Presenter, ReadError, Rejection,
     files::{
         CheckedFiles, DiskConflict, DiskVersion, Draft, DraftTarget, Files, OpenTarget, Opened,
-        WriteLease, labels,
+        SaveAttempt, WriteLease, labels,
     },
 };
 use crate::surface::Builtin;
@@ -316,7 +316,8 @@ pub struct FileJob {
 }
 
 pub struct FileDelivery {
-    failure: Option<crate::presentation::files::SaveAttempt>,
+    owner: OpenId,
+    suggestion: Option<(PathBuf, Option<String>)>,
     formats: &'static [Builtin],
     id: u64,
     path: PathBuf,
@@ -345,6 +346,7 @@ pub enum FileOutcome {
 }
 
 enum DeliveryOutcome {
+    Refused(SaveAttempt),
     Activate(OpenId),
     Finished(FileOutcome),
     Review(FileReview),
@@ -1040,6 +1042,7 @@ impl FileJob {
                 Completed::Read(source, read(files, &self.path, tabs, None))
             }
             JobOperation::Write(mut job) => {
+                job.draft.write_id = self.id;
                 let existing =
                     resolve_open(files.checked, &self.path, Some(active), tabs, Some(&job));
                 let lease = job.draft.try_write();
@@ -1056,25 +1059,15 @@ impl FileJob {
                 Completed::Write(job, result, lease)
             }
         };
-        let failure = match &result {
-            Completed::Write(job, WriteResult::Failed(error), _) => {
-                Some(crate::presentation::files::SaveAttempt {
-                    id: self.id,
-                    owner: active,
-                    snapshot: job.draft.snapshot(),
-                    error: *error,
-                    destination: self.path.clone(),
-                    suggestion: if error.offers_copy() {
-                        pell_actions::files::suggest_copy(&self.path)
-                    } else {
-                        None
-                    },
-                })
+        let suggestion = match &result {
+            Completed::Write(_, WriteResult::Failed(error), _) if error.offers_copy() => {
+                pell_actions::files::suggest_copy(&self.path)
             }
             _ => None,
         };
         FileDelivery {
-            failure,
+            owner: active,
+            suggestion,
             formats: files.formats,
             id: self.id,
             path: self.path,
@@ -1223,6 +1216,7 @@ impl FileDelivery {
     ) -> Option<Result<FileOutcome, FileError>> {
         self.finish_for_lifecycle(id, path, current)
             .map(|result| match result? {
+                DeliveryOutcome::Refused(attempt) => Err(attempt.error),
                 DeliveryOutcome::Activate(_) => Err(FileError::Stale),
                 DeliveryOutcome::Finished(outcome) => Ok(outcome),
                 DeliveryOutcome::Review(review) => Err(review.error()),
@@ -1285,7 +1279,16 @@ impl FileDelivery {
                         lease,
                     }))
                 }
-                WriteResult::Failed(error) if current.owns(&job.draft) => Err(error),
+                WriteResult::Failed(error) if current.owns(&job.draft) => {
+                    Ok(DeliveryOutcome::Refused(SaveAttempt {
+                        id: self.id,
+                        owner: self.owner,
+                        snapshot: job.draft.snapshot(),
+                        error,
+                        destination: self.path,
+                        suggestion: self.suggestion,
+                    }))
+                }
                 _ => Err(FileError::Stale),
             },
             _ => Err(FileError::Stale),

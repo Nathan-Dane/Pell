@@ -255,6 +255,9 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(owner) = self.sessions.active_id() {
+            self.file_notice.remove_save(owner);
+        }
         match next {
             Continuation::Close => self.finish_desktop_close(window, cx),
             Continuation::New => self.start_untitled(window, cx),
@@ -322,6 +325,7 @@ impl Host {
                 self.dialog = Some(dialog);
             }
             Transition::Stay => {
+                self.file_failure = None;
                 self.tab_navigation = window.last_input_was_keyboard();
                 if self.files.is_some() && !replacement {
                     self.cancel_window_close(window, cx);
@@ -417,18 +421,23 @@ impl Host {
         let shown = dialog.item.2.as_deref();
         let (here, elsewhere) = self.close_places(dialog);
         let feedback = if let Some(refusal) = self.save_refusal() {
-            let reason = self.file_failure.unwrap_or_else(|| refusal.message());
             Some(Feedback {
                 message: if refusal.unclear.is_empty() && shown == Some(refusal.destination()) {
-                    reason.to_owned()
+                    refusal.message().to_owned()
                 } else {
-                    refusal.detail(reason)
+                    refusal.detail()
                 },
                 location: None,
                 failed: true,
             })
         } else {
-            leave_save_feedback(phase, shown, elsewhere)
+            leave_save_feedback(phase, shown, elsewhere).or_else(|| {
+                self.file_failure.map(|message| Feedback {
+                    message: message.to_owned(),
+                    location: None,
+                    failed: true,
+                })
+            })
         };
         let attempt = self.file_lifecycle.generation();
         let title = request.title(can_save);

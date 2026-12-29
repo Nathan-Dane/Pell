@@ -92,7 +92,14 @@ impl FileLifecycle {
 
     /// Transient failures and reviews own their feedback until dismissal.
     /// Only a matching write may add its recorded destination and history.
-    pub fn save_feedback<'a>(&self, presenter: &'a Presenter) -> Option<&'a SaveRefusal> {
+    pub fn save_feedback<'a>(
+        &self,
+        presenter: &'a Presenter,
+        transient: Option<&str>,
+    ) -> Option<&'a SaveRefusal> {
+        if transient.is_some() {
+            return None;
+        }
         let refusal = presenter.save_refusal()?;
         match self.phase {
             FilePhase::Working { .. } | FilePhase::Picking(_) => None,
@@ -316,16 +323,10 @@ impl FileLifecycle {
     /// attempt. Keep the decision available until an exact receipt completes it.
     pub fn deliver_document(
         &mut self,
-        mut delivery: FileDelivery,
+        delivery: FileDelivery,
         presenter: &mut Presenter,
     ) -> Option<FileCompletion> {
-        let failure = delivery.failure.take();
         let result = self.finish(delivery, FileSource::Document(presenter))?;
-        if let Some(attempt) = failure
-            && matches!(&result, Err(error) if *error == attempt.error)
-        {
-            presenter.note_save_failure(attempt);
-        }
         Some(self.complete(result, Some(presenter)))
     }
 
@@ -361,6 +362,13 @@ impl FileLifecycle {
             unreachable!("only accepted file work can deliver a result");
         };
         let completion = match result {
+            Ok(DeliveryOutcome::Refused(attempt)) => {
+                let error = attempt.error;
+                if let Some(presenter) = presenter {
+                    presenter.note_save_failure(attempt);
+                }
+                Err(error)
+            }
             Ok(DeliveryOutcome::Activate(slot)) => Ok(FileCompletion::Activate(slot)),
             Ok(DeliveryOutcome::Finished(FileOutcome::Read(opened))) => {
                 Ok(FileCompletion::Opened(opened))
@@ -414,26 +422,20 @@ impl FileLifecycle {
 }
 
 impl WindowSessions {
-    /// Capture the attempted destination before the one-shot handoff drops it.
-    pub fn take_parked_failure(
-        &mut self,
-        owner: super::OpenId,
-    ) -> Option<(String, FileKind, FileError)> {
-        let flow = self.parked.get(&owner)?;
-        let path = flow.phase().path()?;
-        let name = self
-            .items()
-            .find(|(id, _)| *id == owner)
-            .and_then(|(_, screen)| match screen {
-                Screen::Example(p) => flow.save_feedback(p),
-                _ => None,
-            })
-            .map_or_else(
-                || CloseRequest::native_label(path.as_os_str()),
-                |r| r.notice_name(true),
-            );
-        let (kind, error) = self.take_parked_error(owner)?;
-        Some((name, kind, error))
+    pub fn parked_review(&self, owner: super::OpenId) -> Option<&FileLifecycle> {
+        self.parked
+            .get(&owner)
+            .filter(|flow| flow.review().is_some())
+    }
+
+    pub fn recorded_save(&self, owner: super::OpenId) -> Option<&SaveRefusal> {
+        if self.writer() == Some(owner) || self.holds_review(owner) {
+            return None;
+        }
+        let (_, Screen::Example(p)) = self.items().find(|(id, _)| *id == owner)? else {
+            return None;
+        };
+        p.save_refusal()
     }
 }
 

@@ -278,10 +278,6 @@ impl Render for FileHint {
     }
 }
 
-fn save_notice(refusal: &SaveRefusal, parked: bool) -> frame::FileNotice {
-    frame::FileNotice::named(refusal.notice_name(parked), refusal.message())
-}
-
 pub(super) fn failure(kind: FileKind, error: FileError) -> &'static str {
     match error {
         FileError::Read => text::OPEN_FAILED,
@@ -411,8 +407,7 @@ impl ReadingFocus {
     }
 }
 
-/// The failure File details shows. A failure from the progress card waits in
-/// the phase, and one that arrived beneath an open page in `file_failure`.
+/// File details shows the phase or the tab's recorded feedback.
 /// Progress is already part of the save state.
 fn details_failure(phase: &FilePhase, kept: Option<&'static str>) -> Option<&'static str> {
     match phase {
@@ -582,7 +577,10 @@ impl Host {
         let Screen::Example(p) = self.sessions.active()? else {
             return None;
         };
-        self.file_lifecycle.save_feedback(p)
+        if self.displayed_phase().is_none() {
+            return p.save_refusal();
+        }
+        self.file_lifecycle.save_feedback(p, self.file_failure)
     }
 
     /// The icon beside [`Self::background_file_feedback`].
@@ -783,6 +781,7 @@ impl Host {
         }
         if let Some(panel) = self.panel.take() {
             self.modal_press = None;
+            self.file_failure = None;
             self.file_lifecycle.dismiss();
             if let Some(dialog) = &self.dialog {
                 self.focus_control(&dialog.cancel, window, cx);
@@ -833,6 +832,7 @@ impl Host {
             }
             return;
         }
+        self.file_failure = None;
         if matches!(command, FileCommand::Save | FileCommand::SaveAs) {
             if self.commit_before_save(command, window, cx) {
                 return;
@@ -911,7 +911,6 @@ impl Host {
             self.focus_leave_save(window, cx);
             return;
         };
-        self.file_failure = None;
         let began_empty = self.window_empty();
         if began_empty && !self.sessions.opening() {
             // Repeating the same failure must announce it again.
@@ -1035,13 +1034,7 @@ impl Host {
                 }
             ) {
                 self.file_notice.replace(message.map(Into::into));
-            } else if let Some(refusal) = self.save_refusal()
-                && let Some(attempt) = &refusal.latest
-            {
-                let owner = attempt.owner;
-                let notice = save_notice(refusal, false);
-                self.file_notice.save(owner, notice);
-            } else {
+            } else if self.save_refusal().is_none() {
                 self.file_failure = message;
             }
             self.file_lifecycle.dismiss();
@@ -1137,6 +1130,7 @@ impl Host {
             self.hold_file_work(cx);
             return None;
         }
+        self.file_failure = None;
         if !self.sessions.opening() {
             self.file_notice.start_job(&self.file_lifecycle);
         }
@@ -1304,6 +1298,9 @@ impl Host {
             self.show_file_failure(window, cx);
             return;
         };
+        if let Some(owner) = self.sessions.writer() {
+            self.file_notice.remove_save(owner);
+        }
         let delivery = cx.background_spawn(async move { work.execute(files) });
         cx.spawn_in(window, async move |host, cx| {
             let delivery = delivery.await;
@@ -1339,6 +1336,7 @@ impl Host {
     }
 
     fn file_result(&mut self, delivery: FileDelivery, window: &mut Window, cx: &mut Context<Self>) {
+        let attempt = self.file_lifecycle.generation();
         let save_as = matches!(
             self.file_lifecycle.phase(),
             FilePhase::Working {
@@ -1352,24 +1350,13 @@ impl Host {
         else {
             return;
         };
+        self.file_notice.publish(&self.sessions, owner, attempt);
         cx.notify();
         if save_as && matches!(result, FileCompletion::Saved) {
             self.sessions.browser_mut().refresh();
             self.run_browser(window, cx);
         }
         let parked = Some(owner) != self.sessions.active_id();
-        if matches!(result, FileCompletion::Saved | FileCompletion::Proceed(_)) {
-            let warning = self
-                .sessions
-                .items()
-                .find(|(id, _)| *id == owner)
-                .and_then(|(_, screen)| match screen {
-                    Screen::Example(p) => p.save_refusal(),
-                    _ => None,
-                })
-                .map(|r| save_notice(r, parked));
-            self.file_notice.saved(owner, warning);
-        }
         if parked {
             self.settle_parked_save(owner, result);
             return;
@@ -1382,7 +1369,6 @@ impl Host {
                     .as_ref()
                     .is_some_and(|panel| panel.showing_destination);
                 if failure_keeps_page(menu, details, self.file_lifecycle.review().is_some()) {
-                    self.file_failure = feedback(self.file_lifecycle.phase());
                     self.file_lifecycle.open_menu();
                     return;
                 }
@@ -1589,11 +1575,9 @@ impl Host {
             .and_then(feedback)
             .or_else(|| self.sessions.opening().then_some(text::OPENING))
             .or_else(|| {
-                if self.file_failure.is_none() && self.file_notice.as_ref().is_none() {
-                    self.save_refusal().map(SaveRefusal::message)
-                } else {
-                    None
-                }
+                let refusal = self.save_refusal()?;
+                let owner = self.sessions.active_id()?;
+                (!self.file_notice.covers(owner, refusal.id)).then(|| refusal.message())
             })
     }
 
@@ -1649,14 +1633,10 @@ impl Host {
         } else {
             text::START
         };
-        let refusal = self.save_refusal();
-        let kept = self
-            .file_failure
-            .or_else(|| refusal.map(SaveRefusal::message));
-        let status = feedback(phase).or(kept).or(self.hold_feedback());
-        let named = |message: &'static str| {
-            refusal.map_or_else(|| message.to_owned(), |r| r.detail(message))
-        };
+        let failure = self
+            .save_refusal()
+            .map(SaveRefusal::detail)
+            .or_else(|| details_failure(phase, self.file_failure).map(str::to_owned));
         let base = |key| {
             file_card((key, id), p, &fit)
                 .track_focus(&panel.focus)
@@ -1674,8 +1654,8 @@ impl Host {
                     style,
                     details,
                     self.details_state(details),
-                    details_failure(phase, kept).map(|message| {
-                        feedback_line(id, named(message), true, None, DETAILS_LINE_HEIGHT, p)
+                    failure.map(|message| {
+                        feedback_line(id, message, true, None, DETAILS_LINE_HEIGHT, p)
                             .px_0()
                             .py_0()
                     }),
@@ -1687,7 +1667,7 @@ impl Host {
             base("file-progress")
                 .role(Role::Dialog)
                 .aria_label(label)
-                .when_some(status, |el, message| {
+                .when_some(feedback(phase), |el, message| {
                     el.child(feedback_line(
                         id,
                         message,
@@ -1745,16 +1725,19 @@ impl Host {
                             .into_any_element(),
                     }
                 }))
-                .when_some(status, |el, message| {
-                    el.child(modal::menu_rule(p)).child(feedback_line(
-                        id,
-                        named(message),
-                        true,
-                        None,
-                        FEEDBACK_LINE_HEIGHT,
-                        p,
-                    ))
-                })
+                .when_some(
+                    failure.or_else(|| self.hold_feedback().map(str::to_owned)),
+                    |el, message| {
+                        el.child(modal::menu_rule(p)).child(feedback_line(
+                            id,
+                            message,
+                            true,
+                            None,
+                            FEEDBACK_LINE_HEIGHT,
+                            p,
+                        ))
+                    },
+                )
         };
         div()
             .absolute()

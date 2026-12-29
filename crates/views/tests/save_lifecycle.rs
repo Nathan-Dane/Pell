@@ -2730,7 +2730,7 @@ fn parked_copy(first: &str, saved: &str) {
         panic!("editor")
     };
     assert_eq!(
-        parked.save_refusal().expect("parked").notice_name(true),
+        parked.save_refusal().expect("parked").notice_name(),
         labels::notice_with_earlier(saved, first)
     );
     assert_eq!(w.finish_close(), CloseStep::Stale);
@@ -2745,11 +2745,11 @@ fn parked_copy(first: &str, saved: &str) {
     assert_eq!(p.save_status(), labels::MODIFIED);
     let refusal = p.save_refusal().expect("original remains unclear");
     assert_eq!(
-        refusal.notice_name(false),
+        refusal.notice_name(),
         labels::notice_with_earlier(saved, first)
     );
     assert_eq!(
-        refusal.detail(refusal.message()),
+        refusal.detail(),
         labels::earlier_save(&labels::save_reason(saved, labels::SAVED_UNCLEAR), first)
     );
     assert_eq!(refusal.message(), labels::SAVED_UNCLEAR);
@@ -2783,7 +2783,8 @@ fn parked_save_as_keeps_both_unclear_destinations_after_denial_or_success() {
             assert!(
                 matches!(w.deliver_write(&mut flow, work.execute(files)), Some((tab, FileCompletion::Failed)) if tab == owner)
             );
-            let (name, kind, error) = w.take_parked_failure(owner).expect("named failure");
+            let name = w.recorded_save(owner).expect("recorded").notice_name();
+            let (kind, error) = w.take_parked_error(owner).expect("failure");
             assert_eq!(
                 (kind, error),
                 (FileKind::SaveAs, FileError::Unclear(SaveCause::InUse))
@@ -2796,7 +2797,7 @@ fn parked_save_as_keeps_both_unclear_destinations_after_denial_or_success() {
                     "{name}"
                 );
             }
-            assert!(w.take_parked_failure(owner).is_none());
+            assert!(w.take_parked_error(owner).is_none());
             assert!(w.file_source().retry().is_none());
             assert!(w.activate(owner));
             let retry = w.file_source().retry().expect("save retry");
@@ -2827,9 +2828,7 @@ fn parked_save_as_keeps_both_unclear_destinations_after_denial_or_success() {
             .expect("unclear saves");
         assert_eq!(refusal.unclear.len(), 2);
         assert_eq!(refusal.retry().is_some(), denied);
-        let detail = refusal
-            .detail(refusal.message())
-            .replace(std::path::MAIN_SEPARATOR, "/");
+        let detail = refusal.detail().replace(std::path::MAIN_SEPARATOR, "/");
         assert!(
             detail.contains("a/Note.md") && detail.contains("b/Note.md"),
             "{detail}"
@@ -2948,7 +2947,7 @@ fn ordinary_save_keeps_the_earlier_unclear_attempt_at_the_same_path() {
     assert_eq!(feedback.unclear, [attempt]);
     assert!(feedback.retry().is_none());
     assert_eq!(
-        feedback.detail(feedback.message()),
+        feedback.detail(),
         "bound · Saved. Pell cannot confirm an earlier save. Check the file before you close. Earlier saves to check before closing · bound"
     );
 }
@@ -3012,16 +3011,16 @@ fn denied_save_as_distinguishes_the_bound_name_before_and_after_switching_tabs()
         ));
         if parked {
             assert_eq!(
-                w.take_parked_failure(owner),
-                Some(("b/Note".into(), FileKind::SaveAs, FileError::Denied))
+                w.take_parked_error(owner),
+                Some((FileKind::SaveAs, FileError::Denied))
             );
             assert!(w.activate(owner));
         }
         for _ in 0..2 {
             let feedback = editor(w.active_mut()).save_refusal().expect("refusal");
-            assert_eq!(feedback.notice_name(false), "b/Note");
+            assert_eq!(feedback.notice_name(), "b/Note");
             assert_eq!(
-                feedback.detail(feedback.message()),
+                feedback.detail(),
                 labels::save_reason("b/Note", labels::DENIED)
             );
             assert!(w.activate(other));
@@ -3059,10 +3058,7 @@ fn save_as_reports_busy_during_binding_and_review() {
 
 #[test]
 fn refused_destination_replaces_saved_feedback_but_keeps_earlier_uncertainty() {
-    for (error, short) in [
-        (FileError::OpenElsewhere, labels::OTHER_TAB),
-        (FileError::Unverified, labels::TABS_UNCHECKED),
-    ] {
+    for error in [FileError::OpenElsewhere, FileError::Unverified] {
         let mut p = opened();
         insert(&mut p, "mine ");
         let mut flow = FileLifecycle::default();
@@ -3097,19 +3093,15 @@ fn refused_destination_replaces_saved_feedback_but_keeps_earlier_uncertainty() {
         let feedback = p.save_refusal().expect("feedback");
         assert_eq!(feedback.message(), error.message());
         assert_eq!(
-            feedback.notice_name(false),
+            feedback.notice_name(),
             labels::notice_with_earlier("C", "bound")
         );
         assert_eq!(
-            feedback.detail(feedback.message()),
+            feedback.detail(),
             labels::earlier_save(&labels::save_reason("C", error.message()), "bound")
         );
         assert!(feedback.retry().is_none());
         assert_eq!(p.destination(), Some(Path::new("B")));
-        assert_eq!(
-            feedback.detail(short),
-            labels::earlier_save(&labels::save_reason("C", short), "bound")
-        );
     }
 }
 
@@ -3188,11 +3180,12 @@ fn parked_results_name_the_folder_even_when_the_front_tab_also_has_that_name() {
                 panic!("editor")
             };
             assert_eq!(
-                p.save_refusal().expect("feedback").notice_name(true),
+                p.save_refusal().expect("feedback").notice_name(),
                 labels::notice_with_earlier(path, "a/First")
             );
         } else {
-            let (name, _, _) = w.take_parked_failure(owner).expect("failure");
+            let name = w.recorded_save(owner).expect("recorded").notice_name();
+            w.take_parked_error(owner).expect("failure");
             assert!(name.starts_with(path), "{name}");
         }
     }
@@ -3219,9 +3212,114 @@ fn rejected_write_admission_temporarily_hides_an_earlier_save() {
     assert_eq!(failure(&flow), Some(FileError::Stale));
     assert_eq!(flow.phase().path(), Some(Path::new("new")));
     let p = editor(w.active_mut());
-    assert!(flow.save_feedback(p).is_none());
+    assert!(flow.save_feedback(p, None).is_none());
     flow.dismiss();
-    let prior = flow.save_feedback(p).expect("recorded feedback");
+    let prior = flow.save_feedback(p, None).expect("recorded feedback");
     assert_eq!(prior.retry(), Some(&attempt));
     assert_eq!(prior.unclear, [attempt]);
+}
+
+#[test]
+fn foreign_stale_write_cannot_record_a_failure_on_the_receiving_tab() {
+    let source = opened();
+    let mut pending = FileLifecycle::default();
+    let held = save(&mut pending, &source).execute(FILES);
+    let mut flow = FileLifecycle::default();
+    let stale = save(&mut flow, &source).execute(FILES);
+    let mut other = Presenter::untitled();
+    assert!(matches!(
+        flow.deliver_document(stale, &mut other),
+        Some(FileCompletion::Failed)
+    ));
+    assert_eq!(failure(&flow), Some(FileError::Stale));
+    assert!(other.save_refusal().is_none());
+    drop(held);
+}
+
+#[test]
+fn panel_shows_denied_destination_after_a_saved_copy_and_an_earlier_unclear_write() {
+    let mut p = opened();
+    insert(&mut p, "mine ");
+    let mut flow = FileLifecycle::default();
+    let first = save(&mut flow, &p);
+    assert!(matches!(
+        flow.deliver_document(first.execute(uncertain_files()), &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    let copy = select(&mut flow, &p, "b/Copy");
+    assert!(matches!(
+        finish(&mut flow, &mut p, copy),
+        FileCompletion::Saved
+    ));
+    assert_eq!(p.save_refusal().expect("earlier").id, flow.generation());
+    flow.open_menu();
+    let next = select(&mut flow, &p, "c/Third");
+    let attempt = flow.generation();
+    assert!(matches!(
+        flow.deliver_document(next.execute(denied_create()), &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    flow.open_menu();
+    let feedback = flow.save_feedback(&p, None).expect("recorded refusal");
+    assert_eq!(feedback.id, attempt);
+    assert_eq!(
+        feedback.notice_name(),
+        labels::notice_with_earlier("c/Third", "bound")
+    );
+    assert_eq!(
+        feedback.detail(),
+        labels::earlier_save(&labels::save_reason("Third", labels::DENIED), "bound")
+    );
+}
+
+#[test]
+fn discarding_a_denied_tab_removes_its_feedback_with_it() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let owner = w.active_id().expect("owner");
+    w.add_background(Screen::Example(Presenter::untitled()));
+    insert(editor(w.active_mut()), "mine ");
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, editor(w.active_mut()));
+    DISK.with_borrow_mut(|d| d.deny = true);
+    let work = w.start_write(&mut flow, job).expect("write");
+    assert!(matches!(
+        w.deliver_write(&mut flow, work.execute(FILES)),
+        Some((_, FileCompletion::Failed))
+    ));
+    assert_eq!(failure(&flow), Some(FileError::Denied));
+    assert_eq!(
+        w.recorded_save(owner).expect("recorded").message(),
+        labels::DENIED
+    );
+    let retry = select(&mut flow, editor(w.active_mut()), "another");
+    insert(editor(w.active_mut()), "later ");
+    assert!(matches!(
+        w.start_write(&mut flow, retry),
+        Err(FileError::Stale)
+    ));
+    assert_eq!(failure(&flow), Some(FileError::Stale));
+    let p = editor(w.active_mut());
+    assert!(flow.save_feedback(p, None).is_none());
+    flow.dismiss();
+    assert!(
+        flow.save_feedback(p, Some(labels::DOCUMENT_CHANGED))
+            .is_none()
+    );
+    assert_eq!(
+        flow.save_feedback(p, None).expect("restored").message(),
+        labels::DENIED
+    );
+    w.begin_tab_close();
+    let Transition::Confirm(d) = Decision::start(editor(w.active_mut()), Continuation::Close)
+    else {
+        panic!("dirty")
+    };
+    let request = d.request();
+    assert!(matches!(
+        w.answer_decision(d, request, CloseAnswer::Discard),
+        Transition::Proceed(_)
+    ));
+    assert_eq!(w.finish_close(), pell_views::CloseStep::Removed(owner));
+    assert!(w.recorded_save(owner).is_none());
+    assert!(editor(w.active_mut()).save_refusal().is_none());
 }

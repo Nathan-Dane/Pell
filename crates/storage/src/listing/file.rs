@@ -205,7 +205,7 @@ impl ListedFile {
 
     /// Query the held file directly, including all 128 identifier bits on Windows.
     pub(crate) fn matches_handle(&self, file: &Handle) -> std::io::Result<bool> {
-        self.file.same(file)
+        Handle::strict(self.file.as_file().try_clone()?)?.same(file)
     }
 
     /// Start inspecting this file, wherever it has moved. Each reader stamps the

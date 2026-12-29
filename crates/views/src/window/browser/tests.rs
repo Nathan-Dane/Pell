@@ -220,3 +220,105 @@ fn a_filter_stops_in_the_middle_of_every_pass() {
         assert_eq!(shown.rows[&hit.key], place);
     }
 }
+
+fn mixed_browser() -> Browser {
+    use EntryKind::{File, Folder, Link};
+    let mut browser = Browser::new(BrowseFiles::fixture(|names| {
+        let entries = if names.is_empty() {
+            vec![("zX", Folder), ("Ax", File), ("cx", Link), ("Bx", Folder)]
+        } else {
+            vec![("ex", File), ("Fx", Folder), ("Dx", File)]
+        };
+        Ok(FixtureFolder::new(entries.into_iter().map(
+            |(name, kind)| {
+                Ok(FixtureEntry {
+                    name: name.into(),
+                    kind,
+                })
+            },
+        )))
+    }));
+    let picker = browser.begin_choice();
+    assert!(browser.finish_choice(picker, Some("/Engadin".into())));
+    settle(&mut browser);
+    browser
+}
+
+fn labels(browser: &Browser) -> Vec<&str> {
+    browser
+        .rows(0..browser.count())
+        .map(|row| row.label)
+        .collect()
+}
+
+#[test]
+fn folders_first_preserves_expansion_and_identity_across_a_pending_load_and_back() {
+    let mut browser = mixed_browser();
+    assert_eq!(labels(&browser), ["Ax", "Bx", "cx", "zX"]);
+    let file = browser.row(0).expect("Ax").target;
+    let folder = browser.row(1).expect("Bx").target;
+    assert!(browser.toggle(&folder));
+    let pending = browser.next_work().expect("listing").run();
+    browser.set_folders_first(true);
+    assert!(browser.deliver(pending));
+    assert_eq!(labels(&browser), ["Bx", "Fx", "Dx", "ex", "zX", "Ax", "cx"]);
+    let child = browser.row(2).expect("Dx").target;
+    assert!(browser.focus(&child) && browser.select(&file));
+    browser.set_folders_first(false);
+    assert_eq!(labels(&browser), ["Ax", "Bx", "Dx", "ex", "Fx", "cx", "zX"]);
+    assert_eq!(browser.focused_row(), Some(2));
+    assert_eq!(browser.selected_row(), Some(0));
+    assert!(browser.next_work().is_none());
+
+    assert!(browser.enter(&folder));
+    settle(&mut browser);
+    browser.set_folders_first(true);
+    assert!(browser.back());
+    let check_restored = |browser: &Browser| {
+        assert_eq!(labels(browser), ["Bx", "Fx", "Dx", "ex", "zX", "Ax", "cx"]);
+        assert_eq!(browser.focused_row(), Some(2));
+        assert_eq!(browser.selected_row(), Some(5));
+        assert!(browser.resolve_file(&child).is_some());
+        assert!(browser.resolve_file(&file).is_some());
+    };
+    check_restored(&browser);
+    settle(&mut browser);
+    check_restored(&browser);
+}
+
+#[test]
+fn folders_first_rematches_closed_folders_and_rejects_late_filter_results() {
+    let mut browser = mixed_browser();
+    let folder = browser.row(1).expect("Bx").target;
+    assert!(browser.toggle(&folder));
+    settle(&mut browser);
+    assert!(browser.toggle(&folder));
+    browser.set_filter("x");
+    settle(&mut browser);
+    let child = browser.row(4).expect("Fx").target;
+    assert!(browser.focus(&child) && browser.select(&child));
+    browser.set_folders_first(true);
+    assert!(browser.is_filter_pending());
+    let late = browser.next_work().expect("filter").run();
+    browser.set_folders_first(false);
+    assert!(!browser.deliver(late));
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["Ax", "Bx", "Dx", "ex", "Fx", "cx", "zX"]);
+    browser.set_folders_first(true);
+    settle(&mut browser);
+    assert_eq!(labels(&browser), ["Bx", "Fx", "Dx", "ex", "zX", "Ax", "cx"]);
+    assert_eq!(browser.focused_row(), Some(1));
+    assert_eq!(browser.selected_row(), Some(1));
+    assert!(browser.focus(&child));
+    browser.set_filter("");
+    assert_eq!(labels(&browser), ["Bx", "zX", "Ax", "cx"]);
+}
+
+#[test]
+fn restored_grouping_skips_rebuilding_unchanged_rows() {
+    let mut browser = mixed_browser();
+    let tree = browser.tree.as_mut().expect("picked folder");
+    assert!(!tree.set_folders_first(false));
+    assert!(tree.set_folders_first(true));
+    assert!(!tree.set_folders_first(true));
+}

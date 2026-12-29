@@ -4,7 +4,12 @@
 //! The result is a proposal for the checked Actions path, never a write.
 
 use crate::en::preferences as en;
-use pell_actions::settings::{ContrastChoice, Settings};
+pub use crate::en::preferences as labels;
+pub use pell_actions::settings::{
+    ContrastChoice, LineSpacing, Settings, StatusCounts, SystemContrast, ThemeChoice,
+    TransparencyChoice,
+};
+pub mod storage;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -58,6 +63,7 @@ pub enum Scope {
 pub enum Preview {
     Appearance { description: &'static str },
     Reading { description: &'static str },
+    Files { description: &'static str },
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +125,7 @@ pub enum Access {
 pub struct Catalog<T = Settings> {
     pages: Vec<Page>,
     bindings: Vec<(Intent, T)>,
+    reset_all: Option<T>,
 }
 
 impl<T> Catalog<T> {
@@ -147,89 +154,7 @@ impl<T> Catalog<T> {
     }
 }
 
-impl Catalog {
-    /// Project the stored choice independently of any system accessibility
-    /// override. A protected or unreadable profile requires read-only access.
-    pub fn new(settings: Settings, access: Access) -> Self {
-        let mut catalog = Self {
-            pages: Vec::new(),
-            bindings: Vec::new(),
-        };
-        let contrast = catalog.contrast(settings, access);
-        catalog.pages.push(Page {
-            id: PageId("appearance"),
-            name: en::APPEARANCE,
-            groups: vec![Group {
-                id: GroupId("accessibility"),
-                name: en::ACCESSIBILITY,
-                rows: vec![contrast],
-            }],
-        });
-        catalog
-    }
-
-    fn contrast(&mut self, settings: Settings, access: Access) -> Row {
-        const ID: RowId = RowId("contrast");
-        let unavailable = match access {
-            Access::Editable => None,
-            Access::ReadOnly => Some(en::READ_ONLY),
-            Access::Unsupported => Some(en::UNSUPPORTED),
-        };
-        let current = settings.contrast;
-        let default = Settings::default().contrast;
-        let changed = current != default;
-        // Individual resets use the same field update as a choice. The
-        // whole-profile reset in Actions would clear sibling preferences.
-        let proposal = |contrast| {
-            let mut next = settings;
-            next.contrast = contrast;
-            next
-        };
-        let choices = [ContrastChoice::FollowSystem, ContrastChoice::AlwaysOn]
-            .into_iter()
-            .map(|value| {
-                let (id, label) = contrast_option(value);
-                let selected = value == current;
-                let select = (!selected && unavailable.is_none())
-                    .then(|| self.bind(ID, en::select(en::CONTRAST, label), proposal(value)));
-                Choice {
-                    id,
-                    label,
-                    selected,
-                    select,
-                }
-            })
-            .collect();
-        let reset = (changed && unavailable.is_none()).then(|| {
-            self.bind(
-                ID,
-                en::reset(en::CONTRAST, contrast_option(default).1),
-                proposal(default),
-            )
-        });
-        Row {
-            id: ID,
-            name: en::CONTRAST,
-            aliases: en::ALIASES,
-            help: Some(en::HELP),
-            scope: Scope::Global,
-            unavailable,
-            changed,
-            reset,
-            preview: Some(Preview::Appearance {
-                description: contrast_option(current).1,
-            }),
-            control: Control::Choice(choices),
-        }
-    }
-}
-
-fn contrast_option(value: ContrastChoice) -> (OptionId, &'static str) {
-    match value {
-        ContrastChoice::FollowSystem => (OptionId("follow-system"), en::FOLLOW),
-        ContrastChoice::AlwaysOn => (OptionId("always-on"), en::ALWAYS),
-    }
-}
+mod catalog;
 
 #[cfg(test)]
 mod tests;

@@ -65,13 +65,33 @@ fn decode(output: &Text, limit: usize) -> Result<String, Error> {
 }
 
 pub fn exchange(owner: isize, write: Option<&str>, limit: usize) -> Result<String, Error> {
-    let input = packet(write, limit)?;
-    let output = native(owner, limit, input)?;
-    let value = decode(&output, limit)?;
-    if write.is_some_and(|expected| expected != value) {
-        return Err(Error::Failed);
-    }
-    Ok(value)
+    exchange_with(owner, write, limit, native)
+}
+
+fn exchange_with(
+    owner: isize,
+    write: Option<&str>,
+    limit: usize,
+    backend: fn(isize, usize, Text) -> Result<Text, Error>,
+) -> Result<String, Error> {
+    // Debug builds can keep several 128 KiB ABI copies live, even for one
+    // cell. Keep every packet on this stack and join inside the transfer slot.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, move || {
+                let input = packet(write, limit)?;
+                let output = backend(owner, limit, input)?;
+                let value = decode(&output, limit)?;
+                if write.is_some_and(|expected| expected != value) {
+                    return Err(Error::Failed);
+                }
+                Ok(value)
+            })
+            .map_err(|_| Error::Failed)?
+            .join()
+            .map_err(|_| Error::Failed)?
+    })
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -93,6 +113,32 @@ fn native(_: isize, _: usize, _: Text) -> Result<Text, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_caller_stack_keeps_packets_inside_the_exchange_worker() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                // Invalid input exercises the public entry without native access.
+                assert_eq!(exchange(0, Some(""), MAX), Err(Error::Failed));
+                for value in ["7", &"x".repeat(MAX)] {
+                    let result = exchange_with(1, Some(value), MAX, |owner, limit, input| {
+                        assert_eq!((owner, limit), (1, MAX));
+                        Ok(input)
+                    });
+                    assert_eq!(result.as_deref(), Ok(value));
+                }
+                let mismatch = exchange_with(1, Some("7"), MAX, |_, _, mut input| {
+                    input.data[0] = b'8';
+                    Ok(input)
+                });
+                assert_eq!(mismatch, Err(Error::Failed));
+            })
+            .expect("small caller")
+            .join()
+            .expect("exchange completed");
+    }
+
     #[test]
     fn embedded_nul_reaches_paste_validation_but_cannot_be_written() {
         let mut data = packet(None, MAX).expect("read");

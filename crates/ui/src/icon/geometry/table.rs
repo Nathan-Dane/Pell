@@ -4,22 +4,26 @@ use super::{
     path::{Path, at, round},
 };
 
-/// The table icon's frame with the first row or column solid and the rest divided
+enum Band {
+    Header,
+    Pins,
+    Total,
+}
+
+/// The table icon's frame with one band solid and the rest divided
 /// in two. The cells are real holes, wound against the frame so they stay open
 /// under either fill rule.
-fn led(g: &Grid, columns: bool) -> Drawing {
+fn led(g: &Grid, band: Band) -> Drawing {
     let (c, w, half) = (g.c, g.w, g.w / 2.);
     let (low, high) = (g.a - half, g.b + half);
     // The solid band is one line and three units deep.
     let (left, right, top, bottom) = (low + w, high - w, low + w + 3. * g.u, high - w);
     let (outer, inner, crisp) = (g.r + half, g.r - half, 0.4 * g.u);
     let turned = |corners: [(f32, f32, f32); 4]| {
-        corners.map(|(x, y, radius)| {
-            if columns {
-                round(y, x, radius)
-            } else {
-                round(x, y, radius)
-            }
+        corners.map(|(x, y, radius)| match band {
+            Band::Header => round(x, y, radius),
+            Band::Pins => round(y, x, radius),
+            Band::Total => round(x, g.s - y, radius),
         })
     };
     let path = Path::new()
@@ -45,11 +49,15 @@ fn led(g: &Grid, columns: bool) -> Drawing {
 }
 
 pub(super) fn header_row(g: &Grid) -> Drawing {
-    led(g, false)
+    led(g, Band::Header)
 }
 
 pub(super) fn pin_columns(g: &Grid) -> Drawing {
-    led(g, true)
+    led(g, Band::Pins)
+}
+
+pub(super) fn total_row(g: &Grid) -> Drawing {
+    led(g, Band::Total)
 }
 
 /// Two rows pressed together from above and below.

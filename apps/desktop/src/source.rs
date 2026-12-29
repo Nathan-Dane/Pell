@@ -10,7 +10,27 @@ static FORMATS: &[Builtin] = &[
 ];
 
 pub fn files() -> Files {
-    Files::native(FORMATS)
+    register(FORMATS).expect("unique desktop formats with valid table style keys")
+}
+
+fn register(formats: &'static [Builtin]) -> Option<Files> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut extensions = std::collections::BTreeSet::new();
+    for entry in formats {
+        let format = entry.format();
+        if !ids.insert(format.id.to_ascii_lowercase()) {
+            return None;
+        }
+        if matches!(entry, Builtin::Delimited(_)) {
+            pell_actions::styles::Key::new(format.id).ok()?;
+        }
+        for ext in format.extensions {
+            if ext.is_empty() || !extensions.insert(ext.to_ascii_lowercase()) {
+                return None;
+            }
+        }
+    }
+    Some(Files::native(formats))
 }
 
 #[cfg(test)]
@@ -37,6 +57,33 @@ mod tests {
         io::{self, Write},
         path::{Path, PathBuf},
     };
+
+    #[test]
+    fn desktop_registration_rejects_aliases_and_invalid_table_keys() {
+        use pell_format_core::Format;
+        const CSV: Builtin = Builtin::Delimited(&pell_format_csv::DEFAULT);
+        const CONFLICT: Builtin = Builtin::Plain(&Format {
+            id: "ledger",
+            extensions: &["CsV"],
+        });
+        const DUPLICATE: Builtin = Builtin::Plain(&Format {
+            id: "csv",
+            extensions: &["ledger"],
+        });
+        const ALIAS: Builtin = Builtin::Plain(&Format {
+            id: "CSV",
+            extensions: &["ledger"],
+        });
+        assert!(register(&[CSV, CONFLICT]).is_none());
+        assert!(register(&[CSV, DUPLICATE]).is_none());
+        assert!(register(&[CSV, ALIAS]).is_none());
+        const INVALID: Builtin = Builtin::Delimited(&{
+            let mut table = pell_format_csv::DEFAULT;
+            table.format.id = "invalid key";
+            table
+        });
+        assert!(register(&[INVALID]).is_none());
+    }
 
     /// A folder that removes itself, so no test needs another dependency.
     struct Folder(PathBuf);

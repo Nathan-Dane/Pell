@@ -46,10 +46,7 @@ impl MoveGuard {
         x: f32,
         y: f32,
     ) -> Option<usize> {
-        if self.pending
-            || self.held.is_some()
-            || !matches!(sessions.active(), Some(Screen::Example(_)))
-        {
+        if self.pending || self.held.is_some() || sessions.table_edit_authority(key).is_err() {
             return None;
         }
         let live = grid(sessions)?;
@@ -85,6 +82,7 @@ impl MoveGuard {
         let Capture::Move { mut drag, target } = held.capture else {
             return None;
         };
+        sessions.table_edit_authority(held.key).ok()?;
         let live = grid(sessions)?;
         let layout = renderer.painted_layout(&live, held.key)?;
         // The release may be in a different slot from the last move.
@@ -112,6 +110,9 @@ impl Held {
         motion: &mut Motion,
         elapsed: Duration,
     ) -> Option<bool> {
+        if matches!(self.capture, Capture::Move { .. }) {
+            sessions.table_edit_authority(self.key).ok()?;
+        }
         let mut live = grid(sessions)?;
         let drag = match &mut self.capture {
             Capture::Cells(sweep) => {

@@ -91,6 +91,40 @@ exercised it through that entry.
 
 ## Check desktop workflows
 
+On macOS, launch the built executable with a disposable home directory.
+Use a physical path so that a temporary directory alias cannot redirect writes.
+
+```sh
+profile_home=$(mktemp -d)
+HOME=$(cd "$profile_home" && pwd -P) target/debug/pell-desktop
+```
+
+Choose **More** → **Settings** with the pointer and keyboard. Check the cog
+beside the menu entry and the shortcut announced by a screen reader. Escape
+should return focus to **More**. With no tabs, check that **More** offers
+only **Settings**, Escape cancels the menu and the file picker blocks both
+entry routes. Try `⌘,` on macOS or `Ctrl+,` elsewhere from the editor and
+check that focus returns to the editor after dismissal. Try a
+narrow window, an empty window and an edited note with marked text. Drag the
+top 44 pixels, traverse with Tab, search with an input method and check that
+the note receives no input. Request a system file open during Settings.
+Dismiss the panel and verify delivery. Repeat without a queued file and
+check focus returns to the previous control. A window close request should
+dismiss Settings first.
+
+Check that opening the panel creates no settings file. Change the theme,
+then inspect `Library/Application Support/Pell/settings.toml` in the temporary
+home. Change the file externally, try another setting and verify that the
+external bytes survive. Reload before retrying. Check that Cancel during
+**Reset all** leaves the file alone.
+
+Select text in a narrow window and try all three **Status bar counts** choices.
+Check both rows, the persistent notice and the full counts in **Document
+details**. Set a theme opposite to the system and hover over a tab and its
+entry in the open tabs list. Both hints should follow the saved theme.
+With Table Styles open, try the Settings shortcut. Repeat during the closing
+animation. Settings should open only after Table Styles has finished closing.
+
 With no argument, type into an untitled note. Try Save (Ctrl+S or ⌘S)
 with a new name. Choose Open…, type and save again. Edit
 the file separately on disk and try Save. Compare the versions, cancel
@@ -414,6 +448,12 @@ the window until each folds away. Focus should move to **More**. Open **+**, **F
 and **More**, then press Escape. The menu should open over Files and return to its
 button. Choose Undo from **More**. The note should show.
 
+On Windows with a 138 px caption overlay, open several tabs and edit a CSV
+with a long name. Focus **View Source** and narrow the window to 430 logical
+pixels. Check that the active tab keeps its title, unsaved mark and close
+button, and that **View Source**, the paintbrush and **More** remain visible.
+Drag on each side of the tab strip. Use **More** to switch to Source and back.
+
 Edit a note that has a file, cover it and press Ctrl+S or ⌘S. The file should be
 saved with Files still open, and focus should not move. Repeat with **Save** in the
 **File** menu, where focus should go to the search. Let a slow save fail. The message
@@ -727,6 +767,33 @@ including a quoted multiline field, a UTF-8 BOM and mixed line endings.
    Check paged inspection above 131,072 bytes
    and raw byte inspection for invalid UTF-8 named `.csv`. Compare each file
    with its original after closing.
+
+### Check table styles
+
+Use a disposable local account or the [temporary home](#check-desktop-workflows)
+on macOS. The private library is separate from Settings. Its directory is
+`Library/Application Support/Pell Styles` under the Mac home, `Pell Styles`
+under `LOCALAPPDATA` on Windows or `.pell-styles` under the Linux home.
+
+1. Give CSV and TSV different defaults. Check a semicolon CSV, then set a
+   file override. Restart and verify precedence, unchanged bytes and a clean
+   tab. Use **Save As** to a new TSV name. Check the TSV default even though
+   the current grid keeps the original separator. Repeat from CSV to TXT
+   and an unknown extension. Switch away and back. Expect Plain and no
+   paintbrush. Cancel a separate Save As and check the original appearance.
+2. Pick Grid, Heat map and Plain rapidly. Check that old borders disappear,
+   text and hit targets follow the latest choice and the final style survives
+   reopening. Repeat with reduced motion. Check the last row while scrolling
+   beside the panel, then use **Done** and verify keyboard focus.
+3. For a conflict, load the same disposable library in two processes.
+   Pick a style and pause only the first process’s worker at `Book::apply`.
+   Queue another pick, request window close and change the library in the
+   second process before resuming the worker. Check rollback, an open window
+   and **Reload styles** in the panel. Reload, then repeat with **Done**
+   and switch tabs before requesting close. Expect one spoken notice naming
+   the original file and no focus change. Reopen its styles to load the
+   other process’s choice without a second alert. Repeat without a conflict
+   and verify close waits for the final pick.
 
 ## Check documentation
 

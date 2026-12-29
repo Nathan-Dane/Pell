@@ -10,7 +10,10 @@
 //! the final version check and rename. Another program can still change the file between
 //! the final check and the rename, so this is not an atomic compare-and-swap
 //! against other writers.
-pub use pell_settings::{ContrastChoice, RewriteRefusal, Settings, SettingsError};
+pub use pell_settings::{
+    ContrastChoice, LineSpacing, RewriteRefusal, Settings, SettingsError, StatusCounts,
+    SystemContrast, ThemeChoice, TransparencyChoice,
+};
 use pell_settings::{MAX_BYTES, SettingsDocument};
 use pell_storage::save;
 use std::{
@@ -134,6 +137,9 @@ pub fn change(
         .map_err(ChangeError::Refused)?;
     let document = SettingsDocument::parse(text.as_bytes())
         .map_err(|_| io::Error::from(ErrorKind::InvalidData))?;
+    if document.refusal().is_some() || document.settings() != settings {
+        return Err(io::Error::from(ErrorKind::InvalidData).into());
+    }
     let path = expected.path.as_path();
     let written = match &expected.disk {
         // A file deleted since the read is stale too. It is not recreated.

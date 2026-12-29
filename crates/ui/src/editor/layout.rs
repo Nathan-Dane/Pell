@@ -1,5 +1,6 @@
 use super::{
-    Anchor, Editor, Insets, Presenter, SourceCapture, SourceChange, SourceInput, at, line_height,
+    Anchor, Editor, Insets, Presenter, SourceCapture, SourceChange, SourceInput, SourceStyle, at,
+    line_height,
 };
 use crate::Palette;
 use crate::content::line::{TextRole, paint_line, shape};
@@ -55,8 +56,8 @@ pub(super) struct RowMetrics {
 }
 
 impl RowMetrics {
-    pub fn measure(input: &SourceInput, window: &Window) -> Rc<Self> {
-        let shape = row_shaper(input, window);
+    pub fn measure(input: &SourceInput, ink: u32, window: &Window) -> Rc<Self> {
+        let shape = row_shaper(input, ink, window);
         let rows = source_rows(&input.text).map(|source| Row {
             source,
             line: shape(&input.text[source.start..source.end]),
@@ -70,8 +71,11 @@ impl RowMetrics {
     }
 }
 
-fn row_shaper(input: &SourceCapture, window: &Window) -> impl Fn(&str) -> Arc<LineLayout> {
-    let ink = crate::window_palette(window).ink;
+fn row_shaper(
+    input: &SourceCapture,
+    ink: u32,
+    window: &Window,
+) -> impl Fn(&str) -> Arc<LineLayout> {
     let size = row_size(input);
     move |text| shape(text, size, ink, window)
 }
@@ -273,7 +277,7 @@ pub(super) struct Layout {
     bounds: Bounds<Pixels>,
     insets: Insets,
     pub offset: Point<Pixels>,
-    height: Pixels,
+    pub(super) height: Pixels,
     pub maximum: Point<Pixels>,
     paint_clearance: Pixels,
     // Style of the hint in a blank editor. The hint never becomes a row.
@@ -305,15 +309,19 @@ impl Measured {
         &self,
         presenter: &Presenter,
         input: &SourceCapture,
+        ink: u32,
         window: &Window,
     ) -> Option<Rc<RowMetrics>> {
         if !self.matches_window(window) {
             return None;
         }
         self.exact_rows(input).or_else(|| {
-            self.layout
-                .rows
-                .splice(presenter, &self.input, input, row_shaper(input, window))
+            self.layout.rows.splice(
+                presenter,
+                &self.input,
+                input,
+                row_shaper(input, ink, window),
+            )
         })
     }
 
@@ -324,7 +332,7 @@ impl Measured {
         window: &Window,
         rows: Rc<RowMetrics>,
     ) -> Self {
-        let layout = Rc::new(Layout::for_editor(&input, bounds, editor, window, rows));
+        let layout = Rc::new(Layout::for_editor(&input, bounds, editor, rows));
         let (metrics, reading) = layout.reading_position(input.binding());
         Self {
             layout,
@@ -346,6 +354,7 @@ impl Measured {
     ) -> Option<SourceCapture> {
         let metrics = editor.offset_metrics?;
         if !self.matches_window(window)
+            || self.layout.height != line_height(self.input.viewport().zoom, editor.style.spacing)
             || self.tracking != editor.track_caret
             || editor.bounds != Some(bounds)
             || editor.displayed_offset != self.layout.offset
@@ -420,9 +429,9 @@ impl Layout {
             reused,
             false,
             || presenter.source_input().expect("active source"),
-            |full| RowMetrics::measure(full, window),
+            |full| RowMetrics::measure(full, editor.style.palette.ink, window),
         );
-        Self::for_editor(input, bounds, editor, window, rows)
+        Self::for_editor(input, bounds, editor, rows)
     }
 
     fn matches_viewport(
@@ -438,7 +447,6 @@ impl Layout {
         input: &SourceCapture,
         bounds: Bounds<Pixels>,
         editor: &Editor,
-        window: &Window,
         rows: Rc<RowMetrics>,
     ) -> Self {
         let insets = editor.insets;
@@ -448,7 +456,7 @@ impl Layout {
             insets,
             editor.offset,
             editor.offset_metrics,
-            crate::window_palette(window),
+            editor.style,
             rows,
         );
         let caret = tracked_caret(editor.track_caret, input).map(|byte| layout.position(byte));
@@ -469,6 +477,7 @@ impl Layout {
         insets: Insets,
         offset: Point<Pixels>,
         offset_metrics: Option<ReadingPosition>,
+        style: SourceStyle,
         window: &Window,
     ) -> Self {
         Self::place(
@@ -477,8 +486,8 @@ impl Layout {
             insets,
             offset,
             offset_metrics,
-            crate::window_palette(window),
-            RowMetrics::measure(input, window),
+            style,
+            RowMetrics::measure(input, style.palette.ink, window),
         )
     }
 
@@ -488,10 +497,10 @@ impl Layout {
         insets: Insets,
         offset: Point<Pixels>,
         offset_metrics: Option<ReadingPosition>,
-        palette: Palette,
+        SourceStyle { palette, spacing }: SourceStyle,
         rows: Rc<RowMetrics>,
     ) -> Self {
-        let height = line_height(input.viewport().zoom);
+        let height = line_height(input.viewport().zoom, spacing);
         let maximum = scroll_limit(
             clear_of_dock(bounds, insets),
             insets,
@@ -941,7 +950,10 @@ mod tests {
                 insets,
                 Point::default(),
                 None,
-                Palette::for_scheme(crate::ColorScheme::Light),
+                SourceStyle {
+                    palette: Palette::for_scheme(crate::ColorScheme::Light),
+                    spacing: Default::default(),
+                },
                 newline_layout(&input.text, bounds).rows,
             )
         };
@@ -1058,7 +1070,10 @@ mod tests {
                 insets,
                 Point::default(),
                 None,
-                palette,
+                SourceStyle {
+                    palette,
+                    spacing: Default::default(),
+                },
                 rows,
             );
             let caret = tracked_caret(true, &input).map(|byte| layout.position(byte));
@@ -1188,7 +1203,10 @@ mod tests {
             Insets::default(),
             point(px(0.), px(HEIGHT)),
             None,
-            Palette::for_scheme(crate::ColorScheme::Light),
+            SourceStyle {
+                palette: Palette::for_scheme(crate::ColorScheme::Light),
+                spacing: Default::default(),
+            },
             rows,
         );
         assert!(Rc::ptr_eq(&placed.rows, &old.rows));
@@ -1259,7 +1277,10 @@ mod tests {
                 Insets::default(),
                 point(px(12.), px(0.)),
                 None,
-                Palette::for_scheme(crate::ColorScheme::Light),
+                SourceStyle {
+                    palette: Palette::for_scheme(crate::ColorScheme::Light),
+                    spacing: Default::default(),
+                },
                 rows.clone(),
             )
         };
@@ -1565,6 +1586,50 @@ mod tests {
     }
 
     #[test]
+    fn spacing_and_zoom_reposition_marked_text_without_changing_the_capture() {
+        use pell_views::preferences::LineSpacing::*;
+        let mut presenter = Presenter::untitled();
+        let initial = presenter.source_capture().expect("active");
+        presenter
+            .zoom_source(&initial, initial.viewport().zoom.larger())
+            .expect("zoom");
+        let blank = presenter.source_capture().expect("zoomed");
+        presenter
+            .mark_source(&blank, None, "文\n", None)
+            .expect("preedit");
+        let input = presenter.source_input().expect("marked");
+        let bounds = Bounds::new(Point::default(), size(px(430.), px(390.)));
+        let rows = newline_layout(&input.text, bounds).rows;
+        for (spacing, base) in [(Compact, 20.), (Standard, HEIGHT), (Relaxed, 29.)] {
+            let style = SourceStyle {
+                palette: Palette::for_scheme(crate::ColorScheme::Dark),
+                spacing,
+            };
+            let layout = Layout::place(
+                &input,
+                bounds,
+                Insets::default(),
+                Point::default(),
+                None,
+                style,
+                rows.clone(),
+            );
+            let height = px(base * input.viewport().zoom.factor());
+            let caret = layout.caret(input.text.len());
+            assert_eq!(caret.top(), height);
+            assert_eq!(caret.size.height, height);
+            assert_eq!(
+                layout.hit(point(px(0.), height + px(1.))),
+                Some(input.text.len())
+            );
+        }
+        let after = presenter.source_capture().expect("still composing");
+        assert!(after.is_marked());
+        assert_eq!(after.change_from(&input), SourceChange::Unchanged);
+        assert!(after.binding().same_binding(blank.binding()));
+    }
+
+    #[test]
     fn zoom_limits_and_final_line_use_the_same_metrics() {
         let mut zoom = super::super::Zoom::default();
         for key in ["-", "+", "0"] {
@@ -1576,10 +1641,19 @@ mod tests {
                 "+" => 2.,
                 _ => 1.,
             };
-            assert_eq!(line_height(zoom), px(HEIGHT * scale));
+            assert_eq!(line_height(zoom, Default::default()), px(HEIGHT * scale));
             let bounds = Bounds::new(Point::default(), size(px(430.), px(390.)));
-            let max = scroll_limit(bounds, Insets::default(), px(0.), 50, line_height(zoom));
-            assert_eq!(max.y, line_height(zoom) * 50. - bounds.size.height);
+            let max = scroll_limit(
+                bounds,
+                Insets::default(),
+                px(0.),
+                50,
+                line_height(zoom, Default::default()),
+            );
+            assert_eq!(
+                max.y,
+                line_height(zoom, Default::default()) * 50. - bounds.size.height
+            );
         }
     }
 

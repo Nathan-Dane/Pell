@@ -14,6 +14,11 @@ use std::{
 
 const ALWAYS_ON: Settings = Settings {
     contrast: ContrastChoice::AlwaysOn,
+    theme: pell_settings::ThemeChoice::FollowSystem,
+    transparency: pell_settings::TransparencyChoice::FollowSystem,
+    line_spacing: pell_settings::LineSpacing::Standard,
+    status_counts: pell_settings::StatusCounts::WordsAndCharacters,
+    folders_first: false,
 };
 const ALWAYS_ON_TEXT: &str = "version = 1\ncontrast = \"always-on\"\n";
 
@@ -347,7 +352,8 @@ fn contention_only_blocks_real_replacements() -> io::Result<()> {
     assert!(matches!(settings::reset(&read), Err(ChangeError::Busy)));
     assert_eq!(fs::read_to_string(&path)?, ALWAYS_ON_TEXT);
     lock.unlock()?;
-    settings::reset(&read).expect("released");
+    let fresh = settings::read(&path).expect("reread after contention");
+    settings::reset(&fresh).expect("released");
     assert_eq!(fs::metadata(sibling)?.len(), 0);
     assert!(matches!(
         ChangeError::from(io::Error::from(io::ErrorKind::WouldBlock)),
@@ -369,5 +375,46 @@ fn foreign_lock_contents_are_preserved() -> io::Result<()> {
     );
     assert_eq!(fs::read_to_string(sibling)?, "unrelated");
     assert_eq!(fs::read_to_string(path)?, ALWAYS_ON_TEXT);
+    Ok(())
+}
+
+#[test]
+fn checked_changes_preserve_siblings_and_require_a_new_read_after_conflict() -> io::Result<()> {
+    use settings::{LineSpacing, StatusCounts, ThemeChoice, TransparencyChoice};
+    let folder = Folder::new()?;
+    let path = folder.file();
+    let initial = settings::read(&path).expect("missing");
+    let values = Settings {
+        theme: ThemeChoice::Dark,
+        line_spacing: LineSpacing::Relaxed,
+        status_counts: StatusCounts::Words,
+        transparency: TransparencyChoice::AlwaysSolid,
+        folders_first: true,
+        ..ALWAYS_ON
+    };
+    let written = settings::change(&initial, values).expect("create");
+    let expected = settings::read(&path).expect("read");
+    assert_eq!(expected.settings(), values);
+    let next = Settings {
+        theme: ThemeChoice::Light,
+        ..values
+    };
+    settings::change(&written, next).expect("replace");
+    assert!(matches!(
+        settings::change(&expected, Settings::default()),
+        Err(ChangeError::Stale)
+    ));
+    assert_eq!(settings::read(&path).expect("reread").settings(), next);
+    let protected = "version = 1\ntheme = 'dark'\nstatus_counts = 'all'\n";
+    fs::write(&path, protected)?;
+    let read = settings::read(&path).expect("protected");
+    assert_eq!(read.settings().theme, ThemeChoice::Dark);
+    assert!(matches!(
+        settings::change(&read, next),
+        Err(ChangeError::Refused(RewriteRefusal::UnknownValue(
+            "status_counts"
+        )))
+    ));
+    assert_eq!(fs::read_to_string(path)?, protected);
     Ok(())
 }

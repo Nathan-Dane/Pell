@@ -21,6 +21,9 @@ mod close;
 mod content;
 mod controls;
 mod desktop;
+#[path = "desktop/settings.rs"]
+mod desktop_settings;
+pub use desktop_settings::DesktopProfile;
 mod editor;
 mod empty;
 mod field;
@@ -33,6 +36,7 @@ mod launch;
 pub use launch::FileLaunch;
 mod modal;
 mod new_note;
+mod settings;
 mod sidebar;
 mod surfaces;
 mod viewport;
@@ -45,6 +49,7 @@ use controls::{
 use gpui::{Context, Div, FocusHandle, Render, Role, Stateful, Window, div, prelude::*, px, rgb};
 use pell_design::appearance::{BorderPolicy, ColorScheme, Theme};
 use pell_views::{
+    preferences::{Settings, SystemContrast, ThemeChoice},
     presentation::{Content, Control, Inspection, Intent, Presentation, Presenter},
     window::{Screen, WindowSessions},
 };
@@ -137,7 +142,13 @@ pub fn inspect(session: Inspection) {
 
 use pell_views::presentation::files::Files;
 
-pub fn desktop(files: Files, mut paths: impl Iterator<Item = std::path::PathBuf> + 'static) {
+/// Launch the desktop and run blocking profile operations on a worker.
+pub fn desktop(
+    files: Files,
+    profile: DesktopProfile,
+    styles_directory: fn() -> Option<std::path::PathBuf>,
+    mut paths: impl Iterator<Item = std::path::PathBuf> + 'static,
+) {
     let start = move |path| FileLaunch::start(path, files);
     let initial = paths.next().map(start);
     let title = pell_views::presentation::files::labels::EMPTY_WINDOW;
@@ -149,6 +160,8 @@ pub fn desktop(files: Files, mut paths: impl Iterator<Item = std::path::PathBuf>
             let initial = initial.or_else(|| events.first().map(start));
             let (_, sessions, pending) = desktop_start(initial);
             let mut host = build_host(title, sessions, Some((files, pending)), None)(window, cx);
+            host.styles_directory = Some(styles_directory);
+            host.start_profile(profile, window, cx);
             host.accept_files(paths, events, window, cx);
             host
         }
@@ -232,6 +245,8 @@ fn build_host(
         })
         .detach();
         let mut host = Host {
+            profile: Default::default(),
+            styles_directory: None,
             // The gallery stays opaque but follows the contrast setting.
             materials: Some(pell_platform::WindowMaterials::new(
                 files.is_some(),
@@ -317,6 +332,9 @@ struct HeaderControls {
 }
 
 struct Host {
+    // Retain refusal evidence and distinguish read failures from missing files.
+    profile: desktop_settings::Profile,
+    styles_directory: Option<fn() -> Option<std::path::PathBuf>>,
     opening: Option<empty::Opening>,
     native_events: Option<gpui::Task<()>>,
     launch_delivery: Option<gpui::Task<()>>,
@@ -389,12 +407,21 @@ impl Host {
             }
             return;
         }
+        if self.settings_open() {
+            if window.focused(cx).is_none_or(|f| !f.is_rendered(window)) {
+                let p = self.apply_appearance(window);
+                self.sync_settings(p, true, window, cx);
+            }
+            return;
+        }
         if window
             .focused(cx)
             .is_none_or(|handle| !handle.is_rendered(window))
         {
             if self.table_gallery {
                 window.focus(&self.grid_focus, cx);
+            } else if let Some(first) = self.command_focus() {
+                window.focus(first, cx);
             } else if self.window_empty() {
                 self.focus_screen(window, cx);
             } else if self.showing_workspace()
@@ -425,6 +452,8 @@ impl Host {
                 );
             } else if let Some(dialog) = &self.dialog {
                 window.focus(&dialog.cancel, cx);
+            } else if self.style_open() {
+                // The Styles stage owns focus while the document controls are unmounted.
             } else if let Some(focus) = window
                 .focused(cx)
                 .and_then(|focused| self.header_fallback(&focused, window))
@@ -443,14 +472,100 @@ impl Host {
     }
 }
 
-fn window_palette(window: &Window) -> Palette {
+fn profile_palette(
+    settings: Settings,
+    scheme: ColorScheme,
+    increased: bool,
+    scale: f32,
+) -> Palette {
+    let scheme = match settings.theme {
+        ThemeChoice::FollowSystem => scheme,
+        ThemeChoice::Light => ColorScheme::Light,
+        ThemeChoice::Dark => ColorScheme::Dark,
+    };
+    let system = if increased {
+        SystemContrast::Increased
+    } else if cfg!(target_os = "macos") {
+        SystemContrast::Standard
+    } else {
+        SystemContrast::Unavailable
+    };
+    native_palette(scheme, settings.contrast.increased(system), scale)
+}
+
+impl Host {
+    fn desktop_palette(&self, window: &Window) -> Palette {
+        profile_palette(
+            self.settings(),
+            window_scheme(window),
+            pell_platform::increased_contrast(),
+            window.scale_factor(),
+        )
+    }
+
+    fn apply_appearance(&mut self, window: &Window) -> Palette {
+        let palette = self.desktop_palette(window);
+        self.editor.set_style(palette, self.settings().line_spacing);
+        palette
+    }
+}
+
+#[cfg(test)]
+mod desktop_palette_tests {
+    use super::*;
+    use pell_design::appearance::BorderPolicy;
+    use pell_views::preferences::ContrastChoice;
+
+    #[test]
+    fn desktop_hints_follow_changes_of_display_with_a_saved_theme() {
+        let settings = Settings {
+            theme: ThemeChoice::Light,
+            contrast: ContrastChoice::AlwaysOn,
+            ..Settings::default()
+        };
+        for (scheme, scale) in [(ColorScheme::Dark, 1.25), (ColorScheme::Light, 2.)] {
+            let palette = profile_palette(settings, scheme, false, scale);
+            assert_eq!(palette.theme.scheme, ColorScheme::Light);
+            assert_eq!(palette.theme.borders, BorderPolicy::HighContrast);
+            assert_eq!(palette.scale_factor, scale);
+
+            let automatic = profile_palette(Settings::default(), scheme, false, scale);
+            assert_eq!(automatic.theme.scheme, scheme);
+            assert_eq!(automatic.scale_factor, scale);
+        }
+    }
+
+    #[test]
+    fn overrides_follow_live_system_requests_without_changing_the_profile() {
+        let mut settings = Settings {
+            theme: ThemeChoice::Dark,
+            ..Settings::default()
+        };
+        for increased in [false, true, false] {
+            let p = profile_palette(settings, ColorScheme::Light, increased, 2.);
+            assert_eq!(p.theme.scheme, ColorScheme::Dark);
+            assert_eq!(p.theme.borders == BorderPolicy::HighContrast, increased);
+            assert_eq!(p.scale_factor, 2.);
+        }
+        settings.contrast = ContrastChoice::AlwaysOn;
+        settings.theme = ThemeChoice::FollowSystem;
+        let p = profile_palette(settings, ColorScheme::Light, false, 1.);
+        assert_eq!(p.theme.scheme, ColorScheme::Light);
+        assert_eq!(p.theme.borders, BorderPolicy::HighContrast);
+    }
+}
+
+fn window_scheme(window: &Window) -> ColorScheme {
     use gpui::WindowAppearance::*;
-    let scheme = match window.appearance() {
+    match window.appearance() {
         Light | VibrantLight => ColorScheme::Light,
         Dark | VibrantDark => ColorScheme::Dark,
-    };
+    }
+}
+
+fn window_palette(window: &Window) -> Palette {
     native_palette(
-        scheme,
+        window_scheme(window),
         pell_platform::increased_contrast(),
         window.scale_factor(),
     )
@@ -577,7 +692,11 @@ impl Render for Host {
             }
         }
         let workspace_gallery = self.showing_workspace();
-        let (body, p, workspace_decision) = if workspace_gallery {
+        let (body, p, workspace_decision) = if self.settings_open() {
+            let p = self.apply_appearance(window);
+            let (layer, backdrop) = self.settings_layers(p, window, cx);
+            (backdrop, p, Some(layer))
+        } else if workspace_gallery {
             let p = self.workspace_palette(window_palette(window));
             let (body, decision) = self.gallery_workspace(p, window, cx);
             (body, p, decision)
@@ -606,6 +725,7 @@ impl Render for Host {
         };
         let content = pointer_focus(interactive, cx)
             .capture_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
+                host.settings_key(event, window, cx);
                 if let Some(request) = &mut host.opening {
                     request.key_down();
                 }
@@ -622,6 +742,9 @@ impl Render for Host {
             // Native caption presses fall outside the client hitbox.
             .on_mouse_down_out(cx.listener(clear_focus_cues))
             .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
+                if host.settings_open() {
+                    return;
+                }
                 let key = &event.keystroke;
                 // Let the focused button arm first. On Windows, propagating
                 // Space to TranslateMessage can queue a character behind the
@@ -698,6 +821,7 @@ impl Render for Host {
                 window,
                 self.caption,
                 self.islands,
+                self.chrome(window),
                 p,
                 workspace_gallery,
             )
@@ -724,7 +848,7 @@ impl Render for Host {
 
 impl Host {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Stateful<Div>, Palette) {
-        let p = window_palette(window);
+        let p = self.apply_appearance(window);
         self.prepare_table(window, cx);
         if self.table_gallery {
             return (self.gallery_table(p, window, cx), p);
@@ -732,9 +856,15 @@ impl Host {
         if self.review.is_some() {
             return (self.gallery_review(p, window, cx), p);
         }
+        if self.files.is_some() {
+            if let Some(stage) = self.style_stage(p, window, cx) {
+                return (stage, p);
+            }
+            self.clear_style_grid();
+        }
         let Some((body, p, controls)) = self.screen_content(p, window, cx) else {
-            // No document, so nothing for a header, sidebar or menu to act on.
-            return (self.empty_window(p, window, cx), p);
+            let body = self.empty_window(p, window, cx);
+            return (self.empty_more(body, p, window, cx), p);
         };
         // Decisions keep the header, and with it the title.
         let body = if self.files.is_some() {

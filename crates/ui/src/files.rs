@@ -540,7 +540,7 @@ impl Host {
 
     /// File work that also prevents switching and navigation.
     pub(super) fn file_locked(&self) -> bool {
-        self.file_in_flight() && !self.detached_save()
+        self.settings_open() || (self.file_in_flight() && !self.detached_save())
     }
 
     /// Refuse an action that must wait for pending reads or a background save.
@@ -664,12 +664,22 @@ impl Host {
     ) {
         // The window's input handlers own focus cues across the panel and its
         // invoker. Pointer presses clear them before opening or dismissing it.
-        self.file_lifecycle.open_menu();
         if self.window_empty() {
-            // It has no menu to show. The attempt reports beside its buttons.
+            // Empty picker attempts report beside the buttons.
+            self.file_lifecycle.open_menu();
             self.modal_press = None;
             return;
         }
+        self.begin_navigation(menu, window, cx);
+    }
+
+    pub(super) fn begin_navigation(
+        &mut self,
+        menu: FileMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_lifecycle.open_menu();
         self.mount_panel(menu, window, cx);
         window.focus(&self.panel.as_ref().expect("mounted panel").focus, cx);
         cx.notify();
@@ -1059,6 +1069,9 @@ impl Host {
     }
 
     fn drain_system_opens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open() || (self.window_empty() && self.tabs.menu.is_some()) {
+            return;
+        }
         let files = self.files.expect("desktop");
         // A failure can leave a handoff pending for the very next reply.
         while self.opening.is_none() && !self.hold_next_launch(window, cx) {

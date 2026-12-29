@@ -23,6 +23,8 @@ const MIN_SCROLLING: f32 = 110.;
 const FADE: f32 = 14.;
 const RIGHT_CLEARANCE: f32 = 20.;
 const BOTTOM_CLEARANCE: f32 = 100.;
+/// Space below the last row when the preview hides the toolbar.
+pub const PREVIEW_CLEARANCE: f32 = 20.;
 
 /// Rebuild only when measured widths or zoom change. Accumulate in double
 /// precision so distant columns retain their local widths after scrolling.
@@ -95,7 +97,11 @@ impl Viewport {
 // Work back from an exclusive end in local units. Never convert an
 // absolute record index into a floating-point pixel position.
 fn bottom_scroll(end: usize, base: usize, body: f32, row_height: f32) -> (usize, f32) {
-    let visible = (body - BOTTOM_CLEARANCE).max(row_height);
+    scroll_limit(end, base, body - BOTTOM_CLEARANCE, row_height)
+}
+
+fn scroll_limit(end: usize, base: usize, available: f32, row_height: f32) -> (usize, f32) {
+    let visible = available.max(row_height);
     let needed = (visible / row_height).ceil() as usize;
     if needed > end - base {
         return (base, 0.);
@@ -133,12 +139,27 @@ impl Columns {
         self.scrolling(view, scroll, 0.)
     }
 
-    fn scrolling(&self, view: Viewport, mut scroll: Scroll, held: f32) -> Layout<'_> {
+    /// A read-only style preview has no bottom toolbar to clear.
+    pub fn preview_layout(&self, view: Viewport, scroll: Scroll) -> Layout<'_> {
+        self.scrolling_with_clearance(view, scroll, 0., PREVIEW_CLEARANCE)
+    }
+
+    fn scrolling(&self, view: Viewport, scroll: Scroll, held: f32) -> Layout<'_> {
+        self.scrolling_with_clearance(view, scroll, held, BOTTOM_CLEARANCE)
+    }
+
+    fn scrolling_with_clearance(
+        &self,
+        view: Viewport,
+        mut scroll: Scroll,
+        held: f32,
+        clearance: f32,
+    ) -> Layout<'_> {
         let row_height = if view.compact { 24. } else { 32. } * self.zoom;
         let base = usize::from(view.header && view.records > 0);
         let top = ABOVE + if base == 1 { row_height } else { STRIP };
         let body = (view.height - top).max(0.);
-        let (last, limit) = bottom_scroll(view.records, base, body, row_height);
+        let (last, limit) = scroll_limit(view.records, base, body - clearance, row_height);
         // A placed edge can round to an exact pixel (5 * 35.2 becomes
         // 176). Snap that pixel to the edge before splitting the row count.
         let offset = if scroll.offset.is_finite() {
@@ -197,6 +218,29 @@ impl Layout<'_> {
         let end = edges[..n].partition_point(|&x| self.edge(x, self.scroll.x) < width);
         self.moving = first..end.max(first);
         self
+    }
+
+    /// Extend only the paint ranges under an overlay. Keep the scroll limits,
+    /// pins and cell positions calculated for the unobscured viewport.
+    pub fn extend_preview_paint(&mut self, width: f32, height: f32) {
+        if self.is_fitted() {
+            return;
+        }
+        if width > self.view.width {
+            let edges = &self.columns.edges;
+            let end =
+                edges[..edges.len() - 1].partition_point(|&x| self.edge(x, self.scroll.x) < width);
+            self.moving.end = self.moving.end.max(end);
+        }
+        if height > self.view.height {
+            let count =
+                ((height - self.top + self.scroll.offset) / self.row_height).ceil() as usize;
+            self.rows.end = self
+                .scroll
+                .record
+                .saturating_add(count)
+                .min(self.view.records);
+        }
     }
 
     pub fn scroll(&self) -> Scroll {

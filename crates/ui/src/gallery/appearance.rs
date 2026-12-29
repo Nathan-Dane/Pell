@@ -128,7 +128,23 @@ impl Host {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let id = (ElementId::from("appearance-group"), group.controls[0].id.0);
-        let row = self.gallery_control_group(p, group.controls, reveal, scroll, cx);
+        use crate::controls::{Face, panel};
+        let mut row = panel::choice(p).flex_wrap().max_w_full();
+        let segment = panel::segment_palette(p);
+        for (index, item) in group.controls.into_iter().enumerate() {
+            if reveal == Some(Key::Control(item.id)) {
+                row = patterns::reveal_control(row, index, scroll);
+            }
+            let selected = matches!(item.state, pell_views::presentation::State::Selected(true));
+            let face = self
+                .tracked_button(segment, item, Face::Label, cx)
+                .max_w_full()
+                .whitespace_normal()
+                .when(selected, |face| {
+                    panel::indicator(face, p).text_color(rgb(panel::chosen(p)))
+                });
+            row = row.child(face);
+        }
         div()
             .id(id)
             .role(Role::Group)

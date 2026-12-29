@@ -25,19 +25,4 @@ impl ContrastChoice {
     pub fn increased(self, system: SystemContrast) -> bool {
         self == Self::AlwaysOn || system == SystemContrast::Increased
     }
-
-    pub(crate) fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "follow-system" => Some(Self::FollowSystem),
-            "always-on" => Some(Self::AlwaysOn),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::FollowSystem => "follow-system",
-            Self::AlwaysOn => "always-on",
-        }
-    }
 }

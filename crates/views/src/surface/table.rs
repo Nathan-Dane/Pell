@@ -1,5 +1,7 @@
 //! Portable projection of complete delimited input. All ranges are zero-based.
+mod appearance;
 pub mod clipboard;
+pub use appearance::NumericScan;
 mod impact;
 mod index;
 pub use impact::Impact;
@@ -13,7 +15,9 @@ use crate::en;
 pub use index::TableIndex;
 pub use lifetime::{Accepted, TableReply, TableWork};
 pub(crate) use lifetime::{MoveInput, Table};
-pub use order::{Direction, Order, OrderReply, OrderRunner, OrderWork};
+pub use order::{
+    Direction, Order, OrderReply, OrderRunner, OrderWork, ProjectionKey, ReadProjection, ReadWindow,
+};
 use pell_actions::{OpenId, files::Unsafe};
 pub use pell_format_tabular::{Dialect, Limit};
 use pell_format_tabular::{Field, FieldError, Form, value};
@@ -213,11 +217,16 @@ pub struct GridState<'a, S = Box<TablePane>> {
 
 #[derive(Default)]
 pub struct TablePane {
+    style: crate::table_style::Style,
+    total_row: bool,
+    numeric: Option<appearance::Cache>,
     epoch: u64,
     header: bool,
     compact: bool,
     hide_numbers: bool,
     requested_pins: usize,
+    pinned_preview: bool,
+    preview_mount: Option<std::sync::Weak<()>>,
     column_widths: Vec<Option<f32>>,
     cursor: GridCursor,
     selection_generation: u64,
@@ -295,7 +304,7 @@ impl<'a> GridState<'a> {
             surface,
             index: TableIndex {
                 key,
-                bytes,
+                bytes: std::borrow::Cow::Owned(bytes.into()),
                 offsets: offsets.into(),
             },
             state: Box::default(),
@@ -498,6 +507,7 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
 
     pub fn set_requested_pins(&mut self, pins: usize) {
         if self.state.requested_pins != pins {
+            self.state.pinned_preview = false;
             self.state.requested_pins = pins;
             self.invalidate_layout();
         }
@@ -506,6 +516,7 @@ impl<S: DerefMut<Target = TablePane>> GridState<'_, S> {
     pub fn set_header(&mut self, header: bool) {
         if self.state.header != header {
             self.state.header = header;
+            self.state.numeric = None;
             self.state.reveal = true;
             self.invalidate_frame();
             if self.state.projection.is_some() {

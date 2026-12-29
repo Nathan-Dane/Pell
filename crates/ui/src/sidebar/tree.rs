@@ -102,6 +102,10 @@ fn entry_row(browser: &mut Browser) -> Option<usize> {
     }
 }
 
+fn moved_row(browser: &mut Browser, before: Option<usize>) -> Option<usize> {
+    entry_row(browser).filter(|&row| Some(row) != before)
+}
+
 /// Filter by this text and return the row to bring into view. A focused tree
 /// keeps its row in view, or the closest folder around it once clearing hides
 /// that row again. The search shows the matches from the top. Text that is
@@ -231,14 +235,13 @@ impl Host {
 
     /// Give a tree with keyboard focus a row, and bring that row into view when
     /// it is no longer where it was. A press chooses its own row instead.
-    fn hold_row(&mut self, before: Option<usize>, window: &Window) {
+    pub(super) fn hold_row(&mut self, before: Option<usize>, window: &Window) {
         let keyboard = self.tab_navigation || window.last_input_was_keyboard();
         let view = self.sidebar.view.as_ref();
         if !keyboard || !view.is_some_and(|view| view.tree.is_focused(window)) {
             return;
         }
-        let row = entry_row(self.sessions.browser_mut());
-        if let Some(row) = row.filter(|_| row != before) {
+        if let Some(row) = moved_row(self.sessions.browser_mut(), before) {
             self.scroll_tree(row);
         }
     }
@@ -1138,6 +1141,24 @@ mod tests {
     fn labels(browser: &Browser) -> Vec<String> {
         let rows = browser.rows(0..browser.count());
         rows.map(|row| row.label.to_owned()).collect()
+    }
+
+    #[test]
+    fn grouping_reveals_the_moved_keyboard_row_without_reselecting_it() {
+        let folder = Folder::new("grouping", &["a.txt", "y/item", "z/item"]);
+        let mut browser = browse(&folder.0);
+        let file = browser.row(0).expect("a.txt").target;
+        assert!(browser.focus(&file));
+        let before = browser.focused_row();
+        assert_eq!(before, Some(0));
+        browser.set_folders_first(true);
+        assert_eq!(moved_row(&mut browser, before), Some(2));
+        assert_eq!(browser.row(2).expect("same file").target, file);
+        let grouped = browser.focused_row();
+        assert_eq!(moved_row(&mut browser, grouped), None);
+        browser.set_folders_first(false);
+        assert_eq!(moved_row(&mut browser, grouped), Some(0));
+        assert_eq!(browser.selected_row(), None);
     }
 
     #[test]

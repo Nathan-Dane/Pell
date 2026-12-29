@@ -88,6 +88,9 @@ impl Press {
 
 impl Target {
     fn current(self, host: &Host) -> bool {
+        if host.settings_open() {
+            return false;
+        }
         match self {
             Self::File(scope, _) | Self::FileMenu(scope, _, _) => host.file_scope() == scope,
             Self::Desktop(epoch, _) => host.desktop_current(epoch),

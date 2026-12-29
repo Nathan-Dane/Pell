@@ -108,14 +108,29 @@ impl Host {
         &self,
         progress: Option<&'static str>,
     ) -> impl Iterator<Item = Message> + use<> {
-        messages(Messages {
-            disk_warning: self.disk_warning(),
-            failure: self.file_failure,
-            other: self.file_notice.as_ref().map(FileNotice::full),
-            hold: self.hold_feedback(),
-            folder: self.folder_notices(),
-            progress: progress.map(|text| (self.background_icon(), text)),
-        })
+        self.style_notice()
+            .map(|card| Message {
+                id: "style-save",
+                icon: Icon::Warning,
+                text: card.full(),
+            })
+            .into_iter()
+            .chain(messages(Messages {
+                disk_warning: self.disk_warning(),
+                failure: self.file_failure,
+                other: self.file_notice.as_ref().map(FileNotice::full),
+                hold: self.hold_feedback(),
+                folder: self.folder_notices(),
+                progress: progress.map(|text| (self.background_icon(), text)),
+            }))
+    }
+
+    fn named_notice(&self, id: &str) -> Option<&FileNotice> {
+        match id {
+            "style-save" => self.style_notice(),
+            "other-file" => self.file_notice.as_ref(),
+            _ => None,
+        }
     }
 
     /// Stack file messages below the header and clear the text beneath them.
@@ -132,10 +147,7 @@ impl Host {
         let mut top = notices_top(depth);
         self.file_messages(progress)
             .map(|message| {
-                let named = self
-                    .file_notice
-                    .as_ref()
-                    .filter(|_| message.id == "other-file");
+                let named = self.named_notice(message.id);
                 let (bottom, notice) =
                     status::file_notice(window, p, message, named, top, pane_width);
                 clear_top(bottom);
@@ -155,10 +167,7 @@ impl Host {
     ) -> Vec<Stateful<Div>> {
         self.file_messages(progress)
             .map(|message| {
-                let named = self
-                    .file_notice
-                    .as_ref()
-                    .filter(|_| message.id == "other-file");
+                let named = self.named_notice(message.id);
                 status::listed_notice(window, p, message, named, width)
             })
             .collect()
@@ -252,6 +261,7 @@ impl Host {
             file_feedback.is_some() || view.status_is_refusal || view.near_limit,
             metrics,
             status::StatusPane {
+                counts: self.settings().status_counts,
                 layer: layer.clone(),
                 width: pane.width(),
                 source: lines.is_none() && table.is_none(),

@@ -17,12 +17,13 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 [Folders](#folder-browsing) ·
 [Native UI](#native-presentation) · [Gallery workspace](#gallery-workspace) ·
 [Clipboard](#plain-text-clipboard) ·
-[Formats](#extend-a-format) · [Checks](#pull-request-gates)
+[Formats](#extend-a-format) · [Table styles](#table-commands-and-styles) ·
+[Checks](#pull-request-gates)
 
 | Package group | Responsibility |
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
-| actions, mcp | Session-bound edits, opt-in draft capture and restore, file jobs, folder reads, checked settings changes and admission in Actions, an in-process edit grant in MCP |
+| actions, mcp | Session-bound edits, opt-in draft capture and restore, file jobs, folder reads, checked settings and style changes and admission in Actions, an in-process edit grant in MCP |
 | storage | Bounded inspection, folder listing, reads of listed files, disk versions, checked file publication and draft journals |
 | file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
 | navigation | Source anchors, grapheme movement and literal search with exact or case-insensitive matching |
@@ -624,9 +625,13 @@ apply to each window, not to the process.
 ### Rows and late replies
 
 A folder shows its entries in arrival order while it loads and sorts them by
-lowercase name once it is complete. A refresh keeps the current rows until the new
-listing is complete. A stopped or failed first listing keeps what it read, and a
-failed refresh keeps the rows it meant to replace. `FolderState` reports either.
+lowercase name once it is complete. When grouping folders first changes the
+order, the same worker builds a second index by partitioning the sorted entries.
+Switching indexes preserves row keys and rebuilds runs without visiting each
+file. Filter replies must still match the displayed order. A refresh keeps the
+current rows until the new listing is complete. A stopped or failed first
+listing keeps what it read, and a failed refresh keeps the rows it meant to
+replace. `FolderState` reports either.
 
 Each row keeps the entry its folder reported. `resolve_file` checks the target
 first and then asks that entry for its file, so a stale or foreign target, a folder
@@ -669,6 +674,22 @@ relevant content and actions. The common shell, Design and kit controls own
 window appearance, islands, layout and resizing behavior. Reuse those rules
 unless an explicit product need justifies an exception.
 
+Desktop chooses the per-user settings location and creates private directories
+only for the first change. The window host runs reads and checked changes on
+a worker. It retains the exact snapshot, including any refusal to rewrite,
+across dialog lifetimes. Only proposals from the current panel and revision
+can start a change. A failure keeps the last applied values or startup defaults
+until an explicit reload. The gallery skips these operations.
+
+The native Settings panel owns search input, navigation and confirmation.
+While it is mounted the host paints passive content, holds system opens,
+and routes a close request to the panel. Dismissal restores the prior focus.
+
+The host combines saved theme and contrast choices with system appearance.
+`WindowMaterials` applies any saved opacity restriction together with the live
+system requests to both blur layers. Source uses the same line spacing and
+zoom for painting, hit testing and input method coordinates.
+
 Desktop launches with an untitled note or an empty workspace awaiting a file.
 The host times the opening notice and Cancel. Window sessions route cancellation
 to the workspace by request generation. The workspace keeps that worker slot
@@ -696,8 +717,8 @@ background. That or a change of contrast requests a redraw. Dropping the host
 cancels the timer. `increased_contrast` returns the last sample, and the kit's
 window palette turns it into Design's `HighContrast` borders. The gallery's
 Controls scene keeps the profile chosen there. GPUI reports no contrast setting,
-and Pell has no reader for the Windows or Linux one, so both keep the standard
-borders.
+and Pell has no reader for the Windows or Linux one, so increased contrast
+there depends on the saved choice.
 The kit paints Design's window tint once on the outer root, below the live
 or passive document. Native blur acts behind the window. Local blur has a
 separate capability under the same accessibility settings. Platform supplies
@@ -878,6 +899,9 @@ Views captures a single-use pane target and computes the paste budget after
 subtracting retained text and the original BOM. The kit retires pending work on
 focus or document changes. Only platform calls the isolated clipboard bridge.
 It uses one by-value native declaration and the existing C/C++ build toolchain.
+The bridge constructs and checks its by-value packets on a scoped thread
+with an 8 MiB stack. The caller joins it before releasing the transfer slot,
+so even a single-cell copy keeps large packets off the scheduler stack.
 The transfer holds at most 128 KiB of UTF-8. External providers and the OS can
 materialize larger data before returning a native handle or data object. Run
 that work off the UI thread and check its length before copying.
@@ -908,7 +932,10 @@ A display fallback, unsafe bytes, excess size and a refused write probe are
 separate facts. Only a complete safe copy reaches the probe.
 
 Desktop registers CSV and TSV through the same delimited path. Their
-adapters supply only defaults. Both names retain the table icon
+adapters supply only defaults. [Desktop registration](../apps/desktop/src/source.rs)
+rejects duplicate IDs and extension collisions without regard to ASCII case.
+Each delimited ID must also be a valid style key. Keep it stable across
+label changes and dialect detection. Both names retain the table icon
 independently of recognition. For a
 delimited descriptor, Views uses the tabular family's evidence and scanner
 inside the open job. Recognition grants no write access.
@@ -938,8 +965,11 @@ its document history. The host supplies Save and Save As availability.
 
 For an admitted Table, the desktop mounts the grid on the same content
 plane as Source and Inspection. It reserves the toolbar width in the shared
-status layout. The trailing header and More use the same editable view
-destination. All actions uses the enabled table tools from Views. Inspection
+status layout. [Views](../crates/views/src/presentation.rs) projects destinations
+in pane order. The editable table header takes the first alternative.
+More and All actions take every enabled alternative. Dispatch checks the
+original binding and current membership again. Give each new choice a tool
+and an action independent of its caption. Inspection
 can change presentation but cannot move records or save the held file.
 
 Desktop rebuilds an unindexed active table within the 128 KiB editing
@@ -948,6 +978,13 @@ runs those, sort and filter work, and edit planning on workers. A move
 completion wakes a blocked rebuild even after its scene retires. One delayed retry also covers capture reservations
 and slots released in other windows. A failure stops retries for that binding.
 The first active paint consumes any pending selection reveal.
+
+For a second read-only view over a Table, use
+[ReadProjection](../crates/views/src/surface/table/order.rs). Share immutable
+revision bytes and offsets. Keep the last accepted order and header together
+until the matching replacement succeeds. Use the reader’s own key, row count
+and absolute column labels. A bounded window can contain fewer rows than
+the projection. Its key conveys no editing authority.
 
 Selection, scroll and accepted order belong to the pane. A new index gets
 fresh controls and drafts. Only matching drop motion and the tab’s measured
@@ -971,6 +1008,64 @@ directory, format.toml and package name. Another tabular hint adapter needs
 no edit in tools/xtask, but a new family or capability does.
 Add shared behavior and tests at the family level before enabling new capabilities.
 Keep disk writes, independent undo and UI out of adapters.
+
+## Table commands and styles
+
+Views owns the [context menu policy](../crates/views/src/presentation/table_tools/menu.rs).
+It orders commands for the selection, binds sort and rename to the target
+column and derives disabled reasons and keyboard stops from the live pane.
+Column deletion counts include hidden values. UI supplies measured width
+limits, owns focus and confirmation timing, and checks the frame, command
+and availability again before dispatch. Structural changes and their pane
+metadata follow [document history](#document-history-and-lifetime).
+
+[Window sessions](../crates/views/src/window/table_move.rs) decide whether
+the originating table still admits an operation. Check again at activation
+and asynchronous delivery. A writer or held review on that tab blocks edits
+and history. A pending sort or stopped index blocks cell changes but leaves
+history available for recovery. The All actions menu binds Undo and Redo
+to the table surface. Check the captured edit and window authority when building
+or refreshing the menu and again before changing input or focus.
+Copy needs no edit permission. Capture
+[clipboard data](../crates/views/src/surface/table/clipboard.rs) by sharing
+the current row mapping, offsets and bytes. Plan ranges off the input thread.
+
+The [registered format](#extend-a-format) supplies the style kind. A semicolon
+CSV keeps the CSV default. Views derives an opaque file key from the kind
+and absolute native path. Pathless samples have no saved choice. On a
+successful Save As, the new descriptor and path select the target even if
+the pane retains its old index. Without a supported target the grid returns
+to Plain. A refused save leaves the binding alone.
+
+Desktop supplies a separate per-user styles directory. Actions checks the
+library revision and uses Storage for checked creation or replacement.
+The library stores opaque file keys and versioned appearances. Actions
+checks the file choice, type default, default for all tables and target fallback
+in order. Views supplies Plain as the fallback and projects the result
+into the panel and grid. Panel Undo belongs to the current style session.
+The [preset catalog](../crates/views/src/table_style/presets.rs) binds
+stable keys to presets and groups. Target commands and hover by tile
+identity, independent of order and translated names. Views projects
+[control blocks](../crates/views/src/presentation/styles/layers.rs) with
+their inheritance, availability and reset behavior. UI composes the
+controls and owns focus, native font measurement and painting.
+
+UI previews picks and runs publication off the input thread. Views keeps
+only the latest queued pick and discards it on failure.
+A deferred close resumes only if every queued write succeeds. Failure
+restores the last accepted appearance and routes recovery to the matching
+panel or, after Done, a named window notice for the blocked close.
+Keep a required reload tied to its target until that reload succeeds.
+
+UI paints the grid beneath the floating panel or sheet to the window edges.
+Input and scrolling use the smaller viewport. Artwork sits beneath selection
+and text. A new pick blends from the last presented artwork for 160 ms with
+at most eight prior layers. Changing pieces retires incompatible rules.
+Rule patterns and thickness, hit geometry and values switch to the target
+on the first frame. Removed rules keep their prior geometry while fading
+on compatible pieces. Replay both input events and presented frames when
+testing an interruption. Input times alone cannot identify the visible blend.
+Reduced motion skips the blend.
 
 ## Pull request gates
 

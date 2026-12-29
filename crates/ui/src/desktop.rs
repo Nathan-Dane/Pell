@@ -43,6 +43,7 @@ mod details;
 mod outline;
 mod overview;
 mod reorder;
+mod styles;
 pub(super) mod tab_list;
 
 /// Window state that belongs to one tab. The mounted tab's copy lives in `Host`.
@@ -72,6 +73,7 @@ impl NativeState {
 
 #[derive(Default)]
 pub(super) struct Tabs {
+    styles: styles::State,
     pub(super) byte_metrics: crate::content::ByteMetrics,
     /// Native state of every inactive tab. `WindowSessions` alone owns their order.
     parked: HashMap<OpenId, NativeState>,
@@ -225,6 +227,9 @@ impl Host {
             return;
         }
         reason.before_switch(&mut self.sessions, id);
+        if self.sessions.active_id() != Some(id) {
+            self.retire_styles(window, cx);
+        }
         // Retire input against the outgoing document before it is parked.
         self.end_input(window, cx);
         let previous = self.sessions.active_id();
@@ -535,6 +540,40 @@ fn actions(screen: &Screen, pending: Pending, open: OpenId) -> Vec<(Home, Tool, 
         .collect()
 }
 
+/// Keep native restrictions out of the portable order. An empty command
+/// page still participates in refresh so its last row can be withdrawn.
+fn command_page(
+    page: Page,
+    active: Option<(&Screen, OpenId)>,
+    pending: Pending,
+    header: Option<&header_layout::DocumentHeader>,
+    settings_available: bool,
+) -> Option<Vec<(Tool, Action)>> {
+    let mut rows = match (page, active) {
+        (Page::More, Some((screen, open))) => more_actions(
+            screen,
+            pending,
+            header.is_some_and(|header| header.plus.is_some()),
+            header.is_some_and(|header| header.file.is_some()),
+            open,
+        ),
+        (Page::Actions, Some((screen, open))) => actions(screen, pending, open)
+            .into_iter()
+            .map(|(_, tool, action)| (tool, action))
+            .collect(),
+        (Page::More, None) => pending
+            .settings()
+            .into_iter()
+            .map(|(_, tool, command)| (tool, Action::from(command)))
+            .collect(),
+        _ => return None,
+    };
+    if !settings_available {
+        rows.retain(|(_, action)| !matches!(action, Action::Settings));
+    }
+    Some(rows)
+}
+
 /// Actions whose control folded away, then those that live in More.
 fn more_actions(
     screen: &Screen,
@@ -616,6 +655,7 @@ fn same_commands<F>(rows: &[MenuRow<F>], next: &[(Tool, Action)]) -> bool {
             row.entry == Entry::Tool(*tool)
                 && match (&row.action, action) {
                     (Action::Table(old, _), Action::Table(new, _)) => old == new,
+                    (Action::Control(_, _, old), Action::Control(_, _, new)) => old == new,
                     _ => true,
                 }
         })
@@ -644,12 +684,13 @@ fn carry_rows<F>(
 #[derive(Clone)]
 enum Action {
     /// A control projected by the document, bound to the state it was shown for.
-    Control(ControlId, Intent),
+    Control(ControlId, Intent, Option<pell_views::surface::SurfaceKey>),
     Table(
         pell_views::surface::SurfaceKey,
         pell_views::presentation::table_tools::TableTool,
     ),
     Page(Page),
+    Settings,
     Command(FileCommand),
     Switch(OpenId),
     Details,
@@ -664,7 +705,7 @@ impl From<Command> for Action {
         match command {
             Command::Table(key, tool) => Self::Table(key, tool),
             Command::File(file) => Self::Command(file),
-            Command::Control(id, intent) => Self::Control(id, intent),
+            Command::Control(id, intent, key) => Self::Control(id, intent, key),
             Command::FileDetails => Self::Details,
             Command::Close => Self::Close,
             Command::Recent => Self::Page(Page::List(Section::Recent)),
@@ -672,11 +713,19 @@ impl From<Command> for Action {
             Command::UnsavedTabs => Self::Page(Page::List(Section::Unsaved)),
             Command::Overview => Self::Page(Page::Overview),
             Command::DocumentDetails => Self::Page(Page::Document),
+            Command::Settings => Self::Settings,
         }
     }
 }
 
 impl Action {
+    fn allowed(&self, sessions: &WindowSessions) -> bool {
+        match self {
+            Self::Control(_, intent, key) => sessions.allows_command_control(*intent, *key),
+            _ => true,
+        }
+    }
+
     /// Whether the note must show afterwards, even if Files covers it now.
     fn shows_text(&self) -> bool {
         matches!(self, Self::Control(..) | Self::Table(..) | Self::Heading(_))
@@ -766,7 +815,117 @@ impl Host {
             self.cancel_panel(window, cx);
         }
     }
+
+    pub(super) fn command_focus(&self) -> Option<&FocusHandle> {
+        self.tabs
+            .menu
+            .as_ref()
+            .filter(|menu| matches!(menu.page, Page::More | Page::Actions))
+            .and_then(|menu| menu.rows.first())
+            .map(|row| &row.focus)
+    }
+
+    /// Retire the menu without briefly restoring document input. The menu
+    /// row will be gone when Settings closes, but More is still available.
+    pub(super) fn leave_settings_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<FocusHandle> {
+        self.hide_desktop_menu(window, cx);
+        self.panel = None;
+        self.file_lifecycle.dismiss();
+        self.buttons.get(&("desktop", MORE)).cloned()
+    }
+
+    fn desktop_action(
+        &self,
+        face: Stateful<Div>,
+        slot: usize,
+        focus: &FocusHandle,
+        action: Action,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let epoch = self.tabs.epoch;
+        let face = if matches!(action, Action::Settings | Action::Page(Page::More)) {
+            let host = cx.weak_entity();
+            let accessible = action.clone();
+            face.on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+                let _ = host.update(cx, |host, cx| {
+                    if host.desktop_current(epoch) {
+                        host.modal_press = None;
+                        host.activate_desktop(accessible.clone(), window, cx);
+                    }
+                });
+            })
+        } else {
+            face
+        };
+        self.guarded_action(
+            face,
+            modal::Target::Desktop(epoch, slot),
+            focus,
+            cx,
+            move |host, w, cx| host.activate_desktop(action.clone(), w, cx),
+        )
+    }
+
+    pub(super) fn empty_more(
+        &mut self,
+        root: Stateful<Div>,
+        p: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.tabs.header = None;
+        if self.files.is_none() || self.opening.is_some() || self.dialog.is_some() {
+            return root;
+        }
+        let chrome = self.chrome(window);
+        self.islands.view = true;
+        let active = self.tabs.menu.is_none() && self.settings_allowed();
+        let kind = if active {
+            ButtonKind::Quiet
+        } else {
+            ButtonKind::Disabled
+        };
+        let id = ("desktop", MORE);
+        let face = button(self.tab_navigation, cx, p, id, Tool::More.label(), kind)
+            .min_w(chrome.button)
+            .w(chrome.button)
+            .px_0()
+            .child(icon(Tool::More.icon(), IconSize::Medium, p.ink));
+        let face = if active {
+            let focus = self.button_focus(id, cx).clone();
+            self.desktop_action(face, MORE, &focus, Action::Page(Page::More), cx)
+        } else {
+            face
+        };
+        let root = root.child(
+            super::island(p)
+                .absolute()
+                .top(px(frame::TOP))
+                .right(chrome.trailing)
+                .child(face),
+        );
+        if self.tabs.menu.is_some() {
+            self.follow_commands(window, cx);
+            self.desktop_menu(root, p, window, cx)
+        } else {
+            root
+        }
+    }
+
     fn activate_desktop(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if !action.allowed(&self.sessions) {
+            return;
+        }
+        if matches!(action, Action::Settings) {
+            if self.command_focus().is_some() {
+                self.open_settings(window, cx);
+            }
+            return;
+        }
         if !matches!(action, Action::Command(_)) && self.commit_table_input(window, cx) {
             return;
         }
@@ -805,7 +964,7 @@ impl Host {
         match action {
             Action::Table(key, tool) => self.activate_table_tool(key, tool, window, cx),
             Action::Switch(id) => self.switch_tab(id, window, cx),
-            Action::Control(id, intent) => {
+            Action::Control(id, intent, _) => {
                 self.activate(id, intent, window, cx);
                 if intent.is_document() {
                     // Return to the text, not to the control's own button.
@@ -825,37 +984,26 @@ impl Host {
 }
 
 impl Host {
-    /// The commands More or All actions should offer now.
-    fn command_rows(&self, page: Page) -> Option<Vec<(Tool, Action)>> {
-        let screen = self.sessions.active()?;
-        let pending = if self.file_in_flight() {
+    pub(super) fn pending_commands(&self) -> Pending {
+        if self.file_in_flight() {
             Pending::Save
         } else if self.sessions.opening() {
             Pending::Opens
         } else {
             Pending::Nothing
-        };
-        match page {
-            Page::More => {
-                let header = self.tabs.header.as_ref();
-                let plus = header.is_some_and(|header| header.plus.is_some());
-                let file = header.is_some_and(|header| header.file.is_some());
-                Some(more_actions(
-                    screen,
-                    pending,
-                    plus,
-                    file,
-                    self.sessions.active_id()?,
-                ))
-            }
-            Page::Actions => Some(
-                actions(screen, pending, self.sessions.active_id()?)
-                    .into_iter()
-                    .map(|(_, tool, action)| (tool, action))
-                    .collect(),
-            ),
-            _ => None,
         }
+    }
+
+    fn command_rows(&self, page: Page) -> Option<Vec<(Tool, Action)>> {
+        let mut rows = command_page(
+            page,
+            self.sessions.active().zip(self.sessions.active_id()),
+            self.pending_commands(),
+            self.tabs.header.as_ref(),
+            self.settings_available(),
+        )?;
+        rows.retain(|(_, action)| action.allowed(&self.sessions));
+        Some(rows)
     }
 
     /// Resizing and finished file work change what an open menu may offer.
@@ -880,6 +1028,10 @@ impl Host {
         let Some(next) = self.command_rows(page) else {
             return;
         };
+        if next.is_empty() {
+            self.cancel_panel(window, cx);
+            return;
+        }
         let Some(menu) = self
             .tabs
             .menu
@@ -916,8 +1068,11 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Every page acts on the active document.
-        if self.file_locked() || self.dialog.is_some() || self.sessions.active().is_none() {
+        if self.file_locked()
+            || self.dialog.is_some()
+            || self.style_open()
+            || (self.window_empty() && (page != Page::More || !self.settings_allowed()))
+        {
             return;
         }
         self.end_input(window, cx);
@@ -932,7 +1087,7 @@ impl Host {
             } else {
                 FileMenu::leading(self.chrome(window).show_identity)
             };
-            self.begin_panel(menu, window, cx);
+            self.begin_navigation(menu, window, cx);
         }
         let mut rows = Vec::new();
         let mut row = |entry, action| {
@@ -1008,8 +1163,11 @@ impl Host {
             self.mount_tab_list(section, window, cx)
         } else if let Some(overview) = &overview {
             overview.status().clone()
+        } else if let Some(first) = rows.first() {
+            first.focus.clone()
         } else {
-            rows[0].focus.clone()
+            self.cancel_panel(window, cx);
+            return;
         };
         window.focus(&focus, cx);
         self.tabs.menu = Some(Menu {
@@ -1081,7 +1239,9 @@ impl Host {
         // still reaches the refusal that explains why.
         let offered = matches!(menu.page, Page::More | Page::Actions);
         if let Some(close) = close_request(event, offered) {
-            if close {
+            if close && self.window_empty() {
+                self.cancel_panel(window, cx);
+            } else if close {
                 self.close_from_menu(window, cx);
             }
             window.prevent_default();
@@ -1115,6 +1275,7 @@ impl Host {
                 }
                 None
             }
+            _ if n == 0 => return,
             "home" => Some(0),
             "end" => Some(n - 1),
             "up" => Some((current + n - 1) % n),
@@ -1154,6 +1315,7 @@ impl Host {
         let trigger = match menu.trigger {
             Trigger::Overflow => self.overflow_left(chrome),
             Trigger::Plus => self.plus_left(chrome),
+            Trigger::More if self.window_empty() => chrome.empty_more_left(client.width),
             Trigger::More => self.more_left(chrome),
         };
         let left = px(header_layout::menu_left(
@@ -1210,8 +1372,13 @@ impl Host {
                         i
                     };
                     let label: gpui::SharedString = entry.label().to_owned().into();
-                    let command = match action {
-                        Action::Command(cmd) => Some(*cmd),
+                    let shortcut = match action {
+                        Action::Settings => {
+                            Some(pell_views::preferences::labels::SETTINGS_SHORTCUT)
+                        }
+                        Action::Command(cmd) => {
+                            Some((cmd.shortcut_labels()[0], cmd.accessible_shortcuts()))
+                        }
                         _ => None,
                     };
                     let row = button(
@@ -1231,9 +1398,7 @@ impl Host {
                     .justify_start()
                     .flex_none()
                     .w_full()
-                    .when_some(command, |el, cmd| {
-                        el.aria_keyshortcuts(cmd.accessible_shortcuts())
-                    })
+                    .when_some(shortcut, |el, (_, keys)| el.aria_keyshortcuts(keys))
                     .child(lead(entry.icon(), p.ink))
                     .child(
                         div()
@@ -1242,25 +1407,16 @@ impl Host {
                             .min_w_0()
                             .child(gpui::Text::new_inaccessible(label)),
                     )
-                    .when_some(command, |el, cmd| {
+                    .when_some(shortcut, |el, (label, _)| {
                         el.child(
                             div()
                                 .flex_none()
                                 .text_size(px(12.))
                                 .text_color(gpui::rgb(p.quiet))
-                                .child(gpui::Text::new_inaccessible(
-                                    cmd.shortcut_labels()[0].into(),
-                                )),
+                                .child(gpui::Text::new_inaccessible(label.into())),
                         )
                     });
-                    let action = action.clone();
-                    self.guarded_action(
-                        row,
-                        modal::Target::Desktop(epoch, slot),
-                        focus,
-                        cx,
-                        move |h, w, cx| h.activate_desktop(action.clone(), w, cx),
-                    )
+                    self.desktop_action(row, slot, focus, action.clone(), cx)
                 },
             )
             .collect();
@@ -1335,6 +1491,8 @@ impl Host {
         let is = |id: ControlId| self.buttons.get(&id) == Some(focus);
         let held = if is(super::files::FILE_BUTTON) {
             Held::File
+        } else if is(("desktop", VIEW)) {
+            Held::View
         } else if PLUS_BUTTONS.into_iter().any(is) {
             Held::Plus
         } else {
@@ -1366,7 +1524,7 @@ impl Host {
         root: Stateful<Div>,
         p: Palette,
         controls: HeaderControls,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let chrome = self.chrome(window);
@@ -1393,7 +1551,14 @@ impl Host {
             overflow_width(window, tabs.len()),
         );
         input.view = destination.is_some();
-        let header = header_layout::document_header(input);
+        let table_live = self.table_surface().is_some();
+        let brush = (table_live || destination.is_some())
+            && self
+                .sessions
+                .active()
+                .and_then(pell_views::presentation::styles::Target::mounted)
+                .is_some();
+        let header = header_layout::document_header_with_styles(input, brush);
         self.islands.workspace = Some(super::chrome::WorkspaceIslands::document(
             &header,
             self.caption,
@@ -1403,6 +1568,11 @@ impl Host {
             self.dialog.is_some(),
             self.file_locked() || self.menu_open(),
         );
+        let state = if self.style_open() {
+            HeaderState::Passive
+        } else {
+            state
+        };
         let passive = state == HeaderState::Passive;
         let movable = state == HeaderState::Live && tabs.len() > 1;
         // Nothing listens for the release behind a menu or decision.
@@ -1469,13 +1639,7 @@ impl Host {
                 Action::Switch(tab) => self.tabs.focus[tab].clone(),
                 _ => self.button_focus(("desktop", id), cx).clone(),
             };
-            self.guarded_action(
-                el,
-                modal::Target::Desktop(epoch, id),
-                &focus,
-                cx,
-                move |h, w, cx| h.activate_desktop(action.clone(), w, cx),
-            )
+            self.desktop_action(el, id, &focus, action, cx)
         };
         let destination = destination.and_then(|item| {
             let tool = item.tool?;
@@ -1483,7 +1647,7 @@ impl Host {
                 control(
                     VIEW,
                     item.label.into(),
-                    Action::Control(item.id, item.activation?),
+                    Action::Control(item.id, item.activation?, None),
                 )
                 .min_w(chrome.button)
                 .w(chrome.button)
@@ -1642,6 +1806,14 @@ impl Host {
                 &header,
                 file,
                 destination.map(IntoElement::into_any_element),
+                header.brush.map(|_| {
+                    self.style_entry(
+                        p,
+                        chrome.button,
+                        table_live && state == HeaderState::Live,
+                        cx,
+                    )
+                }),
                 more.into_any_element(),
             ));
         let strip = strip
@@ -1653,35 +1825,31 @@ impl Host {
         } else {
             root
         };
-        root.child(
-            layer
-                .island(p)
-                .when(covered, |el| el.occlude())
-                .absolute()
-                .top(px(frame::TOP))
-                .left(files_left)
-                .child(files),
-        )
-        .child(strip)
-        .child(trailing)
-        .when(!passive, |root| root.child(self.move_status()))
+        let root = root
+            .child(
+                layer
+                    .island(p)
+                    .when(covered, |el| el.occlude())
+                    .absolute()
+                    .top(px(frame::TOP))
+                    .left(files_left)
+                    .child(files),
+            )
+            .child(strip)
+            .child(trailing)
+            .when(!passive, |root| root.child(self.move_status()));
+        if self.style_open() {
+            return root;
+        }
+        self.style_layer(root, p, !passive && !covered, window, cx)
     }
 }
 
-/// The desktop header only switches between Table and Source. The sample
-/// note also offers a destination, but uses its own controls.
 fn header_destination(screen: &Screen) -> Option<pell_views::presentation::Control> {
     let Screen::Example(presenter) = screen else {
         return None;
     };
-    if !presenter
-        .shown()?
-        .offered
-        .contains(&pell_views::surface::Display::Table)
-    {
-        return None;
-    }
-    presenter.present().view_destination()
+    presenter.header_destination()
 }
 
 /// GPUI traverses the mounted faces in child order. Omit folded faces
@@ -1690,11 +1858,13 @@ fn trailing_controls<T>(
     header: &header_layout::DocumentHeader,
     file: Option<T>,
     view: Option<T>,
+    brush: Option<T>,
     more: T,
 ) -> impl Iterator<Item = T> + use<T> {
     [
         file.filter(|_| header.file.is_some()),
         view.filter(|_| header.view.is_some()),
+        brush,
         Some(more),
     ]
     .into_iter()
@@ -1708,6 +1878,7 @@ enum Held {
     Tab(usize),
     File,
     Plus,
+    View,
 }
 
 /// The control that still offers what this one did, once the header has no room
@@ -1719,6 +1890,7 @@ fn stand_in(header: &header_layout::DocumentHeader, held: Held) -> Option<usize>
             (!shown && header.overflow.is_some(), OVERFLOW)
         }
         Held::File => (header.file.is_none(), MORE),
+        Held::View => (header.view.is_none(), MORE),
         Held::Plus => (header.plus.is_none(), MORE),
     };
     gone.then_some(slot)
@@ -2003,12 +2175,13 @@ struct TabHint {
 
 impl Render for TabHint {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let text = self
-            .host
-            .upgrade()
-            .and_then(|host| current_hint(&host.read(cx).sessions, self.id));
+        let Some(host) = self.host.upgrade() else {
+            return gpui::div();
+        };
+        let host = host.read(cx);
         // A closed or replaced tab leaves nothing to describe.
-        pointer_hint(super::window_palette(window), text, window, cx)
+        let text = current_hint(&host.sessions, self.id);
+        pointer_hint(host.desktop_palette(window), text, window, cx)
     }
 }
 
@@ -2087,6 +2260,13 @@ mod tests {
             let screen = sessions.active_mut().expect("document");
             let other = header_destination(screen).expect("desktop switch");
             assert_eq!(other.tool, Some(expected));
+            assert!(
+                more_actions(screen, Pending::Nothing, false, false)
+                    .iter()
+                    .any(
+                        |(tool, action)| *tool == expected && matches!(action, Action::Control(..))
+                    )
+            );
             let Screen::Example(p) = screen else {
                 unreachable!()
             };
@@ -2339,15 +2519,24 @@ mod tests {
     fn desktop_table_focus_order_skips_folded_controls() {
         for client in [430., 1080.] {
             for view in [true, false] {
-                let header = document_header(header_layout::HeaderInput {
-                    view,
-                    ..header_input(client, 0, 43.)
-                });
-                let order = trailing_controls(&header, Some("file"), Some("view"), "more")
-                    .collect::<Vec<_>>();
+                let mut input = header_input(client, 0, 43.);
+                input.view = view;
+                let header = header_layout::document_header_with_styles(input, view);
+                assert!(matches!(header.tabs, Fit::Visible { .. }));
+                if view {
+                    assert_eq!(stand_in(&header, Held::View), None);
+                }
+                let order = trailing_controls(
+                    &header,
+                    Some("file"),
+                    Some("view"),
+                    header.brush.map(|_| "brush"),
+                    "more",
+                )
+                .collect::<Vec<_>>();
                 let expected = match (client > 430., view) {
-                    (true, true) => vec!["file", "view", "more"],
-                    (false, true) => vec!["view", "more"],
+                    (true, true) => vec!["file", "view", "brush", "more"],
+                    (false, true) => vec!["view", "brush", "more"],
                     (true, false) => vec!["file", "more"],
                     (false, false) => vec!["more"],
                 };
@@ -2409,6 +2598,77 @@ mod tests {
     }
 
     #[test]
+    fn native_settings_blockers_withdraw_the_row_and_restore_it_on_refresh() {
+        let screen = untitled();
+        let active = Some((&screen, OpenId::new()));
+        for (page, document) in [
+            (Page::More, None),
+            (Page::More, active),
+            (Page::Actions, active),
+        ] {
+            let compose = |pending, available| {
+                command_page(page, document, pending, None, available).expect("commands")
+            };
+            let initial = compose(Pending::Nothing, true);
+            assert!(
+                initial
+                    .iter()
+                    .any(|(_, action)| matches!(action, Action::Settings))
+            );
+            let mounted = carry_rows(Vec::new(), initial, || ());
+            for blocked in [
+                compose(Pending::Nothing, false),
+                compose(Pending::Opens, true),
+                compose(Pending::Save, true),
+            ] {
+                assert!(!same_commands(&mounted, &blocked));
+                assert!(
+                    blocked
+                        .iter()
+                        .all(|(_, action)| !matches!(action, Action::Settings))
+                );
+                assert_eq!(blocked.is_empty(), document.is_none());
+                let withdrawn = carry_rows(Vec::new(), blocked, || ());
+                assert!(!same_commands(&withdrawn, &compose(Pending::Nothing, true)));
+            }
+            assert!(same_commands(&mounted, &compose(Pending::Nothing, true)));
+        }
+    }
+
+    #[test]
+    fn settings_is_a_single_named_command_in_more_even_without_a_document() {
+        let screen = untitled();
+        let empty_commands = |page| command_page(page, None, Pending::Nothing, None, true);
+        let empty = empty_commands(Page::More).expect("empty menu");
+        assert_eq!(empty.len(), 1);
+        assert!(empty_commands(Page::Actions).is_none());
+        assert!(empty_commands(Page::Start).is_none());
+        for rows in [
+            empty,
+            more_actions(&screen, Pending::Nothing, true, true),
+            more_actions(&screen, Pending::Nothing, false, false),
+        ] {
+            let entries = rows
+                .iter()
+                .filter(|(_, action)| matches!(action, Action::Settings))
+                .collect::<Vec<_>>();
+            assert_eq!(entries.len(), 1);
+            let tool = entries[0].0;
+            assert_eq!(tool.label(), pell_views::preferences::labels::SETTINGS);
+            assert_eq!(tool.icon(), Icon::Settings);
+        }
+        let (label, keys) = pell_views::preferences::labels::SETTINGS_SHORTCUT;
+        assert_eq!(
+            (label, keys),
+            if cfg!(target_os = "macos") {
+                ("⌘,", "Meta+,")
+            } else {
+                ("Ctrl+,", "Control+,")
+            }
+        );
+    }
+
+    #[test]
     fn more_takes_over_folded_controls_and_always_leads_to_every_action() {
         let screen = untitled();
         let more = |screen: &Screen, plus, file| {
@@ -2416,7 +2676,11 @@ mod tests {
         };
         assert_eq!(
             more(&screen, true, true),
-            [text::DOCUMENT_OVERVIEW, text::ALL_ACTIONS]
+            [
+                text::DOCUMENT_OVERVIEW,
+                Tool::Settings.label(),
+                text::ALL_ACTIONS
+            ]
         );
         assert_eq!(
             more(&screen, true, false),
@@ -2425,6 +2689,7 @@ mod tests {
                 text::DETAILS,
                 text::CLOSE_TAB,
                 text::DOCUMENT_OVERVIEW,
+                Tool::Settings.label(),
                 text::ALL_ACTIONS,
             ]
         );
@@ -2450,10 +2715,19 @@ mod tests {
         let screen = untitled();
         for (pending, hidden) in [
             (Pending::Nothing, &[][..]),
-            (Pending::Opens, &[text::SAVE, text::CLOSE_TAB][..]),
+            (
+                Pending::Opens,
+                &[text::SAVE, text::CLOSE_TAB, Tool::Settings.label()][..],
+            ),
             (
                 Pending::Save,
-                &[text::NEW, text::OPEN, text::SAVE, text::CLOSE_TAB][..],
+                &[
+                    text::NEW,
+                    text::OPEN,
+                    text::SAVE,
+                    text::CLOSE_TAB,
+                    Tool::Settings.label(),
+                ][..],
             ),
         ] {
             let without = |mut list: Vec<&'static str>| {

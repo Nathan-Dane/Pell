@@ -180,7 +180,13 @@ pub(super) struct Dialog {
 
 impl Host {
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dismiss_settings(window, cx) {
+            return;
+        }
         if self.commit_table_input(window, cx) {
+            return;
+        }
+        if self.defer_style_close() {
             return;
         }
         self.sessions.yield_focus();

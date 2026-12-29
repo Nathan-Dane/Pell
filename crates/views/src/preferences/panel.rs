@@ -15,7 +15,6 @@ pub enum Target {
     Clear,
     Selector,
     Page(Destination),
-    Help(RowId),
     Reset(RowId),
     Choice(RowId, OptionId),
     Control(RowId),
@@ -92,6 +91,7 @@ pub struct Presentation<'a> {
     pub navigation: Vec<Navigation>,
     pub selected: Destination,
     pub narrow: bool,
+    pub folded: bool,
     pub query: &'a str,
     pub title: &'static str,
     pub sections: Vec<Section<'a>>,
@@ -111,6 +111,20 @@ struct Stop<'a> {
 }
 
 impl Presentation<'_> {
+    pub fn is_menu(&self, row: &Row) -> bool {
+        row.control.is_menu(self.folded)
+    }
+
+    /// Measure the inline choice rows even when currently folded so that a
+    /// wider layout can unfold again. All visible groups fold together.
+    pub fn needs_fold(&self, mut fits: impl FnMut(&Row) -> bool) -> bool {
+        self.sections
+            .iter()
+            .flat_map(|s| &s.groups)
+            .flat_map(|g| &g.rows)
+            .any(|row| matches!(row.control, Control::Choice(_)) && !fits(row))
+    }
+
     fn row(&self, id: RowId) -> Option<&Row> {
         self.sections
             .iter()
@@ -186,6 +200,7 @@ pub struct Panel<T = Settings> {
     selected: Destination,
     pending_destination: Option<Destination>,
     narrow: bool,
+    folded: bool,
     query: String,
     focus: Target,
     change_focus: Option<RowFocus>,
@@ -213,6 +228,7 @@ impl<T> Panel<T> {
             catalog,
             generation: Arc::new(()),
             narrow: false,
+            folded: false,
             query: String::new(),
             focus: Target::Search,
             change_focus: None,
@@ -294,17 +310,37 @@ impl<T> Panel<T> {
     }
 
     pub fn set_narrow(&mut self, narrow: bool) {
-        if self.narrow == narrow {
+        self.set_layout(narrow, self.folded);
+    }
+
+    /// Retire the last frame even if neither layout breakpoint changed.
+    pub fn resized(&mut self) {
+        self.generation = Arc::new(());
+    }
+
+    pub fn set_layout(&mut self, narrow: bool, folded: bool) {
+        if (self.narrow, self.folded) == (narrow, folded) {
             return;
         }
         self.narrow = narrow;
-        self.generation = Arc::new(());
-        if self.popup == Some(Target::Selector) {
-            self.popup = None;
+        self.folded = folded;
+        self.resized();
+        if let Some(owner) = self.popup.take()
+            && owner != Target::Selector
+        {
+            self.focus = owner;
         }
         // Widening exposes the highlighted menu page as a sidebar target.
         if self.focus == Target::Selector || (narrow && matches!(self.focus, Target::Page(_))) {
             self.focus = self.page_focus();
+        }
+        let view = self.present();
+        if view.offer(self.focus).is_none() {
+            self.focus = self
+                .focus
+                .row()
+                .and_then(|id| view.primary(id))
+                .unwrap_or_else(|| self.page_focus());
         }
     }
 
@@ -370,13 +406,18 @@ impl<T> Panel<T> {
             name: en::CHANGED,
             changed,
         });
-        let reset_all =
-            !searching && self.selected == Destination::Changed && changed > 1 && can_reset;
+        // An explicit catalog proposal can also reset a visible override
+        // whose control is temporarily held by increased contrast.
+        let reset_all = !searching
+            && self.selected == Destination::Changed
+            && changed > 1
+            && (self.catalog.reset_all.is_some() || can_reset);
         let stops = focus::stops(self, &navigation, &sections, reset_all);
         Presentation {
             navigation,
             selected: self.selected,
             narrow: self.narrow,
+            folded: self.folded,
             query: &self.query,
             title: if searching { en::RESULTS } else { title },
             sections,
@@ -391,6 +432,21 @@ impl<T> Panel<T> {
             stops,
             generation: self.generation.clone(),
         }
+    }
+}
+
+impl Control {
+    fn is_menu(&self, folded: bool) -> bool {
+        matches!(self, Self::Menu(_)) || (folded && matches!(self, Self::Choice(_)))
+    }
+}
+
+impl Panel<Settings> {
+    /// Capture immediately after ResetAll for confirmation against the same
+    /// stored snapshot. Hidden preferences survive the reset.
+    pub fn reset_proposal(&self) -> Option<Settings> {
+        self.present().offer(Target::ResetAll)?;
+        self.catalog.reset_all
     }
 }
 

@@ -49,10 +49,11 @@ impl WorkspaceIslands {
 }
 
 #[cfg(windows)]
-pub(super) type CaptionKey = (gpui::Size<Pixels>, f32, bool, bool, Islands);
+pub(super) type CaptionKey = (gpui::Size<Pixels>, f32, bool, bool, Islands, bool);
 
 #[derive(Clone, Copy)]
 pub(super) struct Chrome {
+    settings_open: bool,
     pub trailing: Pixels,
     pub leading: Pixels,
     pub show_identity: bool,
@@ -65,6 +66,10 @@ pub(super) struct Chrome {
 }
 
 impl Chrome {
+    pub(super) fn empty_more_left(self, width: Pixels) -> Pixels {
+        width - self.trailing - self.button - px(2. * pell_design::ISLAND_INSET)
+    }
+
     pub(super) fn new_left(self) -> Pixels {
         (self.leading + self.gap).max(self.edge)
     }
@@ -98,6 +103,17 @@ impl Chrome {
     // Exclude the complete island including its inset and disabled controls.
     // Trailing offsets are relative to the inner edge of the native buttons.
     fn drag(self, islands: Islands) -> pell_platform::DragBand {
+        if self.settings_open {
+            return pell_platform::DragBand {
+                top: px(0.),
+                bottom: px(44.),
+                leading_start: self.leading,
+                leading_end: self.leading,
+                gap: None,
+                trailing_start: px(0.),
+                trailing_end: px(0.),
+            };
+        }
         if let Some(workspace) = islands.workspace {
             let (trailing_start, trailing_end) =
                 workspace.tabs.map_or((px(0.), px(0.)), |(left, right)| {
@@ -203,6 +219,7 @@ impl Chrome {
             Caption::Overlay { right, height } => (right + px(gap), height, true),
         };
         Self {
+            settings_open: false,
             trailing,
             edge: px(edge),
             gap: px(gap),
@@ -221,6 +238,7 @@ pub(super) fn window(
     window: &Window,
     caption: Caption,
     islands: Islands,
+    layout: Chrome,
     p: Palette,
     workspace_gallery: bool,
 ) -> Div {
@@ -233,7 +251,6 @@ pub(super) fn window(
         return root;
     }
     let width = window.viewport_size().width;
-    let layout = Chrome::layout(caption, width);
     let native_right = match caption {
         Caption::Overlay { right, .. } => right,
         _ => px(0.),
@@ -428,6 +445,7 @@ impl super::Host {
         let mut chrome = Chrome::layout(self.caption, window.viewport_size().width);
         if self.files.is_some() {
             // The active tab carries the name, so File needs only its icon.
+            chrome.settings_open = self.settings_open();
             chrome.compact_file = true;
             chrome.file_face = chrome.button;
         }
@@ -442,6 +460,7 @@ impl super::Host {
             window.is_maximized(),
             window.is_fullscreen(),
             self.islands,
+            self.settings_open(),
         );
         if self.caption_key == Some(key) {
             return;
@@ -462,7 +481,7 @@ impl super::Host {
             let width = window.viewport_size().width;
             // Until AppWindow reports its native edge, use the unadorned
             // band. The returned metrics refit and register both holes.
-            if key.4.workspace.is_some()
+            if (key.4.workspace.is_some() || key.5)
                 && (window.viewport_size() != key.0
                     || window.scale_factor() != key.1
                     || !host
@@ -476,7 +495,9 @@ impl super::Host {
             } else {
                 key.4
             };
-            let band = Chrome::layout(Caption::System, width).drag(islands);
+            let mut layout = Chrome::layout(Caption::System, width);
+            layout.settings_open = key.5;
+            let band = layout.drag(islands);
             let caption = pell_platform::extend_caption(window, band);
             // The OS can resize synchronously while GPUI is updating this
             // window. Reconcile any missed bounds notification before paint.
@@ -605,5 +626,79 @@ fn empty_space_above_and_beside_islands_drags_without_covering_controls() {
         assert!(drag(buttons, 49.));
         assert!(drag(px(175.), 31.));
         assert!(!drag(px(175.), 51.));
+    }
+}
+
+#[test]
+fn empty_more_and_table_controls_clear_native_buttons_and_leave_drag_space() {
+    for width in [430., 740., 1080.] {
+        let client = px(width);
+        for caption in [
+            Caption::System,
+            Caption::TrafficLights,
+            Caption::Overlay {
+                right: px(138.),
+                height: px(32.),
+            },
+        ] {
+            let right = match caption {
+                Caption::Overlay { right, .. } => right,
+                _ => px(0.),
+            };
+            let chrome = Chrome::layout(caption, client);
+            let mut input = chrome.header_input(
+                client,
+                placement::panels::Bounds {
+                    start: 0.,
+                    end: width,
+                },
+                true,
+                &[180.; 10],
+                1,
+                43.,
+            );
+            input.view = true;
+            let header = shell::document_header_with_styles(input, true);
+            let brush = header.brush.expect("Styles");
+            assert_eq!(brush.end + shell::GAP, header.more.start);
+            assert!(header.view.is_some());
+            assert!(
+                matches!(&header.tabs, placement::tabs::Fit::Visible {tabs, active_width, ..}
+                if tabs.contains(&1) && *active_width >= shell::MIN_ACTIVE_TAB)
+            );
+            let left = chrome.empty_more_left(client);
+            assert_eq!(left + px(pell_design::ISLAND_INSET), px(header.more.start));
+            assert!(px(header.trailing.end) <= client - right);
+            let draggable = |c: Chrome, islands, x, y| {
+                c.regions(client, right, islands)
+                    .any(|(l, t, r, b)| l <= x && x < r && t <= px(y) && px(y) < b)
+            };
+            let empty = Islands {
+                view: true,
+                ..Default::default()
+            };
+            let document = Islands {
+                workspace: Some(WorkspaceIslands::document(&header, caption, client)),
+                ..Default::default()
+            };
+            let center = px(header.more.start) + chrome.button * 0.5;
+            for islands in [empty, document] {
+                assert!(!draggable(chrome, islands, center, 30.));
+            }
+            assert!(draggable(chrome, empty, left - px(1.), 30.));
+            assert!(!draggable(chrome, document, px(brush.start + 1.), 30.));
+            for (l, r) in [
+                (header.files.end, header.strip.start),
+                (header.strip.end, header.trailing.start),
+            ] {
+                assert!(draggable(chrome, document, px((l + r) / 2.), 30.));
+            }
+            let modal = Chrome {
+                settings_open: true,
+                ..chrome
+            };
+            assert!(draggable(modal, Islands::default(), center, 43.));
+            assert!(!draggable(modal, Islands::default(), center, 44.));
+        }
     }
 }

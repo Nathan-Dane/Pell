@@ -61,7 +61,7 @@ impl Frame {
         }) else {
             return false;
         };
-        if !self.current(sessions) {
+        if !self.current(sessions) || sessions.table_history_authority(self.key).is_err() {
             return false;
         }
         let Some(Screen::Example(p)) = sessions.active_mut() else {
@@ -719,6 +719,144 @@ mod tests {
     }
 
     #[test]
+    fn captured_history_rechecks_writer_and_parked_review_without_losing_either_direction() {
+        use pell_views::{
+            operations::{FileCompletion, FileKind, FileLifecycle, PickerCompletion},
+            presentation::{Presenter, files::Files},
+        };
+        let _slot = WORK.lock().expect("table work");
+        let mut s = sample(TablePreset::default());
+        let mut rebuild = Rebuild::default();
+        let original = text(&s);
+        let mut move_down = |s: &mut WindowSessions| {
+            let work = frame(s).start(s, true).expect("move down");
+            assert_eq!(
+                s.deliver_table_move(work.run(|| false).expect("plan")),
+                Ok(true)
+            );
+            prepare(&mut rebuild, s);
+            text(s)
+        };
+        let middle = move_down(&mut s);
+        let last = move_down(&mut s);
+        assert!(frame(&mut s).activate(&mut s, Tool::Undo));
+        prepare(&mut rebuild, &mut s);
+        let painted = frame(&mut s);
+        assert!(painted.undo.is_some() && painted.redo.is_some());
+        let blocked = |s: &mut WindowSessions| {
+            assert!(painted.current(s));
+            assert_eq!(s.table_history_authority(painted.key), Err(Rejection::Busy));
+            assert!(
+                history(s)
+                    .expect("controls")
+                    .iter()
+                    .all(|c| c.activation.is_none())
+            );
+            for tool in [Tool::Undo, Tool::Redo] {
+                assert!(!painted.activate(s, tool));
+                assert!(painted.current(s));
+                assert_eq!(text(s), middle);
+            }
+        };
+
+        // Save As to an occupied path so the inactive tab retains a review.
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary folder")
+            .join(format!("pell-table-history-{}.csv", std::process::id()));
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let source = s.file_source();
+        let picker = flow.start_picker(FileKind::SaveAs, source).expect("picker");
+        let Some(PickerCompletion::Job(job)) =
+            flow.picked(picker, source, Ok::<_, ()>(Some(path.clone())))
+        else {
+            panic!("save as")
+        };
+        let work = s.start_write(&mut flow, job).expect("reserve writer");
+        blocked(&mut s);
+        s.add(Screen::Example(Presenter::untitled()));
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create_new(&path).expect("fresh fixture");
+            file.write_all(b"outside,change\n").expect("write fixture");
+        }
+        let delivery = work.execute(Files::native(&[]));
+        std::fs::remove_file(&path).expect("clean fixture");
+        assert!(
+            matches!(s.deliver_write(&mut flow,delivery),Some((id,FileCompletion::Failed)) if id==painted.key.open)
+        );
+        assert!(s.holds_review(painted.key.open));
+        assert!(s.activate(painted.key.open));
+        blocked(&mut s);
+        let _review = s
+            .take_review(painted.key.open)
+            .expect("release window hold");
+        assert!(
+            history(&s)
+                .expect("controls")
+                .iter()
+                .all(|c| c.activation.is_some())
+        );
+        assert!(painted.activate(&mut s, Tool::Redo));
+        assert_eq!(text(&s), last);
+        for expected in [middle, original] {
+            prepare(&mut rebuild, &mut s);
+            assert!(frame(&mut s).activate(&mut s, Tool::Undo));
+            assert_eq!(text(&s), expected);
+        }
+    }
+
+    #[test]
+    fn undo_recovers_a_stopped_index_and_redo_survives_a_pending_sort() {
+        let _slot = WORK.lock().expect("table work");
+        let mut s = sample(TablePreset::default());
+        let original = text(&s);
+        grid(&mut s).expect("sample").set_selected(Some((2, 0)));
+        let Some(Screen::Example(p)) = s.active_mut() else {
+            panic!("editor")
+        };
+        let switch = |p: &mut pell_views::presentation::Presenter| {
+            let target = p.present().view_destination().expect("other view");
+            p.activate(target.activation.expect("enabled"));
+        };
+        switch(p);
+        let input = p.source_input().expect("source");
+        p.replace_source(&input, "\"unfinished")
+            .expect("unclosed quote");
+        switch(p);
+        let malformed = text(&s);
+        let index = s.table_work().expect("available").expect("index");
+        assert_eq!(s.deliver_table(index.execute()), Accepted::Visible);
+        let stopped = frame(&mut s);
+        assert!(matches!(
+            grid(&mut s).expect("stopped").index().state(),
+            pell_views::surface::table::TableState::Stopped(_)
+        ));
+        assert_eq!(
+            s.table_edit_authority(stopped.key),
+            Err(Rejection::Unavailable)
+        );
+        assert!(stopped.undo.is_some());
+        assert!(stopped.activate(&mut s, Tool::Undo));
+        assert_eq!(text(&s), original);
+        let mut choices = prepare(&mut Rebuild::default(), &mut s);
+        let pending = choices
+            .cycle_sort(&mut grid(&mut s).expect("restored"), 0)
+            .expect("sort");
+        let sorting = frame(&mut s);
+        assert!(grid(&mut s).expect("sorting").order_pending());
+        assert_eq!(
+            s.table_edit_authority(sorting.key),
+            Err(Rejection::Unavailable)
+        );
+        assert!(sorting.redo.is_some());
+        assert!(sorting.activate(&mut s, Tool::Redo));
+        drop(pending);
+        assert_eq!(text(&s), malformed);
+    }
+
+    #[test]
     fn move_history_and_filter_use_the_rebuilt_pane() {
         let _slot = WORK.lock().expect("table work");
         let mut s = sample(TablePreset {
@@ -947,7 +1085,12 @@ mod tests {
         let painted = frame(&mut s);
         let mut live = grid(&mut s).expect("sample");
         let mut choices = Choices::new(&live);
-        for change in [Change::ToggleHeader, Change::ToggleCompact, Change::Pin(1)] {
+        for change in [
+            Change::ToggleTotal,
+            Change::ToggleHeader,
+            Change::ToggleCompact,
+            Change::Pin(1),
+        ] {
             assert!(choices.apply(&mut live, change).expect("setting").is_none());
         }
         assert!(!painted.current(&s));
@@ -981,8 +1124,9 @@ mod tests {
                 save_as: !save,
             };
             let bar = items(&live, 0, &controls, files).expect("toolbar");
-            assert_eq!(bar[7].enabled, save);
-            assert_eq!(bar[8].enabled, !save);
+            assert_eq!(bar[8].enabled, save);
+            assert_eq!(bar[9].target, Target::Command(Tool::SaveAs));
+            assert_eq!(bar[9].enabled, !save);
         }
     }
 
@@ -1004,21 +1148,22 @@ mod tests {
             let history = history(s).expect("sample");
             let items =
                 items(&grid(s).expect("visible"), 0, &history, SAMPLE_FILES).expect("toolbar");
-            assert_eq!(items.len(), 9);
+            assert_eq!(items.len(), 10);
             assert_eq!(
-                items[..5]
+                items[..6]
                     .iter()
                     .map(|item| item.target)
                     .collect::<Vec<_>>(),
                 [
                     Target::Tool(Header),
                     Target::Tool(Pins),
+                    Target::Tool(Total),
                     Target::Tool(Compact),
                     Target::Tool(Filter),
                     Target::Structure
                 ]
             );
-            items[5..]
+            items[6..]
                 .iter()
                 .map(|item| (item.target, item.enabled))
                 .collect::<Vec<_>>()

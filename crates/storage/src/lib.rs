@@ -4,3 +4,4 @@ pub mod draft;
 pub mod inspection;
 pub mod listing;
 pub mod save;
+pub mod styles;

@@ -4,7 +4,24 @@
 existing file. The gallery is a separate app for trying controls with sample
 data. Its examples do not describe what is stored on your computer.
 
-On macOS, the desktop window shows a faint tint of what's behind it. The same
+Choose **More** (… at the top right) → **Settings**, even with no tabs.
+You can also press `⌘,` on macOS or `Ctrl+,` on Windows and Linux. Search for
+a setting, choose a value or confirm **Reset all** to reset the settings
+available on this system. Escape steps back through open choices and closes
+Settings. You can also click outside the panel to close it.
+
+Each change takes effect after Pell saves it. If another writer has changed
+the file or is still saving, choose **Reload** and make the change again.
+Pell shows known values from a protected file and leaves it untouched.
+Transparency is available only on macOS. Resetting on other systems preserves
+that choice.
+
+At startup, Pell reads your saved theme, contrast, transparency, line spacing
+and folder grouping in the background. Until the settings arrive, or if they
+cannot be read, Pell uses its defaults. Line spacing scales with zoom in the
+editable text view. Neither changes the file.
+
+By default, the macOS window shows a faint tint of what’s behind it. The same
 tint continues behind the window buttons. Text scrolling behind them fades as it
 gets close, so the buttons stay easy to see. macOS controls the blur strength.
 Turn on **Reduce transparency** or **Increase contrast** in Accessibility →
@@ -201,17 +218,17 @@ rename, move or delete anything, so use **Open…** in **+** to open a file. The
 folder is not remembered after the window closes.
 
 Press a folder to open or close it. Entries are sorted by name, with folders and
-files together. A link is shown but never followed, and anything else, such as a
-device, is marked as unavailable. Point at a row for its full name. The list
-does not follow changes on disk by itself. Close and reopen Files to read the
-open folders again.
+files together by default. With **Folders first**, folders come before other
+entries and each group stays in name order. A link is shown but never followed.
+Other entries, such as devices, are marked as unavailable. Point at a row for
+its full name. The list does not follow changes on disk by itself. Close and
+reopen Files to read the open folders again.
 
 - **Sort and browse**, beside the search, has **Browse folders…**. It lists the
   folder you picked and, when you are inside it, the one you are browsing, which
   is marked. Choose the picked folder to return to it, or **Open folder…** to pick
   another. The current one stays until the new one is ready. Before you have
-  picked a folder, **Browse folders…** opens the picker directly. Name is the only
-  order.
+  picked a folder, **Browse folders…** opens the picker directly.
 - **Full sidebar**, in **Sort and browse**, widens Files across the window, over
   the note. **Restore sidebar** takes its place there and brings back the usual
   width.
@@ -348,7 +365,9 @@ but has no Source switch, row moves or Save.
 
 In an editable table, choose **View Source** in the header or **More** to
 edit the text. A selected field includes its surrounding quotes in Source.
-Choose **View Table** to return to the grid. Switching views leaves the
+Choose **View Table** to return to the grid. In a narrow window the view
+button may move into **More** to keep the active tab visible. If the button
+had keyboard focus, focus moves to **More**. Switching views leaves the
 document unchanged.
 
 Click a cell once and type to replace its contents. Double-click to place
@@ -416,6 +435,45 @@ Reduce Motion skips the lift, tilt and landing animations.
 A move changes the document. Both views share Undo, Redo and
 [Save](#save-without-losing-either-version).
 
+### Style a table
+
+Choose the paintbrush (**Table styles**) in the table view. Pick a style
+or click part of the table to change it. Click a number to adjust number
+formatting. The table scrolls while you style it. Choose **Done** to return
+to your selection. Changes to case and decimal places affect only the
+display. Editing, copying and sorting use the original values.
+
+Use **Total row** in the table tools to mark the last row in the file
+as a total. Sorting or filtering temporarily hides its special formatting.
+With no columns pinned, **Preview on the first column** lets you see
+pinned formatting without pinning a column.
+
+Changes apply to this file and stay private on this device. They leave the
+file contents and document Undo history unchanged. Use **Undo** in the
+panel to step back during the current session. After editing a style,
+choose **Save as new style** to reuse it. **Save** updates an existing
+style everywhere it is used. Deleting a saved style keeps the appearance
+of tables that used it.
+
+**Set default** applies the current appearance to this file type or to
+**All tables**. Pell checks for a file choice first, then a CSV or TSV
+default, then **All tables**. If none applies, it uses Plain.
+Setting a default clears this file’s choice.
+Setting it for all tables also clears the current type’s default. Open the
+style name at the top to return to the inherited style or clear a default.
+
+Semicolon-separated CSV files use the CSV default. **Save As** looks up
+styles for the new name and file type once the save succeeds. Saving as
+`.txt` or an unknown type leaves the current grid available in Plain and
+removes the paintbrush. Reopening the file uses the usual checks for its
+new name. If the save fails, the original style and paintbrush stay in place.
+
+If you close the window while Pell is saving a style, it waits for the
+last choice. If the write fails, the window stays open and the preview
+returns to the last saved appearance. Use **Reload styles** if offered.
+If you already chose **Done**, the notice names the affected file.
+Reopen **Table styles** for that file to reload, then try the change again.
+
 ### Check File details
 
 Choose **File**, then **File details**. Scroll with Page Up and Page Down. Back
@@ -465,9 +523,11 @@ no new step and Undo reverses your previous edit instead.
 A thin bar at the right edge shows your place when the text does not fit the
 height of the window. It cannot be dragged. Scroll or use the keyboard to move.
 
-Document counts sit at the lower right. Selecting text adds the selection's
-own counts above them and leaves the document counts in place. Counts can give
-way to other messages in a narrow window.
+Document counts sit at the lower right. Selecting text adds its counts above
+the document counts. In **Settings** → **Reading** → **Status bar counts**,
+choose **Words and characters** (the default), **Words** or **Hidden** for
+both rows. Counts can give way to messages in a narrow window. Hiding counts
+keeps messages and the **Document details** button available.
 
 Choose that status, or **Document details** in All actions, to see what is
 behind it. The card shows current messages in full, the document and selection

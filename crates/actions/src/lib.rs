@@ -5,6 +5,7 @@ pub mod draft;
 pub mod files;
 mod resources;
 pub mod settings;
+pub mod styles;
 mod workspace;
 
 pub use workspace::{CloseStep, Workspace};

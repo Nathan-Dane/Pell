@@ -6,12 +6,12 @@ use crate::{CONTROL_HEIGHT, ISLAND_INSET};
 
 pub const LABEL_PADDING: f32 = 6.;
 const INSET: f32 = 8.;
-const COUNT: usize = 9;
-const SPLIT: usize = 5;
+const COUNT: usize = 10;
+const SPLIT: usize = 6;
 
 pub struct Layout {
     pub bar: Bounds,
-    /// Header, pin, compact, filter, structure, undo, redo, save and save as.
+    /// Header, pin, total, compact, filter, structure, undo, redo, save and save as.
     pub targets: [Bounds; COUNT],
     pub divider: Bounds,
     pub status: Option<Status>,
@@ -31,9 +31,18 @@ pub struct Status {
 /// for position and dimensions. Omit the bar if its controls cannot fit.
 pub fn layout(width: f32, height: f32, sidebar: f32, gap: f32, labels: [f32; 2]) -> Option<Layout> {
     let pane = width - sidebar;
-    let control = CONTROL_HEIGHT;
-    let step = control + gap;
-    let margin = 5.;
+    // Close gaps first, then trim the divider and finally one point per
+    // target. Even the smallest supported pane keeps all ten commands.
+    let available = pane - 2. * (placement::EDGE + ISLAND_INSET);
+    let spare = available - COUNT as f32 * CONTROL_HEIGHT;
+    let margin = if spare < 11. { 3. } else { 5. };
+    let control = if spare < 7. {
+        CONTROL_HEIGHT - 1.
+    } else {
+        CONTROL_HEIGHT
+    };
+    let spacing = gap.min(((spare - 11.) / COUNT as f32).floor().max(0.));
+    let step = control + spacing;
     let rule = margin * 2. + 1.;
     let span = ISLAND_INSET * 2. + COUNT as f32 * step + rule;
     if !(width.is_finite() && height.is_finite() && sidebar >= 0. && gap >= 0. && height >= GROUP) {
@@ -80,7 +89,7 @@ pub fn layout(width: f32, height: f32, sidebar: f32, gap: f32, labels: [f32; 2])
     });
     let start = bar.left + ISLAND_INSET;
     let targets = std::array::from_fn(|i| {
-        let left = start + i as f32 * step + if i >= SPLIT { rule + gap } else { 0. };
+        let left = start + i as f32 * step + if i >= SPLIT { rule + spacing } else { 0. };
         Bounds {
             left,
             top: bar.top + ISLAND_INSET,

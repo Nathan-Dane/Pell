@@ -12,6 +12,7 @@ pub const RESET: &str = "Reset width";
 pub const DECREASE: &str = "Decrease width";
 pub const INCREASE: &str = "Increase width";
 pub const HEADER: &str = "Header row";
+pub const TOTAL_ROW: &str = "Total row";
 pub const ONLY_ROW: &str = "Only row";
 pub const ONLY_COLUMN: &str = "Only column";
 pub const READ_ONLY: &str = "Read only";

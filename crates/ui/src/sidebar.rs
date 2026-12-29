@@ -349,7 +349,7 @@ impl Host {
     /// Whether a menu or panel keeps input from everything else, including the
     /// header.
     pub(super) fn menu_open(&self) -> bool {
-        self.panel.is_some() || self.sidebar_menu_open()
+        self.settings_open() || self.panel.is_some() || self.sidebar_menu_open()
     }
 
     /// Whether a menu, panel or sheet keeps input from the document.
@@ -389,6 +389,18 @@ impl Host {
     fn sidebar_place(&self, window: &Window) -> Placement {
         let depth = self.chrome(window).depth;
         self.sidebar.place(window.viewport_size(), depth)
+    }
+
+    pub(super) fn sidebar_picking(&self) -> bool {
+        self.sidebar.picking
+    }
+
+    pub(super) fn retire_sidebar_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar.epoch += 1;
+        if let Some(view) = &self.sidebar.view {
+            view.search
+                .update(cx, |field, cx| field.end_input(window, cx));
+        }
     }
 
     /// Whether nothing above the sidebar owns input.
@@ -457,8 +469,9 @@ impl Host {
         }
         // A decision or native picker replaces what covers the document. A menu
         // from the header opens over it.
-        let replaced =
-            self.dialog.is_some() || self.file_locked() || self.file_lifecycle.review().is_some();
+        let replaced = self.dialog.is_some()
+            || (self.file_locked() && !self.settings_open())
+            || self.file_lifecycle.review().is_some();
         let mut changed = replaced && self.sidebar.dismiss_sheet();
         if !self.sidebar_ready() {
             self.sidebar.end_drag();
@@ -498,6 +511,19 @@ impl Host {
         let view = self.sidebar.view.as_ref();
         let has_filter = view.is_some_and(|view| !view.search.read(cx).blank());
         (location, has_filter)
+    }
+
+    pub(super) fn apply_folder_order(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let browser = self.sessions.browser_mut();
+        let row = browser.focused_row();
+        browser.set_folders_first(enabled);
+        self.browsed(window, cx);
+        self.hold_row(row, window);
     }
 
     /// Show Files. The search, its text and the scroll position survive from the

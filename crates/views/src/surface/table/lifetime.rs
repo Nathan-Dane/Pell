@@ -16,7 +16,7 @@ impl Ready {
     fn index(&self, key: IndexKey) -> TableIndex<'_> {
         TableIndex {
             key,
-            bytes: &self.bytes,
+            bytes: std::borrow::Cow::Borrowed(&self.bytes),
             offsets: self.offsets.clone(),
         }
     }
@@ -223,6 +223,8 @@ impl Table {
         if (content, dialect) != (self.content, self.dialect) {
             self.current = None;
             self.ready = None;
+            self.state.pinned_preview = false;
+            self.state.numeric = None;
             self.state.source = None;
             self.cancel_order();
             self.cancel_move();
@@ -276,6 +278,7 @@ impl Table {
     }
 
     pub(crate) fn cancel(&mut self) {
+        self.state.pinned_preview = false;
         self.state.reveal = false;
         self.cancel_order();
         self.cancel_move();

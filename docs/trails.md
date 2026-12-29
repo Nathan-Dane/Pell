@@ -9,6 +9,7 @@ Read [AGENTS.md](../AGENTS.md) for workflow rules and
 | --- | --- |
 | Wrong tab, heading, or startup file | [Window and tabs](#window-and-tabs) |
 | Unexpected read-only mode, raw bytes or format label | [Open and inspect](#open-and-inspect) |
+| Wrong table command, appearance or style save | [Table commands and styles](#table-commands-and-styles) |
 | Missing folder entries, followed links or a listing that looks complete too early | [List a folder](#list-a-folder) |
 | A listed file that is refused, or one that reads the wrong bytes | [Read a listed file](#read-a-listed-file) |
 | A listed file matched to the wrong open item, or to none | [Match a listed file to an open item](#match-a-listed-file-to-an-open-item) |
@@ -254,6 +255,54 @@ Check [reader](../crates/storage/tests/reader.rs),
 `cargo test --locked -p pell-desktop --test utf8_admission`. Include a BOM,
 a scalar crossing a read boundary and a file one byte over the limit.
 
+## Table commands and styles
+
+1. Trace [desktop registration](../apps/desktop/src/source.rs) through
+   [Open and inspect](#open-and-inspect) to the [grid](../crates/views/src/surface/table.rs).
+   Each decoded grid window holds at most 4,096 cells. Follow file
+   coordinates through [order and filtering](../crates/views/src/surface/table/order.rs)
+   and [reversible pane changes](../crates/views/src/surface/table/structure.rs).
+   Run `cargo test --locked -p pell-views --test table_projection`.
+   For a new format, check matching punctuation with different defaults in
+   `native_save_as_rebinds_table_defaults_only_on_checked_success`. For a new
+   view, follow [mode admission](../crates/views/src/presentation.rs) into
+   [command offers](../crates/views/src/commands.rs). Run
+   `cargo test --locked -p pell-views --lib extra_destination` for ordering
+   and disabled choices.
+2. Compare the [portable offers and stops](../crates/views/src/presentation/table_tools/menu.rs)
+   with the [live menu checks](../crates/ui/src/content/table/controls/structure/menu/state.rs)
+   and [activation](../crates/ui/src/content/table/controls/structure/menu.rs).
+   Run `cargo test --locked -p pell-views --lib table_tools::menu` and
+   `cargo test --locked -p pell-ui --lib controls::structure`.
+   For a stale action, compare [window authority](../crates/views/src/window/table_move.rs)
+   at offer and dispatch. Run `cargo test --locked -p pell-views --test table_save`
+   and `cargo test --locked -p pell-ui --lib captured_history`.
+   For Undo or Redo in All actions, follow `allows_command_control` from
+   [Views](../crates/views/src/commands.rs) through `command_rows` and
+   `activate_desktop` in the [desktop menu](../crates/ui/src/desktop.rs).
+   Run `cargo test --locked -p pell-views --lib all_actions_history`.
+3. Follow `record_save` in [file presentation](../crates/views/src/presentation/files.rs)
+   to `Target::reconcile` and `Book::panel` in [table styles](../crates/views/src/presentation/styles.rs).
+   Check the [desktop directory](../apps/desktop/src/profile.rs), [style library](../crates/actions/src/styles.rs)
+   and [checked writes](../crates/storage/src/save.rs). Trace deferred close
+   from the [close request](../crates/ui/src/close.rs) through the
+   [publication worker](../crates/ui/src/desktop/styles.rs) to the
+   [live notice](../crates/ui/src/frame/status.rs). Run
+   `cargo test --locked -p pell-actions --test styles`,
+   `cargo test --locked -p pell-views --lib presentation::styles` and
+   `cargo test --locked -p pell-ui --lib only_style_save_announces`.
+4. Follow [pane appearance](../crates/views/src/surface/table/appearance.rs)
+   through [style resolution](../crates/views/src/table_style/paint.rs) to
+   the [panel and grid stage](../crates/ui/src/desktop/styles/stage.rs),
+   [native artwork](../crates/ui/src/content/table/paint/style.rs) and
+   [sampled blend](../crates/ui/src/content/table/paint/transition.rs).
+   For a new rule, pin its [wire tag](../crates/views/src/table_style/codec.rs),
+   check the [portable choice](../crates/views/src/presentation/styles/layers.rs)
+   and [control artwork](../crates/ui/src/controls/panel/art.rs), then check
+   the actual grid cadence. Run `cargo test --locked -p pell-views --lib row_rule`,
+   `cargo test --locked -p pell-ui --lib paint::transition` and
+   [check the desktop](../CONTRIBUTING.md#check-table-styles).
+
 ## List a folder
 
 Reading one level of a real folder is separate from the
@@ -427,6 +476,8 @@ must still refer to the pane, selection and composition that created it.
    [portable checks](../crates/views/src/presentation/clipboard.rs) and
    [platform bridge](../crates/platform/clipboard/src/lib.rs). A late or
    unverified clipboard write must never delete text.
+   Run `cargo test --locked -p pell-clipboard --lib small_caller_stack` to
+   check packet handling on a small caller stack without native clipboard access.
 
 Check [input](../crates/views/tests/input.rs),
 [input windows](../crates/views/tests/input_window.rs) or
@@ -580,6 +631,12 @@ missing originals and incomparable files with real files. Run
 Use disposable paths and compare exact bytes on success and refusal.
 
 ## Read and change settings
+
+Start at the [desktop profile](../apps/desktop/src/profile.rs) for location
+and first-save directory creation. The [window host](../crates/ui/src/desktop/settings.rs)
+mounts the [Settings panel](../crates/ui/src/settings.rs), checks the sender
+and revision, and applies successful results. Check [chrome](../crates/ui/src/chrome.rs)
+for the cog and caption drag regions.
 
 1. Run [settings operations](../crates/actions/src/settings.rs) off the input
    thread. Use the same absolute path in every process. Reserve the file

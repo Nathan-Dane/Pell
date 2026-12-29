@@ -501,10 +501,7 @@ impl Builder<'_, '_> {
         let face =
             kit::action(self.host, self.cx, self.p, &focus, label, kind, tint).rounded(px(radius));
         let face = face
-            .when(kind == Kind::Selected, |e| {
-                e.font_weight(FontWeight::NORMAL)
-                    .bg(rgb(kit::raised(self.p)))
-            })
+            .when(kind == Kind::Selected, |e| kit::indicator(e, self.p))
             .when(kind == Kind::Disabled, |e| {
                 e.text_color(rgb(self.p.ink)).opacity(
                     if self.p.theme.borders == pell_design::appearance::BorderPolicy::HighContrast {

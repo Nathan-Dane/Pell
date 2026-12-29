@@ -445,3 +445,32 @@ fn ambiguous_punctuation_and_unrelated_units_do_not_imply_quantities() {
             .is_some()
     );
 }
+
+#[test]
+fn malformed_groups_never_contribute_to_marks_or_decimal_display() {
+    for bad in ["1234,567", "1,234,56", "1234,567.89", "1234’567"] {
+        for pair in [["2.50", bad], [bad, "2.50"]] {
+            assert!(scan(&pair).is_none());
+        }
+        for body in [["2", "3"], ["3", "2"], ["2.50", "3"], ["3", "2.50"]] {
+            let scale = scan(&body).expect("body");
+            assert_eq!(scale.display(bad, Places::Two), bad);
+            assert_eq!(scale.mark(bad), None);
+        }
+        let scale = scan(&["1", "2", "3", "4", bad]).expect("80 percent numeric");
+        assert_eq!(scale.mark("4").expect("maximum").heat, 1.);
+        assert_eq!(scale.mark(bad), None);
+    }
+    let scale = scan(&["2", "3"]).expect("integers");
+    assert_eq!(scale.mark("1,234"), None);
+    assert_eq!(scale.display("1,234", Places::Two), "1,234");
+    for (raw, expected) in [
+        ("1,234,567", "1,234,567.00"),
+        ("1234,56", "1234,56"),
+        ("1234", "1234.00"),
+        ("1,234.56", "1,234.56"),
+    ] {
+        assert_eq!(scale.display(raw, Places::Two), expected);
+        assert!(scale.mark(raw).is_some());
+    }
+}

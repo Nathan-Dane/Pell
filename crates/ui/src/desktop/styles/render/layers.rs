@@ -31,14 +31,7 @@ pub(super) fn font_name(font: &Font) -> String {
         Font::Rounded => l::FONTS.1[3].into(),
     }
 }
-pub(super) fn sample(
-    window: &Window,
-    font: &Font,
-    text: Option<&Text>,
-    p: Palette,
-    motion: &kit::Motion,
-    reduced: bool,
-) -> Div {
+pub(super) fn sample(window: &Window, font: &Font, text: Option<&Text>) -> Div {
     let name = font_name(font);
     let name = if let Some(t) = text {
         t.case.display(&name).into_owned()
@@ -55,18 +48,7 @@ pub(super) fn sample(
         .font_family(native.family)
         .font_features(native.features)
         .when_some(text, |e, t| {
-            let theme = Theme {
-                dark: kit::dark(p),
-                contrast: p.theme.borders == BorderPolicy::HighContrast,
-            };
-            motion
-                .sample(
-                    e,
-                    t.weight.value() as f32,
-                    theme.ink(t.ink, Ground::Plain).rgb,
-                    reduced,
-                )
-                .text_size(px(t.size as f32))
+            e.text_size(px(t.size as f32))
                 .when(t.italic, |e| e.italic())
                 .when(t.underline, |e| e.underline())
         })
@@ -75,15 +57,8 @@ pub(super) fn sample(
 fn chain(p: Palette) -> impl IntoElement {
     art::picture(GroupId::Link, 0, p.quiet, p.card)
 }
-fn linked_opacity(p: Palette) -> f32 {
-    if p.theme.borders == BorderPolicy::HighContrast {
-        0.6
-    } else {
-        0.42
-    }
-}
 fn faded(e: Stateful<Div>, yes: bool, p: Palette) -> Stateful<Div> {
-    e.when(yes, |e| e.opacity(linked_opacity(p)))
+    e.when(yes, |e| e.opacity(kit::linked_opacity(p)))
 }
 fn group(groups: &[Group], role: Role, label: GroupId) -> &Group {
     groups
@@ -236,16 +211,19 @@ impl Builder<'_, '_> {
                 .when(selected && self.reduced, |e| e.bg(rgb(kit::raised(p))));
             if link {
                 face = face.child(chain(p));
-            } else if label == GroupId::Style {
-                face = face.child(
+            } else if matches!(label, GroupId::Style | GroupId::Case) {
+                let text = if label == GroupId::Style {
                     div()
                         .when(i == 0, |e| e.font_weight(FontWeight::BOLD))
                         .when(i == 1, |e| e.italic())
                         .when(i == 2, |e| e.underline())
-                        .child(["B", "I", "U"][i]),
-                );
-            } else if label == GroupId::Case {
-                face = face.child(["Tt", "TT", "tt"][i]);
+                        .child(["B", "I", "U"][i])
+                } else {
+                    div().child(["Tt", "TT", "tt"][i])
+                };
+                face = face.group("linked-option").child(text.when(inherited, |e| {
+                    e.group_hover("linked-option", |s| s.text_color(rgb(ink)))
+                }));
             } else if label == GroupId::Size {
                 if i == 1 {
                     let motion = self.motion(Key::Choice(part, g.role, label, opt.id));
@@ -286,9 +264,16 @@ impl Builder<'_, '_> {
                             cx.notify();
                         }));
             }
+            let linked_text = inherited && !link && matches!(label, GroupId::Style | GroupId::Case);
+            if linked_text {
+                face = face
+                    .text_color(rgb(kit::linked_ink(p, ink, kit::well(p))))
+                    .focus_visible(|s| s.opacity(1.).text_color(rgb(ink)));
+            }
             well = well.child(faded(
                 face,
-                (inherited && !link && !(label == GroupId::Size && i == 1)) || quiet,
+                (inherited && !linked_text && !link && !(label == GroupId::Size && i == 1))
+                    || quiet,
                 p,
             ));
         }
@@ -299,6 +284,7 @@ impl Builder<'_, '_> {
         let text = role.map(|r| styles::resolved(s, r));
         let font = text.as_ref().map(|t| &t.font).or_else(|| s.common_font());
         let open = matches!(self.host.tabs.styles.question, Some(Question::Family(active)) if active == role);
+        let background = if open { kit::raised(p) } else { kit::well(p) };
         let value = font.map_or_else(|| l::MIXED.to_owned(), font_name);
         let face = self
             .keyed(
@@ -314,32 +300,55 @@ impl Builder<'_, '_> {
             .gap_0()
             .pl(px(if inherit { 3. } else { 10. }))
             .pr(px(1.))
-            .bg(rgb(if open { kit::raised(p) } else { kit::well(p) }))
+            .bg(rgb(background))
             .map(|e| kit::outlined(e, p))
-            .when(inherit, |e| e.child(chain(p)))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .when(inherit, |e| {
-                        e.opacity(linked_opacity(p))
-                            .group_hover("font", |s| s.opacity(1.))
-                    })
-                    .when_some(font, |e, f| {
-                        e.child(sample(
-                            self.window,
-                            f,
-                            text.as_ref(),
-                            p,
-                            &self.motion(Key::Family(role)),
+            .when(inherit, |e| e.child(chain(p)));
+        let dim = inherit
+            && !self
+                .stops
+                .iter()
+                .any(|stop| stop.key == Key::Family(role) && stop.focus.is_focused(self.window));
+        let face = face.child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .when_some(font, |e, f| {
+                    let label = sample(self.window, f, text.as_ref());
+                    let label = if let Some(t) = &text {
+                        let theme = Theme {
+                            dark: kit::dark(p),
+                            contrast: kit::contrast(p),
+                        };
+                        let (weight, ink) = self.motion(Key::Family(role)).sample_ink(
+                            t.weight.value() as f32,
+                            theme.ink(t.ink, Ground::Plain).rgb,
+                            background,
                             self.reduced,
-                        ))
-                    })
-                    .when(font.is_none(), |e| e.child(div().flex_1().child(l::MIXED)))
-                    .items_center()
-                    .child(art::picture(GroupId::Font, 0, p.quiet, p.card)),
-            );
+                        );
+                        label
+                            .font_weight(FontWeight(weight))
+                            .text_color(rgb(ink))
+                            .when(dim, |e| {
+                                e.text_color(rgb(kit::linked_ink(p, ink, background)))
+                                    .group_hover("font", |s| s.text_color(rgb(ink)))
+                            })
+                    } else {
+                        label
+                    };
+                    e.child(label)
+                })
+                .when(font.is_none(), |e| e.child(div().flex_1().child(l::MIXED)))
+                .items_center()
+                .child(
+                    div()
+                        .when(dim, |e| {
+                            e.opacity(kit::linked_opacity(p))
+                                .group_hover("font", |s| s.opacity(1.))
+                        })
+                        .child(art::picture(GroupId::Font, 0, p.quiet, p.card)),
+                ),
+        );
         face.group("font")
     }
     fn places(&mut self, s: &Style, n: u8) -> Div {

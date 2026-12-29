@@ -133,6 +133,10 @@ pub(crate) fn symbol(which: Symbol, ink: u32, side: f32) -> impl IntoElement {
     .size(px(side))
     .flex_none()
 }
+fn emphasis(contrast: bool) -> u32 {
+    if contrast { 255 } else { 210 }
+}
+
 pub(crate) fn map(part: Part, ink: u32, contrast: bool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -144,7 +148,7 @@ pub(crate) fn map(part: Part, ink: u32, contrast: bool) -> impl IntoElement {
                     fill(rect(x, y, w, h), rgba((ink << 8) | alpha)).corner_radii(px(r)),
                 )
             };
-            let hot = if contrast { 255u32 } else { 210 };
+            let hot = emphasis(contrast);
             let dim = if contrast { 110u32 } else { 58 };
             match part {
                 Part::Styles => {
@@ -501,4 +505,19 @@ pub(crate) fn picture(id: GroupId, i: usize, ink: u32, face: u32) -> impl IntoEl
     .w(px(26.))
     .h(px(20.))
     .flex_none()
+}
+
+#[test]
+fn tab_map_emphasis_is_distinguishable_after_compositing() {
+    use super::{contrast, contrast_ratio, ground, tab, test_palettes};
+    for p in test_palettes() {
+        for (ink, bg) in [(p.accent, tab(p)), (p.quiet, ground(p))] {
+            let mark = pell_views::table_style::Paint {
+                rgb: ink,
+                alpha: emphasis(contrast(p)) as f32 / 255.,
+            };
+            let ratio = contrast_ratio(mark.over(bg), bg);
+            assert!(ratio >= 3., "map {ink:x} on {bg:x} gives {ratio}");
+        }
+    }
 }

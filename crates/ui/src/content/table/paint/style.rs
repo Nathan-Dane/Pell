@@ -671,8 +671,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn effective_pins_and_total_control_artwork_and_selection_keeps_metrics() {
+    fn with_sample(
+        test: impl FnOnce(&mut super::super::GridState<'_>, &Layout<'_>, &Frame, &Font, Selection<'_>),
+    ) {
         let mut grid = synthetic(b"h,value\nx,0\ny,12\nz,999", COMMA).expect("sample");
         grid.set_header(true);
         grid.set_total(true);
@@ -718,24 +719,166 @@ mod tests {
             sortable: true,
             sort: None,
         };
+        test(&mut grid, &layout, &frame, &font, selection);
+    }
+
+    fn pixels(skin: &Skin<'_>, selection: Selection<'_>) -> Vec<u32> {
+        let p = skin.palette;
+        let mut pixels = Vec::new();
+        for (row, col, value) in [
+            (None, 1, "h"),
+            (Some(1), 0, "x"),
+            (Some(1), 1, "6"),
+            (Some(2), 1, "12"),
+            (Some(3), 1, "999"),
+        ] {
+            let cell = skin.cell(row, col, value, selection);
+            let (washes, n) = range::overlays(selection, p, row.unwrap_or(0), col);
+            let base = [cell.face, cell.band, cell.accent]
+                .into_iter()
+                .flatten()
+                .fold(p.paper, |bg, layer| layer.over(bg));
+            let (margin, center) = match cell.decoration {
+                Some(Decoration::Heat(heat)) => (heat.over(base), heat.over(base)),
+                Some(Decoration::Bar { paint, .. }) => (base, paint.over(base)),
+                None => (base, base),
+            };
+            for bg in [margin, center] {
+                let bg = washes[..n].iter().fold(bg, |bg, layer| layer.over(bg));
+                let ink = cell.ink.over(bg);
+                let ratio = crate::controls::panel::contrast_ratio(ink, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{:?} {row:?} {col} contrast {ratio} ({ink:x} on {bg:x})",
+                    p.theme
+                );
+                pixels.extend([bg, ink]);
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn animated_cells_keep_contrast_after_selection_and_marks() {
+        with_sample(|grid, layout, frame, font, selection| {
+            assert!(selection.ranges.contains(2, 1));
+            for p in crate::controls::panel::test_palettes() {
+                for target in Preset::ALL {
+                    grid.set_style(target.style());
+                    let metrics = Metrics::new(grid);
+                    let fonts = metrics
+                        .text
+                        .each_ref()
+                        .map(|t| crate::content::table::typography::native_font(font, t));
+                    for source in Preset::ALL {
+                        for fraction in [0., 0.125, 0.25, 0.5, 0.75, 0.875, 1.] {
+                            let mut skin = Skin::new(grid, &metrics, &fonts, p, layout, frame);
+                            if fraction < 1. {
+                                skin.transition(&[(source.style(), fraction)]);
+                            }
+                            pixels(&skin, selection);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn interrupted_paint_tracks_unpruned_composite() {
+        use std::time::{Duration, Instant};
+        with_sample(|grid, layout, frame, font, selection| {
+            for p in crate::controls::panel::test_palettes() {
+                for step in [8, 16, 32] {
+                    let mut motion = super::super::transition::Transition::default();
+                    let mut at = Instant::now();
+                    let mut prior = Preset::Plain.style();
+                    let mut reference = Vec::new();
+                    motion.sample(&prior, false, at);
+                    let mut worst = [0; 2];
+                    for preset in [
+                        Preset::Bold,
+                        Preset::Grid,
+                        Preset::Heat,
+                        Preset::Bars,
+                        Preset::Plain,
+                    ]
+                    .into_iter()
+                    .cycle()
+                    .take(50)
+                    {
+                        let style = preset.style();
+                        motion.sample(&style, false, at);
+                        at += Duration::from_millis(step);
+                        motion.sample(&style, false, at);
+                        reference.push((prior, crate::controls::panel::ease(step as f32 / 160.)));
+                        prior = style.clone();
+                        grid.set_style(style);
+                        let metrics = Metrics::new(grid);
+                        let fonts = metrics
+                            .text
+                            .each_ref()
+                            .map(|t| crate::content::table::typography::native_font(font, t));
+                        let render = |layers: &[(ts::Style, f32)]| {
+                            let mut skin = Skin::new(grid, &metrics, &fonts, p, layout, frame);
+                            skin.transition(layers);
+                            pixels(&skin, selection)
+                        };
+                        for (i, (a, b)) in render(motion.layers())
+                            .into_iter()
+                            .zip(render(&reference))
+                            .enumerate()
+                        {
+                            for shift in [0, 8, 16] {
+                                let delta = ((a >> shift) & 255u32).abs_diff((b >> shift) & 255u32);
+                                worst[i % 2] = worst[i % 2].max(delta);
+                            }
+                        }
+                    }
+                    // Absolute sRGB error on fills and readable ink for this
+                    // stress sequence, in 8-bit channel units. Longer intervals
+                    // leave less residual weight in the retired history.
+                    let limit = match step {
+                        8 => 28,
+                        16 => 16,
+                        _ => 1,
+                    };
+                    assert!(worst.iter().all(|&d| d <= limit), "{step} ms {worst:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn effective_pins_and_total_control_artwork_and_selection_keeps_metrics() {
+        with_sample(check_artwork);
+    }
+
+    fn check_artwork(
+        grid: &mut super::super::GridState<'_>,
+        layout: &Layout<'_>,
+        frame: &Frame,
+        font: &Font,
+        selection: Selection<'_>,
+    ) {
         for scheme in [ColorScheme::Light, ColorScheme::Dark] {
             let p = Palette::for_scheme(scheme);
             for preset in Preset::ALL {
                 grid.set_style(preset.style());
-                let metrics = Metrics::new(&grid);
+                let metrics = Metrics::new(grid);
                 let mut skin = Skin::new(
-                    &grid,
+                    grid,
                     &metrics,
                     &metrics
                         .text
                         .each_ref()
-                        .map(|t| crate::content::table::typography::native_font(&font, t)),
+                        .map(|t| crate::content::table::typography::native_font(font, t)),
                     p,
-                    &layout,
-                    &frame,
+                    layout,
+                    frame,
                 );
                 if matches!(preset, Preset::Bold | Preset::Grid) {
-                    let joins = skin.joins(&layout);
+                    let joins = skin.joins(layout);
                     assert_eq!(joins.len(), 1);
                     for (path, ink) in joins {
                         assert_eq!(Some(ink), skin.cell(None, 0, "h", selection).accent);
@@ -753,7 +896,7 @@ mod tests {
                             col,
                             bounds(span.start, 0., span.end, 32.),
                             &cell,
-                            &layout,
+                            layout,
                         );
                     }
                     let right = &dots.bands[1];
@@ -765,7 +908,7 @@ mod tests {
                     );
                 }
                 if preset == Preset::Strips {
-                    assert!(skin.joins(&layout).is_empty());
+                    assert!(skin.joins(layout).is_empty());
                 }
                 let mut art = Art::default();
                 for (index, col, raw, role) in [
@@ -795,7 +938,7 @@ mod tests {
                         col,
                         bounds(span.start, y.start, span.end, y.end),
                         &cell,
-                        &layout,
+                        layout,
                     );
                 }
                 assert!(
@@ -834,18 +977,18 @@ mod tests {
             assert_eq!(grid.file_record(1), Some(3));
             for preset in [Preset::Bars, Preset::Heat] {
                 grid.set_style(preset.style());
-                let metrics = Metrics::new(&grid);
+                let metrics = Metrics::new(grid);
                 let p = Palette::for_scheme(ColorScheme::Light);
                 let skin = Skin::new(
-                    &grid,
+                    grid,
                     &metrics,
                     &metrics
                         .text
                         .each_ref()
-                        .map(|t| crate::content::table::typography::native_font(&font, t)),
+                        .map(|t| crate::content::table::typography::native_font(font, t)),
                     p,
-                    &layout,
-                    &frame,
+                    layout,
+                    frame,
                 );
                 let cell = skin.cell(Some(1), 1, "999", selection);
                 assert_eq!(cell.role, Role::Number);

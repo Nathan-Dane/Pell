@@ -5217,3 +5217,30 @@ fn close_check_ready_does_not_release_abandoned_open_slots_twice() {
     let _second = w.start_system_open().expect("one late reply");
     assert!(w.start_system_open().is_none());
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn close_check_waits_for_recovery_even_without_file_reads() {
+    use pell_actions::draft::{Keeper, Setting};
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("pell-close-secure-{}", std::process::id()));
+    std::fs::create_dir(&root).expect("fresh directory");
+    let keeper = Keeper::start(root.join("drafts"), || Ok(Setting::On), || {}).expect("keeper");
+    let mut w = WindowSessions::new_with_keeper(Screen::Example(opened()), keeper);
+    let p = editor(w.active_mut());
+    insert(p, "new");
+    DISK.with_borrow_mut(|d| d.unsettled = true);
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, p);
+    assert!(matches!(finish(&mut flow, p, job), FileCompletion::Saved));
+    assert!(p.needs_confirmation());
+    let now = Instant::now();
+    let check = w.begin_close_check(CloseScope::Window, now).expect("check");
+    let first = w.poll_close_check(check, now);
+    w.cancel_close_check();
+    drop(w);
+    let _ = std::fs::remove_dir_all(root);
+    assert!(matches!(first, ClosePoll::Wait));
+}

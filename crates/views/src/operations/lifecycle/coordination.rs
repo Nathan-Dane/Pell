@@ -150,7 +150,7 @@ impl WindowSessions {
         if self.holds_review(owner) || !self.workspace.reserve_write(job.id) {
             return Err(flow.refuse(FileError::Busy));
         }
-        self.rechecks.retire();
+        self.rechecks.retire(owner);
         Ok(WriteWork {
             job,
             owner,

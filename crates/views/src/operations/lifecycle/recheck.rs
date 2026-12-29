@@ -23,13 +23,16 @@ pub(crate) struct Rechecks {
 /// retiring it withdraws its answer and never frees the slot for a second one.
 struct Running {
     id: u64,
+    owner: OpenId,
     retired: bool,
 }
 
 impl Rechecks {
-    /// A save makes its own checks. An answer from before it says nothing new.
-    pub(super) fn retire(&mut self) {
-        if let Some(running) = &mut self.running {
+    /// A save supersedes a comparison only for the note it writes.
+    pub(super) fn retire(&mut self, owner: OpenId) {
+        if let Some(running) = &mut self.running
+            && running.owner == owner
+        {
             running.retired = true;
         }
     }
@@ -96,6 +99,7 @@ impl WindowSessions {
         };
         self.rechecks.running = Some(Running {
             id: work.request.id,
+            owner: work.request.owner,
             retired: false,
         });
         Some(work)

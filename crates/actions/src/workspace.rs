@@ -334,7 +334,19 @@ impl<T> Workspace<T> {
     pub fn finish_verified(
         &mut self,
         state: impl Fn(&T) -> Option<(Snapshot, u64, bool)>,
+        valid: impl FnMut(OpenId, &mut T, Secured) -> bool,
+    ) -> CloseStep {
+        self.finish_verified_with(state, valid, |_, _, _, _| {})
+    }
+
+    /// After every answer passes, visit only committed Clean, Saved and
+    /// Discard answers before dropping any item. The last flag is true
+    /// exclusively for an explicit Discard. Close anyway always keeps its copy.
+    pub fn finish_verified_with(
+        &mut self,
+        state: impl Fn(&T) -> Option<(Snapshot, u64, bool)>,
         mut valid: impl FnMut(OpenId, &mut T, Secured) -> bool,
+        mut commit: impl FnMut(OpenId, &mut T, Snapshot, bool),
     ) -> CloseStep {
         if self.writer().is_some() || self.opening() {
             return CloseStep::Stale;
@@ -370,6 +382,14 @@ impl<T> Workspace<T> {
         }
         if answers.next().is_some() {
             return CloseStep::Stale;
+        }
+        let mut answers = close.answers.into_iter().peekable();
+        for (id, item) in &mut self.items {
+            if let Some(answer) = answers.next_if(|a| a.owner == *id)
+                && !matches!(answer.choice, Choice::CloseAnyway(_))
+            {
+                commit(*id, item, answer.snapshot, answer.choice == Choice::Discard);
+            }
         }
         if close.window {
             CloseStep::Window

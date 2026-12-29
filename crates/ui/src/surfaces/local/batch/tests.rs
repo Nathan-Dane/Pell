@@ -14,6 +14,7 @@ fn area(x: f32, y: f32) -> Bounds<Pixels> {
 fn request(x: f32, y: f32) -> Request {
     Request {
         bounds: area(x, y),
+        missing: MissingPolicy::Reject,
         scale: 2.,
         paper: 0xffffff,
         fill: Color { rgb: 0, alpha: 0. },
@@ -237,6 +238,84 @@ fn the_next_stack_samples_the_clipped_document_scrim_and_resolved_panel_in_order
     let covered = render(&mut cache, 2, &popup(0., client), &[inside, outside]);
     assert_eq!(cache.blur.passes, 2);
     assert_eq!(bytes(&covered[0]), bytes(&covered[1]));
+}
+
+#[test]
+fn settings_masks_files_and_its_kernel_but_keeps_distant_ink_at_both_widths() {
+    use pell_design::placement::ModalPanel;
+    for width in [740., 876.] {
+        let fit = ModalPanel::fit(width, 700.);
+        let client = Bounds::new(point(px(0.), px(0.)), size(px(width), px(700.)));
+        let card = Bounds::new(
+            point(px(fit.left), px(fit.top)),
+            size(px(fit.width), px(fit.height)),
+        );
+        let files = Bounds::new(point(px(8.), px(50.)), size(px(252.), px(642.)));
+        let mut settings = request(0., 0.);
+        settings.bounds = card;
+        settings.missing = MissingPolicy::Settings;
+        settings.fill = Color {
+            rgb: 0xfafafa,
+            alpha: 0.78,
+        };
+        settings.limits.low = [192; 3];
+        settings.limits.gain = 2.4;
+        let mut cache = cache();
+        let mut frame =
+            |request: Request, missing: Option<Bounds<Pixels>>, hidden, distant, passes| {
+                let mut source = Source::new(client, 2.);
+                source.rect(client, 0, 0.10);
+                source.rect(files, hidden, 1.);
+                source.rect(area(512., 300.), distant, 1.);
+                if let Some(bounds) = missing {
+                    source.missing(bounds);
+                }
+                cache.blur.begin_frame();
+                cache.images.used = 0;
+                let faces = render(&mut cache, 1, &source, &[request]);
+                assert_eq!(cache.blur.passes, passes);
+                match &faces[0] {
+                    Face::Opaque => None,
+                    Face::Clear => panic!("missing ink"),
+                    Face::Image { image, .. } => Some(image.as_bytes(0).expect("pixels").to_vec()),
+                }
+            };
+        let first = frame(settings, Some(files), 0, 0, 1).expect("partial blur");
+        let repeated = frame(settings, Some(files), 0, 0, 0).expect("reuse");
+        assert_eq!(first, repeated);
+        let covered = frame(settings, Some(files), 0xffffff, 0, 1).expect("covered");
+        assert_eq!(covered, first, "ink under Files escaped");
+        let changed = frame(settings, Some(files), 0xffffff, 0xffffff, 1).expect("distant ink");
+        assert_ne!(changed, first);
+        let count = (fit.width / 8.).ceil() as usize;
+        let row: Vec<_> = first
+            .chunks_exact((count + 2) * 4)
+            .nth(20)
+            .expect("row")
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .skip(1)
+            .take(count)
+            .map(|p| p[1])
+            .collect();
+        let guard = row.iter().take_while(|&&v| v == 250).count();
+        assert!(fit.left + guard as f32 * fit.width / count as f32 >= 260. + 72. + 8.);
+        let ramp = &row[guard - 1..=guard + 3];
+        assert!(
+            ramp.windows(2)
+                .all(|pair| pair[0] > pair[1] && pair[0] - pair[1] <= 4)
+        );
+        let uncovered = frame(settings, None, 0xffffff, 0xffffff, 1).expect("no overlap");
+        assert_ne!(uncovered, changed);
+        let strict = Request {
+            missing: MissingPolicy::Reject,
+            ..settings
+        };
+        assert_eq!(frame(strict, None, 0xffffff, 0xffffff, 1), Some(uncovered));
+        assert!(frame(strict, Some(files), 0, 0, 0).is_none());
+        assert!(frame(settings, Some(client), 0, 0, 1).is_none());
+    }
 }
 
 #[test]

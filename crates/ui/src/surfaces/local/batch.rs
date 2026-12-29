@@ -1,6 +1,6 @@
 //! All consumers of one recorded backdrop. Registration ends at first paint.
 //! Each later batch sees a longer prefix of the same ordered paint list.
-use super::{Cache, Face, Ink, Output, Request, Reuse, Source};
+use super::{Cache, Face, Ink, MissingPolicy, Output, Request, Reuse, Source};
 
 impl Request {
     // Include kernel padding and both fractional sampling neighbours.
@@ -97,10 +97,11 @@ fn render(cache: &mut Cache, stack: usize, source: &Source, requests: &[Request]
         .iter()
         .map(|r| {
             let visible = r.bounds.intersect(&viewport);
-            !source
-                .missing
-                .iter()
-                .any(|area| !area.intersect(&visible).is_empty())
+            r.missing == MissingPolicy::Settings
+                || !source
+                    .missing
+                    .iter()
+                    .any(|area| !area.intersect(&visible).is_empty())
         })
         .collect();
     for (i, key) in requests.iter().enumerate() {
@@ -135,15 +136,19 @@ fn render(cache: &mut Cache, stack: usize, source: &Source, requests: &[Request]
         for (tile, j) in group.into_iter().enumerate() {
             // Registration reach is conservative. Only the chosen grid knows
             // which padded cells actually contribute to this particular face.
-            if source
+            let r = requests[j];
+            let overlap = source
                 .missing
                 .iter()
-                .any(|area| filtered.samples(tile, *area))
-            {
-                continue;
-            }
-            let r = requests[j];
-            faces[j] = match filtered.face(tile, r.fill, r.backdrop, r.limits) {
+                .any(|area| filtered.samples(tile, *area));
+            let output = match (overlap, r.missing) {
+                (true, MissingPolicy::Reject) => continue,
+                (true, MissingPolicy::Settings) => {
+                    filtered.settings_face(tile, r.fill, r.backdrop, r.limits, &source.missing)
+                }
+                (false, _) => filtered.face(tile, r.fill, r.backdrop, r.limits),
+            };
+            faces[j] = match output {
                 Output::Clear => Face::Clear,
                 Output::Opaque => Face::Opaque,
                 Output::Image {

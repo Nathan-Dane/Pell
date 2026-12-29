@@ -5,6 +5,12 @@ use gpui::{Bounds, LineLayout, Pixels, Point, RenderImage};
 use pell_design::appearance::{Backdrop, Color};
 use std::sync::{Arc, Weak};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MissingPolicy {
+    Reject,
+    Settings,
+}
+
 /// Everything besides the source that one filtered face depends on.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Request {
@@ -14,6 +20,7 @@ pub(super) struct Request {
     pub fill: Color,
     pub backdrop: Backdrop,
     pub limits: Limits,
+    pub missing: MissingPolicy,
 }
 
 #[derive(Clone)]

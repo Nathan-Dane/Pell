@@ -13,6 +13,7 @@ fn area(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
 fn request(bounds: Bounds<Pixels>) -> Request {
     Request {
         bounds,
+        missing: MissingPolicy::Reject,
         scale: 2.,
         paper: 0xffffff,
         fill: Color {
@@ -210,7 +211,8 @@ fn every_change_to_the_source_filters_again() {
 fn every_change_to_a_surface_filters_again() {
     let page = Page::new();
     type Edit = (&'static str, fn(&mut Request));
-    let edits: [Edit; 9] = [
+    let edits: [Edit; 10] = [
+        ("coverage", |r| r.missing = MissingPolicy::Settings),
         ("place", |r| r.bounds.origin.x += px(1.)),
         ("size", |r| r.bounds.size.height -= px(1.)),
         ("paper", |r| r.paper = 0x28282c),

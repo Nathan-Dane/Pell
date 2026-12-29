@@ -184,6 +184,20 @@ impl Axis {
         })
     }
 
+    // A texel depends on both fractional neighbours and the full kernel
+    // around each. Guard the neighbouring texels too for atlas interpolation.
+    fn affected(&self, start: f32, end: f32, step: f32, pad: i32) -> Range<usize> {
+        let overlaps = |i| {
+            let (lo, hi, _) = self.sample(i);
+            (lo - pad) as f32 * step < end && (hi + pad + 1) as f32 * step > start
+        };
+        let Some(first) = (0..self.count).find(|&i| overlaps(i)) else {
+            return 0..0;
+        };
+        let last = (first..self.count).rfind(|&i| overlaps(i)).unwrap_or(first);
+        first.saturating_sub(1)..(last + 2).min(self.count)
+    }
+
     fn sample(&self, index: usize) -> (i32, i32, f32) {
         let at = self.first + index as f32 * self.stride;
         (at.floor() as i32, at.ceil() as i32, at - at.floor())
@@ -472,6 +486,8 @@ impl Grid {
             })
             .collect();
         let mut output = Filtered {
+            step: self.step,
+            pad,
             clips: self.clips,
             tiles: self.tiles,
             active,
@@ -527,6 +543,8 @@ fn convolve(
 }
 
 pub(super) struct Filtered {
+    step: f32,
+    pad: i32,
     clips: Vec<Bounds<f32>>,
     tiles: Vec<Tile>,
     active: Vec<bool>,
@@ -538,6 +556,73 @@ pub(super) struct Filtered {
 impl Filtered {
     pub(super) fn samples(&self, index: usize, area: Bounds<Pixels>) -> bool {
         !self.clips[index].intersect(&area.map(f32::from)).is_empty()
+    }
+
+    /// Only Settings may retain a partial tile. Never upload an affected
+    /// sample, even when the missing foreground itself lies outside the card.
+    pub(super) fn settings_face(
+        &self,
+        index: usize,
+        fill: Color,
+        backdrop: Backdrop,
+        limits: Limits,
+        missing: &[Bounds<Pixels>],
+    ) -> Output {
+        let Tile { x, y } = &self.tiles[index];
+        // At most 32 missing rectangles. Row differences keep masking work
+        // linear in the tile size plus the heights of those rectangles.
+        let stride = x.count + 1;
+        let mut edges = vec![0_i16; stride * y.count];
+        for area in missing {
+            let area = self.clips[index].intersect(&area.map(f32::from));
+            if area.is_empty() {
+                continue;
+            }
+            let columns = x.affected(area.left(), area.right(), self.step, self.pad);
+            let rows = y.affected(area.top(), area.bottom(), self.step, self.pad);
+            if columns.is_empty() || rows.is_empty() {
+                continue;
+            }
+            // Four nested rectangles give full coverage through the guard
+            // and taper over three safe texels. Overlaps only add opacity.
+            for d in 0..4 {
+                let left = columns.start.saturating_sub(d);
+                let right = (columns.end + d).min(x.count);
+                for row in rows.start.saturating_sub(d)..(rows.end + d).min(y.count) {
+                    edges[row * stride + left] += 1;
+                    edges[row * stride + right] -= 1;
+                }
+            }
+        }
+        let mut output = self.face(index, fill, backdrop, limits);
+        let Output::Image { bgra, .. } = &mut output else {
+            return Output::Opaque;
+        };
+        let [_, r, g, b] = fill.rgb.to_be_bytes();
+        let mut visible = false;
+        for (row, changes) in bgra
+            .chunks_exact_mut(x.count * 4)
+            .zip(edges.chunks_exact(stride))
+        {
+            let mut depth = 0_i16;
+            for (pixel, delta) in row.chunks_exact_mut(4).zip(changes) {
+                depth += delta;
+                if depth >= 4 {
+                    pixel.copy_from_slice(&[b, g, r, 255]);
+                    continue;
+                }
+                visible = true;
+                if depth > 0 {
+                    let weight = depth as u16;
+                    for (channel, tone) in pixel.iter_mut().zip([b, g, r]) {
+                        *channel =
+                            ((u16::from(*channel) * (4 - weight) + u16::from(tone) * weight + 2)
+                                / 4) as u8;
+                    }
+                }
+            }
+        }
+        if visible { output } else { Output::Opaque }
     }
 
     pub(super) fn face(

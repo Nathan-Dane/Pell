@@ -15,7 +15,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 mod batch;
 mod reuse;
 use batch::Batch;
-use reuse::{Face, Request, Reuse};
+use reuse::{Face, MissingPolicy, Request, Reuse};
 
 #[derive(Default)]
 pub(crate) struct Local {
@@ -94,6 +94,13 @@ impl DialogBackdrop {
             local.ink_gain = 2.4;
         }
         Some(local)
+    }
+
+    fn policy(self) -> MissingPolicy {
+        match self {
+            Self::Question(_) => MissingPolicy::Reject,
+            Self::Settings(_) => MissingPolicy::Settings,
+        }
     }
 
     fn prepare(self, layer: &Layer, client: Bounds<Pixels>, scale: f32, alpha: f32) {
@@ -230,7 +237,13 @@ impl Layer {
         let face = canvas(
             move |bounds, window, cx| {
                 let layer = layer(window, cx);
-                let index = layer.register(bounds, Some(local), p, window.scale_factor());
+                let index = layer.register_with_policy(
+                    bounds,
+                    Some(local),
+                    p,
+                    window.scale_factor(),
+                    backdrop.policy(),
+                );
                 (layer, index)
             },
             move |bounds, (layer, index), window, _| {
@@ -268,9 +281,21 @@ impl Layer {
         p: Palette,
         scale: f32,
     ) -> Option<usize> {
+        self.register_with_policy(bounds, local, p, scale, MissingPolicy::Reject)
+    }
+
+    fn register_with_policy(
+        &self,
+        bounds: Bounds<Pixels>,
+        local: Option<LocalSurface>,
+        p: Palette,
+        scale: f32,
+        missing: MissingPolicy,
+    ) -> Option<usize> {
         let request = local
             .and_then(|local| {
                 Some(Request {
+                    missing,
                     bounds,
                     scale,
                     paper: p.paper,
@@ -1200,7 +1225,8 @@ mod tests {
                 }));
                 let base = Layer::new(cache.clone());
                 let layer = base.above();
-                let index = layer.register(bounds, backdrop.local(p), p, 1.);
+                let index =
+                    layer.register_with_policy(bounds, backdrop.local(p), p, 1., backdrop.policy());
                 let mut source = Source::new(bounds, 1.);
                 source.rect(
                     Bounds::new(bounds.origin, size(px(240.), px(240.))),

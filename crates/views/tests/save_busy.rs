@@ -37,7 +37,7 @@ const FILES: Files = Files {
             let mut text = prefix.to_owned();
             text.extend(content.chunks(0..content.len_bytes()).expect("full draft"));
             assert_eq!(text, "edit before");
-            Ok(DiskVersion::fixture(text, 0))
+            Ok(DiskVersion::settled_fixture(text, 0))
         },
         replace: |_, _, _| panic!("review did not authorize replacement"),
     }),

@@ -172,6 +172,13 @@ impl WindowSessions {
             return None;
         };
         let result = flow.deliver_document(delivery, presenter)?;
+        if matches!(
+            result,
+            FileCompletion::Proceed(crate::operations::Continuation::Close)
+        ) && let Some((snapshot, evidence, _)) = presenter.close_state()
+        {
+            self.workspace.accept_close(snapshot, evidence, false);
+        }
         if Some(owner) != active && matches!(result, FileCompletion::Failed) {
             self.parked.insert(owner, std::mem::take(flow));
         }
@@ -464,6 +471,13 @@ impl WindowSessions {
             return Transition::Confirm(decision);
         };
         let transition = decision.answer(presenter, request, answer);
+        if matches!(
+            transition,
+            Transition::Proceed(crate::operations::Continuation::Close)
+        ) && let Some((snapshot, evidence, _)) = presenter.close_state()
+        {
+            self.workspace.accept_close(snapshot, evidence, true);
+        }
         if matches!(transition, Transition::Stay)
             && matches!(answer, CloseAnswer::Cancel)
             && let Some((_, ReadSource::Document(target))) = &mut self.system.focus

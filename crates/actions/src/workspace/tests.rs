@@ -266,3 +266,76 @@ fn cancel_open_keeps_capacity_charged_until_delivery() {
     assert!(!w.reserve_open(10));
     assert_eq!(w.resolve_open(9, false), Some(true));
 }
+
+#[test]
+fn checked_close_requires_an_answer_for_the_live_owner_and_evidence() {
+    let snapshot = Snapshot {
+        session: 1,
+        revision: crate::Document::new("").revision(),
+    };
+    let state = |s: &(Snapshot, u64, bool)| Some(*s);
+    let mut w = Workspace::new((snapshot, 1, true));
+    let first = w.active_id().expect("first");
+    for answer in [None, Some(false), Some(true)] {
+        w.begin_tab_close();
+        w.capture_close(state);
+        if let Some(discarded) = answer {
+            w.accept_close(snapshot, 1, discarded);
+        }
+        let step = w.finish_close_checked(state);
+        if answer == Some(true) {
+            assert_eq!(step, CloseStep::Removed(first));
+        } else {
+            assert_eq!(step, CloseStep::Stale);
+            assert_eq!(w.active_id(), Some(first));
+        }
+    }
+}
+
+#[test]
+fn final_check_includes_the_first_answer_and_initially_clean_items() {
+    let snapshot = Snapshot {
+        session: 1,
+        revision: crate::Document::new("").revision(),
+    };
+    let state = |s: &(Snapshot, u64, bool)| Some(*s);
+    for changed in [None, Some(0), Some(1), Some(2)] {
+        let mut w = Workspace::new((snapshot, 0, true));
+        w.add_background((
+            Snapshot {
+                session: 2,
+                ..snapshot
+            },
+            0,
+            false,
+        ));
+        let last = w.add_background((
+            Snapshot {
+                session: 3,
+                ..snapshot
+            },
+            0,
+            true,
+        ));
+        w.begin_window_close(|s| s.2);
+        w.capture_close(state);
+        w.accept_close(snapshot, 0, true);
+        assert_eq!(w.finish_close_checked(state), CloseStep::Review(last));
+        assert!(w.activate(last));
+        let current = w.active().expect("last").0;
+        w.accept_close(current, 0, true);
+        if let Some(index) = changed {
+            w.iter_mut().nth(index).expect("tab").1.1 += 1;
+        }
+        let step = w.finish_close_checked(state);
+        assert_eq!(
+            step,
+            if changed.is_some() {
+                CloseStep::Stale
+            } else {
+                CloseStep::Window
+            }
+        );
+        assert_eq!(w.count(), 3);
+    }
+}

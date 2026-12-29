@@ -1,6 +1,6 @@
 //! Open items outlive their activation. The host supplies the portable item
 //! type so Actions never needs to know how a note or inspection is presented.
-use crate::OpenId;
+use crate::{OpenId, Snapshot};
 mod jobs;
 use jobs::Jobs;
 
@@ -17,13 +17,40 @@ pub struct Workspace<T> {
     jobs: Jobs,
 }
 
-enum Closing {
-    Tab(OpenId),
-    Window {
-        origin: Option<OpenId>,
-        reviewing: Option<OpenId>,
-        pending: Vec<OpenId>,
-    },
+/// One attempt owns the whole walk. Dropping it drops every answer.
+struct Closing {
+    window: bool,
+    origin: Option<OpenId>,
+    reviewing: Option<OpenId>,
+    pending: Vec<OpenId>,
+    answers: Vec<Answer>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Clean,
+    Pending,
+    Saved,
+    Discard,
+}
+
+struct Answer {
+    owner: OpenId,
+    snapshot: Snapshot,
+    evidence: u64,
+    choice: Choice,
+}
+
+impl Answer {
+    fn accepts(&self, (snapshot, evidence, needs_confirmation): (Snapshot, u64, bool)) -> bool {
+        self.snapshot == snapshot
+            && self.evidence == evidence
+            && match self.choice {
+                Choice::Clean | Choice::Saved => !needs_confirmation,
+                Choice::Discard => true,
+                Choice::Pending => false,
+            }
+    }
 }
 
 /// The host handles focus and prompts. Only Removed drops an item here, and it
@@ -92,7 +119,10 @@ impl<T> Workspace<T> {
         };
         // Only the expected review may continue a close sequence.
         if index != self.active
-            && !matches!(self.closing, Some(Closing::Window { reviewing, .. }) if reviewing == Some(id))
+            && !self
+                .closing
+                .as_ref()
+                .is_some_and(|c| c.window && c.reviewing == Some(id))
         {
             self.closing = None;
         }
@@ -149,7 +179,13 @@ impl<T> Workspace<T> {
     pub fn begin_tab_close(&mut self) {
         self.yield_focus();
         if !self.opening() && self.writer().is_none() {
-            self.closing = self.active_id().map(Closing::Tab);
+            self.closing = self.active_id().map(|id| Closing {
+                window: false,
+                origin: None,
+                reviewing: Some(id),
+                pending: Vec::new(),
+                answers: Vec::new(),
+            });
         }
     }
 
@@ -167,7 +203,9 @@ impl<T> Workspace<T> {
             .rev()
             .filter_map(|(id, item)| (Some(*id) != origin && dirty(item)).then_some(*id))
             .collect();
-        self.closing = Some(Closing::Window {
+        self.closing = Some(Closing {
+            window: true,
+            answers: Vec::new(),
             origin,
             reviewing: origin,
             pending,
@@ -175,40 +213,95 @@ impl<T> Workspace<T> {
     }
 
     pub fn cancel_close(&mut self) -> Option<OpenId> {
-        match self.closing.take() {
-            Some(Closing::Window { origin, .. }) => origin,
-            _ => None,
+        self.closing.take()?.origin
+    }
+
+    /// Include the initially clean tabs, even though they need no review.
+    pub fn capture_close(&mut self, state: impl Fn(&T) -> Option<(Snapshot, u64, bool)>) {
+        let Some(close) = &mut self.closing else {
+            return;
+        };
+        close.answers = self
+            .items
+            .iter()
+            .filter(|(id, _)| close.window || Some(*id) == close.reviewing)
+            .filter_map(|(id, item)| {
+                let (snapshot, evidence, ask) = state(item)?;
+                Some(Answer {
+                    owner: *id,
+                    snapshot,
+                    evidence,
+                    choice: if ask { Choice::Pending } else { Choice::Clean },
+                })
+            })
+            .collect();
+    }
+
+    /// Only a live, accepted prompt may update the evidence it answered.
+    /// Editing the document ends the attempt, even if its text was restored.
+    pub fn accept_close(&mut self, snapshot: Snapshot, evidence: u64, discarded: bool) {
+        let active = self.active_id();
+        let Some(close) = &mut self.closing else {
+            return;
+        };
+        if close.reviewing == active
+            && let Some(answer) = close.answers.iter_mut().find(|a| Some(a.owner) == active)
+            && answer.snapshot == snapshot
+            && answer.choice == Choice::Pending
+        {
+            answer.evidence = evidence;
+            answer.choice = if discarded {
+                Choice::Discard
+            } else {
+                Choice::Saved
+            };
         }
     }
 
-    /// Advance only after the current item's save or discard was accepted.
-    /// The file lifecycle checks revision and write authority before this call.
     pub fn finish_close(&mut self) -> CloseStep {
+        self.finish_close_checked(|_| None)
+    }
+
+    /// Validate the complete walk in the update that commits it. No item
+    /// leaves the workspace while another answer is still outstanding.
+    pub fn finish_close_checked(
+        &mut self,
+        state: impl Fn(&T) -> Option<(Snapshot, u64, bool)>,
+    ) -> CloseStep {
         if self.writer().is_some() || self.opening() {
             return CloseStep::Stale;
         }
-        match self.closing.take() {
-            Some(Closing::Tab(id)) if Some(id) == self.active_id() => {
-                self.items.remove(self.active);
-                self.active = self.active.min(self.items.len().saturating_sub(1));
-                CloseStep::Removed(id)
+        let Some(mut close) = self.closing.take() else {
+            return CloseStep::Stale;
+        };
+        if close.reviewing != self.active_id() {
+            return CloseStep::Stale;
+        }
+        if let Some(next) = close.pending.pop() {
+            close.reviewing = Some(next);
+            self.closing = Some(close);
+            return CloseStep::Review(next);
+        }
+        let mut answers = close.answers.iter();
+        for (id, item) in &self.items {
+            if (close.window || Some(*id) == close.reviewing)
+                && let Some(live) = state(item)
+                && !answers
+                    .next()
+                    .is_some_and(|a| a.owner == *id && a.accepts(live))
+            {
+                return CloseStep::Stale;
             }
-            Some(Closing::Window {
-                origin,
-                reviewing,
-                mut pending,
-            }) if reviewing == self.active_id() => {
-                let Some(next) = pending.pop() else {
-                    return CloseStep::Window;
-                };
-                self.closing = Some(Closing::Window {
-                    origin,
-                    reviewing: Some(next),
-                    pending,
-                });
-                CloseStep::Review(next)
-            }
-            _ => CloseStep::Stale,
+        }
+        if answers.next().is_some() {
+            return CloseStep::Stale;
+        }
+        if close.window {
+            CloseStep::Window
+        } else {
+            let (id, _) = self.items.remove(self.active);
+            self.active = self.active.min(self.items.len().saturating_sub(1));
+            CloseStep::Removed(id)
         }
     }
 }

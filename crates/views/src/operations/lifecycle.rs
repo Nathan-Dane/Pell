@@ -155,6 +155,14 @@ impl FileLifecycle {
         Some(transition)
     }
 
+    pub fn refresh_decision(&mut self, presenter: &mut Presenter) {
+        if let Some(decision) = &mut self.decision
+            && let Some(request) = presenter.refresh_close(decision.request)
+        {
+            decision.request = request;
+        }
+    }
+
     pub fn scope(&self) -> FileScope {
         let decision = self.decision().map(Decision::request);
         match self.phase {
@@ -213,7 +221,7 @@ impl FileLifecycle {
 
     pub fn confirm_replace(&mut self, source: FileSource<'_>) -> Option<FileJob> {
         let review = self.review()?;
-        if !review.can_replace() || !source.accepts(&review.draft) {
+        if source.create_only() || !review.can_replace() || !source.accepts(&review.draft) {
             return None;
         }
         let review = self.review.take()?;
@@ -327,7 +335,9 @@ impl FileLifecycle {
         presenter: &mut Presenter,
     ) -> Option<FileCompletion> {
         let result = self.finish(delivery, FileSource::Document(presenter))?;
-        Some(self.complete(result, Some(presenter)))
+        let completion = self.complete(result, Some(presenter));
+        self.refresh_decision(presenter);
+        Some(completion)
     }
 
     pub fn deliver_inspection(
@@ -362,10 +372,10 @@ impl FileLifecycle {
             unreachable!("only accepted file work can deliver a result");
         };
         let completion = match result {
-            Ok(DeliveryOutcome::Refused(attempt)) => {
+            Ok(DeliveryOutcome::Refused(attempt, expected)) => {
                 let error = attempt.error;
                 if let Some(presenter) = presenter {
-                    presenter.note_save_failure(attempt);
+                    presenter.note_save_failure(attempt, expected);
                 }
                 Err(error)
             }
@@ -409,9 +419,16 @@ impl FileLifecycle {
     ) -> Result<FileCompletion, FileError> {
         let presenter = presenter.ok_or(FileError::Stale)?;
         if let Some(decision) = self.decision.take() {
+            let previous = decision.request();
             match decision.written(presenter, receipt) {
                 Transition::Proceed(next) => return Ok(FileCompletion::Proceed(next)),
-                Transition::Confirm(decision) => self.decision = Some(decision),
+                Transition::Confirm(decision) => {
+                    let renewed = previous != decision.request();
+                    self.decision = Some(decision);
+                    if renewed {
+                        return Ok(FileCompletion::Saved);
+                    }
+                }
                 Transition::Stay => unreachable!("a save cannot cancel a decision"),
             }
         } else if receipt.record(presenter) {

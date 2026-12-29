@@ -65,6 +65,17 @@ impl Screen {
         self.details().is_some_and(|d| d.identity.modified)
     }
 
+    pub fn needs_confirmation(&self) -> bool {
+        matches!(self, Self::Example(p) if p.needs_confirmation())
+    }
+
+    fn close_state(&self) -> Option<(pell_actions::Snapshot, u64, bool)> {
+        match self {
+            Self::Example(p) => p.close_state(),
+            Self::Inspection(_) => None,
+        }
+    }
+
     pub fn file_source(&self) -> FileSource<'_> {
         match self {
             Self::Example(p) => FileSource::Document(p),
@@ -171,6 +182,7 @@ impl WindowSessions {
             return false;
         }
         if self.active_id() != Some(id) && self.position(id).is_some() {
+            self.retire_question();
             self.cancel_table_move();
         }
         self.workspace.activate(id)
@@ -194,12 +206,14 @@ impl WindowSessions {
     }
 
     fn add_labeled(&mut self, screen: Screen, label: Option<String>) -> OpenId {
+        self.retire_question();
         self.cancel_table_move();
         let id = self.workspace.add(screen);
         self.admit_draft(self.active_index(), label);
         id
     }
     pub fn add_background(&mut self, screen: Screen) -> OpenId {
+        self.retire_question();
         let id = self.workspace.add_background(screen);
         self.admit_draft(self.count() - 1, None);
         id
@@ -317,20 +331,40 @@ impl WindowSessions {
     }
     pub fn begin_tab_close(&mut self) {
         self.cancel_table_move();
-        self.workspace.begin_tab_close();
+        if !self.workspace.is_closing() {
+            self.workspace.begin_tab_close();
+            self.workspace.capture_close(Screen::close_state);
+        }
     }
     pub fn begin_window_close(&mut self) {
-        if self.pending_review().is_none() && self.writer().is_none() {
+        if !self.workspace.is_closing()
+            && self.pending_review().is_none()
+            && self.writer().is_none()
+        {
             self.cancel_table_move();
-            self.workspace.begin_window_close(Screen::dirty);
+            self.workspace
+                .begin_window_close(Screen::needs_confirmation);
+            self.workspace.capture_close(Screen::close_state);
             self.retire_system_reads();
         }
     }
+    fn retire_question(&mut self) {
+        if let Some(Screen::Example(p)) = self.active_mut() {
+            p.retire_close();
+        }
+    }
+
     pub fn cancel_close(&mut self) -> Option<OpenId> {
+        self.retire_question();
         self.workspace.cancel_close()
     }
+    /// Called only after accepting the active document. A live question
+    /// cannot serve as its own answer.
     pub fn finish_close(&mut self) -> CloseStep {
-        let step = self.workspace.finish_close();
+        if matches!(self.active(), Some(Screen::Example(p)) if p.pending_close().is_some()) {
+            return CloseStep::Stale;
+        }
+        let step = self.workspace.finish_close_checked(Screen::close_state);
         if let CloseStep::Removed(id) = &step {
             self.parked.remove(id);
             self.browser.forget_open(*id);

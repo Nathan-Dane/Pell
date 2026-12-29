@@ -52,6 +52,9 @@ pub(super) fn escape_native_character(c: char) -> bool {
 pub struct CloseRequest {
     pub(super) snapshot: Snapshot,
     id: u64,
+    evidence: u64,
+    modified: bool,
+    protected: bool,
     destination: Destination,
 }
 
@@ -62,13 +65,16 @@ pub enum CloseAnswer {
 }
 
 impl CloseRequest {
-    fn new(snapshot: Snapshot, destination: Destination) -> Self {
+    fn new(editor: &super::Editor, destination: Destination) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("close request identifiers exhausted");
         Self {
-            snapshot,
+            snapshot: editor.session.actions.snapshot(),
+            evidence: editor.evidence(),
+            modified: editor.modified(),
+            protected: editor.protected(),
             id,
             destination,
         }
@@ -78,6 +84,10 @@ impl CloseRequest {
     /// this cannot be reused after a cancelled request is dropped.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    pub fn has_protection(&self) -> bool {
+        self.protected
     }
 
     pub fn is_new(&self) -> bool {
@@ -190,6 +200,12 @@ impl Presenter {
         matches!(self.0, Model::Editor(_))
     }
 
+    pub(crate) fn retire_close(&mut self) {
+        if let Model::Editor(editor) = &mut self.0 {
+            editor.close = None;
+        }
+    }
+
     pub fn pending_close(&self) -> Option<CloseRequest> {
         match &self.0 {
             Model::Editor(editor) => editor.close,
@@ -251,17 +267,35 @@ impl Presenter {
         let snapshot = editor.session.actions.snapshot();
         if let Some(request) = editor.close
             && request.snapshot == snapshot
+            && request.evidence == editor.evidence()
         {
             return Some(request);
         }
         editor.close = editor
-            .modified()
-            .then(|| CloseRequest::new(snapshot, destination));
+            .needs_confirmation()
+            .then(|| CloseRequest::new(editor, destination));
         if editor.close.is_some() && editor.pane.active.is_some() {
             editor.cancel_mark();
             editor.pane.refresh_target();
         }
         editor.close
+    }
+
+    /// Keep a live question tied to its evidence, even when a recheck
+    /// changed only protection behind an unchanged disk warning.
+    pub(crate) fn refresh_close(&mut self, request: CloseRequest) -> Option<CloseRequest> {
+        let Model::Editor(editor) = &mut self.0 else {
+            return None;
+        };
+        if editor.close != Some(request)
+            || editor.evidence() == request.evidence
+            || editor.session.actions.snapshot() != request.snapshot
+        {
+            return None;
+        }
+        let fresh = CloseRequest::new(editor, request.destination);
+        editor.close = Some(fresh);
+        Some(fresh)
     }
 
     /// Consume only this request. A late reply cannot dismiss a newer prompt.
@@ -289,6 +323,7 @@ impl Presenter {
         editor.close = None;
         matches!(answer, CloseAnswer::Discard)
             && request.snapshot == editor.session.actions.snapshot()
+            && request.evidence == editor.evidence()
     }
 }
 

@@ -284,18 +284,103 @@ impl SaveAttempt {
     }
 }
 
-/// Latest feedback and unsettled destinations have different lifetimes.
-/// Only another unclear attempt at the same path supersedes its evidence.
+/// Evidence is never a write capability. Only the current binding supplies one.
+pub enum SaveEvidence {
+    Unclear {
+        expected: Option<DiskVersion>,
+    },
+    Unsettled {
+        version: DiskVersion,
+        unchanged: bool,
+    },
+}
+
+pub struct SaveEntry {
+    pub id: u64,
+    pub owner: OpenId,
+    pub destination: PathBuf,
+    pub snapshot: Snapshot,
+    pub evidence: SaveEvidence,
+}
+
+impl SaveEntry {
+    fn follows(&self, path: &Path, expected: Option<&DiskVersion>) -> bool {
+        let held = match &self.evidence {
+            SaveEvidence::Unclear { expected } => expected.as_ref(),
+            SaveEvidence::Unsettled { version, .. } => Some(version),
+        };
+        self.destination == path && held.zip(expected).is_some_and(|(a, b)| a.same_capture(b))
+    }
+}
+
+/// The session retains evidence independently of the last result and retry.
+/// A recheck can change protection even behind a persistent conflict warning.
+#[derive(Default)]
 pub struct SaveRefusal {
-    /// The receipt or failed attempt that produced this feedback.
     pub id: u64,
     bound: Option<PathBuf>,
     pub latest: Option<SaveAttempt>,
     retry: Option<SaveAttempt>,
-    pub unclear: Vec<SaveAttempt>,
+    pub entries: Vec<SaveEntry>,
+    missing: bool,
+    generation: u64,
 }
 
 impl SaveRefusal {
+    fn changed(&mut self) {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("save evidence exhausted");
+    }
+
+    fn set_missing(&mut self, missing: bool) -> bool {
+        if self.missing == missing {
+            return false;
+        }
+        self.missing = missing;
+        self.changed();
+        true
+    }
+
+    fn verified(
+        &mut self,
+        write: WriteIdentity,
+        path: &Path,
+        version: &DiskVersion,
+        older_text: bool,
+    ) {
+        let had_entries = !self.entries.is_empty();
+        let mut continued = false;
+        self.entries.retain(|entry| {
+            if !entry.follows(path, write.ordinary.as_ref()) {
+                return true;
+            }
+            continued |= matches!(entry.evidence, SaveEvidence::Unsettled { .. });
+            false
+        });
+        if !version.is_settled() || (continued && older_text) {
+            self.entries.push(SaveEntry {
+                owner: write.owner,
+                id: write.id,
+                snapshot: write.snapshot,
+                destination: path.to_owned(),
+                evidence: SaveEvidence::Unsettled {
+                    version: version.clone(),
+                    unchanged: write.unchanged,
+                },
+            });
+        }
+        if self.missing || !self.entries.is_empty() || had_entries {
+            self.changed();
+        }
+        self.missing = false;
+        self.id = write.id;
+        self.bound = Some(path.to_owned());
+        self.latest = None;
+        self.retry = None;
+    }
+
     pub fn destination(&self) -> &Path {
         self.latest
             .as_ref()
@@ -311,7 +396,7 @@ impl SaveRefusal {
                 .iter()
                 .map(PathBuf::as_path)
                 .chain(std::iter::once(self.destination()))
-                .chain(self.unclear.iter().map(|a| a.destination.as_path()))
+                .chain(self.entries.iter().map(|a| a.destination.as_path()))
                 .any(|other| other != path && other.file_name() == path.file_name());
         CloseRequest::native_label(if full {
             path.as_os_str()
@@ -322,9 +407,9 @@ impl SaveRefusal {
 
     fn earlier(&self, full_path: bool) -> Option<String> {
         let names: Vec<_> = self
-            .unclear
+            .entries
             .iter()
-            .filter(|a| self.latest.as_ref().is_none_or(|latest| latest.id != a.id))
+            .filter(|a| a.id != self.id)
             .map(|a| self.label(&a.destination, full_path))
             .collect();
         (!names.is_empty()).then(|| names.join(", "))
@@ -357,35 +442,82 @@ impl SaveRefusal {
     }
 }
 
+impl super::Editor {
+    pub(super) fn evidence(&self) -> u64 {
+        self.session
+            .save_refusal
+            .as_ref()
+            .map_or(0, |s| s.generation)
+    }
+
+    pub(super) fn protected(&self) -> bool {
+        self.session
+            .save_refusal
+            .as_ref()
+            .is_some_and(|s| s.missing || !s.entries.is_empty())
+    }
+
+    pub(super) fn needs_confirmation(&self) -> bool {
+        self.modified() || self.protected()
+    }
+}
+
 impl Presenter {
+    pub fn needs_confirmation(&self) -> bool {
+        matches!(&self.0, Model::Editor(e) if e.needs_confirmation())
+    }
+
+    pub(crate) fn close_state(&self) -> Option<(Snapshot, u64, bool)> {
+        let Model::Editor(e) = &self.0 else {
+            return None;
+        };
+        Some((
+            e.session.actions.snapshot(),
+            e.evidence(),
+            e.needs_confirmation(),
+        ))
+    }
+
+    pub(crate) fn protected(&self) -> bool {
+        matches!(&self.0, Model::Editor(e) if e.protected())
+    }
+
+    pub fn original_unavailable(&self) -> bool {
+        matches!(&self.0, Model::Editor(e) if e.session.save_refusal.as_ref().is_some_and(|s| s.missing))
+    }
+
     pub fn save_refusal(&self) -> Option<&SaveRefusal> {
         match &self.0 {
-            Model::Editor(e) => e.session.save_refusal.as_deref(),
+            Model::Editor(e) => e
+                .session
+                .save_refusal
+                .as_deref()
+                .filter(|s| s.latest.is_some() || !s.entries.is_empty()),
             _ => None,
         }
     }
 
-    pub(crate) fn note_save_failure(&mut self, attempt: SaveAttempt) {
+    pub(crate) fn note_save_failure(
+        &mut self,
+        attempt: SaveAttempt,
+        expected: Option<DiskVersion>,
+    ) {
         let Model::Editor(e) = &mut self.0 else {
             return;
         };
         let bound = e.session.saved.as_ref().map(|saved| saved.path.clone());
-        let refusal = e.session.save_refusal.get_or_insert_with(|| {
-            Box::new(SaveRefusal {
-                id: attempt.id,
-                bound: None,
-                latest: None,
-                retry: None,
-                unclear: Vec::new(),
-            })
-        });
+        let refusal = e.session.save_refusal.get_or_insert_with(Default::default);
         refusal.id = attempt.id;
         refusal.bound = bound;
         if attempt.may_have_published() {
-            refusal
-                .unclear
-                .retain(|a| a.destination != attempt.destination);
-            refusal.unclear.push(attempt.clone());
+            refusal.entries.push(SaveEntry {
+                id: attempt.id,
+                owner: attempt.owner,
+                destination: attempt.destination.clone(),
+                snapshot: attempt.snapshot,
+                evidence: SaveEvidence::Unclear { expected },
+            });
+            refusal.changed();
         }
         if attempt.error.offers_copy() {
             refusal.retry = Some(attempt.clone());
@@ -394,8 +526,16 @@ impl Presenter {
     }
 }
 
+pub(crate) struct WriteIdentity {
+    pub id: u64,
+    pub owner: OpenId,
+    pub snapshot: Snapshot,
+    pub ordinary: Option<DiskVersion>,
+    pub unchanged: bool,
+}
+
 pub struct Draft {
-    pub(crate) write_id: u64,
+    pub(crate) write: Option<WriteIdentity>,
     pub(crate) create_only: bool,
     target: DraftTarget,
     prefix: &'static str,
@@ -524,7 +664,7 @@ impl Presenter {
         #[cfg(test)]
         DRAFT_CAPTURES.set(DRAFT_CAPTURES.get() + 1);
         Ok(Draft {
-            write_id: 0,
+            write: None,
             create_only: false,
             target: DraftTarget::new(e),
             prefix: e.session.prefix(),
@@ -619,15 +759,42 @@ impl Presenter {
             _ => return false,
         };
         let recognized = resolve(&path, formats);
-        if let Some(refusal) = &mut e.session.save_refusal {
-            if refusal.unclear.is_empty() {
-                e.session.save_refusal = None;
-            } else {
-                refusal.id = draft.write_id;
-                refusal.latest = None;
-                refusal.retry = None;
-                refusal.bound = Some(path.clone());
-            }
+        if let SavedContent::Checked(version) = &content {
+            // Some unit tests deliver a checked draft directly, without a job.
+            #[cfg(test)]
+            let write = draft.write.unwrap_or_else(|| WriteIdentity {
+                id: 0,
+                owner: OpenId::new(),
+                snapshot: draft.target.snapshot,
+                ordinary: None,
+                unchanged: false,
+            });
+            #[cfg(not(test))]
+            let Some(write) = draft.write else {
+                return false;
+            };
+            // Only a settled link can retire a chain. A late revision may
+            // already have returned to exactly the bytes that were written.
+            let older_text = version.is_settled()
+                && draft.target.snapshot != e.session.actions.snapshot()
+                && e.session
+                    .save_refusal
+                    .as_ref()
+                    .is_some_and(|s| !s.entries.is_empty())
+                && !e.session.body_matches(
+                    version
+                        .text()
+                        .strip_prefix(draft.prefix)
+                        .expect("verified prefix"),
+                );
+            e.session
+                .save_refusal
+                .get_or_insert_with(Default::default)
+                .verified(write, &path, version, older_text);
+        } else if let Some(state) = &mut e.session.save_refusal {
+            state.latest = None;
+            state.retry = None;
+            state.bound = Some(path.clone());
         }
         e.session.set_saved(Saved {
             path,
@@ -660,6 +827,12 @@ impl Presenter {
             e.session.write_gate.retire();
             e.session.write_gate = Arc::default();
             e.session.disk_conflict = Some(conflict);
+            if conflict == DiskConflict::Missing {
+                e.session
+                    .save_refusal
+                    .get_or_insert_with(Default::default)
+                    .set_missing(true);
+            }
         }
     }
 
@@ -674,7 +847,7 @@ impl Presenter {
 
     /// Adopt a background comparison with this exact capture. It leaves the
     /// draft, history, held version and write gate alone. Return whether the
-    /// displayed warning changed.
+    /// warning or protection changed.
     pub(crate) fn note_recheck(&mut self, held: &DiskVersion, standing: Standing) -> bool {
         let Some((_, current)) = self.held_file() else {
             return false;
@@ -689,10 +862,18 @@ impl Presenter {
             Standing::Unknown => return false,
         };
         let before = self.disk_warning();
+        let mut changed = false;
         if let Model::Editor(e) = &mut self.0 {
             e.session.disk_notice = notice;
+            if matches!(standing, Standing::Same | Standing::Missing) {
+                changed = e
+                    .session
+                    .save_refusal
+                    .get_or_insert_with(Default::default)
+                    .set_missing(standing == Standing::Missing);
+            }
         }
-        self.disk_warning() != before
+        changed || self.disk_warning() != before
     }
 
     /// What a refused save found counts before what a recheck found.

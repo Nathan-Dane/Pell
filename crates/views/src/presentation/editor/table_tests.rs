@@ -139,6 +139,17 @@ fn table_rebuilds_follow_history_and_live_tabs_without_reading_again() {
     assert_eq!(window.deliver_table(blocked.execute()), Accepted::Dropped);
     let pending = work(&mut window);
     window.begin_tab_close();
+    use crate::operations::{Continuation, Decision, Transition};
+    let Transition::Confirm(decision) =
+        Decision::start(presenter(&mut window), Continuation::Close)
+    else {
+        panic!("edited table")
+    };
+    let request = decision.request();
+    assert!(matches!(
+        window.answer_decision(decision, request, crate::presentation::CloseAnswer::Discard),
+        Transition::Proceed(Continuation::Close)
+    ));
     assert_eq!(window.finish_close(), crate::CloseStep::Removed(id));
     assert_eq!(window.deliver_table(pending.execute()), Accepted::Dropped);
     assert_eq!(window.active_id(), Some(other));

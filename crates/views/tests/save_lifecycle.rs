@@ -1489,6 +1489,24 @@ fn put_file(path: &str, file: (u64, String)) {
 }
 
 #[test]
+fn window_close_checks_a_missing_parked_note_without_a_prior_comparison() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    install("parked", INITIAL);
+    let parked = w.add_background(FILES.open("parked".into()).expect("second note").into());
+    take_file("parked");
+    assert_eq!(tab_warning(&w, parked), None);
+
+    w.begin_window_close();
+    assert_eq!(w.finish_close(), pell_views::CloseStep::Review(parked));
+    assert!(w.activate(parked));
+    let p = editor(w.active_mut());
+    assert!(p.original_unavailable());
+    let request = ask(p, Continuation::Close).request();
+    assert!(request.has_protection());
+    assert!(!request.has_edits());
+}
+
+#[test]
 fn missing_unchanged_note_requires_front_question_and_parked_review() {
     let mut w = WindowSessions::new(Screen::Example(opened()));
     let note = w.active_id().expect("opened note");

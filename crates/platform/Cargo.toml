@@ -8,7 +8,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[test]]
+name = "gpui_focus"
+path = "appkit/gpui_focus.rs"
+harness = false
+
 [dependencies]
+pell-appkit = { path = "appkit" }
 pell-clipboard = { path = "clipboard" }
 gpui.workspace = true
 gpui_platform.workspace = true

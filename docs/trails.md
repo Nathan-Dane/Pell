@@ -762,6 +762,12 @@ and handles input. Platform supplies native capabilities.
    `scroll_thumb` and `scroll_cue` filters. By hand, compose and cancel
    in a blank note and compare the hint with the first typed character.
 
+For macOS accessibility focus, follow [startup](../crates/platform/src/accessibility.rs)
+to the [window method](../crates/platform/appkit/focus.m).
+Run `cargo test --locked -p pell-appkit --lib focus` for forwarding and
+superclass fallback. Run `cargo test --locked -p pell-platform --test gpui_focus`
+to check both stock classes in a separate process without opening a window.
+
 For window translucency follow [native materials](../crates/platform/src/materials.rs)
 through the [host](../crates/ui/src/lib.rs) to [surface recipes](../crates/ui/src/surfaces.rs).
 Check `cargo test --locked -p pell-platform --lib materials` for preference

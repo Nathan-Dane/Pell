@@ -400,3 +400,37 @@ impl<T> Workspace<T> {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pending_read_blocks_verified_commit_until_resolved() {
+    let snapshot = crate::Session::new(String::new()).snapshot();
+    let mut w = Workspace::new(snapshot);
+    let owner = w.active_id().expect("note");
+    let state = |s: &Snapshot| Some((*s, 0, true));
+    w.begin_window_close(|_| true);
+    w.capture_close(state);
+    w.accept_close(snapshot, 0, true);
+
+    // Public admission prevents this overlap. Preserve the completed walk
+    // while reserving a real read to exercise the final guard in isolation.
+    let walk = w.closing.take().expect("accepted window close");
+    assert!(w.reserve_read(1, false));
+    w.closing = Some(walk);
+    let mut committed = Vec::new();
+    let finish = |w: &mut Workspace<Snapshot>, committed: &mut Vec<_>| {
+        w.finish_verified_with(
+            state,
+            |_, _, _| unreachable!(),
+            |id, _, saved, discard| {
+                committed.push((id, saved, discard));
+            },
+        )
+    };
+    assert_eq!(finish(&mut w, &mut committed), CloseStep::Stale);
+    assert!(committed.is_empty());
+    assert!(w.is_closing() && w.opening());
+    assert_eq!(w.resolve_open(1, false), Some(false));
+    assert_eq!(finish(&mut w, &mut committed), CloseStep::Window);
+    assert_eq!(committed, [(owner, snapshot, true)]);
+}

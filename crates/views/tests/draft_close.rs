@@ -782,6 +782,43 @@ fn verification_rechecks_the_parked_answer_and_preserves_a_discarded_draft() {
 }
 
 #[test]
+fn later_close_anyway_refusal_preserves_first_discard_in_workspace_order() {
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let (store, mut w) = Store::new(|| Ok(Setting::On));
+    let first = w.active_id().expect("first note");
+    edit(&mut w);
+    let edited = editor(&mut w).draft().expect("draft").text().to_owned();
+    let draft = durable(&mut w, &store);
+    let later = w.add(note("b"));
+    outstanding(&mut w);
+    assert!(w.activate(first));
+    assert_eq!(
+        w.items().map(|(id, _)| id).collect::<Vec<_>>(),
+        [first, later]
+    );
+
+    let check = store.check(&mut w, CloseScope::Window);
+    discard(&mut w);
+    assert_eq!(w.finish_close(), CloseStep::Review(later));
+    assert!(w.activate(later));
+    accept(&mut w);
+    let now = Instant::now();
+    assert_eq!(w.poll_finish_close(check, now), None);
+    compare(&mut w, "changed");
+    assert_eq!(
+        store.wait(|| w.poll_finish_close(check, now)),
+        CloseStep::Changed(later)
+    );
+    assert!(!w.is_terminal());
+    assert_eq!(w.count(), 2);
+    assert_eq!(captured(&mut w, first), Some(draft));
+    drop(w);
+    let mut expected = [edited.as_str(), TEXT];
+    expected.sort();
+    store.restored(&expected);
+}
+
+#[test]
 fn an_exact_copy_waits_for_the_other_read_and_is_reused_after_retry() {
     let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
     let (store, mut w) = Store::new(|| Ok(Setting::On));

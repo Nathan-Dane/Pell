@@ -5317,17 +5317,17 @@ fn unsettled_save_as_cannot_clear_a_close_check_conflict() {
 }
 
 #[test]
-fn live_read_prevents_commit_and_walk_prevents_new_read_admission() {
+fn pending_read_prevents_tab_close_admission_and_window_walk_refuses_reads() {
     use pell_actions::{CloseStep, Workspace};
     let mut w = Workspace::new(());
     assert!(w.reserve_read(1, false));
     w.begin_tab_close();
-    assert_eq!(
-        w.finish_verified(|_| None, |_, _, _| true),
-        CloseStep::Stale
-    );
+    assert!(!w.is_closing());
     assert!(w.opening());
     assert_eq!(w.resolve_open(1, false), Some(false));
+    w.begin_tab_close();
+    assert!(w.is_closing());
+    w.cancel_close();
     w.begin_window_close(|_| false);
     assert!(!w.reserve_read(2, false));
     assert!(!w.reserve_read(3, true));

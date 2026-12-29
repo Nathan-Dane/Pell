@@ -180,19 +180,23 @@ fn leave_label(command: FileCommand, protected: bool) -> (&'static str, &'static
     }
 }
 
-// Cancel comes first in the footer. Only the ordinary, unprotected
-// question keeps its historical Discard, Save order.
-fn leave_actions<T>(
-    protected: bool,
-    primary: Option<T>,
-    copy: Option<T>,
-    discard: T,
-) -> [Option<T>; 3] {
-    if protected || copy.is_some() {
-        [primary, copy, Some(discard)]
+// Cancel is on the left. Keep the primary action at the far right.
+fn leave_actions<T>(primary: Option<T>, copy: Option<T>, discard: T) -> [Option<T>; 3] {
+    [Some(discard), copy, primary]
+}
+
+fn save_kind(command: FileCommand, primary: Option<FileCommand>, busy: bool) -> ButtonKind {
+    if busy {
+        ButtonKind::Disabled
+    } else if primary == Some(command) {
+        ButtonKind::Affirmative
     } else {
-        [Some(discard), primary, None]
+        ButtonKind::Normal
     }
+}
+
+fn shown_alone(path: Option<&Path>, files: &[(String, &'static str)]) -> bool {
+    matches!((path, files), (Some(path), [(file, _)]) if file == &CloseRequest::native_label(path.as_os_str()))
 }
 
 fn file_description(state: &str, files: &[(String, &'static str)]) -> String {
@@ -538,11 +542,7 @@ impl Host {
         let save = |command: FileCommand, focus: &FocusHandle| {
             let id = command.id();
             let (label, spoken) = leave_label(command, request.has_protection());
-            let kind = if busy {
-                ButtonKind::Disabled
-            } else {
-                ButtonKind::Affirmative
-            };
+            let kind = save_kind(command, save_command, busy);
             let el = super::controls::keyboard_cue(
                 button(false, cx, p, id, spoken, kind),
                 self.tab_navigation,
@@ -570,7 +570,7 @@ impl Host {
         let copy = (save_command == Some(FileCommand::Save)
             && (request.has_protection() || self.sessions.file_source().retry().is_some()))
         .then(|| save(FileCommand::SaveAs, &dialog.save_as));
-        let actions = leave_actions(request.has_protection(), primary, copy, discard);
+        let actions = leave_actions(primary, copy, discard);
         let footer = decision::footer(
             answer_button("cancel", CloseRequest::CANCEL, CloseAnswer::Cancel),
             actions.into_iter().flatten(),
@@ -766,7 +766,9 @@ fn affected_item(
         DETAIL_LINES
     };
     let description = file_description(state, &files);
-    let show_name = path.is_none()
+    let only_shown = shown_alone(path, &files);
+    let show_name = only_shown
+        || path.is_none()
         || files
             .first()
             .is_none_or(|(file, _)| file != &accessible_name);
@@ -840,7 +842,9 @@ fn affected_item(
                                 .flex_col()
                                 .w_full()
                                 .text_size(px(FEEDBACK_SIZE))
-                                .child(div().child(gpui::Text::new_inaccessible(path.into())))
+                                .when(!only_shown, |el| {
+                                    el.child(div().child(gpui::Text::new_inaccessible(path.into())))
+                                })
                                 .child(
                                     div()
                                         .font_weight(FontWeight::NORMAL)
@@ -1116,10 +1120,10 @@ fn affected_files_announce_each_reason_even_at_the_same_path() {
 
 #[test]
 fn protected_questions_only_offer_cancel_available_saves_and_discard() {
-    let labels = |protected, primary, copy| {
+    let labels = |primary, copy| {
         std::iter::once(CloseRequest::CANCEL)
             .chain(
-                leave_actions(protected, primary, copy, CloseRequest::DISCARD)
+                leave_actions(primary, copy, CloseRequest::DISCARD)
                     .into_iter()
                     .flatten(),
             )
@@ -1128,16 +1132,30 @@ fn protected_questions_only_offer_cancel_available_saves_and_discard() {
     let retry = leave_label(FileCommand::Save, true).1;
     let copy = leave_label(FileCommand::SaveAs, true).1;
     assert_eq!(
-        labels(true, Some(retry), Some(copy)),
-        ["Cancel", "Try again", "Save As…", "Discard"]
+        labels(Some(retry), Some(copy)),
+        ["Cancel", "Discard", "Save As…", "Try again"]
     );
-    assert_eq!(
-        labels(true, Some(copy), None),
-        ["Cancel", "Save As…", "Discard"]
-    );
-    assert_eq!(labels(true, None, None), ["Cancel", "Discard"]);
-    assert_eq!(
-        labels(false, Some("Save"), None),
-        ["Cancel", "Discard", "Save"]
-    );
+    assert_eq!(labels(Some(copy), None), ["Cancel", "Discard", "Save As…"]);
+    assert_eq!(labels(None, None), ["Cancel", "Discard"]);
+    assert_eq!(labels(Some("Save"), None), ["Cancel", "Discard", "Save"]);
+}
+
+#[test]
+fn only_the_primary_save_is_affirmative() {
+    use FileCommand::{Save, SaveAs};
+    assert!(save_kind(SaveAs, Some(Save), false) == ButtonKind::Normal);
+    for command in [Save, SaveAs] {
+        assert!(save_kind(command, Some(command), false) == ButtonKind::Affirmative);
+        assert!(save_kind(command, Some(command), true) == ButtonKind::Disabled);
+    }
+}
+
+#[test]
+fn a_single_current_file_uses_its_name_but_speaks_its_path() {
+    let path = Path::new("one/note");
+    let files = [("one/note".to_owned(), labels::ORIGINAL_UNAVAILABLE)];
+    assert!(shown_alone(Some(path), &files));
+    assert!(file_description(labels::CHECK_SAVE, &files).contains("one/note"));
+    assert!(!shown_alone(Some(Path::new("two/note")), &files));
+    assert!(!shown_alone(None, &files));
 }

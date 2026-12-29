@@ -1,3 +1,6 @@
+// Release builds open from Explorer without a console window. Debug keeps one.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod profile;
 
 fn main() {

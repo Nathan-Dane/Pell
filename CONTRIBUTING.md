@@ -44,16 +44,36 @@ python3 packaging/stage.py target/debug/pell-desktop target/pell-local
 ```
 
 On Windows use `python` and add `.exe` to the input binary name. The first
-command checks temporary fixtures. The second prints both files it stages.
-These names identify local tests only. The script does not install or register
-Pell, change defaults or start the app. Keep the output in place because
-Windows and Linux commands include the resolved executable path.
+command checks temporary fixtures. The second creates the new directory and
+prints the main files in its `ready` folder. Bad input creates nothing. If
+staging stops later, there is no `ready` folder. Ignore what it left and
+start again with another new directory.
+The script does not install or register Pell, change defaults or start the app.
 
-| System | Files relative to the new directory | Open With declaration |
+The app folder and its archive are named
+`Pell-<version>-<system>-<architecture>`. Both hold the app with its
+[license notice](LICENSE) and both license texts. The version is the workspace
+version in `Cargo.toml`, which the script reads through Cargo. Set `CARGO` if
+Cargo is not on your path. The system and architecture come from the
+executable, so stage it on the system it was built for. `SHA256SUMS` covers
+the archive and the executable inside it. The script cannot tell which
+revision produced the executable. Record that when you build.
+
+The names below identify local tests only. Keep the output in place because
+the Windows and Linux declarations include the resolved executable path.
+They stay outside the archive for the same reason.
+
+| System | App files in the named folder | Open With declaration |
 | --- | --- | --- |
 | macOS | `Pell.app/Contents/MacOS/Pell` and `Pell.app/Contents/Info.plist` | `io.github.nathan-dane.PellLocal` is an alternate editor for existing plain text, CSV and TSV types. |
-| Windows | `PellLocal.exe` and `OpenWith.reg.txt` | Inert registry text under `HKEY_CURRENT_USER\Software\Classes\Applications\PellLocal.exe` only. Inspect the display name, `SupportedTypes`, `shell\open` and its `command`. Leave it unimported. |
-| Linux | `bin/pell-local` and `share/applications/io.github.nathan_dane.PellLocal.desktop` | One desktop entry for X11 and Wayland passes local paths as separate arguments with `%F`. |
+| Windows | `PellLocal.exe` | `OpenWith.reg.txt` in `ready` is inert registry text under `HKEY_CURRENT_USER\Software\Classes\Applications\PellLocal.exe` only. Inspect the display name, `SupportedTypes`, `shell\open` and its `command`. Leave it unimported. |
+| Linux | `bin/pell-local` | `share/applications/io.github.nathan_dane.PellLocal.desktop` in `ready` is one desktop entry for X11 and Wayland. It passes local paths as separate arguments with `%F`. |
+
+The Windows list must match `.txt` plus the extensions in the adapters'
+`format.toml` files. The macOS and Linux types are separate names, so update
+all three when you offer another file type. The macOS minimum version follows
+the shader target in GPUI and does not mean Pell was tested there.
+Release builds on Windows have no console, so startup errors are not visible.
 
 Avoid `%` in the Windows staging path because the Shell interprets command
 placeholders. Linux executable paths cannot contain `=` and staging also
@@ -72,7 +92,10 @@ original default and other applications intact. If no entry exists, mark the
 delivery steps unverified. Do not manually register the staged files to create
 one. Repeat on macOS, Windows, X11 and Wayland and record unavailable cases
 separately. Mark Finder, Explorer and menu integration unverified unless you
-exercised it through that entry.
+exercised it through that entry. A missing entry leaves only discovery and
+menu delivery unverified. You can still check direct arguments in step 3.
+On Windows you can also use a disposable account to browse to the staged
+executable from **Open With**. Choose **Just once** and record it as browsing.
 
 1. With Pell stopped after a fresh boot, choose Pell for `Blå 100%.txt`,
    `日本 %20.csv` and `A & B.tsv` individually. Use different content in each.

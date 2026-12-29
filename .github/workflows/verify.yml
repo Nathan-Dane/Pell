@@ -29,6 +29,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: python3 tools/docs.py
+      - run: python3 -B packaging/test_stage.py
       - id: paths
         env:
           BASE: ${{ github.event.pull_request.base.sha }}

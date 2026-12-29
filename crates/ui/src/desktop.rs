@@ -94,6 +94,8 @@ pub(super) struct Tabs {
     scans: outline::Scans,
     /// Where the last moved tab went, for screen readers.
     moved: Option<gpui::SharedString>,
+    #[cfg(target_os = "macos")]
+    pending_move: Option<(u64, crate::Polite)>,
     /// The painted header, which menus use as their anchor.
     header: Option<header_layout::DocumentHeader>,
     /// The painted document status, local to its pane. Its details open above it.
@@ -180,7 +182,7 @@ impl Host {
         self.opening = None;
         self.end_drag(window, cx);
         self.tabs.epoch += 1;
-        self.tabs.moved = None;
+        self.tabs.record_move(None);
         self.tabs.pristine = false;
         self.modal_press = None;
         self.press = None;
@@ -1764,6 +1766,9 @@ impl Host {
         };
         let passive = state == HeaderState::Passive;
         let movable = state == HeaderState::Live && tabs.len() > 1;
+        #[cfg(target_os = "macos")]
+        self.tabs
+            .settle_move(movable && window.is_window_active(), window, cx);
         // Nothing listens for the release behind a menu or decision.
         if !movable && self.tabs.gesture.cancel() {
             Self::stop_native_drag(window, cx);

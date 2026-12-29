@@ -211,6 +211,7 @@ fn shown_alone(path: Option<&str>, files: &[(String, &'static str)]) -> bool {
 struct CloseQuestion {
     dialog_id: gpui::ElementId,
     footer_id: gpui::ElementId,
+    title: &'static str,
     announcement: String,
 }
 
@@ -220,17 +221,27 @@ fn close_question(
     name: &str,
     save: Option<FileCommand>,
 ) -> CloseQuestion {
+    let title = request.title(save.is_some());
     CloseQuestion {
         dialog_id: ("close-dialog", opening_id).into(),
         footer_id: ("close-footer", request.id()).into(),
-        announcement: request.opening_announcement(name, save),
+        title,
+        announcement: if cfg!(target_os = "macos") {
+            title.to_owned()
+        } else {
+            request.opening_announcement(name, save)
+        },
     }
 }
 
-fn announce_question(node: &mut Node, announcement: String) {
+fn announce_question(node: &mut Node, announcement: Option<String>) {
     node.set_modal();
-    node.set_value(announcement);
-    node.set_live(Live::Polite);
+    if let Some(announcement) = announcement {
+        node.set_value(announcement);
+        node.set_live(Live::Polite);
+    } else {
+        node.set_live(Live::Off);
+    }
 }
 
 fn quiet_detail(node: &mut Node) {
@@ -291,6 +302,8 @@ fn affected_card(
 pub(super) struct Dialog {
     // Rechecks can replace the request while the same question remains open.
     opening_id: u64,
+    #[cfg(target_os = "macos")]
+    pub(super) speech: super::Polite,
     pub cancel: FocusHandle,
     pub(super) note_backdrop_offset: Rc<Cell<Option<Pixels>>>,
     save: FocusHandle,
@@ -710,6 +723,8 @@ impl Host {
         self.file_lifecycle.set_decision(decision);
         let dialog = self.dialog.insert(Dialog {
             opening_id,
+            #[cfg(target_os = "macos")]
+            speech: Default::default(),
             cancel: cx.focus_handle().tab_stop(true),
             note_backdrop_offset: Rc::default(),
             save: cx.focus_handle().tab_stop(true),
@@ -825,6 +840,10 @@ impl Host {
         {
             return;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(dialog) = &self.dialog {
+            dialog.speech.retire();
+        }
         self.run_file(self.file_target(), command, window, cx);
     }
 
@@ -897,7 +916,17 @@ impl Host {
             })
         };
         let attempt = self.file_lifecycle.generation();
-        let title = request.title(can_save);
+        let title = question.title;
+        #[cfg(target_os = "macos")]
+        let announcement = {
+            if request.id() != dialog.opening_id || busy || !window.is_window_active() {
+                dialog.speech.retire();
+            }
+            dialog.speech.defer(window, cx);
+            dialog.speech.take().then_some(question.announcement)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let announcement = Some(question.announcement);
         let summary = if note_discard {
             CloseRequest::FINAL_DISCARD_WARNING
         } else {
@@ -995,7 +1024,7 @@ impl Host {
                 el.aria_keyshortcuts("PageUp PageDown Home End")
             })
             .a11y_synthetic_children(move |builder| {
-                announce_question(builder.parent_node(), question.announcement);
+                announce_question(builder.parent_node(), announcement);
             })
             .on_key_down(
                 cx.listener(move |host, event: &gpui::KeyDownEvent, window, cx| {
@@ -1521,7 +1550,11 @@ fn renewed_questions_follow_the_file_and_retire_only_the_footer() {
     let clean = current(&sessions, first);
     assert_eq!(
         clean.announcement,
-        "Close this document? M.md. Choose Save As to keep a copy, or Discard to continue without one."
+        if cfg!(target_os = "macos") {
+            "Close this document?"
+        } else {
+            "Close this document? M.md. Choose Save As to keep a copy, or Discard to continue without one."
+        }
     );
     let Some(Screen::Example(p)) = sessions.active_mut() else {
         panic!("editor");
@@ -1535,7 +1568,11 @@ fn renewed_questions_follow_the_file_and_retire_only_the_footer() {
     assert_ne!(edited.footer_id, clean.footer_id);
     assert_eq!(
         edited.announcement,
-        "Save before closing? M.md. Choose Save As to keep your edits, or Discard to lose them."
+        if cfg!(target_os = "macos") {
+            "Save before closing?"
+        } else {
+            "Save before closing? M.md. Choose Save As to keep your edits, or Discard to lose them."
+        }
     );
 
     let mut flow = FileLifecycle::default();
@@ -1549,7 +1586,11 @@ fn renewed_questions_follow_the_file_and_retire_only_the_footer() {
     assert_ne!(save.footer_id, edited.footer_id);
     assert_eq!(
         save.announcement,
-        "Save before closing? M.md. Choose Save to keep your edits, or Discard to lose them."
+        if cfg!(target_os = "macos") {
+            "Save before closing?"
+        } else {
+            "Save before closing? M.md. Choose Save to keep your edits, or Discard to lose them."
+        }
     );
     let renamed = close_question(opening_id, restored, "Other.md", Some(FileCommand::Save));
     assert_eq!(
@@ -1601,10 +1642,43 @@ fn identical_untitled_questions_have_separate_openings() {
     assert_ne!(first.footer_id, second.footer_id);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn only_the_current_opening_speaks_its_visible_title_once() {
+    let speech = super::Polite::default();
+    let mut before = Node::new(Role::AlertDialog);
+    announce_question(&mut before, None);
+    assert!(before.is_modal());
+    assert_eq!(before.live(), Some(Live::Off));
+    assert_eq!(before.value(), None);
+    let pending = speech.begin().expect("first render");
+    assert!(speech.begin().is_none(), "redraw while waiting");
+    assert!(!speech.take());
+    assert!(pending());
+    let mut p = pell_views::presentation::Presenter::untitled();
+    p.insert_source(&p.source_capture().expect("source"), None, "edit")
+        .expect("insert");
+    let request = p.request_close().expect("edited note");
+    let question = close_question(request.id(), request, "Untitled", Some(FileCommand::SaveAs));
+    let mut after = Node::new(Role::AlertDialog);
+    announce_question(&mut after, speech.take().then_some(question.announcement));
+    assert_eq!(after.value(), Some(question.title));
+    assert_eq!(after.live(), Some(Live::Polite));
+    assert!(!speech.take(), "redraw");
+    assert!(speech.begin().is_none(), "return after failure");
+    let closed = super::Polite::default().begin().expect("another opening");
+    assert!(!closed(), "closed before delivery");
+    let interrupted = super::Polite::default();
+    let pending = interrupted.begin().expect("next question");
+    interrupted.retire();
+    assert!(!pending(), "save or deactivation before delivery");
+    assert!(interrupted.begin().is_none());
+}
+
 #[test]
 fn only_the_question_and_save_feedback_are_live() {
     let mut dialog = Node::new(Role::AlertDialog);
-    announce_question(&mut dialog, "Question? Name. Choice.".into());
+    announce_question(&mut dialog, Some("Question? Name. Choice.".into()));
     assert!(dialog.is_modal());
     assert_eq!(dialog.value(), Some("Question? Name. Choice."));
     assert_eq!(dialog.live(), Some(Live::Polite));

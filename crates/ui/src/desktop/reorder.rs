@@ -320,10 +320,11 @@ impl Host {
         self.tabs.epoch += 1;
         self.modal_press = None;
         let tabs = self.shell_tabs();
-        self.tabs.moved = tabs
+        let moved = tabs
             .iter()
             .position(|face| face.tab.id == id)
             .map(|at| text::moved_tab(&tabs[at].title, at + 1, tabs.len()).into());
+        self.tabs.record_move(moved);
         cx.notify();
     }
 
@@ -352,14 +353,41 @@ impl Host {
 }
 
 impl Tabs {
+    pub(crate) fn record_move(&mut self, moved: Option<SharedString>) {
+        #[cfg(target_os = "macos")]
+        {
+            self.pending_move = moved.as_ref().map(|_| (self.epoch, Default::default()));
+        }
+        self.moved = moved;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn settle_move(&mut self, live: bool, window: &Window, cx: &Context<Host>) {
+        if !live {
+            self.record_move(None);
+        } else if let Some((_, speech)) = &self.pending_move {
+            speech.defer(window, cx);
+        }
+    }
+
     /// Keep the status mounted whenever the header is accessible.
     pub(super) fn move_status(&mut self, passive: bool) -> Option<Stateful<Div>> {
         if passive {
             // VoiceOver announces an old live value again when the status remounts.
             if cfg!(target_os = "macos") {
-                self.moved = None;
+                self.record_move(None);
             }
             return None;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some((epoch, speech)) = &self.pending_move {
+            if *epoch != self.epoch {
+                self.record_move(None);
+            } else if speech.take() {
+                self.pending_move = None;
+            } else {
+                return Some(tab_move_status(None));
+            }
         }
         Some(tab_move_status(self.moved.clone()))
     }
@@ -438,6 +466,39 @@ mod tests {
         } else {
             assert_eq!(restored, moved);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn delayed_moves_drop_superseded_stale_and_passive_results() {
+        use gpui::{Element, accesskit::Node};
+        let mut tabs = Tabs::default();
+        let queue = |tabs: &mut Tabs, result: &'static str| {
+            tabs.epoch += 1;
+            tabs.record_move(Some(result.into()));
+            let (_, speech) = tabs.pending_move.as_ref().expect("pending move");
+            speech.begin().expect("first render")
+        };
+        let value = |tabs: &mut Tabs| {
+            let face = tabs.move_status(false).expect("live header");
+            let mut node = Node::new(Role::Status);
+            face.write_a11y_info(&mut node);
+            node.value().map(str::to_owned)
+        };
+        let first = queue(&mut tabs, "first");
+        assert_eq!(value(&mut tabs), None);
+        let second = queue(&mut tabs, "second");
+        assert!(!first());
+        assert!(second());
+        assert_eq!(value(&mut tabs).as_deref(), Some("second"));
+        let stale = queue(&mut tabs, "stale");
+        tabs.epoch += 1;
+        assert_eq!(value(&mut tabs), None);
+        assert!(!stale());
+        let passive = queue(&mut tabs, "passive");
+        assert!(tabs.move_status(true).is_none());
+        assert!(!passive());
+        assert_eq!(value(&mut tabs), None);
     }
 
     #[test]

@@ -290,6 +290,13 @@ fn build_host_with_drafts(
         cx.observe_window_activation(window, |host, window, cx| {
             if !window.is_window_active() {
                 host.sidebar.deactivate_files();
+                #[cfg(target_os = "macos")]
+                {
+                    host.tabs.record_move(None);
+                    if let Some(dialog) = &host.dialog {
+                        dialog.speech.retire();
+                    }
+                }
             }
             host.restore_focus(window, cx);
             if window.is_window_active() && !host.table_gallery {
@@ -408,6 +415,70 @@ type ControlId = (&'static str, usize);
 struct HeaderControls {
     plus: Option<gpui::AnyElement>,
     file: Option<gpui::AnyElement>,
+}
+
+// AccessKit posts live values before focus in the same update. Start the
+// delay at the first paint so the follow-up native focus update can land too.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct Polite(std::rc::Rc<std::cell::Cell<Speech>>);
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Speech {
+    #[default]
+    New,
+    Waiting,
+    Ready,
+    Retired,
+}
+
+#[cfg(target_os = "macos")]
+impl Polite {
+    // Only the mounted question or latest move owns the state. A timer
+    // left behind by a replacement cannot publish into its successor.
+    fn begin(&self) -> Option<impl FnOnce() -> bool + use<>> {
+        if self.0.get() != Speech::New {
+            return None;
+        }
+        self.0.set(Speech::Waiting);
+        let pending = std::rc::Rc::downgrade(&self.0);
+        Some(move || {
+            let Some(state) = pending.upgrade() else {
+                return false;
+            };
+            if state.get() != Speech::Waiting {
+                return false;
+            }
+            state.set(Speech::Ready);
+            true
+        })
+    }
+
+    fn defer(&self, window: &Window, cx: &Context<Host>) {
+        let Some(pending) = self.begin() else { return };
+        cx.spawn_in(window, async move |host, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            if pending() {
+                let _ = host.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+    }
+
+    fn take(&self) -> bool {
+        if self.0.get() != Speech::Ready {
+            return false;
+        }
+        self.retire();
+        true
+    }
+
+    fn retire(&self) {
+        self.0.set(Speech::Retired);
+    }
 }
 
 struct Host {
@@ -1036,6 +1107,8 @@ impl Render for Host {
         }
         let workspace_gallery = self.showing_workspace();
         let (body, p, workspace_decision) = if self.settings_open() {
+            #[cfg(target_os = "macos")]
+            self.tabs.record_move(None);
             let p = self.apply_appearance(window);
             let (layer, backdrop) = self.settings_layers(p, window, cx);
             (backdrop, p, Some(layer))
@@ -1052,6 +1125,10 @@ impl Render for Host {
             (body, p, None)
         };
         let (interactive, backdrop) = if let Some(review) = self.save_review(p, window, cx) {
+            #[cfg(target_os = "macos")]
+            if let Some(dialog) = &self.dialog {
+                dialog.speech.retire();
+            }
             (review, Some(body))
         } else if let Some(dialog) = &self.dialog {
             (self.confirm_close(p, dialog, window, cx), Some(body))

@@ -207,6 +207,7 @@ pub struct OpenTab {
     pub id: OpenId,
     pub active: bool,
     pub modified: bool,
+    pub status: TabStatus,
     pub name: String,
     pub location: Option<String>,
     /// The complete path, or the lack of a saved destination.
@@ -429,6 +430,10 @@ fn open_tabs<'a>(
             modified: details
                 .as_ref()
                 .is_some_and(FileDetails::needs_confirmation),
+            status: details
+                .as_ref()
+                .map(TabStatus::from_details)
+                .unwrap_or_default(),
             full_path: details.as_ref().map(|d| d.destination_label().into()),
             name: details.map_or_else(|| labels::TITLE.into(), |d| d.identity.name),
             location: None,

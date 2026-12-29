@@ -3903,6 +3903,9 @@ fn parked_tab_mark_and_unsaved_filter_follow_protection_without_an_edit() {
     assert!(strip[0].modified && !strip[0].active);
     assert!(list.replace(w.items().map(|(id, s)| (id, s.details())), front));
     assert_eq!(list.rows().map(|row| row.id).collect::<Vec<_>>(), [note]);
+    let row = list.rows().next().expect("marked row");
+    assert_eq!(row.status, strip[0].status);
+    assert_eq!(row.status.label("bound"), "bound · Check before closing");
     put_file("bound", original);
     assert!(w.activate(note));
     assert!(recheck(&mut w));
@@ -4147,4 +4150,34 @@ fn an_answered_replace_cannot_start_after_the_bound_file_goes_missing() {
     ));
     assert!(w.writer().is_none());
     assert_eq!(on_disk("other").as_deref(), Some("theirs"));
+}
+
+#[test]
+fn a_protected_tab_changes_its_spoken_state_even_when_the_dot_stays() {
+    use pell_views::presentation::shell::{OpenState, OpenTabs, tabs};
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let note = w.active_id().expect("note");
+    take_file("bound");
+    assert!(recheck(&mut w));
+    let mut seen = OpenState::default();
+    let mut list = OpenTabs::default();
+    for (index, state) in [labels::CHECK_SAVE, labels::MODIFIED, labels::CHECK_SAVE]
+        .into_iter()
+        .enumerate()
+    {
+        let p = editor(w.active_mut());
+        if index == 1 {
+            insert(p, "edit");
+        } else if index == 2 {
+            p.source_command(&p.source_input().expect("source"), SourceCommand::Undo)
+                .expect("undo");
+        }
+        assert!(seen.changed(w.items(), note));
+        let strip = tabs(w.items().map(|(id, s)| (id, s.details())), note);
+        assert!(list.replace(w.items().map(|(id, s)| (id, s.details())), note));
+        let row = list.rows().next().expect("tab");
+        assert_eq!(row.status, strip[0].status);
+        assert_eq!(row.status.label("bound"), format!("bound · {state}"));
+        assert!(row.modified && strip[0].modified);
+    }
 }

@@ -1105,7 +1105,6 @@ impl FileJob {
                 job.draft.write = Some(WriteIdentity {
                     id: self.id,
                     owner: active,
-                    snapshot: job.draft.snapshot(),
                     ordinary: if job.kind == FileKind::Save {
                         job.replace.clone()
                     } else {

@@ -373,6 +373,7 @@ impl SaveRefusal {
     fn verified(
         &mut self,
         write: WriteIdentity,
+        snapshot: Snapshot,
         path: &Path,
         version: &DiskVersion,
         older_text: bool,
@@ -390,7 +391,7 @@ impl SaveRefusal {
             self.entries.push(SaveEntry {
                 owner: write.owner,
                 id: write.id,
-                snapshot: write.snapshot,
+                snapshot,
                 destination: path.to_owned(),
                 evidence: SaveEvidence::Unsettled {
                     version: version.clone(),
@@ -584,7 +585,6 @@ impl Presenter {
 pub(crate) struct WriteIdentity {
     pub id: u64,
     pub owner: OpenId,
-    pub snapshot: Snapshot,
     pub ordinary: Option<DiskVersion>,
     pub unchanged: bool,
 }
@@ -827,7 +827,6 @@ impl Presenter {
             let write = draft.write.unwrap_or_else(|| WriteIdentity {
                 id: 0,
                 owner: OpenId::new(),
-                snapshot: draft.target.snapshot,
                 ordinary: None,
                 unchanged: false,
             });
@@ -852,7 +851,7 @@ impl Presenter {
             e.session
                 .save_refusal
                 .get_or_insert_with(Default::default)
-                .verified(write, &path, version, older_text);
+                .verified(write, draft.target.snapshot, &path, version, older_text);
         } else if let Some(state) = &mut e.session.save_refusal {
             state.latest = None;
             state.retry = None;

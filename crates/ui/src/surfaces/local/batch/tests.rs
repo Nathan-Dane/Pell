@@ -294,3 +294,101 @@ fn pinned_and_fading_bands_share_a_pass_and_invalidate_on_scroll_or_opacity() {
         [Face::Image { .. }, Face::Opaque]
     ));
 }
+
+#[test]
+fn device_coverage_precedes_culling_and_replay_but_paths_keep_the_raw_clip() {
+    use crate::surfaces::Layer;
+    let viewport = area(16., 16.);
+    let raw = Bounds::from_corners(point(px(32.4), px(22.4)), point(px(48.1), px(44.1)));
+    let covered = Layer::cover(raw, 2.);
+    assert_eq!(
+        covered,
+        Bounds::from_corners(point(px(32.), px(22.)), point(px(48.5), px(44.5)))
+    );
+    assert_eq!(Layer::cover(covered, 2.), covered);
+    for extent in [size(px(0.), px(1.)), size(px(1.), px(-0.1))] {
+        assert!(Layer::cover(Bounds::new(raw.origin, extent), 2.).is_empty());
+    }
+    let mut cache = cache();
+    let mut face = request(16., 16.);
+    face.backdrop.blur = 2.;
+    for x in [32., 48.25] {
+        let fringe = Bounds::new(point(px(x), px(24.)), size(px(0.25), px(16.)));
+        let mut source = Source::new(viewport, 2.);
+        source.regions = Some(vec![fringe]);
+        source.capture(raw, viewport, |_| panic!("path outside the sample"));
+        source.capture(covered, viewport, |s| s.rect(viewport, 0, 1.));
+        assert!(
+            matches!(source.ink.as_slice(), [Ink::Clip(c), Ink::Rect(..)] if c.bounds == covered)
+        );
+        let faces = render(&mut cache, 0, &source, &[face]);
+        assert!(matches!(faces[0], Face::Image { .. }));
+    }
+}
+
+#[test]
+fn only_sampled_device_fringes_reject_a_face_and_break_reuse() {
+    use crate::surfaces::Layer;
+    let mut first = request(96., 96.);
+    first.scale = 1.3;
+    let mut second = request(400., 96.);
+    second.scale = first.scale;
+    let requests = [first, second];
+    let viewport = Bounds::new(point(px(0.), px(0.)), size(px(640.), px(320.)));
+    let mut cache = cache();
+    // At step 8 and nine padding cells the first tile reads x in [24, 248).
+    // Both raw masks miss it. Only their outward device edges cross into it.
+    for (left, right) in [(16., 23.95), (248.1, 260.)] {
+        let raw = Bounds::from_corners(point(px(left), px(100.)), point(px(right), px(120.)));
+        let covered = Layer::cover(raw, first.scale);
+        let mut source = Source::new(viewport, first.scale);
+        source.regions = Some(requests.iter().map(Request::reach).collect());
+        source.capture(raw, viewport, |s| s.rect(viewport, 0, 1.));
+        let faces = render(&mut cache, 0, &source, &requests);
+        assert!(matches!(faces.as_slice(), [Face::Clear, Face::Clear]));
+
+        source.capture(raw, viewport, |s| s.missing(viewport));
+        source.capture(covered, viewport, |s| s.rect(viewport, 0, 1.));
+        for passes in [1, 0] {
+            cache.blur.begin_frame();
+            cache.images.used = 0;
+            let faces = render(&mut cache, 0, &source, &requests);
+            assert!(matches!(
+                faces.as_slice(),
+                [Face::Image { .. }, Face::Clear]
+            ));
+            assert_eq!(cache.blur.passes, passes);
+        }
+        // Keep exactly the same ordered ink. Only the missing area changes.
+        source.capture(covered, viewport, |s| s.missing(viewport));
+        assert_eq!(source.missing, [raw, covered]);
+        let faces = render(&mut cache, 0, &source, &requests);
+        assert!(matches!(faces.as_slice(), [Face::Opaque, Face::Clear]));
+        assert!(cache.reuse[0].is_empty());
+    }
+}
+
+#[test]
+fn glyph_admission_can_change_inside_one_device_clip() {
+    use crate::surfaces::blur::tests::{Blocks, dense_row};
+    use crate::surfaces::local::Clip;
+    let mut cache = cache();
+    cache.blur = Blur::new(Arc::new(Blocks::default()));
+    let face = request(16., 16.);
+    let row = Arc::new(dense_row(0, 1));
+    let origin = point(px(32.25), px(24.));
+    // Both masks replay to 32.5, but only the second admits the first glyph.
+    for (right, visible, passes) in [(32.1, false, 0), (32.4, true, 1), (32.4, true, 0)] {
+        cache.blur.begin_frame();
+        cache.images.used = 0;
+        let mut source = Source::new(face.bounds, 2.);
+        source.regions = Some(vec![face.reach()]);
+        let raw = Bounds::from_corners(face.bounds.origin, point(px(right), px(56.)));
+        let clip = Clip::text(raw, 2.);
+        assert_eq!(clip.bounds.right(), px(32.5));
+        source.capture(clip, clip.bounds, |s| s.line(origin, px(24.), &row, 0));
+        let faces = render(&mut cache, 0, &source, &[face]);
+        assert_eq!(matches!(faces[0], Face::Image { .. }), visible);
+        assert_eq!(cache.blur.passes, passes);
+    }
+}

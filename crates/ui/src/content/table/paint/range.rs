@@ -142,7 +142,7 @@ fn layer(
                 builder.translate(origin);
                 if let Ok(path) = builder.build() {
                     let area = wash.bounds + origin;
-                    base.mark_base(window, area, |source| {
+                    base.mark_path(window, area, |source| {
                         if let Some(radius) = wash.radius {
                             source.rounded(area, radius, super::glass::ink(wash.ink));
                         } else {

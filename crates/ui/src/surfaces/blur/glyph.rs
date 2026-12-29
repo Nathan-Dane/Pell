@@ -90,6 +90,7 @@ impl Cache {
         // Keep mask admission atomic. A panel reserves the same cell work
         // as a solid quad and substitutes its tile only during replay.
         let mut clips = Vec::new();
+        let mut glyph_mask = None;
         let mut panels = Vec::new();
         for (i, primitive) in source.into_iter().enumerate() {
             if i >= 512 {
@@ -97,7 +98,10 @@ impl Cache {
             }
             budget.primitives = budget.primitives.checked_sub(1)?;
             match primitive {
-                Primitive::Clip(clip) => clips.push((draws.len(), clip.map(f32::from))),
+                Primitive::Clip(clip, raw) => {
+                    glyph_mask = raw;
+                    clips.push((draws.len(), clip.map(f32::from)));
+                }
                 Primitive::Panel(bounds, radius, color, image) => {
                     panels.push((draws.len(), radius, image));
                     draws.push(Draw::Rect(bounds.map(f32::from), color));
@@ -110,7 +114,9 @@ impl Cache {
                     height,
                     layout,
                     ink,
-                } => self.line(grid, budget, scale, origin, height, layout, ink, &mut draws)?,
+                } => self.line(
+                    grid, budget, scale, origin, height, layout, ink, glyph_mask, &mut draws,
+                )?,
             }
         }
         let text = &self.text;
@@ -166,6 +172,7 @@ impl Cache {
         height: Pixels,
         layout: &LineLayout,
         ink: Color,
+        glyph_mask: Option<Bounds<Pixels>>,
         draws: &mut Vec<Draw>,
     ) -> Option<()> {
         let baseline = origin.y + ((height - layout.ascent - layout.descent) / 2. + layout.ascent);
@@ -209,7 +216,15 @@ impl Cache {
             }
             budget.scan = budget.scan.checked_sub(run.glyphs.len())?;
             for glyph in &run.glyphs {
-                let x = f32::from(origin.x + glyph.position.x);
+                let left_edge = origin.x + glyph.position.x;
+                // GPUI paint_line tests the run's maximum box before applying
+                // the baseline offset and the sprite's device-pixel clip.
+                if glyph_mask.is_some_and(|mask| {
+                    !Bounds::new(point(left_edge, origin.y), bbox.size).intersects(&mask)
+                }) {
+                    continue;
+                }
+                let x = f32::from(left_edge);
                 if x + reach.width < left || x - reach.width > right {
                     continue;
                 }

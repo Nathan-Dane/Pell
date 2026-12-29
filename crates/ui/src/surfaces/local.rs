@@ -316,13 +316,39 @@ pub(crate) struct Source {
     stack: usize,
     ink: Vec<Ink>,
     regions: Option<Vec<Bounds<Pixels>>>,
-    mask: Option<Bounds<Pixels>>,
+    mask: Option<Clip>,
     viewport: Option<Bounds<Pixels>>,
     missing: Vec<Bounds<Pixels>>,
 }
 
+// GPUI admits glyphs against the raw mask, then clips their sprites to
+// whole device pixels. Paths and internal quadrant cuts stay fractional.
+#[derive(Clone, Copy, PartialEq)]
+struct Clip {
+    bounds: Bounds<Pixels>,
+    glyph_mask: Option<Bounds<Pixels>>,
+}
+
+impl From<Bounds<Pixels>> for Clip {
+    fn from(bounds: Bounds<Pixels>) -> Self {
+        Self {
+            bounds,
+            glyph_mask: None,
+        }
+    }
+}
+
+impl Clip {
+    fn text(mask: Bounds<Pixels>, scale: f32) -> Self {
+        Self {
+            bounds: Layer::cover(mask, scale),
+            glyph_mask: Some(mask),
+        }
+    }
+}
+
 enum Ink {
-    Clip(Bounds<Pixels>),
+    Clip(Clip),
     Panel(Bounds<Pixels>, f32, Color, Option<Arc<RenderImage>>),
     Rect(Bounds<Pixels>, Color),
     Line(Point<Pixels>, Pixels, Arc<LineLayout>, Color),
@@ -331,7 +357,7 @@ enum Ink {
 impl Ink {
     fn primitive(&self) -> Primitive<'_> {
         match self {
-            Self::Clip(bounds) => Primitive::Clip(*bounds),
+            Self::Clip(clip) => Primitive::Clip(clip.bounds, clip.glyph_mask),
             Self::Panel(bounds, radius, color, image) => {
                 Primitive::Panel(*bounds, *radius, *color, image.as_deref())
             }
@@ -363,11 +389,12 @@ impl Source {
 
     fn capture(
         &mut self,
-        mask: Bounds<Pixels>,
+        mask: impl Into<Clip>,
         bounds: Bounds<Pixels>,
         draw: impl FnOnce(&mut Self),
     ) {
-        let visible = bounds.intersect(&mask).intersect(&self.clip);
+        let mask = mask.into();
+        let visible = bounds.intersect(&mask.bounds).intersect(&self.clip);
         if !self.complete
             || visible.is_empty()
             || !self.regions.as_ref().is_some_and(|regions| {
@@ -403,8 +430,8 @@ impl Source {
             (bounds.bottom_left(), radii.bottom_left),
             (bounds.bottom_right(), radii.bottom_right),
         ] {
-            let part =
-                Bounds::from_corners(corner.min(&center), corner.max(&center)).intersect(&mask);
+            let part = Bounds::from_corners(corner.min(&center), corner.max(&center))
+                .intersect(&mask.bounds);
             self.capture(part, bounds, |source| {
                 source.rounded(bounds, radius.as_f32(), color)
             });
@@ -426,9 +453,9 @@ impl Source {
         }
         if self.viewport.replace(viewport).is_none() {
             let initial = self.clip;
-            self.ink.insert(0, Ink::Clip(initial));
+            self.ink.insert(0, Ink::Clip(initial.into()));
         }
-        self.push(|| Ink::Clip(clip));
+        self.push(|| Ink::Clip(clip.into()));
     }
 
     fn panel(
@@ -445,8 +472,18 @@ impl Source {
         self.push(|| Ink::Panel(bounds, radius, color, image));
     }
 
+    pub(crate) fn missing_clip(&mut self) {
+        if let Some(mask) = self.mask {
+            self.missing(mask.bounds);
+        } else {
+            self.complete = false;
+        }
+    }
+
     pub(crate) fn missing(&mut self, bounds: Bounds<Pixels>) {
-        let bounds = self.mask.map_or(bounds, |mask| bounds.intersect(&mask));
+        let bounds = self
+            .mask
+            .map_or(bounds, |mask| bounds.intersect(&mask.bounds));
         if bounds.is_empty() || self.missing.last() == Some(&bounds) {
             return;
         }
@@ -541,9 +578,50 @@ impl Layer {
         *coverage = Coverage::Recording(source);
     }
 
-    pub(crate) fn mark_base(
+    // Mirror Window::cover_bounds on the final, already intersected mask.
+    // Quad geometry itself uses nearest-pixel snapping instead.
+    pub(crate) fn cover(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
+        if bounds.is_empty() {
+            return Bounds::default();
+        }
+        Bounds::from_corners(
+            bounds
+                .origin
+                .map(|v| px((v.as_f32() * scale).floor() / scale)),
+            bounds
+                .bottom_right()
+                .map(|v| px((v.as_f32() * scale).ceil() / scale)),
+        )
+    }
+
+    pub(crate) fn mark_device(
         &self,
         window: &Window,
+        bounds: Bounds<Pixels>,
+        draw: impl FnOnce(&mut Source),
+    ) {
+        let mask = Self::cover(window.content_mask().bounds, window.scale_factor());
+        self.mark_base(window, mask.into(), bounds, draw);
+    }
+
+    pub(crate) fn mark_text(&self, window: &Window, draw: impl FnOnce(&mut Source)) {
+        let clip = Clip::text(window.content_mask().bounds, window.scale_factor());
+        self.mark_base(window, clip, clip.bounds, draw);
+    }
+
+    pub(crate) fn mark_path(
+        &self,
+        window: &Window,
+        bounds: Bounds<Pixels>,
+        draw: impl FnOnce(&mut Source),
+    ) {
+        self.mark_base(window, window.content_mask().bounds.into(), bounds, draw);
+    }
+
+    fn mark_base(
+        &self,
+        window: &Window,
+        mask: Clip,
         bounds: Bounds<Pixels>,
         draw: impl FnOnce(&mut Source),
     ) {
@@ -557,7 +635,7 @@ impl Layer {
                 source.complete = false;
                 return;
             }
-            source.capture(window.content_mask().bounds, bounds, draw);
+            source.capture(mask, bounds, draw);
         } else {
             *coverage = Coverage::Closed;
             frame.cache.borrow_mut().reuse = Default::default();
@@ -756,7 +834,7 @@ impl Layer {
                                     .dilate(shadow.spread_radius + shadow.blur_radius * 3.),
                             )
                         });
-                    base.mark_base(window, area, |source| source.missing(area));
+                    base.mark_device(window, area, |source| source.missing(area));
                 }
                 let steps = (drop.abs() * scale).round() as usize;
                 if steps == 0 {

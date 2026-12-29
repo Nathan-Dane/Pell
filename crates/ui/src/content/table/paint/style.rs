@@ -350,12 +350,14 @@ impl Art {
                 for (mut b, r) in self.shadows {
                     b.origin += area.origin;
                     for shadow in &shadows {
-                        let area = (b + shadow.offset).dilate(
-                            shadow.spread_radius
-                                + shadow.blur_radius * 3.
-                                + px(1. / window.scale_factor()),
+                        let shape = super::Layer::cover(
+                            (b + shadow.offset).dilate(shadow.spread_radius),
+                            window.scale_factor(),
                         );
-                        scene.mark_base(window, area, |source| source.missing(area));
+                        if !shape.is_empty() {
+                            let area = shape.dilate(shadow.blur_radius * 3.);
+                            scene.mark_device(window, area, |source| source.missing(area));
+                        }
                     }
                     window.paint_drop_shadows(b, r, &shadows);
                 }
@@ -384,7 +386,7 @@ impl Art {
                         }
                         for (mut path, paint, local) in joins {
                             let area = local + path_origin;
-                            scene.mark_base(window, area, |source| source.missing(area));
+                            scene.mark_path(window, area, |source| source.missing(area));
                             path.translate(path_origin);
                             window.paint_path(
                                 path.build().expect("rounded accent join"),

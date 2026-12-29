@@ -90,14 +90,17 @@ fn render(cache: &mut Cache, stack: usize, source: &Source, requests: &[Request]
         return faces;
     }
     let mut faces = vec![Face::Opaque; requests.len()];
+    let viewport = source.viewport.unwrap_or(source.clip);
+    // Skip faces already known to contain unsupported foreground. A mark
+    // outside the face may still reach its kernel at the selected resolution.
     let mut pending: Vec<_> = requests
         .iter()
         .map(|r| {
-            let reach = r.reach();
+            let visible = r.bounds.intersect(&viewport);
             !source
                 .missing
                 .iter()
-                .any(|area| !area.intersect(&reach).is_empty())
+                .any(|area| !area.intersect(&visible).is_empty())
         })
         .collect();
     for (i, key) in requests.iter().enumerate() {
@@ -121,7 +124,7 @@ fn render(cache: &mut Cache, stack: usize, source: &Source, requests: &[Request]
         }
         let Some(filtered) = blur.filter(
             &areas,
-            source.viewport.unwrap_or(source.clip),
+            viewport,
             source.scale,
             key.paper,
             key.backdrop.blur,
@@ -130,6 +133,15 @@ fn render(cache: &mut Cache, stack: usize, source: &Source, requests: &[Request]
             continue;
         };
         for (tile, j) in group.into_iter().enumerate() {
+            // Registration reach is conservative. Only the chosen grid knows
+            // which padded cells actually contribute to this particular face.
+            if source
+                .missing
+                .iter()
+                .any(|area| filtered.samples(tile, *area))
+            {
+                continue;
+            }
             let r = requests[j];
             faces[j] = match filtered.face(tile, r.fill, r.backdrop, r.limits) {
                 Output::Clear => Face::Clear,

@@ -1,5 +1,5 @@
 //! Reuse only a complete source and its entire ordered request list.
-use super::{Images, Ink, Source};
+use super::{Clip, Images, Ink, Source};
 use crate::surfaces::blur::Limits;
 use gpui::{Bounds, LineLayout, Pixels, Point, RenderImage};
 use pell_design::appearance::{Backdrop, Color};
@@ -30,7 +30,7 @@ pub(super) enum Face {
 // A shaped row never changes while shared. The weak reference reserves its
 // address, so an equal pointer is the same row, but lets its text go.
 enum Mark {
-    Clip(Bounds<Pixels>),
+    Clip(Clip),
     Panel(Bounds<Pixels>, f32, Color, Option<Weak<RenderImage>>),
     Rect(Bounds<Pixels>, Color),
     Line(Point<Pixels>, Pixels, Weak<LineLayout>, Color),

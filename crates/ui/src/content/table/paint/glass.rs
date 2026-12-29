@@ -11,7 +11,8 @@ pub(in crate::content::table) fn missing(base: &Layer) -> Canvas<()> {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
-            base.mark_base(window, bounds, |source| source.missing(bounds));
+            let bounds = Layer::cover(bounds, window.scale_factor());
+            base.mark_device(window, bounds, |source| source.missing(bounds));
         },
     )
     .absolute()
@@ -29,7 +30,7 @@ pub(in crate::content::table) fn rounded_fill(
         |_, _, _| (),
         move |bounds, (), window, _| {
             let bounds = snapped(window, bounds);
-            base.mark_base(window, bounds, |source| {
+            base.mark_device(window, bounds, |source| {
                 source.rounded(bounds, radius, Color { rgb, alpha })
             });
         },
@@ -57,20 +58,21 @@ pub(super) fn quad(base: &Layer, window: &Window, q: &PaintQuad) {
         return;
     }
     let b = snapped(window, q.bounds);
-    base.mark_base(window, b, |source| {
+    base.mark_device(window, b, |source| {
         let Some(fill) = q.background.as_solid() else {
             source.missing(b);
             return;
         };
+        let edges = q.border_widths;
+        // Reject the whole border before corners subdivide the clip.
+        if edges != gpui::Edges::default() && q.corner_radii != gpui::Corners::default() {
+            source.missing(b);
+            return;
+        }
         if fill.a > 0. {
             source.corners(b, q.corner_radii, ink(fill.to_rgb()));
         }
-        let edges = q.border_widths;
         if edges != gpui::Edges::default() {
-            if q.corner_radii != gpui::Corners::default() {
-                source.missing(b);
-                return;
-            }
             let stroke = |w: Pixels| {
                 if w == px(0.) {
                     w

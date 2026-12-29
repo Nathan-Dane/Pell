@@ -184,15 +184,14 @@ impl Element for Label {
     ) {
         self.text
             .paint(id, inspector, bounds, layout, prepaint, window, cx);
-        let mask = window.content_mask().bounds;
-        self.base.mark_base(window, mask, |source| {
+        self.base.mark_text(window, |source| {
             let lines = layout.line_layouts();
             let [line] = lines.as_slice() else {
-                source.missing(mask);
+                source.missing_clip();
                 return;
             };
             if !line.wrap_boundaries.is_empty() {
-                source.missing(mask);
+                source.missing_clip();
                 return;
             }
             let bounds = layout.bounds();
@@ -235,7 +234,7 @@ fn record_line(
     source.line_color(origin, height, line, color(style.color));
     if let Some(underline) = style.underline {
         if line.width <= px(0.) || underline.wavy {
-            source.missing(window.content_mask().bounds);
+            source.missing_clip();
             return;
         }
         let at = origin
@@ -283,11 +282,11 @@ pub(super) fn preview(
                     let origin = area.origin + gpui::point(x, px(0.));
                     let painted =
                         line.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
-                    base.mark_base(window, area, |source| {
+                    base.mark_text(window, |source| {
                         if painted.is_ok() {
                             record_line(source, window, origin, height, line, opacity);
                         } else {
-                            source.missing(area);
+                            source.missing_clip();
                         }
                     });
                 };

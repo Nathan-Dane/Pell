@@ -7,7 +7,7 @@ use pell_design::appearance::{Backdrop, Color};
 mod glyph;
 
 pub(crate) enum Primitive<'a> {
-    Clip(Bounds<Pixels>),
+    Clip(Bounds<Pixels>, Option<Bounds<Pixels>>),
     Panel(Bounds<Pixels>, f32, Color, Option<&'a gpui::RenderImage>),
     Rect(Bounds<Pixels>, Color),
     Line {
@@ -472,6 +472,7 @@ impl Grid {
             })
             .collect();
         let mut output = Filtered {
+            clips: self.clips,
             tiles: self.tiles,
             active,
             paper: self.paper,
@@ -526,6 +527,7 @@ fn convolve(
 }
 
 pub(super) struct Filtered {
+    clips: Vec<Bounds<f32>>,
     tiles: Vec<Tile>,
     active: Vec<bool>,
     paper: Rgb,
@@ -534,6 +536,10 @@ pub(super) struct Filtered {
 }
 
 impl Filtered {
+    pub(super) fn samples(&self, index: usize, area: Bounds<Pixels>) -> bool {
+        !self.clips[index].intersect(&area.map(f32::from)).is_empty()
+    }
+
     pub(super) fn face(
         &self,
         index: usize,

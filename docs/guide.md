@@ -88,8 +88,10 @@ If you cancel or the file fails to open, focus moves to **Open…** beside
 so it is never saved, counted or selected, and it disappears
 with the first character, including one still being composed.
 The note's name appears in a tab at the top of the window, even when it is the
-only one. A dot marks unsaved edits. Use **+** after the tabs to create another
-note or open a file. Choose **Files** at the left to
+only one. A dot marks unsaved edits, a save Pell could not confirm or an
+[unavailable original](#save-without-losing-either-version). It can stay after
+Undo and while you work in another tab. Use **+** after the tabs to create
+another note or open a file. Choose **Files** at the left to
 [browse a folder](#browse-a-folder) beside the note.
 When tabs run out of room, the arrow beside **+** opens a list of every open
 tab below it. It counts the hidden tabs if there is space
@@ -100,7 +102,7 @@ for its full name and path. An unsaved draft shows **No saved destination**.
 Opening the same recognized file again activates its tab.
 
 Closing the last tab leaves the window open with **New note** and **Open…**.
-If that note has unsaved edits, Pell asks first, and Cancel returns to it.
+If the tab has a dot, Pell asks first. **Cancel** returns to the note.
 Choose a button or use its shortcut to continue. A file that is still opening
 or could not be opened shows a message there, and Escape clears a failure. The
 middle of a long file name is left out.
@@ -108,7 +110,9 @@ Files is hidden until you have a note again. It then returns as you left it,
 with the same width and search. Press Ctrl+W or ⌘W again to close the empty
 window, even while a file is opening. That file is then not opened. Holding the
 keys down after closing the last tab does not close the window. The window's
-own close button still closes the whole window, after asking about unsaved edits.
+own close button still closes the whole window. Pell asks about each marked tab
+before closing any of them. **Cancel** keeps all the tabs open and returns to
+the tab you started from. Any saves you completed along the way still count.
 
 Tabs with the same file name also show the folder. If the folders have the same
 name too, the ones around them appear until the tabs differ. When there is too little room,
@@ -134,7 +138,7 @@ button is gone.
 The **File** icon at the right shows the current name, folder and save state,
 followed by Save, Save As, **File details** and Close tab. Details shows the full
 path and [what Pell knows about the file](#check-file-details). A dot on the
-icon marks unsaved edits. An exclamation mark in the warning color means that
+icon matches the tab's dot unless an exclamation mark takes its place. That means
 Pell [found the file changed or missing on
 disk](#save-without-losing-either-version). On Windows, File is hidden in full
 screen and when the system draws the title bar. Use **More** or **+** for Save,
@@ -149,8 +153,8 @@ For example, Save As and Close tab return once files finish opening. An open
 menu updates as the window or its files change. When the window gets too narrow
 for the active title, inactive tabs hide first. File then moves into More,
 followed by **+**. More lists the commands of each hidden button, and keyboard
-shortcuts keep working. The dot on File is hidden with it, but the tab still
-marks unsaved edits and a file that changed on disk still shows its message.
+shortcuts keep working. The tab still shows its dot and a file that changed on
+disk still shows its message.
 Escape closes the menu and returns to More. Undo and Redo return to the text.
 
 You can open another file while the first loads. Keep typing or switch
@@ -199,7 +203,8 @@ Three lists open from the header. **All actions**, in More, links to each of the
   arrow beside **+** opens it too.
 - **Recent** remembers up to 20 files opened or saved in this window. **+** shows
   the latest three, and links to the list when there are more.
-- **Unsaved tabs** lists open tabs with unsaved changes. It is also in **+**.
+- **Unsaved tabs** lists every tab with a dot, including files that need a check
+  before closing. It is also in **+**.
 
 Neither **Recent** nor **Unsaved tabs** restores discarded work after the app
 closes. If you see a prompt to discard changes, choose **Cancel** to return to
@@ -608,11 +613,39 @@ system picker offers **Replace**. If the name is taken, choose another one.
 Cancel keeps the draft open. Canceling a close request does not stop a write
 that has already started.
 
-If Pell cannot confirm a save, check each named file before closing. A later
-save names the file just saved and lists earlier saves to check, even when
-you saved to the same file again. The warning belongs to the open tab.
-Closing the tab after saving a copy can lose that reminder without another
-question.
+### Check before closing
+
+If the tab still has a dot after saving or undoing your edits, check the files
+listed in the close question. Scroll long names and lists with Page Up and Page
+Down. Screen readers get the full paths and the reason for each one.
+
+- **Pell couldn't confirm whether your changes were saved.** Check the file
+  before relying on it. If it still holds the version Pell started with, a
+  successful **Save** there can clear this warning, even with no new edits.
+- **Pell wrote the file but couldn't confirm it was safely stored.** The text
+  matched when Pell checked it. The disk still needs to confirm the save.
+  Choose **Try again** to save the current text to that file. If the text
+  already matches, Pell can verify it again without rewriting it. A disk that
+  cannot confirm saves can leave the dot in place every time. On Windows,
+  confirmation does not guarantee that the file will survive a power loss.
+- **The original file is unavailable.** The open tab may hold the last copy.
+  A different file at that path, even with identical text, does not clear
+  this warning. Reconnect the disk or put the original back so Pell can check
+  it again. A successful save to the original or a new file also resolves
+  this part of the warning.
+
+**Try again** is available when the note has a file it can save to. For any of
+these warnings, **Save As** only creates a new file. If a name is taken, choose
+another. The new file becomes the destination for **Save**, even if the disk
+has yet to confirm it. A copy cannot confirm an earlier save to another file
+or give Pell permission to replace it. If a file still needs checking after
+a save, Pell asks again with the note's current name.
+
+**Cancel** keeps the note open. **Discard** gives up unsaved edits and the
+reminders for that tab. Pell keeps no recovery copy and leaves the listed files
+alone.
+
+### Other save questions
 
 - **Modified after saving?** If you kept typing while a save ran, the file
   contains the earlier draft. Save again to include the newer edits.
@@ -623,10 +656,9 @@ question.
   versions have the same text, the comparison says so. Pell does not tell you
   what else about the file changed. See
   [what differs](#see-what-differs) for how to read the comparison.
-- **Missing on disk?** The file was moved, renamed or deleted. Save As with the
-  same name creates it again, and never replaces a file that has appeared there.
-  Moving the original back lets Save work again, also from the question Pell asks
-  when you close.
+- **Missing on disk?** If the old name is free, Save As can create the file
+  again there. If a save found the file missing, the disk message can remain
+  until you save even after a check finds the original and clears the dot.
 - **Cannot compare that file?** Save As found a file that is too large or is not
   plain UTF-8 text. Pell leaves it alone. Choose another name.
 - **Cannot save over that item?** The name belongs to a link, a folder or another
@@ -637,11 +669,8 @@ question.
   access and save again, or use Save As in another folder.
 - **Busy?** Wait briefly and retry. A refused edit was not applied. A refused
   save leaves the draft in memory.
-- **Closing with unsaved edits?** Save and confirm that it succeeded, or
-  cancel. Discard gives up the unsaved changes. The question shows the file's
-  whole name once, with its folder below. If a very long name does not fit,
-  scroll it with Page Up and Page Down. Screen readers get the full path. While
-  saving, Pell names the destination only if it is a different file, and adds its
+- **Closing with unsaved edits?** Save the current text or cancel. While saving,
+  Pell names the destination if it differs from the open file and adds its
   folder if that differs too. If another open file has the same name, or the two
   folders do, the folders around them appear until they differ.
 

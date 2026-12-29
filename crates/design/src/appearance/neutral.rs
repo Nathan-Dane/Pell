@@ -65,6 +65,7 @@ const fn palette(scheme: ColorScheme, accent: Accent, high: bool) -> Palette {
         | soft_channel(colors.soft, 8, base)
         | soft_channel(colors.soft, 0, base);
     Palette {
+        scheme,
         paper: if light { 0xffffff } else { 0x171717 },
         card: if light { 0xffffff } else { 0x262626 },
         ink,

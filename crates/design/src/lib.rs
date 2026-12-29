@@ -15,6 +15,7 @@ pub const SOURCE_LINE_HEIGHT: f32 = 24.;
 
 #[derive(Clone, Copy)]
 pub struct Palette {
+    pub scheme: appearance::ColorScheme,
     pub paper: u32,
     pub card: u32,
     pub ink: u32,
@@ -38,11 +39,49 @@ pub struct Palette {
     pub selection: u32,
 }
 
+impl Palette {
+    /// Opaque background for the current row in a list.
+    pub fn current_row(&self) -> u32 {
+        match self.scheme {
+            appearance::ColorScheme::Light => self.selection,
+            appearance::ColorScheme::Dark => self.accent_soft,
+        }
+    }
+}
+
 pub use appearance::{DARK, LIGHT};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_row_follows_scheme_and_accent() {
+        use appearance::{Accent, ColorScheme, Theme};
+
+        for accent in [
+            Accent::Lagoon,
+            Accent::Ember,
+            Accent::Rose,
+            Accent::Fern,
+            Accent::Nether,
+        ] {
+            for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+                let p = Theme {
+                    scheme,
+                    accent,
+                    ..Theme::default()
+                }
+                .palette();
+                let expected = match scheme {
+                    ColorScheme::Light => p.selection,
+                    ColorScheme::Dark => p.accent_soft,
+                };
+                assert_eq!(p.current_row(), expected);
+                contrast(p.ink, p.current_row(), 4.5);
+            }
+        }
+    }
 
     fn luminance(color: u32) -> f64 {
         let channel = |shift: u32| {

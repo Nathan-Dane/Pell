@@ -176,7 +176,8 @@ fn cancelled_quit_keeps_abandoned_slots_until_reply() {
     assert_eq!(w.resolve_open(1, false), None);
     assert!(w.reserve_open(9));
     assert_eq!(w.resolve_open(1, false), None);
-    assert!(!w.reserve_open(10));
+    // Probe capacity without withdrawing the focus claim of Open 9.
+    assert!(!w.reserve_read(10, false));
     assert_eq!(w.resolve_open(9, true), Some(true));
     assert!(!w.reserve_write(10));
     assert_eq!(w.resolve_open(9, false), Some(true));

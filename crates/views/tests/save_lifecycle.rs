@@ -5113,6 +5113,78 @@ fn assert_system_path(w: &mut WindowSessions, path: &str, focus: bool) {
     );
 }
 
+fn check_retired_system_open(retire: fn(&mut WindowSessions, OpenWork) -> Option<OpenWork>) {
+    for close in [false, true] {
+        let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+        for path in ["retired", "later"] {
+            install(path, INITIAL);
+            assert!(w.queue_system_open(path.into()));
+        }
+        let head = w.start_system_open().expect("head");
+        let later = w.start_system_open().expect("later").execute(FILES);
+        let id = later.generation();
+        assert!(w.stage_system_reply(later).is_none());
+        let late = retire(&mut w, head);
+        if close {
+            checked_close(&mut w, CloseScope::Window, 0);
+            w.cancel_close();
+            assert_system_path(&mut w, "later", false);
+        } else {
+            assert!(
+                matches!(w.next_system_result(), Some((generation, OpenResult::Opened(_, true))) if generation == id)
+            );
+        }
+        assert!(w.next_system_result().is_none());
+        assert!(w.start_system_open().is_none());
+        assert!(!w.opening());
+
+        for index in 0..9 {
+            assert!(w.queue_system_open(index.to_string().into()));
+        }
+        let running: Vec<_> = std::iter::from_fn(|| w.start_system_open()).collect();
+        assert_eq!(running.len(), if late.is_some() { 7 } else { 8 });
+        if let Some(work) = late {
+            let reply = w
+                .stage_system_reply(work.execute(FILES))
+                .expect("cancelled generation");
+            assert!(matches!(w.finish_open(reply), OpenResult::Ignore));
+            assert!(w.start_system_open().is_some());
+        }
+        assert!(w.start_system_open().is_none());
+    }
+}
+
+#[test]
+fn retired_system_open_cancelled_in_flight() {
+    check_retired_system_open(|w, head| {
+        assert!(w.cancel_open(head.generation()));
+        assert!(!w.cancel_open(head.generation()));
+        Some(head)
+    });
+}
+
+#[test]
+fn retired_system_open_cancelled_after_staging() {
+    check_retired_system_open(|w, head| {
+        let id = head.generation();
+        assert!(w.stage_system_reply(head.execute(FILES)).is_none());
+        assert!(w.cancel_open(id));
+        assert!(!w.cancel_open(id));
+        None
+    });
+}
+
+#[test]
+fn retired_system_open_failed_without_reply() {
+    check_retired_system_open(|w, head| {
+        assert!(matches!(
+            w.fail_open(head.generation(), "retired".into()),
+            OpenResult::Failed(path, FileError::Read) if path == Path::new("retired")
+        ));
+        None
+    });
+}
+
 #[test]
 fn only_an_unresolved_system_handoff_returns_to_the_queue() {
     let _guard = CLOSE_READERS.lock().expect("close readers");

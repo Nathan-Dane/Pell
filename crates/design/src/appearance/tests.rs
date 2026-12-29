@@ -108,7 +108,7 @@ fn theme_axes_change_independently() {
 
     let menu = theme.surface(SurfaceRole::Menu);
     let shape = ShapeProfile {
-        surface_radius: 10.,
+        surface_radius: 9.,
         ..theme.shape
     };
     let changed = Theme { shape, ..theme };
@@ -116,8 +116,8 @@ fn theme_axes_change_independently() {
         changed.surface(SurfaceRole::Menu),
         SurfaceRecipe {
             geometry: Geometry {
-                radius: 10.,
-                inset: 5.
+                radius: 9.,
+                inset: 4.
             },
             ..menu
         }
@@ -173,15 +173,15 @@ fn default_geometry_matches_the_kit_scale() {
     let window = theme.surface(SurfaceRole::Window);
     assert_eq!(
         (island.radius, island.inset, island.inner_radius()),
-        (12., 4., 8.)
+        (10., 4., 6.)
     );
     assert_eq!(
         (menu.radius, menu.inset, menu.inner_radius()),
-        (12., 5., 7.)
+        (10., 4., 6.)
     );
-    assert_eq!(theme.surface(SurfaceRole::Field).geometry.radius, 8.);
+    assert_eq!(theme.surface(SurfaceRole::Field).geometry.radius, 7.);
     assert_eq!(theme.surface(SurfaceRole::Card).geometry.inset, 12.);
-    assert_eq!(theme.surface(SurfaceRole::Dialog).geometry.radius, 20.);
+    assert_eq!(theme.surface(SurfaceRole::Dialog).geometry.radius, 14.);
     assert_eq!(
         (window.geometry.radius, window.border, window.shadow),
         (0., None, None)
@@ -504,7 +504,7 @@ fn files_rows_have_distinct_inset_edges_and_docks_have_one_inside_rule() {
 }
 
 #[test]
-fn the_sidebar_changes_only_the_tint_and_inset_of_an_island() {
+fn the_sidebar_uses_panel_geometry_and_island_elevation() {
     for scheme in [ColorScheme::Light, ColorScheme::Dark] {
         for borders in [
             BorderPolicy::Subtle,
@@ -528,7 +528,7 @@ fn the_sidebar_changes_only_the_tint_and_inset_of_an_island() {
                 },
                 island
             );
-            assert_eq!(space.geometry.radius, island.geometry.radius);
+            assert_eq!(space.geometry.radius, 12.);
             let sheet = theme.surface(SurfaceRole::SpaceSheet);
             assert_eq!(sheet, space);
             if borders == BorderPolicy::HighContrast {

@@ -257,6 +257,7 @@ impl Scene<'_> {
                 .when_some(entry.unavailable, |b, reason| b.aria_description(reason))
                 .px(px(8.))
                 .flex_none()
+                .min_h_0()
                 .h(px(layout::item_height(self.style.touch)))
                 .when(face.active, |b| b.bg(rgb(p.selected)))
                 .when(face.enabled, |b| b.hover(|b| b.bg(rgb(p.hover))))

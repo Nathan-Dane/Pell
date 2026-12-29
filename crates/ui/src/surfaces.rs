@@ -369,17 +369,17 @@ mod tests {
             };
             for (role, radius) in [
                 (SurfaceRole::Window, 0.),
-                (SurfaceRole::Island, 12.),
+                (SurfaceRole::Island, 10.),
                 (SurfaceRole::Space, 12.),
                 (SurfaceRole::SpaceSheet, 12.),
-                (SurfaceRole::Popup, 12.),
-                (SurfaceRole::Menu, 12.),
-                (SurfaceRole::Dialog, 20.),
+                (SurfaceRole::Popup, 10.),
+                (SurfaceRole::Menu, 10.),
+                (SurfaceRole::Dialog, 14.),
                 (SurfaceRole::Sheet, 0.),
                 (SurfaceRole::Card, 12.),
                 (SurfaceRole::FileRow { active: true }, 9.),
                 (SurfaceRole::FileRow { active: false }, 9.),
-                (SurfaceRole::SelectedTab, 8.),
+                (SurfaceRole::SelectedTab, 7.),
             ] {
                 let expected = theme.surface(role);
                 let recipe = recipe(Palette::for_scheme(scheme), role);
@@ -590,7 +590,7 @@ mod tests {
             let stroke = face.focus.expect("enabled menu focus");
             let outline = focus_quad(bounds, face.radius, stroke);
             assert_eq!(outline.bounds, bounds);
-            assert_eq!(outline.corner_radii, gpui::Corners::from(px(7.)));
+            assert_eq!(outline.corner_radii, gpui::Corners::from(px(6.)));
             assert_eq!(outline.border_widths, gpui::Edges::from(px(2.)));
             assert_eq!(outline.border_color, Hsla::from(gpui::rgb(rgb)));
             assert_eq!(

@@ -4,9 +4,9 @@ pub mod placement;
 pub mod table;
 
 pub const CONTROL_HEIGHT: f32 = 32.;
-pub const CONTROL_RADIUS: f32 = 8.;
+pub const CONTROL_RADIUS: f32 = 7.;
 pub const ISLAND_INSET: f32 = 4.;
-pub const ISLAND_RADIUS: f32 = 12.;
+pub const ISLAND_RADIUS: f32 = 10.;
 pub const LABEL_SIZE: f32 = 13.;
 pub const NOTE_SIZE: f32 = 17.;
 pub const NOTE_LINE_HEIGHT: f32 = 27.;

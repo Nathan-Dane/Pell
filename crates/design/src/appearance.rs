@@ -21,12 +21,12 @@ pub const ICON_WEIGHT: f32 = 600.;
 pub const MENU_ROW_HEIGHT: f32 = CONTROL_HEIGHTS[1];
 pub const COARSE_MENU_ROW_HEIGHT: f32 = CONTROL_HEIGHTS[3];
 pub const MENU_GROUP_GAP: f32 = 7.;
-pub const MENU_INSET: f32 = 5.;
+pub const MENU_INSET: f32 = 4.;
 pub const SPACE_INSET: f32 = 5.;
 /// Keeps a quiet scroll indicator at 3:1 or more on the surfaces that scroll.
 pub const SCROLL_THUMB_OPACITY: f32 = 0.7;
 pub const MENU_ROW_PADDING: f32 = SPACING[3];
-pub const DIALOG_INSET: f32 = 18.;
+pub const DIALOG_INSET: f32 = 16.;
 pub const COMPACT_DIALOG_INSET: f32 = 16.;
 pub const COMPACT_DIALOG_MAX_WIDTH: f32 = 480.;
 
@@ -89,7 +89,7 @@ impl Default for ShapeProfile {
         Self {
             control_radius: crate::CONTROL_RADIUS,
             surface_radius: crate::ISLAND_RADIUS,
-            dialog_radius: 20.,
+            dialog_radius: 14.,
         }
     }
 }
@@ -358,6 +358,12 @@ impl Theme {
     fn surface_recipe(self, role: SurfaceRole, translucent: bool) -> SurfaceRecipe {
         use SurfaceRole::*;
 
+        // The larger panel keeps the same inner arc as its controls.
+        let panel_radius = if self.shape.surface_radius == 0. {
+            0.
+        } else {
+            self.shape.control_radius + SPACE_INSET
+        };
         let (radius, inset, border, elevation) = match role {
             // The window recipe paints the client fill. The OS owns the frame.
             Window => (0., 0., None, Elevation::Flat),
@@ -368,7 +374,7 @@ impl Theme {
                 Elevation::Island,
             ),
             Space | SpaceSheet => (
-                self.shape.surface_radius,
+                panel_radius,
                 SPACE_INSET,
                 Some(BorderRole::Surface),
                 Elevation::Island,
@@ -393,15 +399,10 @@ impl Theme {
                 Some(BorderRole::Overlay),
                 Elevation::Dialog,
             ),
-            Card => (
-                self.shape.surface_radius,
-                12.,
-                Some(BorderRole::Entity),
-                Elevation::Flat,
-            ),
+            Card => (panel_radius, 12., Some(BorderRole::Entity), Elevation::Flat),
             FileRow { .. } => (
                 // The row is 9 px on the standard profile and square on the square profile.
-                (self.shape.surface_radius - 3.).max(0.),
+                (panel_radius - 3.).max(0.),
                 0.,
                 Some(BorderRole::Entity),
                 Elevation::Flat,

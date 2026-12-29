@@ -110,7 +110,7 @@ pub(crate) fn attention_heading(
                 .whitespace_normal()
                 .child(
                     heading(title)
-                        .text_size(px(19.))
+                        .text_size(px(17.))
                         .line_height(px(23.37))
                         .font_weight(FontWeight::SEMIBOLD),
                 )

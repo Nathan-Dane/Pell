@@ -106,11 +106,7 @@ impl Scene<'_> {
                 .top(edge)
                 .bottom(edge)
                 .rounded(px(7.))
-                .bg(rgb(if self.high_contrast() {
-                    p.selected
-                } else {
-                    p.card
-                }))
+                .bg(rgb(p.selected))
                 .shadow_sm()
         });
         self.well("settings-options")

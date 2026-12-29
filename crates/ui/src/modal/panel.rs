@@ -120,8 +120,7 @@ impl Shell {
         } else {
             4. * (1. - self.alpha)
         };
-        let mut face = surfaces::recipe(self.palette, SurfaceRole::Dialog);
-        face.geometry.radius = 20.;
+        let face = surfaces::recipe(self.palette, SurfaceRole::Dialog);
         let card = div().id("panel-card");
         let card = if layer.enabled() {
             surfaces::Layer::dialog(

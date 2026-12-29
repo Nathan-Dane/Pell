@@ -37,9 +37,9 @@ impl ModalPanel {
         let (margin, rail, cap, pad) = if width < 600. {
             (8., 0., 404., 18.)
         } else if width < 820. {
-            (16., 172., 470., 22.)
+            (16., 184., 470., 22.)
         } else {
-            (28., 210., 470., 34.)
+            (28., 184., 470., 34.)
         };
         let w = (width - 2. * margin).clamp(0., 780.);
         let h = (height - clearance - margin).clamp(0., cap);
@@ -76,10 +76,10 @@ fn modal_sizes_preserve_the_rail_and_touch_thresholds() {
     for (width, card, rail, pad, height) in [
         (430., 414., 0., 18., 404.),
         (599., 583., 0., 18., 404.),
-        (600., 568., 172., 22., 470.),
-        (819., 780., 172., 22., 470.),
-        (820., 764., 210., 34., 470.),
-        (1200., 780., 210., 34., 470.),
+        (600., 568., 184., 22., 470.),
+        (819., 780., 184., 22., 470.),
+        (820., 764., 184., 34., 470.),
+        (1200., 780., 184., 34., 470.),
     ] {
         let panel = ModalPanel::fit(width, 900.);
         assert_eq!(

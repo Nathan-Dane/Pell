@@ -278,7 +278,7 @@ mod tests {
             );
 
             let quiet = theme.menu_row(ControlRole::Normal);
-            assert_eq!(quiet.radius, 7.);
+            assert_eq!(quiet.radius, 6.);
             assert_eq!(quiet.fill.alpha, 0.);
             assert_eq!(quiet.hover, Color::hex(hover));
             assert_eq!(quiet.pressed, Color::hex(press));

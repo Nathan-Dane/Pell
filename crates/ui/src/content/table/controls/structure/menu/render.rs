@@ -333,7 +333,8 @@ impl Menu {
             .flex()
             .flex_col()
             .size_full();
-        let mut height = 16.;
+        let inset = pell_design::appearance::MENU_INSET;
+        let mut height = 2. * inset;
         for (i, &line) in self.lines.iter().enumerate() {
             height += line.height();
             body = match line {
@@ -413,7 +414,7 @@ impl Menu {
                     .top(px(y.clamp(8., (h - height - 8.).max(8.))))
                     .w(px(width))
                     .h(px(height))
-                    .p(px(8.))
+                    .p(px(inset))
                     .text_color(rgb(p.ink))
                     .occlude()
                     .on_any_mouse_down(|_, _, cx| cx.stop_propagation())

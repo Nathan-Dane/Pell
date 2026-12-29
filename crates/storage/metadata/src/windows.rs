@@ -113,3 +113,61 @@ fn security_descriptor(handle: HANDLE) -> io::Result<Vec<u8>> {
 fn unsupported(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message)
 }
+
+/// Open a normal sibling with the right to dispose of this exact object.
+pub fn create_stage(path: &std::path::Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, GENERIC_WRITE},
+        Storage::FileSystem::DELETE,
+    };
+    File::options()
+        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+/// Return the normalized name of the held object, even if it was moved.
+pub fn stage_name(file: &File) -> io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut name = vec![0u16; 32768];
+    // SAFETY: The file stays open and the capacity is in writable UTF-16 units.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+            0,
+        )
+    };
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize >= name.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(std::ffi::OsString::from_wide(&name[..len as usize]).into())
+}
+
+/// Mark only the held stage for deletion when the last handle closes.
+pub fn delete_stage(file: &File) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: The open handle and initialized input remain live throughout the call.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            ptr::from_ref(&disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}

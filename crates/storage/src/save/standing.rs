@@ -65,19 +65,17 @@ impl Version {
         let parent = match directory(parent_path(&self.path)?) {
             // Our own refusal, so a link or a file now stands for a folder. The
             // system can use the same kind for a failure that proves nothing.
-            Err(error)
-                if error.kind() == ErrorKind::Unsupported && error.raw_os_error().is_none() =>
-            {
+            Err(error) if refused_kind(&error) => {
                 return Ok(None);
             }
             other => other?,
         };
         let metadata = fs::symlink_metadata(&self.path)?;
-        if parent != *self.parent || !metadata.is_file() || is_link(&metadata) {
+        if !parent.same(&self.parent)? || !metadata.is_file() || is_link(&metadata) {
             return Ok(None);
         }
         let file = Handle::from_file(no_follow_options().open(&self.path)?)?;
-        Ok((file == *self.file).then_some(file))
+        Ok(file.same(&self.file)?.then_some(file))
     }
 
     fn keeps_metadata(&self, file: &File) -> io::Result<bool> {

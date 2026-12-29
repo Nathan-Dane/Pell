@@ -128,3 +128,54 @@ impl<'a> Resolution<'a> {
         Ok(found)
     }
 }
+
+#[cfg(test)]
+#[test]
+fn save_as_refuses_unresolved_open_file_identity() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let bound = dir.join("open");
+    let selected = dir.join("selected");
+    std::fs::write(&bound, "ours")?;
+    std::fs::write(&selected, "theirs")?;
+    let host = CheckedFiles::Native;
+    let version = host.probe(&bound)?;
+    let tabs = [(OpenId::new(), OpenTarget::new(bound.clone(), Some(version)))];
+    std::fs::rename(&bound, dir.join("moved"))?;
+    std::fs::create_dir(&bound)?;
+    assert_eq!(
+        Resolution::new(&selected, &tabs, Intent::Write { bound: None }).execute(host),
+        Err(ResolveError::Unverified)
+    );
+    assert_eq!(std::fs::read(selected)?, b"theirs");
+    Ok(())
+}
+
+#[cfg(all(test, feature = "test-support"))]
+#[test]
+fn save_as_refuses_mixed_evidence_from_either_comparison() {
+    use super::Fixture;
+    use std::io::ErrorKind;
+    let tabs = [(
+        OpenId::new(),
+        OpenTarget::new("open".into(), Some(DiskVersion::fixture("ours", 1))),
+    )];
+    for bound_fails in [true, false] {
+        let host = CheckedFiles::Fixture(Fixture {
+            same_destination: if bound_fails {
+                |_, _| Err(ErrorKind::Unsupported.into())
+            } else {
+                |_, _| Ok(false)
+            },
+            same_object: |_, _| Err(ErrorKind::Unsupported.into()),
+            probe: |_| panic!("unexpected probe"),
+            create: |_, _| panic!("unexpected create"),
+            replace: |_, _, _| panic!("unexpected replace"),
+        });
+        assert_eq!(
+            Resolution::new(Path::new("selected"), &tabs, Intent::Write { bound: None })
+                .execute(host),
+            Err(ResolveError::Unverified)
+        );
+    }
+}

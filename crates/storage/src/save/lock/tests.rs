@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+fn held_lock(path: &Path) -> io::Result<super::Handle> {
+    super::Handle::strict(fs::File::open(path)?)
+}
+
 #[test]
 fn only_changed_settings_take_a_persistent_lock() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
@@ -24,9 +28,9 @@ fn only_changed_settings_take_a_persistent_lock() -> io::Result<()> {
     );
     assert!(!sibling.try_exists()?);
     let third = replace_settings(&path, &second, "third")?;
-    let original = same_file::Handle::from_path(&sibling)?;
+    let original = held_lock(&sibling)?;
     replace_settings(&path, &third, "fourth")?;
-    assert_eq!(original, same_file::Handle::from_path(&sibling)?);
+    assert!(original.same(&held_lock(&sibling)?)?);
     assert_eq!(fs::metadata(sibling)?.len(), 0);
     assert_eq!(fs::read_dir(dir)?.count(), 2);
     Ok(())
@@ -68,7 +72,7 @@ fn foreign_entries_are_never_replaced() -> io::Result<()> {
     fs::write(&target, "")?;
     fs::hard_link(&target, &sibling)?;
     refuse();
-    assert!(same_file::is_same_file(&target, &sibling)?);
+    assert!(held_lock(&target)?.same(&held_lock(&sibling)?)?);
     #[cfg(unix)]
     {
         fs::remove_file(&sibling)?;
@@ -239,7 +243,7 @@ fn killed_process_releases_lock_without_publishing() -> io::Result<()> {
     let before = create(&path, "first")?;
     let mut child = Holder::start(&dir)?;
     let sibling = dir.join("prefs.lock");
-    let held = same_file::Handle::from_path(&sibling)?;
+    let held = held_lock(&sibling)?;
     child.0.kill()?;
     child.finish(true)?;
     assert_eq!(fs::read_to_string(&path)?, "first");
@@ -249,7 +253,7 @@ fn killed_process_releases_lock_without_publishing() -> io::Result<()> {
         Err(TryLockError::WouldBlock) => Ok(false),
         Err(TryLockError::Error(error)) => Err(error),
     })?;
-    assert_eq!(held, same_file::Handle::from_path(sibling)?);
+    assert!(held.same(&held_lock(&sibling)?)?);
     assert_eq!(fs::read_to_string(path)?, "parent");
     Ok(())
 }

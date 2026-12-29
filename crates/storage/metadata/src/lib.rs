@@ -13,6 +13,8 @@ pub use unix::{check_private, check_unix};
 #[cfg(windows)]
 pub use windows::folder::{Folder, FolderEntry};
 #[cfg(windows)]
-pub use windows::identity::{FileIdentity, FileIdentity as FolderIdentity, identity};
+pub use windows::identity::{
+    FileIdentity, FileIdentity as FolderIdentity, identity, legacy_identity, optional_identity,
+};
 #[cfg(windows)]
-pub use windows::metadata;
+pub use windows::{create_stage, delete_stage, metadata, stage_name};

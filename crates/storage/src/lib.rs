@@ -1,6 +1,7 @@
 //! File binding, conflict detection and local draft durability.
 
 pub mod draft;
+mod handle;
 pub mod inspection;
 pub mod listing;
 pub mod save;

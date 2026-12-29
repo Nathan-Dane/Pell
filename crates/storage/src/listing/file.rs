@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::native;
+use crate::handle::Handle;
 use crate::inspection::{Failure, Reader};
 
 /// The regular file that one activation opened. It permits reading that file and
@@ -42,12 +43,8 @@ impl ListedFile {
     }
 
     /// Query the held file directly, including all 128 identifier bits on Windows.
-    pub(crate) fn matches_handle(&self, file: &File) -> std::io::Result<bool> {
-        #[cfg(unix)]
-        let identity = native::identity(file)?;
-        #[cfg(windows)]
-        let identity = pell_file_metadata::identity(file)?;
-        Ok(self.identity == identity)
+    pub(crate) fn matches_handle(&self, file: &Handle) -> std::io::Result<bool> {
+        Handle::strict(self.file.try_clone()?)?.same(file)
     }
 
     /// Start inspecting this file, wherever it has moved. Each reader stamps the

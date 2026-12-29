@@ -12,8 +12,6 @@ pub const SIMPLE: &str = "Simple";
 pub const FILLED: &str = "Filled";
 pub const EDITED: &str = "Edited";
 pub const CUSTOM: &str = "Custom";
-pub const CSV: &str = "CSV";
-pub const TSV: &str = "TSV";
 pub const ALL: &str = "All tables";
 pub const FILE: &str = "This file";
 pub const INHERITED: &str = "Built-in default";
@@ -161,7 +159,7 @@ pub const MORE_PLACES: &str = "More decimals";
 pub const AS_WRITTEN: &str = "Decimals as written";
 pub const NO_NUMBERS: &str = "None in this table";
 pub fn files(kind: &str) -> String {
-    format!("{kind} files")
+    format!("{} files", kind.to_ascii_uppercase())
 }
 pub fn reset_set(label: &str) -> String {
     format!("Reset {}", label.to_lowercase())

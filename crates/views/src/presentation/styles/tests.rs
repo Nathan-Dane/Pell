@@ -65,7 +65,7 @@ fn save_as_reconciles_retained_table_appearance_on_mount_and_return() {
         let id = window.active_id().expect("tab");
         assert!(record_as(&mut window, dir.0.join("original.csv"), true));
         let original = Target::mounted(window.active().expect("table")).expect("CSV");
-        assert_eq!(original.kind(), labels::CSV);
+        assert_eq!(original.kind(), "csv");
         let mut grid = window.active_table_mut().expect("retained grid");
         let index = grid.index_key();
         grid.set_style(Preset::Grid.style());
@@ -106,7 +106,7 @@ fn save_as_to_supported_type_selects_its_library_despite_retained_dialect() {
     let (target, changed) = Target::reconcile(&mut window);
     let target = target.expect("TSV");
     assert!(!changed);
-    assert_eq!(target.kind(), labels::TSV);
+    assert_eq!(target.kind(), "tsv");
     assert_eq!(
         window
             .active_table_mut()
@@ -149,7 +149,8 @@ fn registered_table_styles_preserve_legacy_overrides_and_separate_matching_diale
         });
         apply(&mut book, &legacy, pick(name));
         let target = Target::file(&path, registered).expect("registered table");
-        assert_eq!(target.kind(), label);
+        assert_eq!(target.kind(), kind);
+        assert_eq!(labels::files(target.kind()), format!("{label} files"));
         assert_eq!(show(&dir.open(), &target).style, preset.style());
     }
     let csv = dir.file("original.csv", CSV);
@@ -163,6 +164,93 @@ fn registered_table_styles_preserve_legacy_overrides_and_separate_matching_diale
     assert!(
         Target::mounted(&Screen::Example(crate::presentation::Presenter::untitled())).is_none()
     );
+}
+
+#[test]
+fn native_save_as_rebinds_table_defaults_only_on_checked_success() {
+    use crate::{
+        operations::{FileCompletion, FileKind, FileLifecycle, FileSource, PickerCompletion},
+        presentation::files::{Files, Opened},
+        surface::Display,
+    };
+    const TYPES: &[Builtin] = &[
+        Builtin::Delimited(&pell_format_tabular::Delimited {
+            format: pell_format_core::Format {
+                id: "csv",
+                extensions: &["csv"],
+            },
+            ..descriptor("csv", b',')
+        }),
+        Builtin::Delimited(&pell_format_tabular::Delimited {
+            format: pell_format_core::Format {
+                id: "ledger",
+                extensions: &["ledger"],
+            },
+            ..descriptor("ledger", b',')
+        }),
+    ];
+    let dir = Scratch::new();
+    let files = Files::native(TYPES);
+    let open = |path| {
+        let Some(Opened::Editable(p)) = files.open(path) else {
+            panic!("editor")
+        };
+        assert_eq!(p.shown().expect("display").display, Display::Table);
+        Screen::Example(p)
+    };
+    let original = dir.0.join("original.LEDGER");
+    let csv = dir.0.join("copy.csv");
+    let bytes = b"\xef\xbb\xbfItem,Note\r\n1,\"two,three\"\n2,end\r\n";
+    fs::write(&original, bytes).expect("ledger");
+    let mut screen = open(original.clone());
+    let ledger = Target::mounted(&screen).expect("ledger");
+    assert_eq!(labels::files(ledger.kind()), "LEDGER files");
+    let mut book = dir.open();
+    apply(&mut book, &ledger, pick("grid"));
+    apply(&mut book, &ledger, Intent::Type);
+    let save = |screen: &mut Screen| {
+        let Screen::Example(p) = screen else {
+            panic!("editor")
+        };
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let picker = flow
+            .start_picker(FileKind::SaveAs, FileSource::Document(p))
+            .expect("picker");
+        let Some(PickerCompletion::Job(job)) = flow.picked(
+            picker,
+            FileSource::Document(p),
+            Ok::<_, ()>(Some(csv.clone())),
+        ) else {
+            panic!("save")
+        };
+        flow.deliver_document(job.execute(files), p)
+            .expect("delivery")
+    };
+    fs::write(&csv, [0xff]).expect("unreadable destination");
+    assert!(matches!(save(&mut screen), FileCompletion::Failed));
+    assert!(Target::mounted(&screen) == Some(ledger));
+    assert_eq!(fs::read(&csv).expect("untouched"), [0xff]);
+    fs::remove_file(&csv).expect("clear destination");
+    assert!(matches!(save(&mut screen), FileCompletion::Saved));
+    let target = Target::mounted(&screen).expect("csv");
+    assert_eq!(target.kind(), "csv");
+    assert!(Target::mounted(&open(csv.clone())) == Some(target.clone()));
+    assert_eq!(show(&dir.open(), &target).style, Preset::Plain.style());
+    let sibling = dir.0.join("other.ledger");
+    fs::write(&sibling, bytes).expect("sibling");
+    let other = Target::mounted(&open(sibling)).expect("ledger sibling");
+    assert_eq!(show(&dir.open(), &other).style, Preset::Grid.style());
+    apply(&mut book, &target, pick("card"));
+    apply(&mut book, &target, Intent::Type);
+    let alternate = dir.0.join("alternate.csv");
+    fs::write(&alternate, "Item;Note\n1;one\n2;two\n").expect("semicolon csv");
+    let alternate = Target::mounted(&open(alternate)).expect("csv sibling");
+    assert_eq!(show(&dir.open(), &alternate).style, Preset::Card.style());
+    assert_eq!(show(&dir.open(), &other).style, Preset::Grid.style());
+    for path in [original, csv] {
+        assert_eq!(fs::read(path).expect("exact bytes"), bytes);
+    }
 }
 
 #[test]

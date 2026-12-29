@@ -206,11 +206,7 @@ impl Target {
         }))
     }
     pub fn kind(&self) -> &str {
-        match self.0.kind.as_str() {
-            "csv" => labels::CSV,
-            "tsv" => labels::TSV,
-            id => id,
-        }
+        self.0.kind.as_str()
     }
 }
 

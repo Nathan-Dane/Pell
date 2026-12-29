@@ -828,6 +828,53 @@ mod tests {
     }
 
     #[test]
+    fn surface_composites_follow_each_accent_in_grid_preview_and_transition() {
+        use pell_design::appearance::BorderPolicy;
+        with_sample(|grid, layout, frame, font, selection| {
+            for surface in [Surface::Pale, Surface::Raised] {
+                let style = ts::Style {
+                    surface,
+                    ..Default::default()
+                };
+                grid.set_style(style.clone());
+                let metrics = Metrics::new(grid);
+                let fonts = metrics
+                    .text
+                    .map(|t| crate::content::table::typography::native_font(font, t));
+                for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+                    let mut composites = std::collections::BTreeSet::new();
+                    for p in crate::controls::panel::test_palettes().filter(|p| {
+                        p.theme.scheme == scheme && p.theme.borders == BorderPolicy::Subtle
+                    }) {
+                        let mut skin = Skin::new(grid, &metrics, &fonts, p, layout, frame);
+                        let cell = skin.cell(Some(1), 1, "0", selection);
+                        let face = cell.face.expect("surface");
+                        assert!(face.alpha > 0. && face.alpha <= 1.);
+                        assert_eq!(face.alpha == 1., surface == Surface::Raised);
+                        assert_eq!(skin.shadow, f32::from(surface == Surface::Raised));
+                        let bg = face.over(p.paper);
+                        assert_ne!(bg, p.paper);
+                        assert!(composites.insert(bg));
+                        assert!(
+                            crate::controls::panel::contrast_ratio(cell.ink.over(bg), bg) >= 4.5
+                        );
+                        let preview = style.preview_with_palette(p.table_palette());
+                        let (mini, _) = preview.cell(1, 1, p.paper).expect("miniature");
+                        assert_eq!(mini.face, Some(face));
+
+                        skin.transition(&[(ts::Style::default(), 0.5)]);
+                        let halfway = skin.cell(Some(1), 1, "0", selection).face.expect("fade");
+                        assert_eq!(halfway.rgb, face.rgb);
+                        assert_eq!(halfway.alpha, face.alpha * 0.5);
+                        assert_eq!(skin.shadow, 0.5 * f32::from(surface == Surface::Raised));
+                    }
+                    assert_eq!(composites.len(), 5);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn animated_cells_keep_contrast_after_selection_and_marks() {
         with_sample(|grid, layout, frame, font, selection| {
             assert!(selection.ranges.contains(2, 1));

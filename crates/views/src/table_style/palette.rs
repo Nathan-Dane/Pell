@@ -209,6 +209,29 @@ impl From<Theme> for TablePalette {
 }
 
 impl TablePalette {
+    pub(super) fn face(self, surface: Surface) -> Option<Paint> {
+        // Theme-only callers have no live accent and keep the original faces.
+        if self == Self::from(self.theme) {
+            return self.theme.face(surface);
+        }
+        match surface {
+            Surface::None => None,
+            // A white wash disappears on white paper. Tint it before compositing.
+            Surface::Pale if !self.theme.dark => {
+                Some(paint(self.slate(0.20).over(0xffffff), 77. / 255.))
+            }
+            // The old 8/255 white lift leaves too little range for dark tints.
+            Surface::Pale => Some(self.slate(0.10)),
+            Surface::Raised => {
+                let base = self.theme.choose(0xffffff, 0x383838);
+                Some(paint(
+                    self.slate(self.theme.choose(0.10, 0.16)).over(base),
+                    1.,
+                ))
+            }
+        }
+    }
+
     pub fn ink(self, ink: Ink, ground: Ground) -> Paint {
         let mut color = self.theme.ink(ink, ground);
         if ground == Ground::Solid && matches!(ink, Ink::Normal | Ink::Quiet) {

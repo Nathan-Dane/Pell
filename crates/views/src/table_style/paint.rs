@@ -91,6 +91,7 @@ pub struct Resolved {
     style: Style,
     layout: Layout,
     palette: TablePalette,
+    face: Option<Paint>,
     number: Text,
     pinned: Text,
     total: Text,
@@ -145,6 +146,7 @@ impl Style {
         Resolved {
             layout,
             palette,
+            face: palette.face(s.surface),
             number: s.resolved_text(Role::Number),
             pinned: s.resolved_text(Role::Pinned),
             total: s.resolved_text(Role::Total),
@@ -390,7 +392,7 @@ impl Resolved {
         {
             Some(self.palette.stripe(Shade::Quiet))
         } else {
-            self.palette.theme.face(s.surface)
+            self.face
         };
         let accent = if header {
             self.palette.header(s.header)

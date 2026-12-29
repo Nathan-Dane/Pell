@@ -66,6 +66,15 @@ pub struct RestoredSession {
 }
 
 impl RestoredSession {
+    pub(crate) fn from_text(text: &str) -> Result<Self, Rejection> {
+        const BOM: &str = "\u{feff}";
+        let (prefix, body) = text
+            .strip_prefix(BOM)
+            .map_or(("", text), |body| (BOM, body));
+        let session = Session::bounded(body.to_owned(), EDITABLE_LIMIT - prefix.len())?;
+        Ok(Self { session, prefix })
+    }
+
     /// The BOM stays outside the session's editing coordinates.
     pub fn into_parts(self) -> (Session, &'static str) {
         (self.session, self.prefix)
@@ -88,15 +97,10 @@ impl DraftStore {
             newer_rejected: original.newer_rejected.map(RecoveryStop::from_replay),
             newer_unreadable: original.newer_unreadable,
         };
-        let text = recovered.text.as_str();
-        const BOM: &str = "\u{feff}";
-        let (prefix, body) = text
-            .strip_prefix(BOM)
-            .map_or(("", text), |body| (BOM, body));
-        let session = Session::bounded(body.to_owned(), EDITABLE_LIMIT - prefix.len())
-            .map_err(RestoreError::Admission)?;
+        let session =
+            RestoredSession::from_text(&recovered.text).map_err(RestoreError::Admission)?;
         Ok(RestoredDraft {
-            session: RestoredSession { session, prefix },
+            session,
             label: recovered.label.clone(),
             source,
         })

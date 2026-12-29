@@ -133,6 +133,16 @@ impl Style {
     }
 }
 
+impl RowLines {
+    fn draws(self, index: usize, remaining: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Fifth => index % 5 == 4 && remaining > 1,
+        }
+    }
+}
+
 impl Resolved {
     pub(super) fn has_pinned_overrides(&self) -> bool {
         self.style.pinned != Overrides::default()
@@ -286,8 +296,7 @@ impl Resolved {
         };
         let left = self.layout.rows - i;
         if pinned && s.pinned_fill != Accent::None
-            || s.rows == RowLines::None
-            || s.rows == RowLines::Fifth && (i % 5 != 4 || left == 1)
+            || !s.rows.draws(i, left)
             || left == 1
                 && (s.surface != Surface::None
                     || matches!(s.edge, Edge::Frame | Edge::Both)
@@ -439,4 +448,46 @@ impl Resolved {
             right: self.right(row, c, total),
         })
     }
+}
+
+#[test]
+fn fifth_rule_respects_pins_pieces_and_total() {
+    let layout = Layout {
+        rows: 11,
+        columns: 3,
+        pins: 1,
+        total: true,
+        header: true,
+    };
+    let mut style = Style {
+        rows: RowLines::Fifth,
+        pinned_fill: Accent::Soft,
+        total_line: TotalLine::Thin,
+        ..Style::default()
+    };
+    let visible = |s: &Style| {
+        let r = s.resolve(layout, Theme::default());
+        (0..11)
+            .filter(|&i| {
+                r.cell(Row::Body(i), 1, false, None, 0xffffff)
+                    .expect("cell")
+                    .below
+                    .is_some()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(visible(&style), [4]);
+    assert!(
+        style
+            .resolve(layout, Theme::default())
+            .cell(Row::Body(4), 0, false, None, 0xffffff)
+            .expect("pinned")
+            .below
+            .is_none()
+    );
+    style.pieces = Pieces::Rows;
+    assert!(visible(&style).is_empty());
+    style.apply(Change::Rows(RowLines::Fifth));
+    assert_eq!(visible(&style), [4]);
+    assert!(!RowLines::Fifth.draws(9, 1));
 }

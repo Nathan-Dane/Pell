@@ -207,3 +207,23 @@ impl Style {
         Ok(s)
     }
 }
+
+#[test]
+fn row_rule_v1_tags_are_fixed() {
+    for (tag, rows) in [
+        (0, RowLines::None),
+        (1, RowLines::All),
+        (2, RowLines::Fifth),
+    ] {
+        let style = Style {
+            rows,
+            ..Style::default()
+        };
+        let mut bytes = style.encode().expect("valid style");
+        let offset = bytes.len() - 10;
+        assert_eq!(bytes[offset], tag);
+        assert_eq!(Style::decode(&bytes).expect("v1 row rule"), style);
+        bytes[offset] = 255;
+        assert!(Style::decode(&bytes).is_err());
+    }
+}

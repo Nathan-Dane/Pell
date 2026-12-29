@@ -850,7 +850,7 @@ fn gallery_reveals_both_ends_of_a_short_card_after_resize() {
     assert_eq!(reveal_delta(bounds(1837., 32.), bounds(37., 31.)), px(0.));
     assert_eq!(reveal_delta(bounds(0., 32.), bounds(52., 390.)), px(56.));
     assert_eq!(reveal_delta(action, bounds(52., 200.)), px(0.));
-    assert_eq!(reveal_delta(action, bounds(52., 150.)), px(-34.));
+    assert_eq!(reveal_delta(action, bounds(52., 150.)), px(-30.));
     assert_eq!(reveal_delta(bounds(15., 32.), bounds(52., 150.)), px(41.));
 }
 

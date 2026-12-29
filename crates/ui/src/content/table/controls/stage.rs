@@ -1001,14 +1001,14 @@ mod tests {
                 .expect("moving sheet layout");
                 let layout = columns.preview_layout(view, Scroll::default());
                 let y = offset.y.as_f32();
-                assert_eq!(layout.heading().start + y, 105. - 38. * progress);
+                assert_eq!(layout.heading().start + y, 105. - (105. - 58.) * progress);
                 assert_eq!(view.height + y, edge);
                 if progress != 1. {
                     continue;
                 }
                 assert!(vertical);
-                assert_eq!(layout.body_top() + y, 99.);
-                assert_eq!(layout.row(6).expect("sixth visible row").end + y, 291.);
+                assert_eq!(layout.body_top() + y, 90.);
+                assert_eq!(layout.row(6).expect("sixth visible row").end + y, 282.);
                 assert_eq!(layout.hit(80., 31. - y), None);
                 assert_eq!(
                     layout.hit(80., 83. - y),
@@ -1132,7 +1132,7 @@ mod tests {
                 .expect("fitted sheet translation");
             assert_eq!(
                 layout.heading().start + offset.y.as_f32(),
-                200. - 133. * progress
+                200. - (200. - 58.) * progress
             );
         }
     }

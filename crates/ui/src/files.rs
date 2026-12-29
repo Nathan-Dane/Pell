@@ -2755,18 +2755,18 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
             let left = plus.left().min(client.width - px(230.));
             let top = caption
                 .filter(|native| left < native.right() && left + px(220.) > native.left())
-                .map_or(px(53.), |native| native.bottom().max(px(53.)));
+                .map_or(px(45.), |native| native.bottom().max(px(45.)));
             assert_eq!(start.origin(px(180.)), point(left, top));
             assert_eq!(
                 end.origin(px(180.)),
                 point(
                     identity.right().min(client.width - px(10.)) - end.width(),
-                    px(53.)
+                    px(45.)
                 )
             );
             for face in [plus, identity] {
-                assert_eq!(face.top(), px(15.));
-                assert_eq!(face.bottom(), px(47.));
+                assert_eq!(face.top(), px(11.));
+                assert_eq!(face.bottom(), px(39.));
             }
             assert_eq!(plus.size.width, frame.button);
             assert_eq!(identity.size.width, frame.button);

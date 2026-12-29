@@ -315,7 +315,15 @@ fn controls_caption_wheel_routes_only_the_empty_client_strip() {
         let routes = |x, y| is_controls_caption_gap(caption, chrome, width, top, gpui::point(x, y));
         assert!(routes(px(gap_x), px(12.)));
         assert!(!routes(px(button_x), px(12.)));
-        assert!(routes(px(button_x), chrome.depth));
+        assert!(!routes(px(button_x), chrome.depth - px(1.)));
+        if caption == Caption::TrafficLights {
+            // The scroller starts exactly at the bottom of the native buttons.
+            assert_eq!(top, chrome.depth);
+            assert!(!routes(px(button_x), chrome.depth));
+        } else {
+            assert!(routes(px(button_x), chrome.depth));
+        }
+        assert!(routes(px(gap_x), top - px(1.)));
         assert!(!routes(px(gap_x), top));
     }
     let caption = Caption::System;

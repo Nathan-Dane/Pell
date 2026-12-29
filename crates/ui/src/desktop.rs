@@ -2607,16 +2607,17 @@ mod tests {
 
     #[test]
     fn a_focused_file_or_plus_folded_over_files_continues_on_more() {
-        let wide = document_header(header_input(1080., 0, 43.));
+        let wide = document_header(header_input(1080., 0, 49.));
         for held in [Held::File, Held::Plus] {
             assert_eq!(stand_in(&wide, held), None);
         }
-        // File folds first, and plus only when there is less room still.
-        let narrow = document_header(header_input(430., 0, 42.));
+        // With File folded, 154.75 px remain for a 104 px tab, a 2 px gap
+        // and the overflow count. One more pixel folds Plus into More.
+        let narrow = document_header(header_input(430., 0, 48.));
         assert_eq!(stand_in(&narrow, Held::File), Some(MORE));
         assert!(!search_takes(&narrow, Held::File));
         assert_eq!(stand_in(&narrow, Held::Plus), None);
-        let narrowest = document_header(header_input(430., 0, 43.));
+        let narrowest = document_header(header_input(430., 0, 49.));
         for held in [Held::File, Held::Plus] {
             assert_eq!(stand_in(&narrowest, held), Some(MORE));
             assert!(!search_takes(&narrowest, held));

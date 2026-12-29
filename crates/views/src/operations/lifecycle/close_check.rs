@@ -200,7 +200,7 @@ impl WindowSessions {
                 result,
             });
         }
-        // Admission is complete. Cancellation cannot revive an earlier Open.
+        // Retire generations once at admission. Only system paths survive cancellation.
         if scope == CloseScope::Window {
             self.workspace.abandon_opens_for_window_close();
             self.retire_system_reads();

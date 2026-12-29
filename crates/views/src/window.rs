@@ -172,8 +172,8 @@ impl WindowSessions {
 
     /// Retire only preflight reads, never a captured close or a live question.
     pub fn cancel_close_check(&mut self) {
-        if self.checking.take().is_some() {
-            self.withdraw_checkpoints();
+        if self.checking.is_some() {
+            self.invalidate_close_check();
         }
     }
 
@@ -242,6 +242,7 @@ impl WindowSessions {
         let closing = self.workspace.is_closing();
         let activated = self.workspace.activate(id);
         if closing && !self.workspace.is_closing() {
+            self.system.restore_paths();
             self.withdraw_checkpoints();
             self.clear_staged_questions();
         }
@@ -439,15 +440,16 @@ impl WindowSessions {
             && self.pending_review().is_none()
             && self.writer().is_none()
         {
+            // Preflight already retired the reads for this walk.
             self.cancel_table_move();
             self.workspace
                 .begin_window_close(Screen::needs_confirmation);
             self.workspace.capture_close(Screen::close_state);
-            self.retire_system_reads();
         }
     }
     fn invalidate_close_check(&mut self) {
         self.checking = None;
+        self.system.restore_paths();
         self.withdraw_checkpoints();
         if self.workspace.is_closing() {
             self.clear_staged_questions();
@@ -530,6 +532,11 @@ impl WindowSessions {
             self.close_notice = Some(crate::en::file::CLOSE_CHANGED);
         }
         if !self.workspace.is_closing() {
+            if matches!(step, CloseStep::Window) {
+                self.system.commit_window_close();
+            } else {
+                self.system.restore_paths();
+            }
             self.withdraw_checkpoints();
             self.clear_staged_questions();
         }

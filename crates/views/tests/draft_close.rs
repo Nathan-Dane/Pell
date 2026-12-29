@@ -555,6 +555,7 @@ fn verification_timeout_or_damaged_copy_keeps_the_entire_walk() {
         edit(&mut w);
         assert!(w.activate(w.at(0).expect("first note").0));
         outstanding(&mut w);
+        assert!(w.queue_system_open("before verification".into()));
         let check = store.check(&mut w, CloseScope::Window);
         accept(&mut w);
         assert_eq!(w.finish_close(), CloseStep::Review(other));
@@ -609,6 +610,17 @@ fn verification_timeout_or_damaged_copy_keeps_the_entire_walk() {
             Some("Nothing was closed. Pell couldn't confirm the recovery copy.")
         );
         assert_eq!(w.take_close_notice(), None);
+        let reply = w
+            .start_system_open()
+            .expect("restored after verification failed")
+            .execute(FILES);
+        assert_eq!(reply.path(), std::path::Path::new("before verification"));
+        assert!(w.stage_system_reply(reply).is_none());
+        assert!(matches!(
+            w.next_system_result(),
+            Some((_, OpenResult::Opened(_, false)))
+        ));
+        assert!(w.start_system_open().is_none());
         assert_eq!(w.count(), 2);
         assert!(w.items().all(|(_, screen)| screen.needs_confirmation()));
         assert!(editor(&mut w).pending_close().is_none());
@@ -997,9 +1009,12 @@ fn system_arrivals_during_review_return_once_on_commit_or_open_here_after_cancel
     for cancel in [false, true] {
         let (store, mut w) = Store::new(|| Ok(Setting::On));
         edit(&mut w);
-        assert!(w.queue_system_open("abandoned".into()));
+        assert!(w.queue_system_open("running".into()));
         let late = w.start_system_open().expect("earlier read");
-        assert!(w.queue_system_open("also abandoned".into()));
+        assert!(w.queue_system_open("staged".into()));
+        let staged = w.start_system_open().expect("second read").execute(FILES);
+        assert!(w.stage_system_reply(staged).is_none());
+        assert!(w.queue_system_open("waiting".into()));
         store.check(&mut w, CloseScope::Window);
         let (mut flow, request) = question(&mut w);
         let paths = [PathBuf::from("first"), PathBuf::from("second")];
@@ -1013,6 +1028,17 @@ fn system_arrivals_during_review_return_once_on_commit_or_open_here_after_cancel
                 flow.answer_leave(&mut w, request, CloseAnswer::Cancel),
                 Some(Transition::Stay)
             ));
+            let original = w.active_id();
+            for name in ["running", "staged", "waiting"] {
+                let reply = w.start_system_open().expect("restored").execute(FILES);
+                assert_eq!(reply.path(), std::path::Path::new(name));
+                assert!(w.stage_system_reply(reply).is_none());
+                let Some((_, OpenResult::Opened(item, false))) = w.next_system_result() else {
+                    panic!("restored path must open in the background")
+                };
+                w.add_background(item.into());
+                assert_eq!(w.active_id(), original);
+            }
             for path in paths {
                 let reply = w
                     .start_system_open()
@@ -1026,7 +1052,7 @@ fn system_arrivals_during_review_return_once_on_commit_or_open_here_after_cancel
                 w.add(item.into());
                 assert_eq!(w.active().expect("opened").path(), Some(path));
             }
-            assert_eq!(w.count(), 3);
+            assert_eq!(w.count(), 6);
             assert!(w.take_terminal_paths().is_empty());
         } else {
             assert!(matches!(

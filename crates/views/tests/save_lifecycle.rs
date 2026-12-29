@@ -5104,6 +5104,169 @@ fn close_check_staged_copy_only_reason_survives_ordinary_missing() {
     }
 }
 
+fn assert_system_path(w: &mut WindowSessions, path: &str, focus: bool) {
+    let reply = w.start_system_open().expect("queued read").execute(FILES);
+    assert_eq!(reply.path(), Path::new(path));
+    assert!(w.stage_system_reply(reply).is_none());
+    assert!(
+        matches!(w.next_system_result(), Some((_, OpenResult::Opened(_, grant))) if grant == focus)
+    );
+}
+
+#[test]
+fn only_an_unresolved_system_handoff_returns_to_the_queue() {
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    for handoff in [true, false] {
+        let mut w = WindowSessions::empty();
+        install("first", INITIAL);
+        install("second", INITIAL);
+        let first = if handoff {
+            assert!(w.queue_system_open("first".into()));
+            let reply = w.start_system_open().expect("first").execute(FILES);
+            assert!(w.stage_system_reply(reply).is_none());
+            w.take_system_handoff().expect("system handoff")
+        } else {
+            let mut flow = FileLifecycle::default();
+            flow.open_menu();
+            let job = flow
+                .open_path(w.file_source(), "first".into())
+                .expect("launch");
+            w.start_launch(&mut flow, job)
+                .expect("first launch")
+                .execute(FILES)
+        };
+        assert!(w.queue_system_open("second".into()));
+        let second = w.start_system_open().expect("second").execute(FILES);
+        assert!(w.stage_system_reply(second).is_none());
+        assert!(w.next_system_result().is_none());
+        checked_close(&mut w, CloseScope::Window, 0);
+        w.cancel_close();
+        if handoff {
+            assert_system_path(&mut w, "first", false);
+        }
+        assert!(matches!(w.finish_open(first), OpenResult::Ignore));
+        assert_system_path(&mut w, "second", false);
+        assert!(w.start_system_open().is_none());
+    }
+}
+
+#[test]
+fn a_new_arrival_or_activity_ends_preflight_without_overtaking_older_paths() {
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    for activity in [false, true] {
+        let mut w = WindowSessions::new(Screen::Example(opened()));
+        install("older", INITIAL);
+        install("newer", INITIAL);
+        assert!(w.queue_system_open("older".into()));
+        let now = Instant::now();
+        let check = w.begin_close_check(CloseScope::Window, now).expect("close");
+        let read = close_work(&mut w, check, now);
+        if activity {
+            assert!(w.active_mut().is_some());
+        } else {
+            assert!(w.queue_system_open("newer".into()));
+        }
+        assert!(!w.deliver_close_check(read.execute(FILES), now));
+        assert_system_path(&mut w, "older", false);
+        if !activity {
+            assert_system_path(&mut w, "newer", true);
+        }
+        assert!(w.start_system_open().is_none());
+    }
+}
+
+#[test]
+fn leaving_review_or_changing_the_captured_note_restores_earlier_paths() {
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    for switch in [true, false] {
+        let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+        let other = w.add_background(Screen::Example(Presenter::untitled()));
+        install("older", INITIAL);
+        assert!(w.queue_system_open("older".into()));
+        checked_close(&mut w, CloseScope::Window, 0);
+        if switch {
+            assert!(w.activate(other));
+        } else {
+            insert(editor(w.active_mut()), "changed");
+            assert!(matches!(
+                w.finish_close(),
+                pell_views::CloseStep::Changed(_)
+            ));
+        }
+        assert_system_path(&mut w, "older", false);
+        assert!(w.start_system_open().is_none());
+    }
+}
+
+#[test]
+fn retained_paths_reserve_capacity_across_repeated_window_closes() {
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    let mut w = WindowSessions::empty();
+    assert!(w.queue_system_open("running".into()));
+    let old = w.start_system_open().expect("running");
+    for index in 0..1024 {
+        assert!(w.queue_system_open(index.to_string().into()));
+    }
+    for _ in 0..2 {
+        checked_close(&mut w, CloseScope::Window, 0);
+        assert!(!w.queue_system_open("overflow".into()));
+        w.cancel_close();
+        assert!(!w.queue_system_open("overflow".into()));
+    }
+    assert!(matches!(
+        w.finish_open(old.execute(FILES)),
+        OpenResult::Ignore
+    ));
+    for path in std::iter::once("running".to_owned()).chain((0..1024).map(|i| i.to_string())) {
+        let reply = w.start_system_open().expect("retained").execute(FILES);
+        assert_eq!(reply.path(), Path::new(&path));
+        assert!(w.stage_system_reply(reply).is_none());
+        assert!(w.next_system_result().is_some());
+    }
+    assert!(w.start_system_open().is_none());
+    assert!(w.queue_system_open("space".into()));
+}
+
+#[test]
+fn listed_reads_stay_retired_and_tab_close_preserves_queued_focus() {
+    use pell_actions::browse::{BrowseFiles, FixtureEntry, FixtureFolder};
+    use pell_views::{presentation::sidebar::EntryKind, window::browser::Browser};
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    let mut browser = Browser::new(BrowseFiles::fixture(|_| {
+        Ok(FixtureFolder::new(std::iter::once(Ok(FixtureEntry {
+            name: "listed.txt".into(),
+            kind: EntryKind::File,
+        }))))
+    }));
+    let picker = browser.begin_choice();
+    assert!(browser.finish_choice(picker, Some("/folder".into())));
+    while let Some(work) = browser.next_work() {
+        browser.deliver(work.run());
+    }
+    let target = browser
+        .rows(0..browser.count())
+        .find(|row| row.label == "listed.txt")
+        .expect("file")
+        .target;
+    *w.browser_mut() = browser;
+    let listed = w.start_listed_open(&target, true).expect("listed read");
+    checked_close(&mut w, CloseScope::Window, 0);
+    w.cancel_close();
+    assert!(matches!(
+        w.finish_open(listed.execute(FILES)),
+        OpenResult::Ignore
+    ));
+    assert!(w.start_system_open().is_none());
+
+    install("queued", INITIAL);
+    assert!(w.queue_system_open("queued".into()));
+    checked_close(&mut w, CloseScope::Tab, 0);
+    w.cancel_close();
+    assert_system_path(&mut w, "queued", true);
+    assert!(w.start_system_open().is_none());
+}
+
 #[test]
 fn cancel_preflight_restores_system_opens_once_in_intake_order_without_focus() {
     let _guard = CLOSE_READERS.lock().expect("close readers");
@@ -5141,7 +5304,7 @@ fn cancel_preflight_restores_system_opens_once_in_intake_order_without_focus() {
 }
 
 #[test]
-fn close_check_admission_retires_earlier_opens_even_after_cancel() {
+fn cancel_retries_system_paths_but_rejects_old_picker_and_system_replies() {
     let _guard = CLOSE_READERS.lock().expect("close readers");
     for cancel_first in [false, true] {
         let mut w = WindowSessions::new(Screen::Example(opened()));
@@ -5173,6 +5336,10 @@ fn close_check_admission_retires_earlier_opens_even_after_cancel() {
             assert!(matches!(w.poll_close_check(check, now), ClosePoll::Wait));
             w.cancel_close();
         }
+        for path in ["system", "queued"] {
+            assert_system_path(&mut w, path, false);
+        }
+        assert!(w.start_system_open().is_none());
         assert!(w.queue_system_open("first".into()));
         assert!(w.queue_system_open("second".into()));
         let first = w.start_system_open().expect("first").execute(FILES);

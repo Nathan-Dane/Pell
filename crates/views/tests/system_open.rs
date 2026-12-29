@@ -211,7 +211,7 @@ fn abandoned_workers_charge_capacity_without_blocking_a_new_batch_after_cancel()
 }
 
 #[test]
-fn window_close_abandons_waiting_paths_but_cancel_keeps_new_requests() {
+fn cancel_window_close_restores_earlier_paths_before_new_requests() {
     let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
     type_letter(&mut sessions);
     for index in 0..12 {
@@ -225,21 +225,37 @@ fn window_close_abandons_waiting_paths_but_cancel_keeps_new_requests() {
     assert!(sessions.cancel_close().is_some());
     assert!(sessions.start_system_open().is_none());
 
-    for (index, work) in late.into_iter().enumerate() {
+    let mut resumed = Vec::new();
+    for work in late {
         let reply = sessions
             .stage_system_reply(work.execute(FILES))
             .expect("abandoned read");
         assert!(matches!(sessions.finish_open(reply), OpenResult::Ignore));
-        if index == 0 {
-            let fresh = sessions.start_system_open().expect("one free slot");
-            let reply = fresh.execute(FILES);
-            assert_eq!(reply.path(), Path::new("fresh"));
-            assert!(sessions.stage_system_reply(reply).is_none());
-            assert!(matches!(next(&mut sessions), OpenResult::Opened(_, true)));
-        }
+        resumed.push(sessions.start_system_open().expect("one free slot"));
         assert!(sessions.start_system_open().is_none());
         assert!(sessions.next_system_result().is_none());
     }
+    for work in resumed.into_iter().rev() {
+        submit(&mut sessions, work, FILES);
+    }
+    for index in 0..12 {
+        if index >= 8 {
+            let work = sessions.start_system_open().expect("waiting path");
+            submit(&mut sessions, work, FILES);
+        }
+        let OpenResult::Opened(item, false) = next(&mut sessions) else {
+            panic!("earlier path must open in the background");
+        };
+        let screen = Screen::from(item);
+        assert_eq!(screen.path(), Some(index.to_string().into()));
+    }
+    let fresh = sessions.start_system_open().expect("fresh");
+    let reply = fresh.execute(FILES);
+    assert_eq!(reply.path(), Path::new("fresh"));
+    assert!(sessions.stage_system_reply(reply).is_none());
+    assert!(matches!(next(&mut sessions), OpenResult::Opened(_, true)));
+    assert!(sessions.start_system_open().is_none());
+    assert!(sessions.next_system_result().is_none());
     assert!(sessions.active().expect("original note").dirty());
     assert!(!sessions.opening());
 }

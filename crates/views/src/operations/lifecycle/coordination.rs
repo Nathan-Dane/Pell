@@ -36,7 +36,6 @@ struct ListedRequest {
     target: Target,
     file: ListedFile,
     pin: Option<PinnedFile>,
-    foreground: bool,
 }
 
 impl ListedRequest {
@@ -76,6 +75,19 @@ struct Request {
     id: u64,
     path: std::path::PathBuf,
     source: ReadSource,
+    foreground: bool,
+}
+
+impl Request {
+    fn system(path: PathBuf, foreground: bool) -> Self {
+        Self {
+            listed: None,
+            id: super::next_generation(),
+            path,
+            source: ReadSource::System,
+            foreground,
+        }
+    }
 }
 
 #[must_use]
@@ -237,7 +249,7 @@ impl WindowSessions {
         job: FileJob,
     ) -> Result<OpenWork, FileError> {
         let work = self.start_open(flow, job)?;
-        self.system.first = Some(work.request.id);
+        self.system.first = Some((work.request.id, None));
         Ok(work)
     }
 
@@ -262,6 +274,7 @@ impl WindowSessions {
         let request = Request {
             listed: None,
             id: job.id,
+            foreground: true,
             path: job.path,
             source,
         };
@@ -313,8 +326,8 @@ impl WindowSessions {
                 target: *target,
                 file,
                 pin: None,
-                foreground: focus,
             })),
+            foreground: focus,
         };
         if focus {
             self.system.yield_focus();
@@ -326,9 +339,8 @@ impl WindowSessions {
         if self.is_terminal() {
             return Err(request);
         }
-        let foreground = request.listed.as_ref().is_none_or(|r| r.foreground);
         self.abort_close_wait();
-        if !self.workspace.reserve_read(request.id, foreground) {
+        if !self.workspace.reserve_read(request.id, request.foreground) {
             return Err(request);
         }
         self.cancel_close_check();
@@ -371,9 +383,7 @@ impl WindowSessions {
             && let Some(listed) = request.listed.take()
         {
             let current = self.browser().current_location(listed.target);
-            eligible = listed.foreground
-                && current
-                && self.browser().resolve_file(&listed.target).is_some();
+            eligible = current && self.browser().resolve_file(&listed.target).is_some();
             if let Some(pin) = listed.pin {
                 self.browser_mut().release(pin);
             }
@@ -405,6 +415,7 @@ impl WindowSessions {
         let current = self.file_source();
         let focus =
             focus
+                && request.foreground
                 && eligible
                 && match request.source {
                     ReadSource::System => {
@@ -492,19 +503,37 @@ impl FileLifecycle {
     }
 }
 
+struct RunningOpen {
+    id: u64,
+    path: PathBuf,
+    reply: Option<OpenReply>,
+}
+
 /// Only admitted requests can hold a document. Keep their order through
 /// ownership retries even if the last worker finishes first.
 #[derive(Default)]
 pub(crate) struct SystemOpens {
-    first: Option<u64>,
+    // Only a handoff from this queue has a path to restore.
+    first: Option<(u64, Option<PathBuf>)>,
+    retained: Vec<PathBuf>,
     waiting: VecDeque<Request>,
     focus: Option<(u64, ReadSource)>,
-    running: VecDeque<(u64, Option<OpenReply>)>,
+    running: VecDeque<RunningOpen>,
 }
 
 impl SystemOpens {
+    pub(crate) fn restore_paths(&mut self) {
+        for path in self.retained.drain(..).rev() {
+            self.waiting.push_front(Request::system(path, false));
+        }
+    }
+
+    pub(crate) fn commit_window_close(&mut self) {
+        self.retained.clear();
+    }
+
     pub(crate) fn settle_first(&mut self, id: u64) {
-        if self.first == Some(id) {
+        if matches!(self.first, Some((generation, _)) if generation == id) {
             self.first = None;
         }
     }
@@ -552,21 +581,18 @@ impl WindowSessions {
     /// close decision or worker slot. No picker or save state is changed.
     #[must_use]
     pub fn queue_system_open(&mut self, path: PathBuf) -> bool {
-        if self.is_terminal() || self.system.waiting.len() >= 1024 {
+        // Reserve room for cancellation. At most eight previously admitted
+        // reads can put the restored queue above the waiting limit.
+        if self.is_terminal() || self.system.waiting.len() + self.system.retained.len() >= 1024 {
             return false;
         }
         self.abort_close_wait();
         self.cancel_close_check();
         self.yield_focus();
         let origin = self.focus_origin();
-        let id = super::next_generation();
-        self.system.focus = origin.map(|origin| (id, origin));
-        self.system.waiting.push_back(Request {
-            id,
-            path,
-            listed: None,
-            source: ReadSource::System,
-        });
+        let request = Request::system(path, true);
+        self.system.focus = origin.map(|origin| (request.id, origin));
+        self.system.waiting.push_back(request);
         true
     }
 
@@ -584,13 +610,17 @@ impl WindowSessions {
     }
 
     pub fn start_system_open(&mut self) -> Option<OpenWork> {
-        if self.is_terminal() {
+        if self.is_terminal() || !self.system.retained.is_empty() {
             return None;
         }
         let request = self.system.waiting.pop_front()?;
         match self.reserve_read(request) {
             Ok(work) => {
-                self.system.running.push_back((work.request.id, None));
+                self.system.running.push_back(RunningOpen {
+                    id: work.request.id,
+                    path: work.request.path.clone(),
+                    reply: None,
+                });
                 Some(work)
             }
             Err(request) => {
@@ -604,26 +634,32 @@ impl WindowSessions {
     /// here and let late ones release their own slots through finish_open.
     /// After Cancel they must not hold up the next ordered delivery.
     pub(crate) fn retire_system_reads(&mut self) {
-        self.system.waiting.clear();
-        self.system.first = None;
-        self.system.yield_focus();
-        for (generation, reply) in self.system.running.drain(..) {
-            if reply.is_some() {
-                let retired = self.workspace.resolve_open(generation, false);
+        let system = &mut self.system;
+        system.yield_focus();
+        if let Some((_, Some(path))) = system.first.take() {
+            system.retained.push(path);
+        }
+        for running in system.running.drain(..) {
+            system.retained.push(running.path);
+            if running.reply.is_some() {
+                let retired = self.workspace.resolve_open(running.id, false);
                 debug_assert!(retired.is_none());
             }
         }
+        system
+            .retained
+            .extend(system.waiting.drain(..).map(|request| request.path));
     }
 
     /// Picker and first-launch replies stay on their original routes.
     pub fn stage_system_reply(&mut self, reply: OpenReply) -> Option<OpenReply> {
-        if let Some((_, slot)) = self
+        if let Some(running) = self
             .system
             .running
             .iter_mut()
-            .find(|(id, _)| *id == reply.generation())
+            .find(|running| running.id == reply.generation())
         {
-            *slot = Some(reply);
+            running.reply = Some(reply);
             None
         } else {
             Some(reply)
@@ -636,10 +672,10 @@ impl WindowSessions {
         if self.system.first.is_some() || self.active().is_some() {
             return None;
         }
-        let (id, slot) = self.system.running.front_mut()?;
-        let reply = slot.take_if(|reply| reply.succeeded())?;
-        self.system.first = Some(*id);
-        self.system.running.pop_front();
+        let running = self.system.running.front_mut()?;
+        let reply = running.reply.take_if(|reply| reply.succeeded())?;
+        let running = self.system.running.pop_front()?;
+        self.system.first = Some((running.id, Some(running.path)));
         self.system.yield_focus();
         Some(reply)
     }
@@ -648,7 +684,7 @@ impl WindowSessions {
         if self.system.first.is_some() {
             return None;
         }
-        let reply = self.system.running.front_mut()?.1.take()?;
+        let reply = self.system.running.front_mut()?.reply.take()?;
         let generation = reply.generation();
         let result = self.finish_open(reply);
         if !matches!(result, OpenResult::Retry(_)) {

@@ -277,7 +277,41 @@ impl FileLifecycle {
         delivery: FileDelivery,
         presenter: &mut Presenter,
     ) -> Option<FileCompletion> {
+        let failed = match &delivery.result {
+            super::Completed::Write(job, super::WriteResult::Failed(error), _) => Some((
+                delivery.owner,
+                job.draft.snapshot(),
+                *error,
+                job.draft.create_only,
+            )),
+            _ => None,
+        };
         let result = self.finish(delivery, FileSource::Document(presenter))?;
+        if let Some((owner, snapshot, error, copying)) = failed
+            && matches!(&result, Err(actual) if *actual == error)
+            && matches!(
+                error,
+                FileError::Write
+                    | FileError::Denied
+                    | FileError::NoSpace
+                    | FileError::InUse
+                    | FileError::UnsupportedTarget
+                    | FileError::CannotReplace
+                    | FileError::Unclear(_)
+                    | FileError::Exists
+            )
+        {
+            presenter.note_save_failure(
+                crate::presentation::files::SaveAttempt {
+                    id: self.generation,
+                    owner,
+                    snapshot,
+                    error,
+                    destination: self.phase.path()?.to_owned(),
+                },
+                copying,
+            );
+        }
         Some(self.complete(result, Some(presenter)))
     }
 

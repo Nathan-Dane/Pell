@@ -408,6 +408,36 @@ fn publish_replacement<'a>(
     Ok(version)
 }
 
+/// A picker hint only. Bound the scan even in very large folders. Publication
+/// must still use exclusive creation, including on case-insensitive volumes.
+pub fn suggest_copy(path: &Path) -> Option<PathBuf> {
+    let dir = parent_path(path).ok()?;
+    let stem = path.file_stem()?.to_str()?;
+    let suffix = match path.extension() {
+        Some(ext) => format!(".{}", ext.to_str()?),
+        None => String::new(),
+    };
+    let mut names = std::collections::HashSet::new();
+    for entry in fs::read_dir(dir).ok()?.take(8192) {
+        let name = entry.ok()?.file_name();
+        if let Some(name) = name.to_str() {
+            names.insert(name.to_lowercase());
+        }
+    }
+    for n in 2..=8194 {
+        let name = format!("{stem} {n}{suffix}");
+        if !names.contains(&name.to_lowercase()) {
+            let candidate = dir.join(name);
+            match fs::symlink_metadata(&candidate) {
+                Err(error) if error.kind() == ErrorKind::NotFound => return Some(candidate),
+                Err(_) => return None,
+                Ok(_) => (),
+            }
+        }
+    }
+    None
+}
+
 /// Publish exact bytes to a new name. An existing destination is never replaced.
 pub fn create(path: &Path, text: &str) -> io::Result<Version> {
     publish_new(path, SaveText::Flat(text), |_| Ok(()))
@@ -454,13 +484,21 @@ fn publish_new(
         Err(error) if error.kind() == ErrorKind::NotFound => (),
         Err(error) => return Err(error),
     }
+    publish_exclusive(cleanup, stage, path)?;
+    Ok(version)
+}
+
+fn publish_exclusive(
+    cleanup: StageCleanup<'_>,
+    stage: tempfile::NamedTempFile,
+    path: &Path,
+) -> io::Result<()> {
     cleanup.publish(|| {
         stage
             .persist_noclobber(path)
             .map(drop)
             .map_err(|error| error.error)
-    })?;
-    Ok(version)
+    })
 }
 
 fn serialize() -> io::Result<MutexGuard<'static, ()>> {
@@ -1485,6 +1523,28 @@ mod tests {
         });
         assert!(matches!(result, Err(e) if e.kind() == ErrorKind::Other));
         assert_eq!(fs::read(name)?, b"ours");
+        Ok(())
+    }
+
+    #[test]
+    fn copy_hint_skips_case_variants_and_final_publication_never_clobbers() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let path = dir.join("Note.md");
+        assert_eq!(suggest_copy(&path), Some(dir.join("Note 2.md")));
+        fs::write(dir.join("NOTE 2.MD"), "other")?;
+        fs::create_dir(dir.join("Note 3.md"))?;
+        let hint = suggest_copy(&path).expect("free suggestion");
+        assert_eq!(hint, dir.join("Note 4.md"));
+        let (stage, mut cleanup) =
+            stage_in(&dir, Arc::new(directory(&dir)?), SaveText::Flat("ours"))?;
+        cleanup.write_all(b"ours")?;
+        fs::write(&hint, "theirs")?;
+        let error = SaveError::from(publish_exclusive(cleanup, stage, &hint).unwrap_err());
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert!(error.may_have_published());
+        assert_eq!(fs::read(hint)?, b"theirs");
+        assert!(suggest_copy(&dir.join("gone/Note.md")).is_none());
         Ok(())
     }
 

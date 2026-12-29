@@ -6,6 +6,7 @@ use super::{
 };
 pub use crate::en::file as labels;
 use crate::icon::Icon;
+use crate::operations::{FileError, OpenId};
 use crate::surface::{Builtin, Display, Shown, resolve};
 pub use compare::{Comparison, Side};
 use pell_actions::{Rejection, SavedText, TextSnapshot};
@@ -258,7 +259,91 @@ thread_local! {
     pub(crate) static DRAFT_CAPTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Facts about one failed attempt. They neither authorize writes nor decide close.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveAttempt {
+    pub id: u64,
+    pub owner: OpenId,
+    pub destination: PathBuf,
+    pub snapshot: Snapshot,
+    pub error: FileError,
+}
+
+impl SaveAttempt {
+    pub fn may_have_published(&self) -> bool {
+        matches!(self.error, FileError::Unclear(_))
+    }
+
+    pub fn name(&self) -> String {
+        CloseRequest::native_label(
+            self.destination
+                .file_name()
+                .unwrap_or(self.destination.as_os_str()),
+        )
+    }
+}
+
+/// Keep the original through the copy picker and any collisions. A later
+/// refusal can explain the next action without erasing an earlier uncertainty.
+pub struct SaveRefusal {
+    pub original: SaveAttempt,
+    pub latest: Option<SaveAttempt>,
+    pub copied: bool,
+}
+
+impl SaveRefusal {
+    pub fn message(&self) -> &'static str {
+        if let Some(latest) = &self.latest {
+            latest.error.message()
+        } else if self.copied {
+            if self.original.may_have_published() {
+                labels::COPY_UNCLEAR
+            } else {
+                labels::COPY_SAVED
+            }
+        } else {
+            self.original.error.message()
+        }
+    }
+
+    pub fn retry(&self) -> Option<&SaveAttempt> {
+        if self.copied {
+            self.latest.as_ref()
+        } else {
+            Some(&self.original)
+        }
+    }
+}
+
+impl Presenter {
+    pub fn save_refusal(&self) -> Option<&SaveRefusal> {
+        match &self.0 {
+            Model::Editor(e) => e.session.save_refusal.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn note_save_failure(&mut self, attempt: SaveAttempt, copying: bool) {
+        let Model::Editor(e) = &mut self.0 else {
+            return;
+        };
+        let refusal = &mut e.session.save_refusal;
+        if let Some(prior) = refusal
+            && (prior.original.may_have_published() || (copying && !attempt.may_have_published()))
+        {
+            prior.latest = Some(attempt);
+        } else {
+            *refusal = Some(Box::new(SaveRefusal {
+                original: attempt,
+                latest: None,
+                copied: false,
+            }));
+        }
+    }
+}
+
 pub struct Draft {
+    pub(crate) create_only: bool,
     target: DraftTarget,
     prefix: &'static str,
     content: SavedText,
@@ -269,6 +354,10 @@ pub struct Draft {
 }
 
 impl Draft {
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        self.target.snapshot
+    }
+
     pub(crate) fn parts(&self) -> (&str, &TextSnapshot) {
         (self.prefix, self.content.content())
     }
@@ -382,6 +471,7 @@ impl Presenter {
         #[cfg(test)]
         DRAFT_CAPTURES.set(DRAFT_CAPTURES.get() + 1);
         Ok(Draft {
+            create_only: false,
             target: DraftTarget::new(e),
             prefix: e.session.prefix(),
             content: e.session.actions.capture()?,
@@ -481,6 +571,14 @@ impl Presenter {
             recognized,
             content,
         });
+        if let Some(refusal) = &mut e.session.save_refusal {
+            if draft.create_only || refusal.original.may_have_published() {
+                refusal.copied |= draft.create_only;
+                refusal.latest = None;
+            } else {
+                e.session.save_refusal = None;
+            }
+        }
         e.session.write_gate.retire();
         e.session.write_gate = Arc::default();
         e.session.disk_conflict = None;

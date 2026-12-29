@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use pell_actions::OpenId;
+pub use pell_actions::{OpenId, files::suggest_copy};
 mod lifecycle;
 pub use lifecycle::{FileCompletion, FileKind, FileLifecycle, FilePhase, PickerCompletion};
 pub use lifecycle::{OpenReply, OpenResult, OpenWork, RecheckReply, RecheckWork, WriteWork};
@@ -219,9 +219,16 @@ impl<'a> FileSource<'a> {
     pub fn leave_save(self, request: CloseRequest) -> Option<FileCommand> {
         let scope = FileScope::Confirmation(request);
         let target = self.target(scope);
+        if self.retry().is_some() && target.allows(FileCommand::SaveAs, self, scope) {
+            return Some(FileCommand::SaveAs);
+        }
         [FileCommand::Save, FileCommand::SaveAs]
             .into_iter()
             .find(|&command| target.allows(command, self, scope))
+    }
+
+    pub fn retry(self) -> Option<&'a crate::presentation::files::SaveAttempt> {
+        self.document()?.save_refusal()?.retry()
     }
 
     fn document(self) -> Option<&'a Presenter> {
@@ -293,6 +300,7 @@ impl Operation {
 }
 
 pub struct Picker {
+    retry: Option<u64>,
     id: u64,
     operation: Operation,
 }
@@ -304,6 +312,7 @@ pub struct FileJob {
 }
 
 pub struct FileDelivery {
+    owner: OpenId,
     formats: &'static [Builtin],
     id: u64,
     path: PathBuf,
@@ -597,7 +606,12 @@ impl Picker {
             FileSource::Empty if !save => Operation::Read(ReadSource::Empty),
             _ => return None,
         };
-        Some(Self { id, operation })
+        let retry = source.retry().filter(|_| save).map(|attempt| attempt.id);
+        Some(Self {
+            id,
+            operation,
+            retry,
+        })
     }
 
     /// Cancellation and superseded pickers leave the restored window alone. A
@@ -613,7 +627,10 @@ impl Picker {
         }
         let failure = match &self.operation {
             Operation::Read(source) if source.matches(current) => FileError::Read,
-            Operation::Create(target) if current.document()?.accepts_target(target) => {
+            Operation::Create(target)
+                if current.document()?.accepts_target(target)
+                    && current.retry().map(|attempt| attempt.id) == self.retry =>
+            {
                 FileError::Write
             }
             operation => {
@@ -633,7 +650,10 @@ impl Picker {
                 Operation::Create(_) => JobOperation::Write(WriteJob {
                     kind: FileKind::SaveAs,
                     draft: match current.document()?.draft() {
-                        Ok(draft) => draft,
+                        Ok(mut draft) => {
+                            draft.create_only = self.retry.is_some();
+                            draft
+                        }
                         Err(error) => return Some(Err(FileError::capture(error))),
                     },
                     replace: None,
@@ -991,6 +1011,7 @@ impl FileJob {
             }
         };
         FileDelivery {
+            owner: active,
             formats: files.formats,
             id: self.id,
             path: self.path,
@@ -1016,6 +1037,9 @@ impl WriteJob {
             return Failed(FileError::Write);
         }
         let disk = match Found::probe(checked, path) {
+            Ok(Found::Text(_) | Found::Unreadable) if self.draft.create_only => {
+                return Failed(FileError::Exists);
+            }
             Ok(Found::Text(disk)) => disk,
             // The draft is not at fault, and nothing here can be compared.
             Ok(Found::Unreadable) if !bound => return Failed(FileError::Unreadable),
@@ -1104,7 +1128,9 @@ impl WriteJob {
         }
         match checked.publish(path, None, self.draft.parts()).execute() {
             Err(error)
-                if !error.may_have_published() && error.kind() == ErrorKind::AlreadyExists =>
+                if !self.draft.create_only
+                    && !error.may_have_published()
+                    && error.kind() == ErrorKind::AlreadyExists =>
             {
                 match self.is_bound_destination(checked, path) {
                     Ok(bound) => self.review(checked, path, bound),

@@ -2,7 +2,7 @@
 //! Native handles and version checks stay inside this boundary.
 use crate::{OpenId, TextSnapshot, browse::PinnedFile};
 use pell_storage::save;
-pub use pell_storage::save::SaveError;
+pub use pell_storage::save::{SaveError, suggest_copy};
 use std::{
     io,
     path::{Path, PathBuf},

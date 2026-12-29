@@ -2473,3 +2473,165 @@ fn empty_window_drops_an_open_that_finishes_after_it_closes() {
     ));
     assert_eq!(w.count(), 0);
 }
+
+#[test]
+fn refusal_retry_cannot_replace_even_if_taken_after_the_picker() {
+    let mut p = opened();
+    insert(&mut p, "edits ");
+    let mut flow = FileLifecycle::default();
+    DISK.with_borrow_mut(|disk| disk.deny = true);
+    let first = save(&mut flow, &p);
+    assert!(matches!(
+        finish(&mut flow, &mut p, first),
+        FileCompletion::Failed
+    ));
+    let copy = select(&mut flow, &p, "Note 2.md");
+    install("Note 2.md", "other writer");
+    assert!(matches!(
+        finish(&mut flow, &mut p, copy),
+        FileCompletion::Failed
+    ));
+    assert_eq!(failure(&flow), Some(FileError::Exists));
+    assert!(flow.review().is_none());
+    assert!(flow.confirm_replace(Document(&p)).is_none());
+    assert_eq!(on_disk("Note 2.md").as_deref(), Some("other writer"));
+    let copy = select(&mut flow, &p, "Note 3.md");
+    let captured = p.draft().unwrap().text().to_owned();
+    insert(&mut p, "later ");
+    assert!(matches!(
+        finish(&mut flow, &mut p, copy),
+        FileCompletion::Saved
+    ));
+    assert_eq!(p.destination(), Some(Path::new("Note 3.md")));
+    assert_eq!(on_disk("Note 3.md"), Some(captured));
+    assert_eq!(p.save_status(), labels::MODIFIED);
+    assert_eq!(on_disk("bound").as_deref(), Some(INITIAL));
+}
+
+fn uncertain_files() -> Files {
+    let mut files = FILES;
+    let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
+        unreachable!()
+    };
+    fixture.replace = |_, _, _| {
+        Err(pell_actions::files::SaveError::Unclear(ErrorKind::StorageFull.into()).into())
+    };
+    files
+}
+
+#[test]
+fn unclear_save_survives_cancel_stale_picker_retry_and_copy() {
+    let mut p = opened();
+    insert(&mut p, "first ");
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, &p);
+    let owner = OpenId::new();
+    let attempt = flow.generation();
+    let reply = job.execute_with_tabs(uncertain_files(), owner, &[]);
+    insert(&mut p, "later ");
+    assert!(matches!(
+        flow.deliver_document(reply, &mut p),
+        Some(FileCompletion::Failed)
+    ));
+    let original = p.save_refusal().unwrap().original.clone();
+    assert_eq!(original.error, FileError::Unclear(ErrorKind::StorageFull));
+    assert_eq!(original.id, attempt);
+    assert_eq!(original.owner, owner);
+    assert_eq!(original.name(), "bound");
+    let picker = flow.start_picker(FileKind::SaveAs, Document(&p)).unwrap();
+    assert!(
+        flow.picked(picker, Document(&p), Ok::<_, ()>(None))
+            .is_none()
+    );
+    flow.open_menu();
+    let stale = flow.start_picker(FileKind::SaveAs, Document(&p)).unwrap();
+    insert(&mut p, "newest ");
+    assert!(matches!(
+        flow.picked(stale, Document(&p), Ok::<_, ()>(Some("late".into()))),
+        Some(PickerCompletion::Failed)
+    ));
+    assert_eq!(failure(&flow), Some(FileError::Stale));
+    assert_eq!(p.save_refusal().unwrap().original, original);
+    DISK.with_borrow_mut(|disk| disk.deny = true);
+    let retry = save(&mut flow, &p);
+    assert!(matches!(
+        finish(&mut flow, &mut p, retry),
+        FileCompletion::Failed
+    ));
+    let refusal = p.save_refusal().unwrap();
+    assert_eq!(refusal.original, original);
+    assert_ne!(refusal.latest.as_ref().unwrap().snapshot, original.snapshot);
+    let copy = select(&mut flow, &p, "fresh");
+    assert!(matches!(
+        finish(&mut flow, &mut p, copy),
+        FileCompletion::Saved
+    ));
+    assert_eq!(p.destination(), Some(Path::new("fresh")));
+    assert_eq!(on_disk("fresh").as_deref(), Some(p.draft().unwrap().text()));
+    let refusal = p.save_refusal().unwrap();
+    assert_eq!(refusal.original, original);
+    assert_eq!(refusal.message(), labels::COPY_UNCLEAR);
+    assert!(!refusal.message().contains("unchanged"));
+    assert!(Document(&p).retry().is_none());
+}
+
+#[test]
+fn parked_uncertainty_stays_with_its_owner_through_repeated_close_and_cancel() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let owner = w.active_id().unwrap();
+    let mut flow = FileLifecycle::default();
+    insert(editor(w.active_mut()), "mine ");
+    let job = save(&mut flow, editor(w.active_mut()));
+    let work = w.start_write(&mut flow, job).unwrap();
+    let other = w.add(Screen::Example(Presenter::untitled()));
+    assert!(
+        matches!(w.deliver_write(&mut flow, work.execute(uncertain_files())), Some((id, FileCompletion::Failed)) if id == owner)
+    );
+    assert_eq!(
+        w.take_parked_error(owner),
+        Some((FileKind::Save, FileError::Unclear(ErrorKind::StorageFull)))
+    );
+    assert_eq!(w.take_parked_error(owner), None);
+    assert!(w.file_source().retry().is_none());
+    assert!(w.activate(owner));
+    flow.open_menu();
+    let picker = flow
+        .start_picker(FileKind::SaveAs, w.file_source())
+        .unwrap();
+    assert!(w.activate(other));
+    assert!(
+        flow.picked(picker, w.file_source(), Ok::<_, ()>(Some("wrong".into())))
+            .is_none()
+    );
+    assert!(w.activate(owner));
+    let p = editor(w.active_mut());
+    let original = Document(p).retry().unwrap().clone();
+    assert_eq!(original.owner, owner);
+    for _ in 0..2 {
+        let Transition::Confirm(d) = Decision::start(p, Continuation::Close) else {
+            panic!("dirty")
+        };
+        let request = d.request();
+        flow.set_decision(d);
+        assert!(matches!(
+            Decision::start(p, Continuation::Close),
+            Transition::Stay
+        ));
+        assert_eq!(Document(p).leave_save(request), Some(FileCommand::SaveAs));
+        flow.open_menu();
+        let picker = flow.start_picker(FileKind::SaveAs, Document(p)).unwrap();
+        assert!(
+            flow.picked(picker, Document(p), Ok::<_, ()>(None))
+                .is_none()
+        );
+        assert!(matches!(
+            flow.take_decision()
+                .unwrap()
+                .answer(p, request, CloseAnswer::Cancel),
+            Transition::Stay
+        ));
+        assert_eq!(Document(p).retry(), Some(&original));
+        assert_eq!(p.save_status(), labels::MODIFIED);
+    }
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+}

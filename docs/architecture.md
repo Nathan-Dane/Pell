@@ -974,6 +974,8 @@ separate facts. Only a complete safe copy reaches the probe.
 Desktop registers CSV and TSV through the same delimited path. Their
 adapters supply only defaults. [Desktop registration](../apps/desktop/src/source.rs)
 rejects duplicate IDs and extension collisions without regard to ASCII case.
+Each format must list at least one extension, and every extension must be
+nonempty and contain no dot, forward slash or NUL character.
 Each delimited ID must also be a valid style key. Keep it stable across
 label changes and dialect detection. Both names retain the table icon
 independently of recognition. For a

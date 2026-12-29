@@ -333,23 +333,38 @@ fn dropping_the_last_holder_releases_the_file() -> io::Result<()> {
     let inner = outer.join("inner");
     let note = inner.join("note.md");
 
+    // Each pin keeps the immediate parent for checked binding. Neither
+    // the pin nor a reader needs the intermediate traversal handles.
     let listed = root.open_file(Path::new(NOTE))?;
     assert!(is_open(&note)?);
-    // The folders were only needed to open it.
-    assert!(!is_open(&inner)?);
+    assert!(is_open(&inner)?);
     assert!(!is_open(&outer)?);
     let clone = listed.clone();
     drop(listed);
     assert!(is_open(&note)?);
+    assert!(is_open(&inner)?);
+
+    // A reader needs only the leaf. On Windows that alone can still
+    // prevent moving its containing folder.
     let reader = open_reader(&clone);
     drop(clone);
     assert!(is_open(&note)?);
+    assert!(!is_open(&inner)?);
+    assert!(!is_open(&outer)?);
     drop(reader);
     assert!(!is_open(&note)?);
+    assert!(!is_open(&inner)?);
 
     let refused = root.open_file(Path::new("outer/inner/gone.md"));
     assert_refused(refused, io::ErrorKind::NotFound);
     assert!(!is_open(&inner)?);
+    assert!(!is_open(&outer)?);
+
+    let renamed = outer.join("renamed");
+    let moved = base.join("elsewhere/moved");
+    fs::rename(&inner, &renamed)?;
+    fs::rename(&renamed, &moved)?;
+    assert_eq!(fs::read(moved.join("note.md"))?, TEXT.as_bytes());
     Ok(())
 }
 

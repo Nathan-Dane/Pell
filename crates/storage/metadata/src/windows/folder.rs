@@ -260,8 +260,8 @@ fn parse(buffer: &[u8], offset: usize) -> Option<(FolderEntry, Option<usize>)> {
     let length = field(offset_of!(FILE_FULL_DIR_INFO, FileNameLength))? as usize;
 
     let end = NAME.checked_add(length)?;
-    let name = record.get(NAME..end)?;
-    if name.is_empty() || !name.len().is_multiple_of(2) {
+    let (name, remainder) = record.get(NAME..end)?.as_chunks::<2>();
+    if name.is_empty() || !remainder.is_empty() {
         return None;
     }
     let next = match next {
@@ -270,10 +270,7 @@ fn parse(buffer: &[u8], offset: usize) -> Option<(FolderEntry, Option<usize>)> {
         next if next >= end && next < record.len() => Some(offset + next),
         _ => return None,
     };
-    let units: Vec<u16> = name
-        .chunks_exact(2)
-        .map(|unit| u16::from_ne_bytes([unit[0], unit[1]]))
-        .collect();
+    let units: Vec<u16> = name.iter().copied().map(u16::from_ne_bytes).collect();
     let name = OsString::from_wide(&units);
     Some((FolderEntry { name, attributes }, next))
 }

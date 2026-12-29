@@ -27,7 +27,7 @@ use pell_design::{
     },
 };
 use pell_views::{
-    presentation::{Intent, files::labels as text},
+    presentation::{Intent, files::labels as text, sidebar::Location},
     tool::Tool,
     window::browser::Browser,
 };
@@ -846,6 +846,7 @@ impl Host {
     fn location_row(
         &mut self,
         place: browser::Location,
+        location: Option<&Location>,
         origin: (f32, f32),
         live: bool,
         p: Palette,
@@ -863,9 +864,8 @@ impl Host {
             };
             row.push(self.tool(tool, origin, live, p, cx));
         }
-        let location = self.sessions.browser().location();
         let (name, path) = location.map_or_else(Default::default, |location| {
-            (location.label, location.full_path)
+            (location.label.clone(), location.full_path.clone())
         });
         let tool = ToolButton {
             slot: BROWSE,
@@ -919,13 +919,14 @@ impl Host {
     fn sidebar_tools(
         &mut self,
         contents: &Contents,
+        location: Option<&Location>,
         origin: (f32, f32),
         live: bool,
         p: Palette,
         cx: &Context<Self>,
     ) -> Vec<Stateful<Div>> {
         let mut tools = contents.location.map_or_else(Vec::new, |place| {
-            self.location_row(place, origin, live, p, cx)
+            self.location_row(place, location, origin, live, p, cx)
         });
         tools.extend(self.search_face(&contents.search, origin, live, p, cx));
         if let Some(clear) = contents.search.clear {
@@ -942,7 +943,6 @@ impl Host {
             };
             tools.push(self.tool(tool, origin, live, p, cx));
         }
-        let location = self.sessions.browser().location();
         let tool = ToolButton {
             slot: SORT,
             label: location
@@ -1010,7 +1010,10 @@ impl Host {
         let notices = NoticePlace::new(&self.sidebar, &place);
         let contents = self.sidebar_contents(window, cx);
         let origin = (place.panel.left, place.panel.top);
-        let tools = self.sidebar_tools(&contents, origin, live, p, cx);
+        // Describing it builds its path, so do that once for everything here.
+        let location = self.sessions.browser().location();
+        let location = location.as_ref();
+        let tools = self.sidebar_tools(&contents, location, origin, live, p, cx);
         // A dock's messages are in the document pane.
         let warnings = (notices == NoticePlace::InSheet)
             .then(|| self.sheet_warnings(contents.list.width, p, window))
@@ -1020,7 +1023,12 @@ impl Host {
         } else {
             ListEnd::Panel
         };
-        let body = self.tree_body(&contents, end, live, p, window, cx);
+        let shown = tree::Shown {
+            contents: &contents,
+            end,
+            location,
+        };
+        let body = self.tree_body(&shown, live, p, window, cx);
         let role = if mode == Mode::Dock {
             SurfaceRole::Space
         } else {

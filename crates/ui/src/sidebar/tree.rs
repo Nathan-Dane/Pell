@@ -25,7 +25,7 @@ use pell_views::{
     presentation::{
         field::Field,
         files::labels as text,
-        sidebar::{BrowseError, EntryKind, FolderState, Move, Row, Target as Entry},
+        sidebar::{BrowseError, EntryKind, FolderState, Location, Move, Row, Target as Entry},
     },
     tool::Tool,
     window::browser::{Browser, PlaceTarget, Reply},
@@ -213,6 +213,14 @@ impl Frame {
     }
 }
 
+/// What the list is drawn from, besides the browser's rows.
+pub(super) struct Shown<'a> {
+    pub contents: &'a Contents,
+    pub end: ListEnd,
+    /// The folder on show, described once for the whole sidebar.
+    pub location: Option<&'a Location>,
+}
+
 /// How far above the panel's edge the scroll thumb stops. It stands beside the
 /// rows, where the panel's round corner begins earlier.
 fn thumb_end(end: ListEnd) -> f32 {
@@ -384,7 +392,7 @@ impl Host {
     /// Whether the tree stands in the sidebar, rather than the way to a folder.
     pub(super) fn has_tree(&self) -> bool {
         let browser = self.sessions.browser();
-        browser.is_opening() || browser.location().is_some()
+        browser.is_opening() || browser.state().is_some()
     }
 
     /// Bring a row into view in the next frame.
@@ -829,14 +837,13 @@ impl Host {
     /// follow them, or the way to a folder before there is one.
     pub(super) fn tree_body(
         &mut self,
-        contents: &Contents,
-        end: ListEnd,
+        shown: &Shown<'_>,
         live: bool,
         p: Palette,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let area = contents.list;
+        let (area, end) = (shown.contents.list, shown.end);
         if !self.has_tree() {
             return self
                 .choose_folder_row(area.width, live, p, cx)
@@ -857,9 +864,9 @@ impl Host {
                 empty_message(browser.state(), browser.is_opening(), filtering, pending)
             })
             .flatten();
-        let label = browser
-            .location()
-            .map_or_else(|| text::FILES.to_owned(), |location| location.label);
+        let label = shown
+            .location
+            .map_or_else(|| text::FILES.to_owned(), |location| location.label.clone());
         // Rows announce themselves. Only messages and match counts are news.
         let news = match message {
             Some(message) => message.to_owned(),

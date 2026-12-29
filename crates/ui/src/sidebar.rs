@@ -133,15 +133,18 @@ enum Mode {
     Full,
 }
 
+#[derive(Clone, Copy)]
+struct ListedFocus {
+    generation: u64,
+    row: Option<(u64, pell_views::presentation::sidebar::Target)>,
+}
+
 /// Whether Files is showing. A dock that folds away in a narrow window returns
 /// with the space. Leaving a sheet closes Files, so nothing returns.
 pub(super) struct Sidebar {
     // Keep an invalidated request until delivery so it can never fall back
     // to the ordinary focus rule after the tree loses focus.
-    listed: Option<(
-        u64,
-        Option<(u64, pell_views::presentation::sidebar::Target)>,
-    )>,
+    listed: Option<ListedFocus>,
     file_key: Option<(u64, pell_views::presentation::sidebar::Target, bool)>,
     open: bool,
     sheet: bool,
@@ -187,6 +190,20 @@ impl Default for Sidebar {
 }
 
 impl Sidebar {
+    fn press_file(&mut self, entry: pell_views::presentation::sidebar::Target, enter: bool) {
+        // A previous click may finish during this key press. It must not
+        // move focus to an editor that would receive the remaining repeats.
+        self.cancel_activation();
+        self.file_key = Some((self.epoch, entry, enter));
+    }
+
+    fn cancel_activation(&mut self) {
+        self.file_key = None;
+        if let Some(claim) = &mut self.listed {
+            claim.row = None;
+        }
+    }
+
     fn mode(&self) -> Mode {
         let shown = if self.fits { self.open } else { self.sheet };
         match (shown, self.full, self.fits) {
@@ -595,10 +612,7 @@ impl Host {
     }
 
     pub(super) fn cancel_listed_focus(&mut self) {
-        self.sidebar.file_key = None;
-        if let Some((_, claim)) = &mut self.sidebar.listed {
-            *claim = None;
-        }
+        self.sidebar.cancel_activation();
     }
 
     pub(super) fn returned_to_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -614,12 +628,12 @@ impl Host {
         window: &Window,
         cx: &gpui::App,
     ) -> Option<bool> {
-        let (id, claim) = self.sidebar.listed?;
-        if id != generation {
+        let claim = self.sidebar.listed?;
+        if claim.generation != generation {
             return None;
         }
         self.sidebar.listed = None;
-        Some(claim.is_some_and(|(epoch, entry)| {
+        Some(claim.row.is_some_and(|(epoch, entry)| {
             self.sidebar_current(epoch)
                 && self.sidebar.visible()
                 && !self.sidebar.picking

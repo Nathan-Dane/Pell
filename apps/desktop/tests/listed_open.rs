@@ -261,6 +261,13 @@ fn a_replaced_read_only_file_is_refused_under_any_spelling() -> io::Result<()> {
             std::os::unix::fs::symlink(&real, folder.join("alias"))?;
             replacement(&real, &folder.join("alias/note.txt"), large)?;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn closing_the_earlier_version_lets_the_new_file_open_and_save() -> io::Result<()> {
+    for large in [false, true] {
         let folder = fixture("case")?;
         let real = folder.join("notes");
         fs::create_dir(&real)?;
@@ -275,7 +282,13 @@ fn a_replaced_read_only_file_is_refused_under_any_spelling() -> io::Result<()> {
             {
                 let dir = fixture("missing-case")?;
                 replacement(&dir, &dir.join("NOTE.txt"), large)?;
+                assert!(
+                    std::env::var_os("GITHUB_ACTIONS").is_none(),
+                    "case-insensitive macOS and Windows coverage requires a fixture volume that resolves alternate spellings"
+                );
             }
+            #[cfg(not(any(target_os = "macos", windows)))]
+            replacement(&real, &real.join("note.txt"), large)?;
         }
     }
     Ok(())
@@ -419,6 +432,59 @@ fn late_listed_reply_refuses_a_replacement_inspection_under_an_alias() -> io::Re
         assert_eq!(w.count(), 1);
         assert_eq!(w.active_id(), Some(owner));
         assert_eq!(fs::read(path)?, replacement);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_parent_cannot_hide_a_late_destination_conflict() -> io::Result<()> {
+    for linked in [true, false] {
+        let root = fixture("late-parent")?;
+        let dir = root.join("notes");
+        fs::create_dir(&dir)?;
+        let path = dir.join("note.txt");
+        fs::write(&path, "original")?;
+        let alias = if linked {
+            let folder = root.join("alias");
+            std::os::unix::fs::symlink(&dir, &folder)?;
+            folder.join("note.txt")
+        } else {
+            let alias = root.join("NOTES/note.txt");
+            if !alias.try_exists()? {
+                continue;
+            }
+            alias
+        };
+        let mut w = WindowSessions::empty();
+        let target = displayed(&mut w, &dir, "note.txt");
+        let late = listed(&mut w, &target);
+        assert!(late.succeeded());
+        fs::rename(&dir, root.join("previous"))?;
+        fs::create_dir(&dir)?;
+        let bytes = vec![
+            b'x';
+            if linked {
+                pell_actions::EDITABLE_LIMIT + 1
+            } else {
+                5
+            }
+        ];
+        fs::write(&path, &bytes)?;
+        let now = picker(&mut w, &alias);
+        let OpenResult::Opened(item, _) = settle(&mut w, now) else {
+            panic!("replacement")
+        };
+        assert_eq!(matches!(item, Opened::ReadOnly(_)), linked);
+        let id = w.add(item.into());
+        assert!(matches!(
+            settle(&mut w, late),
+            OpenResult::Failed(_, FileError::Unverified)
+        ));
+        assert_eq!(w.active_id(), Some(id));
+        assert_eq!(w.count(), 1);
+        assert_eq!(fs::read(path)?, bytes);
+        assert_eq!(fs::read(root.join("previous/note.txt"))?, b"original");
     }
     Ok(())
 }

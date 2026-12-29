@@ -150,6 +150,15 @@ impl ListedFile {
             return Ok(false);
         }
         if native::identity(&parent)? != self.parent_identity {
+            // Different directories disprove a spelling collision only if
+            // the selected parent still occupies its checked location. A
+            // replacement can otherwise make both names point into the new
+            // directory. Recheck the parent only, never the displayed leaf.
+            let above = self.relative.parent().ok_or_else(super::not_child_names)?;
+            let current = self.root.descend(above)?;
+            if native::identity(&current)? != self.parent_identity {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
             return Ok(false);
         }
         if name == leaf {

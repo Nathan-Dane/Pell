@@ -354,7 +354,7 @@ impl Host {
             }
             self.follow_filter(window, cx);
             self.hold_row(row, window);
-            if let Some((_, Some((_, entry)))) = self.sidebar.listed
+            if let Some((_, entry)) = self.sidebar.listed.and_then(|claim| claim.row)
                 && self.focused_file() != Some(entry)
             {
                 self.cancel_listed_focus();
@@ -509,7 +509,10 @@ impl Host {
         self.cancel_listed_focus();
         window.focus(&tree, cx);
         if let Some(id) = self.open_tree_file(&entry, window, cx) {
-            self.sidebar.listed = Some((id, Some((self.sidebar.epoch, entry))));
+            self.sidebar.listed = Some(super::ListedFocus {
+                generation: id,
+                row: Some((self.sidebar.epoch, entry)),
+            });
         }
         cx.notify();
     }
@@ -601,7 +604,7 @@ impl Host {
                 if let Some(entry) = self.focused_folder() {
                     self.toggle_folder(&entry, window, cx);
                 } else if let Some(entry) = self.focused_file() {
-                    self.sidebar.file_key = Some((self.sidebar.epoch, entry, key.key == "enter"));
+                    self.sidebar.press_file(entry, key.key == "enter");
                 }
             }
         } else {
@@ -1222,6 +1225,27 @@ mod tests {
     fn labels(browser: &Browser) -> Vec<String> {
         let rows = browser.rows(0..browser.count());
         rows.map(|row| row.label.to_owned()).collect()
+    }
+
+    #[test]
+    fn pressing_a_file_revokes_a_slow_click_before_key_release() {
+        let folder = Folder::new("held-key", &["note.txt"]);
+        let browser = browse(&folder.0);
+        let entry = browser.row(0).expect("note").target;
+        for enter in [true, false] {
+            let mut sidebar = crate::sidebar::Sidebar::default();
+            let epoch = sidebar.epoch;
+            sidebar.listed = Some(crate::sidebar::ListedFocus {
+                generation: 1,
+                row: Some((epoch, entry)),
+            });
+            sidebar.press_file(entry, enter);
+            let late = sidebar.listed.expect("old delivery still guarded");
+            assert_eq!(late.generation, 1);
+            assert!(late.row.is_none());
+            assert_eq!(sidebar.file_key.take(), Some((epoch, entry, enter)));
+            assert!(sidebar.file_key.is_none());
+        }
     }
 
     #[test]

@@ -46,11 +46,11 @@ impl Answer {
         &self,
         (snapshot, evidence, needs_confirmation): (Snapshot, u64, bool),
     ) -> Option<CloseStep> {
-        if self.choice == Choice::Pending {
-            return Some(CloseStep::Stale);
-        }
         if self.snapshot != snapshot || self.evidence != evidence {
             return Some(CloseStep::Changed(self.owner));
+        }
+        if self.choice == Choice::Pending {
+            return Some(CloseStep::Stale);
         }
         (needs_confirmation && self.choice != Choice::Discard).then_some(CloseStep::Stale)
     }

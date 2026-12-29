@@ -4033,7 +4033,14 @@ fn the_original_returning_ends_a_clean_question_without_closing() {
         }
         assert!(!editor(w.active_mut()).answer_close(&old, CloseAnswer::Discard));
         assert_eq!(w.count(), 1);
-        assert_eq!(w.finish_close(), pell_views::CloseStep::Stale);
+        // Only Cancel ended the workspace walk. A presenter-only refresh
+        // leaves its outstanding answer for the final evidence check.
+        let expected = if edited {
+            pell_views::CloseStep::Stale
+        } else {
+            pell_views::CloseStep::Changed(w.active_id().expect("restored note"))
+        };
+        assert_eq!(w.finish_close(), expected);
     }
 }
 

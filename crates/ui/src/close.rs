@@ -195,17 +195,41 @@ fn save_kind(command: FileCommand, primary: Option<FileCommand>, busy: bool) -> 
     }
 }
 
-fn shown_alone(path: Option<&Path>, files: &[(String, &'static str)]) -> bool {
-    matches!((path, files), (Some(path), [(file, _)]) if file == &CloseRequest::native_label(path.as_os_str()))
+fn shown_alone(path: Option<&str>, files: &[(String, &'static str)]) -> bool {
+    matches!((path, files), (Some(path), [(file, _)]) if file == path)
 }
 
-fn file_description(state: &str, files: &[(String, &'static str)]) -> String {
-    let mut description = state.to_owned();
+fn affected_card(
+    p: Palette,
+    name: &str,
+    state: &str,
+    shown: Option<&str>,
+    files: &[(String, &'static str)],
+) -> Stateful<Div> {
+    let mut value = format!("{}\n{state}", shown.unwrap_or(name));
+    // The shown file's reasons can be separated by saves to other paths.
+    // Read them together so that each reason belongs to the last path heard.
     for (path, reason) in files {
-        description.push('\n');
-        description.push_str(&labels::save_reason(path, reason));
+        if Some(path.as_str()) == shown {
+            value.push('\n');
+            value.push_str(reason);
+        }
     }
-    description
+    for (path, reason) in files {
+        if Some(path.as_str()) != shown {
+            value.push('\n');
+            value.push_str(&labels::save_reason(path, reason));
+        }
+    }
+    surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Card))
+        .id("affected-document")
+        .role(Role::Label)
+        .aria_value(value)
+        .a11y_synthetic_children(|builder| {
+            builder
+                .parent_node()
+                .set_live(gpui::accesskit::Live::Polite);
+        })
 }
 
 pub(super) struct Dialog {
@@ -594,7 +618,6 @@ impl Host {
             .child(decision::scrim(p))
             .role(Role::AlertDialog)
             .aria_label(title)
-            .aria_description(summary)
             .when(details_overflow, |el| {
                 el.aria_keyshortcuts("PageUp PageDown Home End")
             })
@@ -647,13 +670,25 @@ impl Host {
                 dialog
                     .layout
                     .shell("decision", p)
-                    .child(decision::attention_heading(
-                        p,
-                        title,
-                        if request.has_edits() { summary } else { "" },
-                        None,
-                        icon(Icon::Leave, IconSize::Large, p.theme.warning().rgb),
-                    ))
+                    .child(
+                        decision::attention_heading(
+                            p,
+                            title,
+                            if request.has_edits() { summary } else { "" },
+                            None,
+                            icon(Icon::Leave, IconSize::Large, p.theme.warning().rgb),
+                        )
+                        .id("leave-heading")
+                        .role(Role::Group)
+                        .a11y_synthetic_children(move |builder| {
+                            // GPUI appends this after the heading, wherever the
+                            // visible summary fits in the dialog.
+                            let id = builder.synthetic_node_id("summary");
+                            let mut text = gpui::accesskit::Node::new(Role::Label);
+                            text.set_value(summary);
+                            builder.push_child(id, text);
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -758,31 +793,21 @@ fn affected_item(
     height: f32,
 ) -> Stateful<Div> {
     let (name, state, path) = item;
-    let accessible_name = path.map_or_else(
-        || name.clone(),
-        |path| CloseRequest::native_label(path.as_os_str()),
-    );
+    let shown = path.map(|path| CloseRequest::native_label(path.as_os_str()));
     let lines = if !files.is_empty() && height >= 450. {
         6.
     } else {
         DETAIL_LINES
     };
-    let description = file_description(state, &files);
-    let only_shown = shown_alone(path, &files);
+    let only_shown = shown_alone(shown.as_deref(), &files);
     let show_name = only_shown
-        || path.is_none()
-        || files
-            .first()
-            .is_none_or(|(file, _)| file != &accessible_name);
+        || shown.is_none()
+        || files.first().map(|(file, _)| file.as_str()) != shown.as_deref();
     let layout_scroll = dialog.details.clone();
     let wheel_scroll = dialog.details.clone();
     let wheel_remainder = dialog.wheel_remainder.clone();
 
-    surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Card))
-        .id("affected-document")
-        .role(Role::Group)
-        .aria_label(accessible_name)
-        .aria_description(description)
+    affected_card(p, &name, state, shown.as_deref(), &files)
         .on_scroll(move |event, window, cx| {
             let limit = wheel_scroll.max_offset().y;
             if !details_overflow || limit == px(0.) {
@@ -886,12 +911,19 @@ fn affected_item(
                 .when(details_overflow, |el| {
                     el.child(
                         div()
+                            .id("leave-details-cue")
+                            .role(Role::Label)
+                            .aria_value(CloseRequest::SCROLL_DETAILS)
+                            // Overflow can change after layout. Keep the cue
+                            // readable without inheriting the live announcement.
+                            .a11y_synthetic_children(|builder| {
+                                builder.parent_node().set_live(gpui::accesskit::Live::Off);
+                            })
                             .text_size(px(12.))
                             .line_height(px(DETAIL_LINE))
                             .text_color(rgb(p.quiet))
-                            .child(gpui::text!(
-                                id = "leave-details-cue",
-                                CloseRequest::SCROLL_DETAILS
+                            .child(gpui::Text::new_inaccessible(
+                                CloseRequest::SCROLL_DETAILS.into(),
                             )),
                     )
                 }),
@@ -1097,18 +1129,51 @@ fn retry_and_save_as_keep_spoken_names_and_search_terms() {
     }
 }
 
+#[cfg(test)]
+fn card_value(
+    name: &str,
+    state: &str,
+    shown: Option<&str>,
+    files: &[(String, &'static str)],
+) -> String {
+    use gpui::{Element, accesskit::Node};
+
+    let card = affected_card(Palette::new(Default::default()), name, state, shown, files);
+    let role = card.a11y_role().expect("file card");
+    let mut node = Node::new(role);
+    card.write_a11y_info(&mut node);
+    assert_eq!(role, Role::Label);
+    assert_eq!(node.label(), None);
+    assert_eq!(node.description(), None);
+    node.value().expect("file card text").to_owned()
+}
+
 #[test]
 fn affected_files_announce_each_reason_even_at_the_same_path() {
     let path = CloseRequest::native_label("one\nnote".as_ref());
-    let reasons = [
-        (path.clone(), labels::ORIGINAL_UNAVAILABLE),
-        (path.clone(), labels::UNCLEAR_DOCUMENT),
-    ];
-    let spoken = file_description(labels::CHECK_SAVE, &reasons);
-    assert_eq!(spoken.lines().count(), 3);
-    assert_eq!(spoken.matches(path.as_str()).count(), 2);
-    for (_, reason) in reasons {
-        assert!(spoken.contains(reason));
+    let state = labels::CHECK_SAVE;
+    let missing = labels::ORIGINAL_UNAVAILABLE;
+    let unclear = labels::UNCLEAR_DOCUMENT;
+    let other = labels::save_reason("two/note", labels::UNSETTLED_WRITE);
+    let mut reasons = vec![(path.clone(), missing)];
+    assert_eq!(
+        card_value("note", state, Some(&path), &reasons),
+        format!("{path}\n{state}\n{missing}"),
+    );
+    reasons.push((path.clone(), unclear));
+    let both = format!("{path}\n{state}\n{missing}\n{unclear}");
+    assert_eq!(card_value("note", state, Some(&path), &reasons), both);
+    // Keep reasons for the shown file together, even with an intervening save.
+    reasons.insert(1, ("two/note".into(), labels::UNSETTLED_WRITE));
+    assert_eq!(
+        card_value("note", state, Some(&path), &reasons),
+        format!("{both}\n{other}"),
+    );
+    for name in ["Untitled", "Copy"] {
+        assert_eq!(
+            card_value(name, labels::UNSAVED_EDITS, None, &reasons[1..2]),
+            format!("{name}\n{}\n{other}", labels::UNSAVED_EDITS),
+        );
     }
     let feedback = Feedback {
         message: labels::DENIED.into(),
@@ -1154,10 +1219,10 @@ fn only_the_primary_save_is_affirmative() {
 
 #[test]
 fn a_single_current_file_uses_its_name_but_speaks_its_path() {
-    let path = Path::new("one/note");
+    let path = "one/note";
     let files = [("one/note".to_owned(), labels::ORIGINAL_UNAVAILABLE)];
     assert!(shown_alone(Some(path), &files));
-    assert!(file_description(labels::CHECK_SAVE, &files).contains("one/note"));
-    assert!(!shown_alone(Some(Path::new("two/note")), &files));
+    assert!(card_value("note", labels::CHECK_SAVE, Some(path), &files).starts_with("one/note\n"));
+    assert!(!shown_alone(Some("two/note"), &files));
     assert!(!shown_alone(None, &files));
 }

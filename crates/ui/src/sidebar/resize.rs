@@ -546,8 +546,10 @@ mod tests {
                 );
                 let bar = viewport::list_track(list);
                 assert!(bar.right() < px(edge.left));
-                // The visible width, the panel and the target share one edge.
-                assert_eq!(visible(&sidebar, client), Some(panel.right()));
+                // The fitted width includes the saved offset. The target follows the panel.
+                let fitted = visible(&sidebar, client).expect("fitted width");
+                assert_eq!(panel.width, fitted - browser::SAVED_WIDTH_OFFSET);
+                assert_eq!(panel.left, pell_design::placement::header(client).edge);
                 assert_eq!(edge.left + edge.width / 2., panel.right());
             }
         }
@@ -662,16 +664,18 @@ mod tests {
             for drags in [false, true] {
                 let mut sidebar = open(client, MAX_WIDTH);
                 let view = window(client);
-                assert!(sidebar.press_edge(at(shown), 1, view, 1.));
+                assert_eq!(visible(&sidebar, client), Some(shown));
+                let edge = sidebar.place(view, px(0.)).panel.right();
+                assert!(sidebar.press_edge(at(edge), 1, view, 1.));
                 // This frame has the shield. No other is painted below.
-                assert_eq!(reached(&sidebar, client, at(shown)), Some("edge"));
-                assert_eq!(reached(&sidebar, client, at(shown - 60.)), Some("shield"));
-                assert!(sidebar.release_edge(at(shown), true, view, 1.));
-                assert!(sidebar.press_edge(at(shown), 2, view, 1.));
-                let end = if drags { shown - 30. } else { shown };
+                assert_eq!(reached(&sidebar, client, at(edge)), Some("edge"));
+                assert_eq!(reached(&sidebar, client, at(edge - 60.)), Some("shield"));
+                assert!(sidebar.release_edge(at(edge), true, view, 1.));
+                assert!(sidebar.press_edge(at(edge), 2, view, 1.));
+                let end = if drags { edge - 30. } else { edge };
                 assert_eq!(sidebar.drag_to(at(end)), drags);
                 assert!(sidebar.release_edge(at(end), true, view, 1.));
-                let width = if drags { end } else { DEFAULT_WIDTH };
+                let width = if drags { shown - 30. } else { DEFAULT_WIDTH };
                 assert_eq!(sidebar.width, width);
             }
         }

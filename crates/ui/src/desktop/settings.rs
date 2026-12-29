@@ -7,8 +7,8 @@ use gpui::{
     AppContext, Context, Div, Entity, FocusHandle, KeyDownEvent, Stateful, Window, div, prelude::*,
 };
 use pell_views::preferences::{
-    Access, Settings, SystemContrast, labels,
-    storage::{self, ChangeError, ReadError, StoredSettings},
+    Access, ProfileIssue, Settings, SystemContrast,
+    storage::{ChangeError, ReadError, StoredSettings},
 };
 
 /// Blocking desktop operations. Only the background executor calls these.
@@ -18,13 +18,21 @@ pub struct DesktopProfile {
     pub change: fn(&StoredSettings, Settings) -> Result<StoredSettings, ChangeError>,
 }
 
+/// The window's settings. At most one job is outstanding. Its result is the
+/// only thing that settles `work`, `issue` and a held window close.
 #[derive(Default)]
 pub(super) struct Profile {
     io: Option<DesktopProfile>,
+    /// The last file delivered. A failed read or change leaves it alone.
     stored: Option<StoredSettings>,
     revision: u64,
-    pending: bool,
-    failure: Option<&'static str>,
+    work: Option<Work>,
+    /// Why editing waits for a reload. Always empty while a job runs.
+    issue: Option<ProfileIssue>,
+    /// The window was asked to close during a change.
+    close: bool,
+    /// A failure that no open Settings dialog could show.
+    notice: Option<ProfileIssue>,
     dialog: Option<Dialog>,
 }
 
@@ -34,16 +42,60 @@ struct Dialog {
     appearance: Appearance,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Work {
+    Startup,
+    Reload,
+    Change,
+}
+
 enum Job {
-    Read,
+    Startup,
+    Reload,
     Change(StoredSettings, Settings),
+}
+
+impl Job {
+    fn work(&self) -> Work {
+        match self {
+            Self::Startup => Work::Startup,
+            Self::Reload => Work::Reload,
+            Self::Change(..) => Work::Change,
+        }
+    }
+}
+
+/// The Settings dialog as the person sees it. It stays mounted while it fades.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Open,
+    Leaving,
+    Gone,
+}
+
+/// Where a request to close the window goes.
+#[derive(Debug, PartialEq, Eq)]
+enum Close {
+    /// Only close the dialog.
+    Dialog,
+    /// Wait for the change that is still being saved.
+    Hold,
+    /// Unmount the fading dialog now, then close the window.
+    Retire,
+    Window,
+}
+
+/// What the window does after a job settles.
+#[derive(Debug, PartialEq, Eq)]
+enum Settled {
+    Stay,
+    /// Resume the held close through the normal checks.
+    Close,
 }
 
 impl Profile {
     fn snapshot(&self) -> Snapshot {
-        let editable = self.stored.as_ref().is_some_and(|s| s.refusal().is_none())
-            && !self.pending
-            && self.failure.is_none();
+        let editable = self.stored.is_some() && self.work.is_none() && self.issue.is_none();
         Snapshot {
             values: self
                 .stored
@@ -56,8 +108,8 @@ impl Profile {
                 Access::ReadOnly
             },
             revision: self.revision,
-            failure: self.failure,
-            pending: self.pending,
+            issue: self.issue,
+            pending: self.work.is_some(),
         }
     }
 
@@ -72,20 +124,79 @@ impl Profile {
         Some(Job::Change(stored.clone(), values))
     }
 
-    fn finish(&mut self, revision: u64, result: Result<StoredSettings, &'static str>) -> bool {
-        if !self.pending || revision != self.revision {
-            return false;
+    /// Every settled issue can be read again, including a protected file.
+    fn reload(&self, revision: u64) -> Option<Job> {
+        (self.revision == revision && self.work.is_none() && self.issue.is_some())
+            .then_some(Job::Reload)
+    }
+
+    /// What a failed read means depends on whether values were ever delivered.
+    fn unread(&self) -> ProfileIssue {
+        if self.stored.is_some() {
+            ProfileIssue::Retained
+        } else {
+            ProfileIssue::Startup
         }
-        self.pending = false;
+    }
+
+    /// Admit one job and return the revision that its result must match.
+    fn begin(&mut self, work: Work) -> Option<u64> {
+        if self.work.is_some() {
+            return None;
+        }
+        self.work = Some(work);
+        self.issue = None;
+        Some(self.revision)
+    }
+
+    fn finish(
+        &mut self,
+        revision: u64,
+        result: Result<StoredSettings, ProfileIssue>,
+        shown: Shown,
+    ) -> Option<Settled> {
+        if revision != self.revision {
+            return None;
+        }
+        let work = self.work.take()?;
         self.revision += 1;
+        let close = std::mem::take(&mut self.close);
         match result {
             Ok(stored) => {
+                self.issue = stored.refusal().map(|_| ProfileIssue::Protected);
                 self.stored = Some(stored);
-                self.failure = None;
+                Some(if close { Settled::Close } else { Settled::Stay })
             }
-            Err(message) => self.failure = Some(message),
+            Err(issue) => {
+                self.issue = Some(issue);
+                // Nobody asked for the first read. Settings explains it there.
+                if shown != Shown::Open && work != Work::Startup {
+                    self.notice = Some(issue);
+                }
+                Some(Settled::Stay)
+            }
         }
-        true
+    }
+
+    /// Only a write is worth waiting for. Repeated requests stay one close.
+    fn request_close(&mut self, shown: Shown) -> Close {
+        if shown == Shown::Open {
+            return Close::Dialog;
+        }
+        if self.work == Some(Work::Change) {
+            self.close = true;
+            return Close::Hold;
+        }
+        match shown {
+            Shown::Leaving => Close::Retire,
+            _ => Close::Window,
+        }
+    }
+
+    /// Opening Settings shows the issue there and replaces a held close.
+    fn visit(&mut self) {
+        self.close = false;
+        self.notice = None;
     }
 }
 
@@ -101,22 +212,20 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         self.profile.io = Some(io);
-        self.profile_job(Job::Read, window, cx);
+        self.profile_job(Job::Startup, window, cx);
     }
 
     fn profile_job(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
         let Some(io) = self.profile.io else { return };
-        if self.profile.pending {
+        let unread = self.profile.unread();
+        let Some(revision) = self.profile.begin(job.work()) else {
             return;
-        }
-        self.profile.pending = true;
-        self.profile.failure = None;
-        let revision = self.profile.revision;
+        };
         let task = cx.background_spawn(async move {
             match job {
-                Job::Read => (io.read)().map_err(|_| labels::READ_FAILED),
+                Job::Startup | Job::Reload => (io.read)().map_err(|_| unread),
                 Job::Change(stored, values) => {
-                    (io.change)(&stored, values).map_err(|e| storage::failure_label(&e))
+                    (io.change)(&stored, values).map_err(|e| ProfileIssue::change(&e))
                 }
             }
         });
@@ -124,9 +233,10 @@ impl Host {
             let result = task.await;
             let _ = host.update_in(cx, |host, window, cx| {
                 let old = host.settings();
-                if !host.profile.finish(revision, result) {
+                let shown = host.settings_shown(cx);
+                let Some(settled) = host.profile.finish(revision, result, shown) else {
                     return;
-                }
+                };
                 let settings = host.settings();
                 let forced = settings.contrast.increased(SystemContrast::Unavailable);
                 if let Some(materials) = &host.materials {
@@ -138,6 +248,9 @@ impl Host {
                 }
                 host.sync_settings(p, true, window, cx);
                 cx.notify();
+                if settled == Settled::Close {
+                    host.request_close(window, cx);
+                }
             });
         })
         .detach();
@@ -189,6 +302,23 @@ impl Host {
         self.profile.dialog.is_some()
     }
 
+    fn settings_shown(&self, cx: &gpui::App) -> Shown {
+        match &self.profile.dialog {
+            Some(dialog) if dialog.panel.read(cx).closing() => Shown::Leaving,
+            Some(_) => Shown::Open,
+            None => Shown::Gone,
+        }
+    }
+
+    /// A failed job that Settings was no longer open to show.
+    pub(super) fn settings_notice(&self) -> Option<&'static str> {
+        self.profile.notice.map(ProfileIssue::notice)
+    }
+
+    pub(super) fn clear_settings_notice(&mut self) {
+        self.profile.notice = None;
+    }
+
     // Menu composition runs after mounting the panel but before assigning
     // its rows. Only activation needs to check which menu owns focus.
     pub(super) fn settings_available(&self) -> bool {
@@ -215,6 +345,7 @@ impl Host {
         if !self.settings_allowed() || !window.is_window_active() {
             return;
         }
+        self.profile.visit();
         let previous = if self.command_focus().is_some() {
             self.leave_settings_menu(window, cx)
         } else {
@@ -258,43 +389,54 @@ impl Host {
         {
             return;
         }
-        match *event {
+        let job = match *event {
             Event::Dismiss => {
-                let previous = self.profile.dialog.take().and_then(|d| d.previous);
-                self.modal_press = None;
-                self.press = None;
-                if let Some(handle) = previous {
-                    self.focus_control(&handle, window, cx);
-                } else {
-                    self.focus_screen(window, cx);
-                }
-                cx.notify();
+                self.retire_settings(window, cx);
+                return;
             }
-            Event::Reload { revision }
-                if revision == self.profile.revision && self.profile.failure.is_some() =>
-            {
-                self.profile_job(Job::Read, window, cx);
-            }
-            Event::Propose { revision, values } => {
-                if let Some(job) = self.profile.proposal(revision, values) {
-                    self.profile_job(job, window, cx);
-                } else {
-                    let p = self.apply_appearance(window);
-                    self.sync_settings(p, true, window, cx);
-                }
-            }
-            _ => {}
+            Event::Reload { revision } => self.profile.reload(revision),
+            Event::Propose { revision, values } => self.profile.proposal(revision, values),
+        };
+        if let Some(job) = job {
+            self.profile_job(job, window, cx);
+        } else {
+            // The panel already waits for an answer. Return the current state.
+            let p = self.apply_appearance(window);
+            self.sync_settings(p, true, window, cx);
         }
     }
 
-    pub(super) fn dismiss_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if let Some(dialog) = &self.profile.dialog {
-            dialog
-                .panel
-                .update(cx, |panel, cx| panel.dismiss(window, cx));
-            return true;
+    fn retire_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.profile.dialog.take().and_then(|d| d.previous);
+        self.modal_press = None;
+        self.press = None;
+        if let Some(handle) = previous {
+            self.focus_control(&handle, window, cx);
+        } else {
+            self.focus_screen(window, cx);
         }
-        self.profile.pending && self.profile.stored.is_some()
+        cx.notify();
+    }
+
+    /// Whether Settings takes this window close.
+    pub(super) fn dismiss_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let shown = self.settings_shown(cx);
+        match self.profile.request_close(shown) {
+            Close::Dialog => {
+                if let Some(dialog) = &self.profile.dialog {
+                    dialog
+                        .panel
+                        .update(cx, |panel, cx| panel.dismiss(window, cx));
+                }
+                true
+            }
+            Close::Hold => true,
+            Close::Retire => {
+                self.retire_settings(window, cx);
+                false
+            }
+            Close::Window => false,
+        }
     }
 
     pub(super) fn settings_key(
@@ -390,7 +532,7 @@ fn shortcut(key: &gpui::Keystroke) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pell_views::preferences::ThemeChoice;
+    use pell_views::preferences::{ThemeChoice, storage};
 
     #[test]
     fn only_primary_comma_opens_settings() {
@@ -406,44 +548,324 @@ mod tests {
         assert!(!shortcut(&key));
     }
 
-    #[test]
-    fn changes_require_the_current_editable_snapshot_and_explicit_reload() -> std::io::Result<()> {
-        let root = std::env::temp_dir()
-            .canonicalize()?
-            .join(format!("pell-window-profile-{}", std::process::id()));
-        std::fs::create_dir(&root)?;
-        let path = root.join("settings.toml");
-        std::fs::write(&path, "version = 1\ntheme = \"dark\"\n")?;
-        let read = || storage::read(&path).expect("profile");
-        let mut profile = Profile {
-            pending: true,
-            ..Default::default()
-        };
-        let values = Settings::default();
-        assert!(profile.proposal(0, values).is_none());
-        assert!(profile.finish(0, Ok(read())));
-        for failure in [labels::STALE, labels::BUSY] {
-            let rev = profile.revision;
-            assert!(matches!(
-                profile.proposal(rev, values),
-                Some(Job::Change(..))
-            ));
-            profile.pending = true;
-            assert!(profile.proposal(rev, values).is_none());
-            assert!(!profile.finish(rev - 1, Ok(read())));
-            assert!(profile.finish(rev, Err(failure)));
-            assert_eq!(profile.snapshot().values.theme, ThemeChoice::Dark);
-            assert_eq!(profile.snapshot().failure, Some(failure));
-            assert!(profile.proposal(profile.revision, values).is_none());
-            profile.pending = true;
-            assert!(profile.finish(profile.revision, Ok(read())));
-            assert!(profile.proposal(rev, values).is_none());
+    /// A disposable settings file. Reads and changes are the real ones.
+    struct Disk(std::path::PathBuf);
+
+    impl Disk {
+        fn new(name: &str, text: &str) -> Self {
+            let root = std::env::temp_dir()
+                .canonicalize()
+                .expect("temporary folder")
+                .join(format!("pell-profile-{name}-{}", std::process::id()));
+            std::fs::create_dir(&root).expect("test folder");
+            let disk = Self(root);
+            disk.write(text);
+            disk
         }
-        std::fs::write(&path, "version = 1\ntheme = \"dark\"\n# preserve\n")?;
-        profile.pending = true;
-        assert!(profile.finish(profile.revision, Ok(read())));
+
+        fn path(&self) -> std::path::PathBuf {
+            self.0.join("settings.toml")
+        }
+
+        fn write(&self, text: &str) {
+            std::fs::write(self.path(), text).expect("settings file");
+        }
+
+        fn text(&self) -> String {
+            std::fs::read_to_string(self.path()).expect("settings file")
+        }
+
+        fn read(&self) -> StoredSettings {
+            storage::read(&self.path()).expect("valid settings")
+        }
+
+        fn profile(&self) -> Profile {
+            let mut profile = Profile::default();
+            let revision = profile.begin(Work::Startup).expect("first job");
+            let settled = profile.finish(revision, Ok(self.read()), Shown::Gone);
+            assert_eq!(settled, Some(Settled::Stay));
+            profile
+        }
+
+        /// Run a job the way the worker does and return its result undelivered.
+        fn run(
+            &self,
+            profile: &mut Profile,
+            job: Job,
+        ) -> (u64, Result<StoredSettings, ProfileIssue>) {
+            let unread = profile.unread();
+            let revision = profile.begin(job.work()).expect("idle profile");
+            let result = match job {
+                Job::Startup | Job::Reload => storage::read(&self.path()).map_err(|_| unread),
+                Job::Change(stored, values) => {
+                    storage::change(&stored, values).map_err(|e| ProfileIssue::change(&e))
+                }
+            };
+            (revision, result)
+        }
+    }
+
+    impl Drop for Disk {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const DARK: &str = "version = 1\ntheme = \"dark\"\n";
+
+    fn light() -> Settings {
+        Settings {
+            theme: ThemeChoice::Light,
+            ..Settings::default()
+        }
+    }
+
+    fn change(profile: &Profile) -> Job {
+        profile
+            .proposal(profile.revision, light())
+            .expect("editable profile")
+    }
+
+    #[test]
+    fn a_close_held_by_a_change_resumes_once_after_it_succeeds() {
+        let disk = Disk::new("close", DARK);
+        let mut profile = disk.profile();
+        assert_eq!(profile.request_close(Shown::Gone), Close::Window);
+        let job = change(&profile);
+        let (revision, result) = disk.run(&mut profile, job);
+        // The first request only closes Settings. Repeated ones, during its
+        // exit and after it, are still one close.
+        assert_eq!(profile.request_close(Shown::Open), Close::Dialog);
+        assert!(!profile.close);
+        for shown in [Shown::Leaving, Shown::Gone, Shown::Gone] {
+            assert_eq!(profile.request_close(shown), Close::Hold);
+        }
+        // An older result neither releases the close nor ends the job.
+        let stale = revision.wrapping_sub(1);
+        assert_eq!(profile.finish(stale, Ok(disk.read()), Shown::Gone), None);
+        assert!(profile.snapshot().pending && profile.close);
+
+        assert_eq!(
+            profile.finish(revision, result, Shown::Gone),
+            Some(Settled::Close)
+        );
+        assert_eq!(profile.snapshot().values.theme, ThemeChoice::Light);
+        assert!(profile.notice.is_none());
+        // The resumed close is not held again, and the result cannot repeat it.
+        assert_eq!(profile.request_close(Shown::Gone), Close::Window);
+        assert_eq!(profile.finish(revision, Ok(disk.read()), Shown::Gone), None);
+
+        // Nor does it leak into the next change.
+        let job = change(&profile);
+        let (revision, result) = disk.run(&mut profile, job);
+        assert_eq!(
+            profile.finish(revision, result, Shown::Gone),
+            Some(Settled::Stay)
+        );
+    }
+
+    #[test]
+    fn a_fading_dialog_neither_hides_a_failure_nor_swallows_a_close() {
+        let disk = Disk::new("fading", DARK);
+        // A close pressed during the exit survives a success that arrives
+        // before the dialog is unmounted.
+        let mut profile = disk.profile();
+        let job = change(&profile);
+        let (revision, result) = disk.run(&mut profile, job);
+        assert_eq!(profile.request_close(Shown::Leaving), Close::Hold);
+        assert_eq!(
+            profile.finish(revision, result, Shown::Leaving),
+            Some(Settled::Close)
+        );
+        assert_eq!(profile.request_close(Shown::Leaving), Close::Retire);
+
+        // Without a change there is nothing to wait for.
+        let mut profile = disk.profile();
+        assert_eq!(profile.request_close(Shown::Leaving), Close::Retire);
+        assert!(!profile.close);
+
+        // The dialog cannot show a failure that arrives while it fades.
+        let revision = profile.begin(Work::Change).expect("idle profile");
+        profile.finish(revision, Err(ProfileIssue::Save), Shown::Leaving);
+        assert_eq!(profile.notice, Some(ProfileIssue::Save));
+    }
+
+    #[test]
+    fn a_failed_change_keeps_the_window_and_leaves_a_notice_when_hidden() {
+        let disk = Disk::new("failure", DARK);
+        for issue in [
+            ProfileIssue::Stale,
+            ProfileIssue::Busy,
+            ProfileIssue::Save,
+            ProfileIssue::Protected,
+        ] {
+            for shown in [Shown::Open, Shown::Leaving, Shown::Gone] {
+                let mut profile = disk.profile();
+                let revision = profile.begin(Work::Change).expect("idle profile");
+                assert_eq!(profile.request_close(Shown::Gone), Close::Hold);
+                assert_eq!(
+                    profile.finish(revision, Err(issue), shown),
+                    Some(Settled::Stay)
+                );
+                assert_eq!(profile.notice, (shown != Shown::Open).then_some(issue));
+                let state = profile.snapshot();
+                assert_eq!(state.values.theme, ThemeChoice::Dark);
+                assert_eq!(state.issue, Some(issue));
+                assert!(!state.pending);
+                // Nothing retries the write, and the next close is not held.
+                assert!(profile.proposal(profile.revision, light()).is_none());
+                assert_eq!(profile.request_close(Shown::Gone), Close::Window);
+
+                // Settings takes the explanation over and still offers Reload.
+                profile.visit();
+                assert!(profile.notice.is_none());
+                assert_eq!(profile.snapshot().issue, Some(issue));
+                assert!(profile.reload(profile.revision).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn reopening_settings_during_a_change_replaces_the_held_close() {
+        let disk = Disk::new("reopen", DARK);
+        let mut profile = disk.profile();
+        let job = change(&profile);
+        let (revision, result) = disk.run(&mut profile, job);
+        assert_eq!(profile.request_close(Shown::Gone), Close::Hold);
+        profile.visit();
+        assert!(profile.snapshot().pending);
+        assert_eq!(
+            profile.finish(revision, result, Shown::Open),
+            Some(Settled::Stay)
+        );
+
+        // Leaving again during the next change holds a new close.
+        let job = change(&profile);
+        let (revision, result) = disk.run(&mut profile, job);
+        profile.visit();
+        assert_eq!(profile.request_close(Shown::Gone), Close::Hold);
+        assert_eq!(
+            profile.finish(revision, result, Shown::Gone),
+            Some(Settled::Close)
+        );
+    }
+
+    #[test]
+    fn reads_never_hold_a_close_and_only_a_requested_one_leaves_a_notice() {
+        let disk = Disk::new("reads", DARK);
+        let mut profile = Profile::default();
+        let revision = profile.begin(Work::Startup).expect("first job");
+        assert_eq!(profile.request_close(Shown::Gone), Close::Window);
+        let unread = profile.unread();
+        assert_eq!(unread, ProfileIssue::Startup);
+        assert_eq!(
+            profile.finish(revision, Err(unread), Shown::Gone),
+            Some(Settled::Stay)
+        );
+        assert!(profile.notice.is_none());
+        assert_eq!(profile.snapshot().values, Settings::default());
+
+        let revision = profile.begin(Work::Reload).expect("reload");
+        assert_eq!(profile.request_close(Shown::Gone), Close::Window);
+        let unread = profile.unread();
+        profile.finish(revision, Err(unread), Shown::Gone);
+        assert_eq!(profile.notice, Some(ProfileIssue::Startup));
+
+        profile.visit();
+        let job = profile.reload(profile.revision).expect("reload");
+        let (revision, result) = disk.run(&mut profile, job);
+        profile.finish(revision, result, Shown::Open);
         assert_eq!(profile.snapshot().values.theme, ThemeChoice::Dark);
-        assert!(profile.proposal(profile.revision, values).is_none());
-        std::fs::remove_dir_all(root)
+        assert_eq!(profile.snapshot().access, Access::Editable);
+    }
+
+    #[test]
+    fn a_held_close_still_asks_about_a_dirty_document() {
+        use pell_views::{
+            operations::{Continuation, Decision, Transition},
+            presentation::Presenter,
+        };
+        let disk = Disk::new("dirty", DARK);
+        let mut profile = disk.profile();
+        let mut document = Presenter::untitled();
+        let input = document.source_capture().expect("editable draft");
+        document
+            .insert_source(&input, None, "unsaved")
+            .expect("typed text");
+        let job = change(&profile);
+        let (revision, result) = disk.run(&mut profile, job);
+        assert_eq!(profile.request_close(Shown::Gone), Close::Hold);
+        assert_eq!(
+            profile.finish(revision, result, Shown::Gone),
+            Some(Settled::Close)
+        );
+        assert_eq!(profile.request_close(Shown::Gone), Close::Window);
+        assert!(matches!(
+            Decision::start(&mut document, Continuation::Close),
+            Transition::Confirm(_)
+        ));
+    }
+
+    #[test]
+    fn recovery_keeps_the_last_good_values_until_a_reload_delivers() {
+        let disk = Disk::new("recovery", "version = 1\ntheme = \"light\"\n");
+        let mut profile = disk.profile();
+        let system = Settings::default();
+        let deliver = |profile: &mut Profile, job| {
+            let (revision, result) = disk.run(profile, job);
+            // A reread never unlocks editing or repeats the old message.
+            let state = profile.snapshot();
+            assert!(state.pending && state.access == Access::ReadOnly);
+            assert_eq!(state.issue, None);
+            assert!(profile.reload(revision).is_none());
+            assert!(profile.proposal(revision, system).is_none());
+            assert!(profile.begin(Work::Change).is_none());
+            assert_eq!(
+                profile.finish(revision, result, Shown::Open),
+                Some(Settled::Stay)
+            );
+            // Actions painted before the result are out of date.
+            assert!(profile.reload(revision).is_none());
+            assert!(profile.proposal(revision, system).is_none());
+        };
+        // An editable profile has nothing to reload.
+        assert!(profile.reload(profile.revision).is_none());
+
+        disk.write(DARK);
+        let job = profile
+            .proposal(profile.revision, system)
+            .expect("editable profile");
+        deliver(&mut profile, job);
+        assert_eq!(profile.snapshot().issue, Some(ProfileIssue::Stale));
+        assert_eq!(disk.text(), DARK);
+
+        disk.write("theme = [");
+        let job = profile.reload(profile.revision).expect("reload");
+        deliver(&mut profile, job);
+        assert_eq!(profile.snapshot().issue, Some(ProfileIssue::Retained));
+        assert_eq!(profile.snapshot().values.theme, ThemeChoice::Light);
+
+        disk.write(&format!("{DARK}# preserve\n"));
+        let job = profile.reload(profile.revision).expect("reload");
+        deliver(&mut profile, job);
+        let state = profile.snapshot();
+        assert_eq!(state.issue, Some(ProfileIssue::Protected));
+        assert_eq!(state.values.theme, ThemeChoice::Dark);
+        assert_eq!(state.access, Access::ReadOnly);
+        assert!(profile.proposal(profile.revision, system).is_none());
+
+        // Repaired outside Pell. The protected file can be read again.
+        disk.write("version = 1\ntheme = \"light\"\n");
+        let job = profile.reload(profile.revision).expect("reload");
+        deliver(&mut profile, job);
+        let state = profile.snapshot();
+        assert_eq!(state.issue, None);
+        assert_eq!(state.values.theme, ThemeChoice::Light);
+        assert_eq!(state.access, Access::Editable);
+        let job = profile
+            .proposal(profile.revision, system)
+            .expect("fresh proposal");
+        deliver(&mut profile, job);
+        assert_eq!(disk.read().settings(), system);
     }
 }

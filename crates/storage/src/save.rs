@@ -1411,10 +1411,13 @@ mod tests {
             "" => (),
             "bytes" => file.write_all(b"x")?,
             #[cfg(unix)]
-            "mode" => {
+            "mode" | "early mode" => {
                 use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(0o604))?;
+                let mode = if change == "early mode" { 0o640 } else { 0o604 };
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
             }
+            #[cfg(target_os = "macos")]
+            "removed" => rustix::fs::fremovexattr(file, "org.pell.one")?,
             #[cfg(target_os = "macos")]
             "attribute" => rustix::fs::fsetxattr(
                 file,
@@ -1539,6 +1542,75 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn save_stage_initial_refusal_keeps_attribute_data() -> io::Result<()> {
+        use rustix::fs::{XattrFlags, fgetxattr, fsetxattr};
+        for key in [
+            "user.pell.synthetic",
+            #[cfg(target_os = "macos")]
+            "com.apple.ResourceFork",
+        ] {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path().canonicalize()?;
+            let stage = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempfile_in(&dir)?;
+            fsetxattr(stage.as_file(), key, b"foreign", XattrFlags::CREATE)?;
+            let name = stage.path().to_owned();
+            FAULT.set(("initial", ""));
+            let result = identify_stage(
+                stage,
+                Arc::new(directory(&dir)?),
+                SaveText::Flat("ours"),
+                File::try_clone,
+            );
+            assert!(matches!(result, Err(error) if error.kind() == ErrorKind::TimedOut));
+            let mut value = [0; 7];
+            assert_eq!(
+                fgetxattr(File::open(name)?, key, &mut value[..])?,
+                value.len()
+            );
+            assert_eq!(&value, b"foreign");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_stage_initial_refusal_keeps_alternate_stream() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let stream = |path: &Path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(":extra");
+            PathBuf::from(name)
+        };
+        let stage = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .make_in(&dir, |path| {
+                drop(File::create_new(path)?);
+                fs::write(stream(path), "foreign")?;
+                // Include DELETE so a mistaken disposition would actually remove the stream.
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .access_mode(0xc001_0000)
+                    .open(path)
+            })?;
+        let extra = stream(stage.path());
+        let result = identify_stage(
+            stage,
+            Arc::new(directory(&dir)?),
+            SaveText::Flat("ours"),
+            File::try_clone,
+        );
+        assert!(matches!(result, Err(error) if error.kind() == ErrorKind::Unsupported));
+        assert_eq!(fs::read(extra)?, b"foreign");
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn save_stage_inherited_acl_refuses_without_leaving_empty_files() -> io::Result<()> {
@@ -1587,6 +1659,9 @@ mod tests {
             for change in [
                 "bytes",
                 "mode",
+                "early mode",
+                #[cfg(target_os = "macos")]
+                "removed",
                 "identity",
                 #[cfg(target_os = "macos")]
                 "attribute",
@@ -1594,6 +1669,9 @@ mod tests {
                 "value",
                 "",
             ] {
+                if change == "early mode" && step == "permissions" {
+                    continue;
+                }
                 let temp = tempfile::tempdir()?;
                 let path = temp.path().canonicalize()?.join("note");
                 fs::write(&path, "old")?;

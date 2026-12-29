@@ -159,3 +159,45 @@ fn failed_comparison_or_oversized_capture_returns_no_eviction_plan() {
         Err(Refusal::TooLarge)
     );
 }
+
+#[test]
+fn a_duplicate_evicted_by_a_lower_budget_is_captured_again() {
+    let policy = Retention {
+        bytes: charge(4),
+        ..Retention::default()
+    };
+    let records = [record(A, 1, 3), record(B, 2, 3)];
+    assert_eq!(policy.cleanup(&records, 3).keep, [1]);
+    let plan = policy.capture(&records, 3, A, charge(3), b"aa", |i| {
+        Ok::<_, ()>([b"aa", b"bb"][i])
+    });
+    assert_eq!(
+        plan,
+        Ok(Plan {
+            keep: vec![],
+            append: true
+        })
+    );
+}
+
+#[test]
+fn replacing_a_large_entry_does_not_revive_an_evicted_older_one() {
+    let policy = Retention {
+        per_file: 1usize.try_into().expect("positive"),
+        bytes: charge(4),
+        ..Retention::default()
+    };
+    let records = [record(B, 1, 2), record(A, 2, 4)];
+    assert_eq!(policy.cleanup(&records, 3).keep, [1]);
+    let plan = policy.capture(&records, 3, A, charge(2), b"x", |i| {
+        assert_eq!(i, 1);
+        Ok::<_, ()>(b"abc")
+    });
+    assert_eq!(
+        plan,
+        Ok(Plan {
+            keep: vec![],
+            append: true
+        })
+    );
+}

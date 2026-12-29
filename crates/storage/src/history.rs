@@ -54,10 +54,16 @@ impl Retention {
     }
 
     pub fn cleanup(self, records: &[Record], now: u64) -> Plan {
-        self.plan(records, now, None)
+        self.plan(
+            records,
+            (0..records.len())
+                .rev()
+                .filter(|&i| !self.expired(&records[i], now)),
+            None,
+        )
     }
 
-    /// Compare only the newest nonexpired snapshot of this lineage. Read its
+    /// Compare only the newest surviving snapshot of this lineage. Read its
     /// verified bytes on demand so the rest of the inventory needs no text.
     /// A duplicate keeps its original age and position.
     pub fn capture<B: AsRef<[u8]>, E>(
@@ -72,18 +78,32 @@ impl Retention {
         if charge > self.bytes {
             return Err(Refusal::TooLarge);
         }
-        let latest = records
+        // A reduced budget can evict an otherwise identical snapshot.
+        // Capture must give the same result as cleaning up first.
+        let survivors = self.cleanup(records, now);
+        let latest = survivors
+            .keep
             .iter()
-            .rposition(|record| record.lineage == lineage && !self.expired(record, now));
+            .copied()
+            .rfind(|&i| records[i].lineage == lineage);
         if let Some(index) = latest
             && read(index).map_err(Refusal::Read)?.as_ref() == bytes
         {
-            return Ok(self.cleanup(records, now));
+            return Ok(survivors);
         }
-        Ok(self.plan(records, now, Some((lineage, charge))))
+        Ok(self.plan(
+            records,
+            survivors.keep.into_iter().rev(),
+            Some((lineage, charge)),
+        ))
     }
 
-    fn plan(self, records: &[Record], now: u64, incoming: Option<([u8; 16], NonZeroU64)>) -> Plan {
+    fn plan(
+        self,
+        records: &[Record],
+        newest_first: impl Iterator<Item = usize>,
+        incoming: Option<([u8; 16], NonZeroU64)>,
+    ) -> Plan {
         let mut counts = HashMap::new();
         let mut remaining = self.bytes.get();
         if let Some((lineage, charge)) = incoming {
@@ -92,10 +112,8 @@ impl Retention {
         }
 
         let mut keep = Vec::new();
-        for (index, record) in records.iter().enumerate().rev() {
-            if self.expired(record, now) {
-                continue;
-            }
+        for index in newest_first {
+            let record = &records[index];
             let count = counts.entry(record.lineage).or_insert(0);
             if *count == self.per_file.get() {
                 continue;

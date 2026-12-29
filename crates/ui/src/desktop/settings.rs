@@ -146,6 +146,7 @@ impl Host {
     fn appearance(&self, p: Palette, window: &Window, cx: &Context<Self>) -> Appearance {
         Appearance {
             palette: p,
+            caption: crate::chrome::panel_caption(self.caption),
             increased_contrast: p.theme.borders == crate::BorderPolicy::HighContrast,
             reduced_motion: cx.reduce_motion() || pell_platform::reduced_motion(),
             reduced_transparency: !self
@@ -173,6 +174,7 @@ impl Host {
                 || old.palette.scale_factor != next.palette.scale_factor
                 || old.reduced_motion != next.reduced_motion
                 || old.reduced_transparency != next.reduced_transparency
+                || old.caption != next.caption
                 || old.touch != next.touch
             {
                 dialog.appearance = next;

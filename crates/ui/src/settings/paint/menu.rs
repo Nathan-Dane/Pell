@@ -144,6 +144,47 @@ impl ListFrame {
 }
 
 impl Frame<'_> {
+    // When the list opens, the trigger is hidden with the rest of the card.
+    // Expose Collapse on the visible list and use the same offer as Escape.
+    fn disclosure(
+        &self,
+        face: Stateful<Div>,
+        offer: Offer,
+        expanded: bool,
+        cx: &Context<SettingsPanel>,
+    ) -> Stateful<Div> {
+        use gpui::accesskit::Action;
+        let owner = cx.weak_entity();
+        let fit = self.fit;
+        face.aria_expanded(expanded).on_a11y_action(
+            if expanded {
+                Action::Collapse
+            } else {
+                Action::Expand
+            },
+            move |_, w, cx| {
+                let _ = owner.update(cx, |ui, cx| {
+                    if w.is_window_active()
+                        && shell::layout(w, ui.style.caption) == fit
+                        && ui.panel.present().popup.is_some() == expanded
+                    {
+                        ui.cue = true;
+                        ui.send(
+                            &offer,
+                            if expanded {
+                                Input::Escape
+                            } else {
+                                Input::Activate
+                            },
+                            w,
+                            cx,
+                        );
+                    }
+                });
+            },
+        )
+    }
+
     pub(super) fn dropdown(
         &self,
         t: Target,
@@ -158,10 +199,11 @@ impl Frame<'_> {
             .justify_between()
             .px(px(if label.is_empty() { 0. } else { 7. }))
             .when(t != Target::Selector, |b| b.bg(rgb(self.p.hover)))
-            .when(self.view.offer(t).is_some(), |b| {
-                b.aria_expanded(false).when(t == Target::Selector, |b| {
-                    b.aria_description(self.view.title)
-                })
+            .when_some(self.view.offer(t), |b, offer| {
+                self.disclosure(b, offer, false, cx)
+                    .when(t == Target::Selector, |b| {
+                        b.aria_description(self.view.title)
+                    })
             })
             .when_some(
                 self.view
@@ -176,6 +218,7 @@ impl Frame<'_> {
             .child(div().min_w_0().py(px(4.)).child(label))
             .child(icon::lead(Icon::ChevronDown, self.p.quiet));
         let slot = self.ui.anchors.clone();
+        let open = self.view.popup == Some(t);
         div()
             .relative()
             .flex_none()
@@ -187,8 +230,11 @@ impl Frame<'_> {
             .child(b)
             .child(
                 gpui::canvas(
-                    move |bounds, _, _| {
+                    move |bounds, w, _| {
                         let mut anchors = slot.borrow_mut();
+                        if open && !anchors.contains(&(t, bounds)) {
+                            w.request_animation_frame()
+                        }
                         anchors.retain(|(target, _)| *target != t);
                         anchors.push((t, bounds));
                     },
@@ -198,10 +244,11 @@ impl Frame<'_> {
                 .inset_0(),
             )
     }
-    pub(super) fn list(&self, w: &Window, cx: &Context<SettingsPanel>) -> Div {
+    pub(super) fn list(&self, w: &Window, cx: &Context<SettingsPanel>) -> Stateful<Div> {
         let items = options(&self.view);
         let touch = self.ui.style.touch;
-        let bounds = self.fit.menu(
+        let bounds = layout::menu(
+            self.fit,
             self.ui
                 .anchors
                 .borrow()
@@ -225,10 +272,11 @@ impl Frame<'_> {
         let shown = ListFrame::opening(bounds, t, touch, self.ui.style.reduced_motion);
         self.ui.list_frame.set(Some(shown));
         let (x, y, width, height) = shown.bounds;
+        let clearance = self.fit.clearance;
         let mut menu = modal::menu_card("settings-menu", self.p)
             .absolute()
             .left(px(x))
-            .top(px(y - 44.))
+            .top(px(y - clearance))
             .w(px(width))
             .h(px(height))
             .occlude()
@@ -249,7 +297,10 @@ impl Frame<'_> {
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |ui, e: &gpui::MouseUpEvent, w, cx| {
-                            if ui.pointer.take_drag(e.position, Layout::current(w)) {
+                            if ui
+                                .pointer
+                                .take_drag(e.position, shell::layout(w, ui.style.caption))
+                            {
                                 ui.send(&choice, Input::Activate, w, cx)
                             }
                         }),
@@ -267,7 +318,13 @@ impl Frame<'_> {
             .view
             .offer(self.view.focus)
             .expect("open list has focus");
+        let menu = self.disclosure(menu, offer.clone(), true, cx);
+        // Keep the list inside a named modal while its sibling card is hidden.
         div()
+            .id("settings-popup")
+            .role(Role::Dialog)
+            .aria_label(labels::SETTINGS)
+            .a11y_synthetic_children(|b| b.parent_node().set_modal())
             .absolute()
             .inset_0()
             .occlude()
@@ -305,7 +362,7 @@ impl RetiredList {
                 .collect(),
         })
     }
-    pub(super) fn paint(&self, w: &Window, style: Appearance) -> Option<Div> {
+    pub(super) fn paint(&self, w: &Window, style: Appearance, clearance: f32) -> Option<Div> {
         let t = progress(self.start, if style.reduced_motion { 60. } else { 90. }, w);
         if t >= 1. {
             return None;
@@ -317,7 +374,7 @@ impl RetiredList {
             surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Menu))
                 .absolute()
                 .left(px(x))
-                .top(px(y - 44.))
+                .top(px(y - clearance))
                 .w(px(width))
                 .h(px(height))
                 .p(px(pell_design::appearance::MENU_INSET))
@@ -325,6 +382,7 @@ impl RetiredList {
                 .flex_col()
                 .overflow_hidden()
                 .opacity(frame.opacity)
+                .occlude()
                 .children(self.items.iter().map(|face| {
                     line()
                         .relative()

@@ -24,6 +24,7 @@ mod layout;
 mod motion;
 mod paint;
 use layout::Layout;
+use modal::panel::{self as shell, Backdrop};
 
 /// Advance revision whenever the expected storage snapshot changes, even for
 /// identical values. Pass protected known values with ReadOnly access.
@@ -39,6 +40,7 @@ pub(crate) struct Snapshot {
 #[derive(Clone, Copy)]
 pub(crate) struct Appearance {
     pub palette: Palette,
+    pub caption: f32,
     pub increased_contrast: bool,
     pub reduced_motion: bool,
     pub reduced_transparency: bool,
@@ -87,6 +89,7 @@ pub(crate) struct SettingsPanel {
     closing: Option<Instant>,
     dismissed: bool,
     page: Option<motion::Motion>,
+    backdrop: Backdrop,
     pointer: interaction::Pointer,
     watched: usize,
     retired_list: Option<paint::RetiredList>,
@@ -114,8 +117,12 @@ impl SettingsPanel {
         cx.on_focus(&search_focus, window, Self::native_focus)
             .detach();
         cx.on_focus(&reload, window, Self::native_focus).detach();
+        cx.observe_window_activation(window, |ui, _, _| ui.cancel_press())
+            .detach();
+        cx.on_focus_lost(window, |ui, _, _| ui.cancel_press())
+            .detach();
         let mut panel = Panel::new(state.catalog(style));
-        let narrow = Layout::current(window).narrow();
+        let narrow = shell::layout(window, style.caption).narrow();
         if narrow {
             panel.set_layout(true, false);
             let offer = panel
@@ -145,6 +152,7 @@ impl SettingsPanel {
             closing: None,
             dismissed: false,
             page: None,
+            backdrop: Default::default(),
             pointer: Default::default(),
             watched: 0,
             retired_list: None,
@@ -176,9 +184,14 @@ impl SettingsPanel {
         cx.notify();
     }
 
+    fn cancel_press(&mut self) {
+        self.pointer.clear();
+        self.backdrop.cancel();
+    }
+
     fn invalidate(&mut self) {
         self.armed = false;
-        self.pointer.clear();
+        self.cancel_press();
         self.retired_list = None;
         self.hint = None;
         self.focus_due = true;
@@ -255,6 +268,7 @@ impl SettingsPanel {
             return;
         };
         self.pointer.clear();
+        self.backdrop.cancel();
         self.armed = false;
         self.hint = None;
         self.focus_due = true;
@@ -421,6 +435,7 @@ mod tests {
     fn pending_failure_and_protected_profiles_withdraw_even_an_armed_reset() {
         let style = Appearance {
             palette: Palette::new(Default::default()),
+            caption: 0.,
             increased_contrast: false,
             reduced_motion: true,
             reduced_transparency: true,

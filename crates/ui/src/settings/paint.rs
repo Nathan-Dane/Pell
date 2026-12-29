@@ -10,16 +10,6 @@ struct Frame<'a> {
     p: Palette,
 }
 
-fn settings_scrim(p: Palette) -> gpui::Hsla {
-    let mut scrim = p.theme.decision_scrim();
-    // The decision tint is brighter than dark window paper in green and blue.
-    if p.theme.scheme == crate::ColorScheme::Dark {
-        scrim.rgb = 0;
-    }
-    scrim.alpha = 0.30;
-    surfaces::color(scrim)
-}
-
 fn rail_fill(p: Palette) -> gpui::Rgba {
     rgb(p.card).blend(rgb(p.accent).opacity(0.14))
 }
@@ -112,7 +102,7 @@ impl Frame<'_> {
                 MouseButton::Left,
                 cx.listener(move |ui, e: &gpui::MouseDownEvent, w, cx| {
                     w.prevent_default();
-                    if fit != Layout::current(w) {
+                    if fit != shell::layout(w, ui.style.caption) {
                         ui.pointer.clear();
                         return;
                     }
@@ -133,7 +123,7 @@ impl Frame<'_> {
             )
             .on_click(cx.listener(move |ui, e: &gpui::ClickEvent, w, cx| {
                 cx.stop_propagation();
-                if fit != Layout::current(w) {
+                if fit != shell::layout(w, ui.style.caption) {
                     ui.pointer.clear();
                     return;
                 }
@@ -279,24 +269,8 @@ impl Frame<'_> {
         }
         bar.child(self.icon(Target::Close, Icon::Close, cx))
     }
-    fn rail(&self, cx: &Context<SettingsPanel>) -> Stateful<Div> {
-        let rail = div()
-            .id("settings-rail")
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(self.fit.rail))
-            .ml(px(self.fit.inset()))
-            .my(px(self.fit.inset()))
-            .rounded(px(12.))
-            .bg(rgb(self.p.card))
-            .shadow_sm()
-            .when(self.high_contrast(), |b| {
-                b.border_1().border_color(rgb(self.p.ink))
-            })
-            .p(px(8.))
-            .gap(px(1.))
-            .child(self.search(cx).flex_none().mb(px(6.)));
+    fn rail(&self, shell: shell::Shell, cx: &Context<SettingsPanel>) -> Stateful<Div> {
+        let rail = shell.rail().child(self.search(cx).flex_none().mb(px(6.)));
         let mut categories = div()
             .id("settings-categories")
             .track_scroll(&self.ui.rail_scroll)
@@ -409,7 +383,7 @@ impl Frame<'_> {
             .relative()
             .top(px(self.visual.lift));
         let mut index = 0;
-        if let Some(height) = self.fit.preview_height(v) {
+        if let Some(height) = layout::preview_height(self.fit, v) {
             body = body.child(self.preview(w, height));
             index += 1;
         }
@@ -439,16 +413,10 @@ impl Frame<'_> {
         body
     }
 
-    fn card(&self, w: &Window, cx: &Context<SettingsPanel>, alpha: f32) -> Stateful<Div> {
+    fn card(&self, w: &Window, cx: &Context<SettingsPanel>, shell: shell::Shell) -> Stateful<Div> {
         let fit = self.fit;
         let p = self.p;
-        let mut main = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .h_full()
-            .min_w_0()
-            .child(self.header(cx));
+        let mut main = shell.main().child(self.header(cx));
         let state = self.ui.state;
         if !state.pending
             && let Some(message) = state
@@ -490,37 +458,20 @@ impl Frame<'_> {
             );
         }
         main = main.child(self.body(w, cx));
-        let inset = if self.ui.style.reduced_motion {
-            0.
-        } else {
-            4. * (1. - alpha)
-        };
-        let mut face = surfaces::recipe(p, SurfaceRole::Dialog);
-        face.geometry.radius = 20.;
-        surfaces::paint(div().id("settings-card"), face)
-            .absolute()
-            .left(px(fit.left + inset))
-            .top(px(fit.top - 44. + inset))
-            .w(px((fit.width - 2. * inset).max(0.)))
-            .h(px((fit.height - 2. * inset).max(0.)))
-            .flex()
-            .overflow_hidden()
-            .occlude()
+        shell
+            .card(
+                labels::SETTINGS,
+                self.view.popup.is_some(),
+                (!fit.narrow()).then(|| self.rail(shell, cx)),
+                main,
+            )
             .capture_any_mouse_down(cx.listener(SettingsPanel::down))
-            .role(Role::Dialog)
-            .aria_label(labels::SETTINGS)
-            // The popup is a sibling, so hide the entire painted card beneath it.
-            .when(self.view.popup.is_some(), |card| {
-                card.a11y_synthetic_children(|b| b.parent_node().set_hidden())
-            })
-            .when(!fit.narrow(), |d| d.child(self.rail(cx)))
-            .child(main)
     }
 }
 
 impl Render for SettingsPanel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let fit = Layout::current(w);
+        let fit = shell::layout(w, self.style.caption);
         let folded = self.panel.present().needs_fold(|r| {
             let Control::Choice(opts) = &r.control else {
                 return true;
@@ -534,6 +485,7 @@ impl Render for SettingsPanel {
         });
         if self.layout != Some(fit) {
             self.layout = Some(fit);
+            self.anchors.borrow_mut().clear();
             self.invalidate();
             self.panel.resized();
             if self.search.read(cx).focus().is_focused(w) {
@@ -601,53 +553,39 @@ impl Render for SettingsPanel {
             fit,
             p: self.style.palette,
         };
-        let card = frame.card(w, cx, alpha);
+        let shell = shell::Shell {
+            fit,
+            palette: self.style.palette,
+            alpha,
+            reduced_motion: reduced,
+        };
+        let card = frame.card(w, cx, shell);
+        let covered = frame.view.popup.is_some();
         let list = frame.view.popup.map(|_| frame.list(w, cx));
         let fading = self
             .retired_list
             .as_ref()
-            .and_then(|list| list.paint(w, self.style));
-        let p = self.style.palette;
+            .and_then(|list| list.paint(w, self.style, fit.clearance));
+
         self.watch_handles(w, cx);
         self.focus_due = false;
-        div()
-            .id("settings-layer")
-            .absolute()
-            .top(px(44.))
-            .bottom_0()
-            .left_0()
-            .right_0()
-            .occlude()
-            .opacity(alpha)
-            .text_size(px(13.))
-            .text_color(rgb(p.ink))
+        shell
+            .layer(
+                cx,
+                move |ui| {
+                    (ui.layout == Some(fit) && ui.closing.is_none() && !covered)
+                        .then_some(&mut ui.backdrop)
+                },
+                |ui, w, cx| {
+                    if ui.panel.present().popup.is_none() {
+                        ui.dismiss(w, cx)
+                    }
+                },
+            )
             .capture_any_mouse_down(cx.listener(Self::down))
             .capture_any_mouse_up(cx.listener(Self::release))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
             .capture_key_down(cx.listener(Self::key))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .bg(settings_scrim(p))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|ui, _, w, cx| {
-                            cx.stop_propagation();
-                            ui.dismiss(w, cx)
-                        }),
-                    ),
-            )
-            // Only paint over the caption. The modal hitbox starts below it.
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(-44.))
-                    .h(px(44.))
-                    .bg(settings_scrim(p)),
-            )
             .child(card)
             .children(fading)
             .children(list)
@@ -665,21 +603,6 @@ mod tests {
             let highlight = rail_fill(p);
             let luma = |c: gpui::Rgba| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
             assert!((luma(card) - luma(highlight)).abs() > 0.075);
-        }
-    }
-    #[test]
-    fn settings_dim_more_than_a_standard_decision() {
-        for scheme in [crate::ColorScheme::Light, crate::ColorScheme::Dark] {
-            let p = Palette::for_scheme(scheme);
-            let window = rgb(p.theme.surface(SurfaceRole::Window).fill.rgb);
-            let decision = window.blend(surfaces::color(p.theme.decision_scrim()).to_rgb());
-            let settings = window.blend(settings_scrim(p).to_rgb());
-            for base in [window, decision] {
-                assert!(
-                    settings.r < base.r && settings.g < base.g && settings.b < base.b,
-                    "{scheme:?} Settings {settings:?} should darken every channel of {base:?}"
-                );
-            }
         }
     }
 }

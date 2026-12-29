@@ -681,6 +681,13 @@ across dialog lifetimes. Only proposals from the current panel and revision
 can start a change. A failure keeps the last applied values or startup defaults
 until an explicit reload. The gallery skips these operations.
 
+Design's [ModalPanel](../crates/design/src/placement.rs) fits the card and
+rail below the native caption. The shared [modal shell](../crates/ui/src/modal/panel.rs)
+paints those surfaces and the scrim, marks the dialog as modal and checks
+backdrop presses. Each owner cancels its own press on focus or layer changes.
+The [Controls example](../crates/ui/src/gallery/patterns/panel.rs) owns its
+navigation and scroll position independently of Settings.
+
 The native Settings panel owns search input, navigation and confirmation.
 While it is mounted the host paints passive content, holds system opens,
 and routes a close request to the panel. Dismissal restores the prior focus.

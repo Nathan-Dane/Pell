@@ -177,7 +177,7 @@ impl Frame<'_> {
                     .id("settings-info")
                     .relative()
                     .when(self.ui.hint == Some(id) && self.view.popup.is_none(), |i| {
-                        i.child(hint(self.p, help, self.fit.width))
+                        i.child(hint(self.p, help, self.fit))
                     })
                     .when(!self.ui.style.touch && !item(row, self.view.focus), |i| {
                         i.opacity(0.).group_hover("settings-row", |i| i.opacity(1.))
@@ -209,11 +209,11 @@ impl Frame<'_> {
 
 // Defer outside the scroller's clip, but keep the anchor local to the icon
 // so it follows reflow and GPUI can flip the gap above a low row.
-fn hint(p: Palette, help: &'static str, width: f32) -> Div {
+fn hint(p: Palette, help: &'static str, fit: Layout) -> Div {
     let side = px(icon::LEAD);
     let bounds = gpui::Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(side, side));
     let face = surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Menu))
-        .w(px(width.min(270.)))
+        .w(px(fit.width.min(270.)))
         .p(px(10.))
         .text_size(px(13.))
         .line_height(px(18.))
@@ -224,7 +224,12 @@ fn hint(p: Palette, help: &'static str, width: f32) -> Div {
             .position_mode(gpui::AnchoredPositionMode::Local)
             .attach(bounds, gpui::Anchor::BottomLeft)
             .offset(gpui::point(px(0.), px(6.)))
-            .snap_to_window_with_margin(px(8.))
+            .snap_to_window_with_margin(gpui::Edges {
+                top: px(fit.clearance),
+                left: px(8.),
+                right: px(8.),
+                bottom: px(8.),
+            })
             .child(face),
     ))
 }

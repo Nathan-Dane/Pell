@@ -65,7 +65,7 @@ impl SettingsPanel {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pointer.clear();
+        self.cancel_press();
         if std::mem::take(&mut self.cue) {
             self.hint = None;
             cx.notify()
@@ -131,7 +131,7 @@ impl SettingsPanel {
                 .map(|(t, _)| *t)
         };
         self.on_reload = reload;
-        self.pointer.clear();
+        self.cancel_press();
         self.hint = None;
         let accepted = sync(&mut self.panel, &mut self.armed, native);
         self.focus_due = accepted || reload;
@@ -332,7 +332,7 @@ mod tests {
         panel.dispatch(&button, Input::Activate);
         let option = panel.present().offer(target).expect("words and characters");
         let fit = Layout::fit(320., 450.);
-        let (_, top, _, _) = fit.menu(None, 3, true);
+        let (_, top, _, _) = layout::menu(fit, None, 3, true);
         let start = gpui::point(px(220.), px(top + 28.));
         for release in [start, gpui::point(px(220.), px(top + 74.))] {
             let mut p = Pointer::opening(start, fit, true);

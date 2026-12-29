@@ -53,7 +53,7 @@ pub(super) type CaptionKey = (gpui::Size<Pixels>, f32, bool, bool, Islands, bool
 
 #[derive(Clone, Copy)]
 pub(super) struct Chrome {
-    settings_open: bool,
+    panel_open: bool,
     pub trailing: Pixels,
     pub leading: Pixels,
     pub show_identity: bool,
@@ -63,6 +63,40 @@ pub(super) struct Chrome {
     pub button: Pixels,
     pub file_face: Pixels,
     pub compact_file: bool,
+}
+
+// The traffic lights sit inside the modal drag band. Only a native
+// overlay can extend below it.
+pub(super) fn panel_caption(caption: Caption) -> f32 {
+    match caption {
+        Caption::Overlay { height, .. } => height.into(),
+        _ => 0.,
+    }
+}
+
+#[test]
+fn modal_clearance_tracks_only_native_controls_below_the_drag_band() {
+    for (caption, expected) in [
+        (Caption::System, 44.),
+        (Caption::TrafficLights, 44.),
+        (
+            Caption::Overlay {
+                right: px(140.),
+                height: px(32.),
+            },
+            44.,
+        ),
+        (
+            Caption::Overlay {
+                right: px(140.),
+                height: px(64.),
+            },
+            64.,
+        ),
+    ] {
+        let fit = placement::ModalPanel::below_caption(430., 390., panel_caption(caption));
+        assert_eq!((fit.top, fit.clearance), (expected, expected));
+    }
 }
 
 impl Chrome {
@@ -103,10 +137,10 @@ impl Chrome {
     // Exclude the complete island including its inset and disabled controls.
     // Trailing offsets are relative to the inner edge of the native buttons.
     fn drag(self, islands: Islands) -> pell_platform::DragBand {
-        if self.settings_open {
+        if self.panel_open {
             return pell_platform::DragBand {
                 top: px(0.),
-                bottom: px(44.),
+                bottom: px(placement::ModalPanel::MIN_CLEARANCE),
                 leading_start: self.leading,
                 leading_end: self.leading,
                 gap: None,
@@ -219,7 +253,7 @@ impl Chrome {
             Caption::Overlay { right, height } => (right + px(gap), height, true),
         };
         Self {
-            settings_open: false,
+            panel_open: false,
             trailing,
             edge: px(edge),
             gap: px(gap),
@@ -443,9 +477,9 @@ fn header_buttons_follow_window_width_without_affecting_the_document() {
 impl super::Host {
     pub(super) fn chrome(&self, window: &Window) -> Chrome {
         let mut chrome = Chrome::layout(self.caption, window.viewport_size().width);
+        chrome.panel_open = self.settings_open() || self.showing_gallery_panel();
         if self.files.is_some() {
             // The active tab carries the name, so File needs only its icon.
-            chrome.settings_open = self.settings_open();
             chrome.compact_file = true;
             chrome.file_face = chrome.button;
         }
@@ -460,7 +494,7 @@ impl super::Host {
             window.is_maximized(),
             window.is_fullscreen(),
             self.islands,
-            self.settings_open(),
+            self.settings_open() || self.showing_gallery_panel(),
         );
         if self.caption_key == Some(key) {
             return;
@@ -496,7 +530,7 @@ impl super::Host {
                 key.4
             };
             let mut layout = Chrome::layout(Caption::System, width);
-            layout.settings_open = key.5;
+            layout.panel_open = key.5;
             let band = layout.drag(islands);
             let caption = pell_platform::extend_caption(window, band);
             // The OS can resize synchronously while GPUI is updating this
@@ -694,7 +728,7 @@ fn empty_more_and_table_controls_clear_native_buttons_and_leave_drag_space() {
                 assert!(draggable(chrome, document, px((l + r) / 2.), 30.));
             }
             let modal = Chrome {
-                settings_open: true,
+                panel_open: true,
                 ..chrome
             };
             assert!(draggable(modal, Islands::default(), center, 43.));

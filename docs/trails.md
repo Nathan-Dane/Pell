@@ -638,6 +638,15 @@ mounts the [Settings panel](../crates/ui/src/settings.rs), checks the sender
 and revision, and applies successful results. Check [chrome](../crates/ui/src/chrome.rs)
 for the cog and caption drag regions.
 
+For panel size and clearance follow `ModalPanel` in
+[placement](../crates/design/src/placement.rs) into the
+[shared shell](../crates/ui/src/modal/panel.rs). Compare the
+[Settings layout](../crates/ui/src/settings/layout.rs) and
+[Controls example](../crates/ui/src/gallery/patterns/panel.rs).
+Run `cargo test --locked -p pell-design --lib modal_sizes`,
+`cargo test --locked -p pell-ui --lib modal` and
+`cargo test --locked -p pell-ui --lib settings::`.
+
 1. Run [settings operations](../crates/actions/src/settings.rs) off the input
    thread. Use the same absolute path in every process. Reserve the file
    and its `<name>.lock` sibling in a dedicated local per-user directory

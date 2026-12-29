@@ -497,7 +497,16 @@ fn profile_palette(
     } else {
         SystemContrast::Unavailable
     };
-    native_palette(scheme, settings.contrast.increased(system), scale)
+    use pell_design::appearance::Accent;
+    use pell_views::preferences::AccentChoice;
+    let accent = match settings.accent {
+        AccentChoice::Lagoon => Accent::Lagoon,
+        AccentChoice::Ember => Accent::Ember,
+        AccentChoice::Rose => Accent::Rose,
+        AccentChoice::Fern => Accent::Fern,
+        AccentChoice::Nether => Accent::Nether,
+    };
+    native_palette(scheme, accent, settings.contrast.increased(system), scale)
 }
 
 impl Host {
@@ -522,6 +531,41 @@ mod desktop_palette_tests {
     use super::*;
     use pell_design::appearance::BorderPolicy;
     use pell_views::preferences::ContrastChoice;
+
+    #[test]
+    fn profile_accent_resolves_before_paint_and_resets_to_lagoon() {
+        use pell_design::appearance::Accent;
+        use pell_views::preferences::AccentChoice;
+
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            for (choice, accent) in [
+                (AccentChoice::Lagoon, Accent::Lagoon),
+                (AccentChoice::Ember, Accent::Ember),
+                (AccentChoice::Rose, Accent::Rose),
+                (AccentChoice::Fern, Accent::Fern),
+                (AccentChoice::Nether, Accent::Nether),
+                (AccentChoice::default(), Accent::Lagoon),
+            ] {
+                let settings = Settings {
+                    accent: choice,
+                    ..Settings::default()
+                };
+                let p = profile_palette(settings, scheme, false, 2.);
+                let expected = Theme {
+                    scheme,
+                    accent,
+                    ..Theme::default()
+                };
+                assert_eq!(p.theme, expected);
+                let colors = expected.palette();
+                assert_eq!(p.accent, colors.accent);
+                assert_eq!(p.accent_solid, colors.accent_solid);
+                assert_eq!(p.selected, colors.selected);
+                assert_eq!(p.selection, colors.selection);
+                assert_eq!(p.focus, colors.focus);
+            }
+        }
+    }
 
     #[test]
     fn desktop_hints_follow_changes_of_display_with_a_saved_theme() {
@@ -573,13 +617,19 @@ fn window_scheme(window: &Window) -> ColorScheme {
 fn window_palette(window: &Window) -> Palette {
     native_palette(
         window_scheme(window),
+        Default::default(),
         pell_platform::increased_contrast(),
         window.scale_factor(),
     )
 }
 
 /// What the system asks for: its colors, stronger borders and scale.
-fn native_palette(scheme: ColorScheme, increased_contrast: bool, scale_factor: f32) -> Palette {
+fn native_palette(
+    scheme: ColorScheme,
+    accent: pell_design::appearance::Accent,
+    increased_contrast: bool,
+    scale_factor: f32,
+) -> Palette {
     let borders = if increased_contrast {
         BorderPolicy::HighContrast
     } else {
@@ -589,6 +639,7 @@ fn native_palette(scheme: ColorScheme, increased_contrast: bool, scale_factor: f
         scale_factor,
         ..Palette::new(Theme {
             scheme,
+            accent,
             borders,
             ..Theme::default()
         })
@@ -599,8 +650,8 @@ fn native_palette(scheme: ColorScheme, increased_contrast: bool, scale_factor: f
 fn increased_contrast_strengthens_every_window_border_and_nothing_else() {
     use pell_design::appearance::{BorderRole, SurfaceRole};
     for scheme in [ColorScheme::Light, ColorScheme::Dark] {
-        let standard = native_palette(scheme, false, 2.);
-        let strong = native_palette(scheme, true, 2.);
+        let standard = native_palette(scheme, Default::default(), false, 2.);
+        let strong = native_palette(scheme, Default::default(), true, 2.);
         assert_eq!(standard.theme, Palette::for_scheme(scheme).theme);
         assert_eq!(strong.scale_factor, 2.);
         assert_eq!((strong.ink, strong.paper), (standard.ink, standard.paper));

@@ -132,7 +132,7 @@ impl Menu {
                 })
             })
             .when(selected, |b| {
-                b.bg(rgb(if dark { 0x5b6d88 } else { p.selected }))
+                b.bg(rgb(crate::controls::panel::raised(p)))
                     .shadow_sm()
                     .when(contrast, |b| b.border_1().border_color(rgb(p.accent)))
             })

@@ -293,12 +293,7 @@ fn pin_choice(button: Stateful<Div>, p: Palette, label: String, checked: bool) -
         .text_size(px(12.))
         .text_color(rgb(if checked { p.accent } else { p.quiet }))
         .when(checked, |b| {
-            let face = if p.theme.scheme == ColorScheme::Dark {
-                0x5b6d88
-            } else {
-                p.selected
-            };
-            b.bg(rgb(face))
+            b.bg(rgb(crate::controls::panel::raised(p)))
                 .shadow_sm()
                 .when(p.theme.borders == BorderPolicy::HighContrast, |b| {
                     b.border_1().border_color(rgb(p.accent))
@@ -309,8 +304,7 @@ fn pin_choice(button: Stateful<Div>, p: Palette, label: String, checked: bool) -
 
 #[test]
 fn pin_choices_keep_the_shared_button_hover() {
-    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
-        let p = Palette::for_scheme(scheme);
+    for p in crate::controls::panel::test_palettes() {
         for checked in [true, false] {
             let button = div().id("pin-test").hover(|s| s.bg(rgb(p.selected)));
             let _choice = pin_choice(button, p, "2".into(), checked);

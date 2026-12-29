@@ -209,7 +209,7 @@ impl RowLook {
         // Nothing lies over the current fill, so the pointer changes nothing.
         let (fill, hover, pressed, options) = if current {
             let fill = Color {
-                rgb: p.accent_soft,
+                rgb: p.current_row(),
                 alpha: 1.,
             };
             (fill, fill, face.fill, face.fill)
@@ -2234,7 +2234,8 @@ mod tests {
         };
         let mut accents = std::collections::HashSet::new();
         for p in test_palettes() {
-            accents.insert(p.accent_soft);
+            let background = p.current_row();
+            accents.insert(background);
             let look = |row: &Row<'_>, current| RowLook::new(row, 240., 0., current, p);
             let quiet = p.theme.control(ButtonKind::Quiet);
             let secondary = p.theme.files_secondary().rgb;
@@ -2242,15 +2243,29 @@ mod tests {
                 let (plain, current) = (look(&row(entry), None), look(&row(entry), Some(entry)));
                 // At rest and hovered. A press and the options add nothing.
                 for fill in [current.fill, current.hover] {
-                    assert_eq!((fill.rgb, fill.alpha), (p.accent_soft, 1.));
+                    assert_eq!((fill.rgb, fill.alpha), (background, 1.));
                 }
                 assert_eq!((current.pressed.alpha, current.options.alpha), (0., 0.));
+                if p.theme.scheme == pell_design::appearance::ColorScheme::Light {
+                    let panel = surfaces::recipe(p, SurfaceRole::Space).fill.rgb;
+                    let hover = rgb(panel).blend(surfaces::color(plain.hover).to_rgb());
+                    assert!(contrast_ratio(background, panel) >= 1.08);
+                    // A tinted row can match the gray hover in luminance.
+                    // Require at least 20 levels of separation in one sRGB channel.
+                    for neutral in [panel, u32::from(hover) >> 8] {
+                        let differs = [0, 8, 16].into_iter().any(|shift| {
+                            let channel = |rgb: u32| (rgb >> shift) & 255u32;
+                            channel(background).abs_diff(channel(neutral)) >= 20
+                        });
+                        assert!(differs, "{:?} current row against {neutral:06x}", p.theme);
+                    }
+                }
                 let strong = p.theme.file_row_foreground(true).rgb;
                 assert_eq!((current.ink, current.icon), (strong, strong));
                 assert_eq!(current.mark, secondary);
-                assert!(contrast_ratio(strong, p.accent_soft) >= 4.5);
-                assert!(contrast_ratio(secondary, p.accent_soft) >= 4.5);
-                assert!(contrast_ratio(p.focus, p.accent_soft) >= 3.);
+                assert!(contrast_ratio(strong, background) >= 4.5);
+                assert!(contrast_ratio(secondary, background) >= 4.5);
+                assert!(contrast_ratio(p.focus, background) >= 3.);
                 let edge = high_contrast(p).then(|| p.theme.border(BorderRole::Entity));
                 assert_eq!(current.edge, edge.flatten());
                 assert_eq!(current.edge.is_some(), high_contrast(p));
@@ -2275,19 +2290,28 @@ mod tests {
                 assert_eq!(plain.edge, None);
             }
 
-            // A closed folder that could not be read keeps its warning.
+            // Unavailable files and failed folders keep their warning.
+            let mut unavailable = row(file);
+            unavailable.kind = EntryKind::Unavailable;
             let mut failed = row(closed);
             failed.state = Some(FolderState::Failed(BrowseError::Denied));
-            let (plain, current) = (look(&failed, None), look(&failed, Some(closed)));
-            let warning = p.theme.warning().rgb;
-            assert_eq!(current.fill.rgb, p.accent_soft);
-            assert_eq!([current.ink, current.icon, current.mark], [warning; 3]);
-            assert_eq!([plain.ink, plain.icon, plain.mark], [warning; 3]);
-            let edge = high_contrast(p).then(|| p.theme.border(BorderRole::Entity));
-            assert_eq!(current.edge, edge.flatten());
-            assert_eq!(current.edge.is_some(), high_contrast(p));
-            assert_eq!((plain.edge, current.selected), (None, None));
-            assert!(contrast_ratio(warning, p.accent_soft) >= 4.5);
+            for troubled in [unavailable, failed] {
+                let (plain, current) = (
+                    look(&troubled, None),
+                    look(&troubled, Some(troubled.target)),
+                );
+                let warning = p.theme.warning().rgb;
+                assert_eq!(current.fill.rgb, background);
+                assert_eq!(current.hover, current.fill);
+                assert_eq!((current.pressed.alpha, current.options.alpha), (0., 0.));
+                assert_eq!([current.ink, current.icon, current.mark], [warning; 3]);
+                assert_eq!([plain.ink, plain.icon, plain.mark], [warning; 3]);
+                let edge = high_contrast(p).then(|| p.theme.border(BorderRole::Entity));
+                assert_eq!(current.edge, edge.flatten());
+                assert_eq!(current.edge.is_some(), high_contrast(p));
+                assert_eq!((plain.edge, current.selected), (None, None));
+                assert!(contrast_ratio(warning, background) >= 4.5);
+            }
         }
         assert_eq!(accents.len(), 10, "five accents, light and dark");
     }

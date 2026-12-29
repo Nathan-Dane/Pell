@@ -19,12 +19,13 @@ fn scrim(p: Palette) -> gpui::Hsla {
 }
 
 fn scrim_color(p: Palette) -> pell_design::appearance::Color {
+    // Keep Settings deeper than a question even after 8-bit compositing.
+    // On dark window paper (27), the question leaves 18 and Settings 17.
     let mut scrim = p.theme.decision_scrim();
-    // The decision tint is brighter than dark window paper in green and blue.
-    if p.theme.scheme == crate::ColorScheme::Dark {
-        scrim.rgb = 0;
-    }
-    scrim.alpha = 0.30;
+    scrim.alpha = match p.theme.scheme {
+        crate::ColorScheme::Light => 0.30,
+        crate::ColorScheme::Dark => 0.36,
+    };
     scrim
 }
 
@@ -332,6 +333,10 @@ mod tests {
             let window = rgb(p.theme.surface(SurfaceRole::Window).fill.rgb);
             let decision = window.blend(surfaces::color(p.theme.decision_scrim()).to_rgb());
             let settings = window.blend(scrim(p).to_rgb());
+            let channel = |value: f32| (value * 255.).round() as u8;
+            assert!(channel(settings.r) < channel(decision.r));
+            assert!(channel(settings.g) < channel(decision.g));
+            assert!(channel(settings.b) < channel(decision.b));
             for base in [window, decision] {
                 assert!(
                     settings.r < base.r && settings.g < base.g && settings.b < base.b,

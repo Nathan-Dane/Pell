@@ -114,11 +114,15 @@ def target(data):
         if number(12, 4) == 2:  # MH_EXECUTE
             system, arch = "macos", {0x0100000C: "arm64", 0x01000007: "x64"}.get(number(4, 4))
     elif len(data) >= 64 and data[:7] == b"\x7fELF\x02\x01\x01":
-        if number(16, 2) in (2, 3):  # ET_EXEC, or ET_DYN for a PIE
+        # ET_EXEC, or ET_DYN for a PIE. A shared library has no entry point.
+        if number(16, 2) in (2, 3) and number(24, 8):
             system, arch = "linux", {183: "arm64", 62: "x64"}.get(number(18, 2))
     elif len(data) >= 64 and data[:2] == b"MZ":
         pe = number(60, 4)
-        if (len(data) >= pe + 26 and data[pe:pe + 4] == b"PE\0\0"
+        optional = number(pe + 20, 2)
+        if (data[pe:pe + 4] == b"PE\0\0"
+                and optional >= 112  # PE32+ fields before the data directories
+                and len(data) >= pe + 24 + optional
                 and number(pe + 22, 2) & 0x2002 == 2  # EXECUTABLE_IMAGE, not DLL
                 and number(pe + 24, 2) == 0x20B):  # PE32+
             system, arch = "windows", {0xAA64: "arm64", 0x8664: "x64"}.get(number(pe + 4, 2))

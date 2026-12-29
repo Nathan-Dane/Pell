@@ -94,6 +94,8 @@ one. Repeat on macOS, Windows, X11 and Wayland and record unavailable cases
 separately. Mark Finder, Explorer and menu integration unverified unless you
 exercised it through that entry. A missing entry leaves only discovery and
 menu delivery unverified. You can still check direct arguments in step 3.
+On Windows you can also use a disposable account to browse to the staged
+executable from **Open With**. Choose **Just once** and record it as browsing.
 
 1. With Pell stopped after a fresh boot, choose Pell for `Blå 100%.txt`,
    `日本 %20.csv` and `A & B.tsv` individually. Use different content in each.

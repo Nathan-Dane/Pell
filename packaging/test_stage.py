@@ -31,15 +31,15 @@ def mach(cpu=0x0100000C, kind=2):
     return struct.pack("<8I", 0xFEEDFACF, cpu, 0, kind, 0, 0, 0, 0)
 
 
-def elf(machine=62, kind=3):
-    return (b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HHI", kind, machine, 1)
-            + bytes(40))
+def elf(machine=62, kind=3, entry=0x1040):
+    return (b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HHIQ", kind, machine, 1, entry)
+            + bytes(32))
 
 
-def pe(machine=0x8664, flags=0x22, magic=0x20B):
+def pe(machine=0x8664, flags=0x22, magic=0x20B, optional=240):
     return (b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0"
-            + struct.pack("<HHIIIHH", machine, 0, 0, 0, 0, 240, flags)
-            + struct.pack("<H", magic))
+            + struct.pack("<HHIIIHH", machine, 0, 0, 0, 0, optional, flags)
+            + struct.pack("<H", magic) + bytes(max(optional - 2, 0)))
 
 
 BINARIES = {"macos": mach(), "windows": pe(), "linux": elf()}
@@ -214,8 +214,9 @@ class LocalPackages(unittest.TestCase):
                     stage.target(data[:end])
         for name, data in {
             "object": mach(kind=1), "library": mach(kind=6), "other cpu": mach(7),
-            "relocatable": elf(kind=1), "32-bit machine": elf(3),
+            "relocatable": elf(kind=1), "shared object": elf(entry=0), "32-bit machine": elf(3),
             "dll": pe(flags=0x2022), "not runnable": pe(flags=0x20), "pe32": pe(magic=0x10B),
+            "short optional header": pe(optional=111),
             "universal": b"\xca\xfe\xba\xbe" + bytes(60),
             "far header": b"MZ" + bytes(58) + b"\xff" * 4 + bytes(64),
         }.items():

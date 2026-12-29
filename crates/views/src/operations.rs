@@ -1199,6 +1199,16 @@ impl WriteJob {
 }
 
 impl FileDelivery {
+    /// Let host tests inject a publication error into a rejected write.
+    #[cfg(feature = "test-support")]
+    pub fn with_write_failure(mut self, cause: FileError) -> Self {
+        let Completed::Write(_, WriteResult::Failed(error), _) = &mut self.result else {
+            panic!("expected a rejected write");
+        };
+        *error = cause;
+        self
+    }
+
     fn kind(&self) -> FileKind {
         match self.result {
             Completed::Read(..) => FileKind::Open,

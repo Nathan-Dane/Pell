@@ -1,6 +1,6 @@
 //! Several deliveries can finish before the next paint. Keep one card and
 //! bound the number of names retained for its accessible description.
-use crate::frame::FileNotice;
+use crate::{desktop::Mount, frame::FileNotice};
 use pell_views::{
     operations::{FileLifecycle, FilePhase, OpenId},
     presentation::CloseRequest,
@@ -37,6 +37,29 @@ impl Notices {
         if self.save.is_some_and(|(id, _)| id == owner) {
             self.replace(None);
         }
+    }
+
+    pub(super) fn transient(&mut self, sessions: &WindowSessions) {
+        if let Some(owner) = sessions.active_id() {
+            self.remove_save(owner);
+        }
+    }
+
+    pub(crate) fn mounted(&mut self, sessions: &WindowSessions, reason: Mount) {
+        if let Some(owner) = sessions.active_id() {
+            // The comparison takes over before the host consumes its lifecycle.
+            if sessions.holds_review(owner) {
+                self.remove_save(owner);
+                return;
+            }
+            if matches!(reason, Mount::Choose)
+                && let Some(record) = sessions.recorded_save(owner)
+            {
+                self.publish(sessions, owner, record.id);
+                return;
+            }
+        }
+        reason.finish(self);
     }
 
     /// A single card can be occupied by an Open or another tab. The tab's
@@ -146,7 +169,6 @@ fn notice_retains_names_and_refusals_in_either_order_until_dismissed() {
 
 #[test]
 fn automatic_mount_keeps_a_refusal_before_paint_and_independent_failures() {
-    use crate::desktop::Mount;
     let mut notices = Notices::default();
     notices.refuse();
     for reason in [Mount::Automatic, Mount::CancelClose] {
@@ -170,15 +192,31 @@ fn automatic_mount_keeps_a_refusal_before_paint_and_independent_failures() {
 mod saves {
     use super::*;
     use pell_views::{
-        operations::{FileCompletion, FileKind, PickerCompletion},
-        presentation::{
-            Presenter,
-            files::{CheckedFiles, Files},
-        },
+        operations::{FileCompletion, FileError, FileKind, PickerCompletion, SaveCause},
+        presentation::{Presenter, files::Files},
         window::Screen,
     };
+    use std::{fs, path::PathBuf};
 
-    fn write(sessions: &mut WindowSessions, notices: &mut Notices, denied: bool) -> u64 {
+    fn write(
+        sessions: &mut WindowSessions,
+        notices: &mut Notices,
+        error: Option<FileError>,
+    ) -> u64 {
+        // Relative destinations are rejected before publication. Successful
+        // writes use a fresh path with a real checked version for conflict tests.
+        let path = if error.is_some() {
+            PathBuf::from("a/Note")
+        } else {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            std::env::temp_dir()
+                .canonicalize()
+                .expect("temp")
+                .join(format!("pell-notice-{}-{unique}", std::process::id()))
+        };
         let mut flow = FileLifecycle::default();
         flow.open_menu();
         let picker = flow
@@ -187,7 +225,7 @@ mod saves {
         let Some(PickerCompletion::Job(job)) = flow.picked(
             picker,
             sessions.file_source(),
-            Ok::<_, ()>(Some("a/Note".into())),
+            Ok::<_, ()>(Some(path.clone())),
         ) else {
             panic!("write")
         };
@@ -196,16 +234,17 @@ mod saves {
         let unrelated = notices.card.is_some() && notices.save.map(|s| s.0) != Some(owner);
         notices.remove_save(owner);
         assert_eq!(notices.as_ref().is_some(), unrelated);
-        let mut files = Files::native(&[]);
-        files.checked = if denied {
-            CheckedFiles::CreateOnly(|_, _| Err(std::io::ErrorKind::PermissionDenied.into()))
-        } else {
-            CheckedFiles::CreateOnly(|_, _| Ok(()))
-        };
+        let mut delivery = work.execute(Files::native(&[]));
+        if let Some(error) = error {
+            delivery = delivery.with_write_failure(error);
+        }
         let (_, result) = sessions
-            .deliver_write(&mut flow, work.execute(files))
+            .deliver_write(&mut flow, delivery)
             .expect("receipt");
-        assert_eq!(matches!(result, FileCompletion::Saved), !denied);
+        assert_eq!(matches!(result, FileCompletion::Saved), error.is_none());
+        if error.is_none() {
+            fs::remove_file(path).expect("remove test copy");
+        }
         notices.publish(sessions, owner, flow.generation());
         flow.generation()
     }
@@ -219,14 +258,14 @@ mod saves {
             if unrelated {
                 notices.failed("missing".into(), labels::OPEN_FAILED);
             }
-            let id = write(&mut sessions, &mut notices, true);
+            let id = write(&mut sessions, &mut notices, Some(FileError::Denied));
             assert_eq!(notices.covers(owner, id), !unrelated);
             assert!(!notices.covers(owner, id + 1));
             notices.remove_save(owner);
             assert_eq!(notices.as_ref().is_some(), unrelated);
             notices.publish(&sessions, owner, id);
             assert_eq!(notices.covers(owner, id), !unrelated);
-            write(&mut sessions, &mut notices, false);
+            write(&mut sessions, &mut notices, None);
             assert_eq!(notices.as_ref().is_some(), unrelated);
             assert!(notices.save.is_none());
             assert_eq!(notices.names.len(), usize::from(unrelated));
@@ -238,12 +277,13 @@ mod saves {
         let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
         let owner = sessions.active_id().expect("tab");
         let mut notices = Notices::default();
-        let id = write(&mut sessions, &mut notices, true);
+        let id = write(&mut sessions, &mut notices, Some(FileError::Denied));
         let other = sessions.add(Screen::Example(Presenter::untitled()));
-        let other_id = write(&mut sessions, &mut notices, true);
+        let other_id = write(&mut sessions, &mut notices, Some(FileError::Denied));
         assert!(notices.covers(owner, id));
         assert!(!notices.covers(other, other_id));
-        write(&mut sessions, &mut notices, false);
+        write(&mut sessions, &mut notices, None);
+        notices.transient(&sessions);
         assert!(notices.covers(owner, id));
         notices.failed("missing".into(), labels::OPEN_FAILED);
         assert!(notices.save.is_none());
@@ -254,5 +294,83 @@ mod saves {
         notices.refuse();
         assert_eq!(notices.save, None);
         assert!(notices.refused);
+    }
+
+    #[test]
+    fn stale_picker_and_mounted_conflict_retire_only_their_own_card() {
+        for unrelated in [false, true] {
+            for mount in [Mount::Choose, Mount::Automatic] {
+                let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
+                let owner = sessions.active_id().expect("owner");
+                let mut notices = Notices::default();
+                write(
+                    &mut sessions,
+                    &mut notices,
+                    Some(FileError::Unclear(SaveCause::NoSpace)),
+                );
+                if unrelated {
+                    notices.failed("missing".into(), labels::OPEN_FAILED);
+                }
+                let saved = write(&mut sessions, &mut notices, None);
+                assert_eq!(
+                    sessions.recorded_save(owner).expect("warning").message(),
+                    labels::SAVED_UNCLEAR
+                );
+                assert_eq!(notices.covers(owner, saved), !unrelated);
+                let mut flow = FileLifecycle::default();
+                flow.open_menu();
+                let picker = flow
+                    .start_picker(FileKind::SaveAs, sessions.file_source())
+                    .expect("picker");
+                let Some(Screen::Example(p)) = sessions.active_mut() else {
+                    panic!("editor")
+                };
+                p.insert_source(&p.source_input().expect("input"), None, "later")
+                    .expect("edit");
+                assert!(matches!(
+                    flow.picked(
+                        picker,
+                        sessions.file_source(),
+                        Ok::<_, ()>(Some("late".into()))
+                    ),
+                    Some(PickerCompletion::Failed)
+                ));
+                assert!(matches!(
+                    flow.phase(),
+                    FilePhase::Failed {
+                        error: FileError::Stale,
+                        ..
+                    }
+                ));
+                let Some(Screen::Example(p)) = sessions.active() else {
+                    panic!("editor")
+                };
+                assert!(flow.save_feedback(p, None).is_none());
+                notices.transient(&sessions);
+                flow.dismiss();
+                assert_eq!(notices.as_ref().is_some(), unrelated);
+                assert!(!notices.covers(owner, saved));
+                assert_eq!(flow.save_feedback(p, None).expect("warning").id, saved);
+
+                // The test copy was removed after saving, so Save needs review.
+                let save = flow.start_save(sessions.file_source()).expect("save");
+                let work = sessions.start_write(&mut flow, save).expect("write");
+                let attempt = flow.generation();
+                sessions.add(Screen::Example(Presenter::untitled()));
+                let (_, result) = sessions
+                    .deliver_write(&mut flow, work.execute(Files::native(&[])))
+                    .expect("delivery");
+                assert!(matches!(result, FileCompletion::Failed));
+                assert!(sessions.holds_review(owner));
+                notices.publish(&sessions, owner, attempt);
+                assert_eq!(notices.covers(owner, attempt), !unrelated);
+                assert!(sessions.activate(owner));
+                notices.mounted(&sessions, mount);
+                assert!(sessions.take_review(owner).is_some());
+                assert_eq!(notices.as_ref().is_some(), unrelated);
+                assert!(notices.save.is_none());
+                assert_eq!(notices.names.len(), usize::from(unrelated));
+            }
+        }
     }
 }

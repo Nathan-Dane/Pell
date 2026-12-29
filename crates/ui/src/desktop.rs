@@ -187,14 +187,7 @@ impl Host {
             self.file_lifecycle.dismiss();
         }
         self.file_failure = None;
-        if matches!(reason, Mount::Choose)
-            && let Some(owner) = self.sessions.active_id()
-            && let Some(record) = self.sessions.recorded_save(owner)
-        {
-            self.file_notice.publish(&self.sessions, owner, record.id);
-        } else {
-            reason.finish(&mut self.file_notice);
-        }
+        self.file_notice.mounted(&self.sessions, reason);
         self.remember_current();
         self.recheck_file(cx);
         self.focus_screen(window, cx);
@@ -235,9 +228,8 @@ impl Host {
         }
         // Choosing the visible tab leaves a blank first note replaceable.
         let pristine = self.tabs.pristine && previous == Some(id);
-        let mut review = None;
-        if previous != Some(id) && self.sessions.activate(id) {
-            review = self.sessions.take_review(id);
+        let switched = previous != Some(id) && self.sessions.activate(id);
+        if switched {
             let native = self.tabs.unpark(id);
             let outgoing = self.exchange(native);
             if let Some(previous) = previous {
@@ -246,7 +238,7 @@ impl Host {
         }
         self.mounted(reason, window, cx);
         self.tabs.pristine = pristine;
-        if let Some(review) = review {
+        if switched && let Some(review) = self.sessions.take_review(id) {
             self.restore_file_review(review, window, cx);
         }
     }
@@ -349,11 +341,10 @@ impl Host {
                     return;
                 };
                 // The successor is active. The displaced state was the closed tab's.
-                let review = self.sessions.take_review(id);
                 let native = self.tabs.unpark(id);
                 drop(self.exchange(native));
                 self.mounted(Mount::Automatic, window, cx);
-                if let Some(review) = review {
+                if let Some(review) = self.sessions.take_review(id) {
                     self.restore_file_review(review, window, cx);
                 }
             }

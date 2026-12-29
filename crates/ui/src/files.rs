@@ -554,6 +554,7 @@ impl Host {
     pub(super) fn hold_file_work(&mut self, cx: &mut Context<Self>) -> bool {
         let held = self.sessions.opening() || self.detached_save();
         if held {
+            self.file_notice.transient(&self.sessions);
             self.file_hold = true;
             cx.notify();
         }
@@ -835,6 +836,9 @@ impl Host {
         self.file_failure = None;
         if matches!(command, FileCommand::Save | FileCommand::SaveAs) {
             if self.commit_before_save(command, window, cx) {
+                if self.save_retry.is_some() {
+                    self.file_notice.transient(&self.sessions);
+                }
                 return;
             }
         } else if self.commit_table_input(window, cx) {
@@ -1015,6 +1019,10 @@ impl Host {
 
     fn show_file_failure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modal_press = None;
+        let transient = self.save_refusal().is_none();
+        if transient {
+            self.file_notice.transient(&self.sessions);
+        }
         if self.file_lifecycle.review().is_some() {
             self.focus_file_review(window, cx);
         } else if let Some(panel) = &self.panel {
@@ -1034,7 +1042,7 @@ impl Host {
                 }
             ) {
                 self.file_notice.replace(message.map(Into::into));
-            } else if self.save_refusal().is_none() {
+            } else if transient {
                 self.file_failure = message;
             }
             self.file_lifecycle.dismiss();

@@ -1069,12 +1069,6 @@ struct StageMetadata {
 }
 
 impl StageMetadata {
-    fn initial(file: &File) -> io::Result<Self> {
-        #[cfg(test)]
-        tests::inject("initial", file)?;
-        Self::read(file)
-    }
-
     // Advance the cleanup baseline only for operations that succeeded.
     // Even an original value is foreign before we have written it.
     fn preserve(
@@ -1109,12 +1103,23 @@ impl StageMetadata {
     }
 
     fn read(file: &File) -> io::Result<Self> {
+        Self::from_file(
+            file,
+            #[cfg(target_os = "macos")]
+            Arc::new(mac_attributes(file)?),
+        )
+    }
+
+    fn from_file(
+        file: &File,
+        #[cfg(target_os = "macos")] attributes: Arc<MacAttributes>,
+    ) -> io::Result<Self> {
         Ok(Self {
             access: access(&check_file(file)?),
             #[cfg(windows)]
             security: pell_file_metadata::metadata(file)?.into(),
             #[cfg(target_os = "macos")]
-            attributes: Arc::new(mac_attributes(file)?),
+            attributes,
         })
     }
 }
@@ -1244,9 +1249,29 @@ fn identify_stage<'a>(
     let dir = parent_path(stage.path())?;
     #[cfg(test)]
     tests::STAGE_PATH.set(stage.path().to_owned());
-    let baseline = StageMetadata::initial(stage.as_file()).inspect_err(|_| {
-        let _ = discard_empty(&stage, &parent, None);
-    })?;
+    // Record system-supplied attributes before an inherited ACL can refuse
+    // admission. If this first read fails, we cannot prove the stage empty.
+    #[cfg(target_os = "macos")]
+    let attributes = Arc::new(mac_attributes(stage.as_file())?);
+    let initial = || {
+        #[cfg(test)]
+        tests::inject("initial", stage.as_file())?;
+        StageMetadata::from_file(
+            stage.as_file(),
+            #[cfg(target_os = "macos")]
+            Arc::clone(&attributes),
+        )
+    };
+    let discard = |baseline: Option<&StageMetadata>| {
+        let _ = discard_empty(
+            &stage,
+            &parent,
+            baseline,
+            #[cfg(target_os = "macos")]
+            &attributes,
+        );
+    };
+    let baseline = initial().inspect_err(|_| discard(None))?;
     #[cfg(test)]
     let clone_file = |file: &File| {
         tests::inject("clone", file)?;
@@ -1254,9 +1279,7 @@ fn identify_stage<'a>(
     };
     let written = clone_file(stage.as_file())
         .and_then(Handle::from_file)
-        .inspect_err(|_| {
-            let _ = discard_empty(&stage, &parent, Some(&baseline));
-        })?;
+        .inspect_err(|_| discard(Some(&baseline)))?;
     let cleanup = StageCleanup {
         baseline,
         path: stage.path().to_owned(),
@@ -1273,12 +1296,21 @@ fn identify_stage<'a>(
     Ok((stage, cleanup))
 }
 
+#[cfg(target_os = "macos")]
+fn only_creation_provenance(created: &MacAttributes, current: &MacAttributes) -> bool {
+    created == current
+        && created
+            .iter()
+            .all(|(name, _)| name.to_bytes() == b"com.apple.provenance")
+}
+
 // The initial metadata query can itself be the reason for refusal (for
 // example an inherited ACL). The open creation handle still pins the file.
 fn discard_empty(
     stage: &tempfile::NamedTempFile,
     parent: &Handle,
     baseline: Option<&StageMetadata>,
+    #[cfg(target_os = "macos")] attributes: &MacAttributes,
 ) -> io::Result<()> {
     let dir = parent_path(stage.path())?;
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1295,14 +1327,17 @@ fn discard_empty(
         use rustix::fs::{AtFlags, fstat, statat, unlinkat};
         // An empty data fork says nothing about extended attributes. An
         // inherited macOS ACL can block admission even with no other data.
+        #[cfg(target_os = "linux")]
         if rustix::fs::flistxattr_query(file)? != 0 {
             return Ok(());
         }
         #[cfg(target_os = "macos")]
-        if !matches!(
-            rustix::fs::fgetxattr_query(file, "com.apple.ResourceFork"),
-            Err(rustix::io::Errno::NOATTR)
-        ) {
+        if !only_creation_provenance(attributes, &mac_attributes(file)?)
+            || !matches!(
+                rustix::fs::fgetxattr_query(file, "com.apple.ResourceFork"),
+                Err(rustix::io::Errno::NOATTR)
+            )
+        {
             return Ok(());
         }
         let held = fstat(file)?;
@@ -1548,6 +1583,22 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_stage_requires_exact_creation_provenance() {
+        let provenance = |value| vec![(c"com.apple.provenance".to_owned(), vec![value])];
+        let created = provenance(1);
+        assert!(only_creation_provenance(&created, &created));
+        assert!(!only_creation_provenance(&created, &provenance(2)));
+        let empty = Vec::new();
+        assert!(only_creation_provenance(&empty, &empty));
+        assert!(!only_creation_provenance(&created, &empty));
+        assert!(!only_creation_provenance(&empty, &created));
+        let mut extra = created;
+        extra.push((c"user.pell.synthetic".to_owned(), vec![1]));
+        assert!(!only_creation_provenance(&extra, &extra));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

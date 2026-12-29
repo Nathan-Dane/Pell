@@ -1345,8 +1345,19 @@ impl Host {
                 if host.sessions.finish_recheck(reply) {
                     host.tabs.rechecked = true;
                     let before = host.file_lifecycle.decision().map(|d| d.request());
+                    let reviewing = host.file_lifecycle.review().is_some();
                     host.sessions
                         .refresh_file_decision(&mut host.file_lifecycle);
+                    if reviewing && host.file_lifecycle.review().is_none() {
+                        host.modal_press = None;
+                        if host.dialog.is_some() {
+                            host.panel = None;
+                        } else if let Some(panel) = &mut host.panel {
+                            panel.comparison = None;
+                            panel.scroll.set_offset(Default::default());
+                        }
+                        host.tabs.recheck_focus = true;
+                    }
                     if before != host.file_lifecycle.decision().map(|d| d.request()) {
                         host.reset_leave_details();
                         if host.file_lifecycle.decision().is_none() {

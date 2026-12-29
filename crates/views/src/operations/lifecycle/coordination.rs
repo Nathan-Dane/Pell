@@ -139,7 +139,12 @@ impl WindowSessions {
         let Some(owner) = self.active_id() else {
             return Err(flow.refuse(FileError::Stale));
         };
-        if !self.file_source().accepts(&write.draft) {
+        let source = self.file_source();
+        if !source.accepts(&write.draft)
+            || (write.kind == FileKind::SaveAs
+                && write.replace.is_some()
+                && (source.create_only() || source.evidence() != Some(write.draft.evidence())))
+        {
             return Err(flow.refuse(FileError::Stale));
         }
         if self.holds_review(owner) || !self.workspace.reserve_write(job.id) {

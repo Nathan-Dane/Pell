@@ -79,6 +79,9 @@ pub struct FileLifecycle {
     phase: FilePhase,
     decision: Option<Decision>,
     review: Option<FileReview>,
+    // A replacement review can expire while its File panel is still open.
+    // The next picker in that interaction must still create a fresh file.
+    create_only: bool,
 }
 
 impl FileLifecycle {
@@ -155,7 +158,21 @@ impl FileLifecycle {
         Some(transition)
     }
 
+    fn retire_changed_review(&mut self, source: FileSource<'_>) {
+        if self.review.as_ref().is_some_and(|r| {
+            source.owns_session(&r.draft) && Some(r.draft.evidence()) != source.evidence()
+        }) {
+            self.review = None;
+            self.create_only = true;
+            if matches!(self.phase, FilePhase::Failed { .. }) {
+                self.generation = next_generation();
+                self.phase = FilePhase::Menu;
+            }
+        }
+    }
+
     pub fn refresh_decision(&mut self, presenter: &mut Presenter) {
+        self.retire_changed_review(FileSource::Document(presenter));
         let Some(decision) = &mut self.decision else {
             return;
         };
@@ -191,6 +208,7 @@ impl FileLifecycle {
     /// Retire the menu or native attempt while leaving any decision in place.
     pub fn dismiss(&mut self) {
         if !self.phase.is_busy() {
+            self.create_only = false;
             self.review = None;
             self.phase = FilePhase::Idle;
         }
@@ -224,8 +242,8 @@ impl FileLifecycle {
     }
 
     pub fn confirm_replace(&mut self, source: FileSource<'_>) -> Option<FileJob> {
-        let review = self.review()?;
-        if source.create_only() || !review.can_replace() || !source.accepts(&review.draft) {
+        self.retire_changed_review(source);
+        if !self.review()?.can_replace_for(source) {
             return None;
         }
         let review = self.review.take()?;
@@ -241,6 +259,7 @@ impl FileLifecycle {
 
     fn start_job(&mut self, job: FileJob, kind: FileKind) -> FileJob {
         self.generation = job.id;
+        self.create_only = false;
         self.review = None;
         self.phase = FilePhase::Working {
             kind,
@@ -256,8 +275,14 @@ impl FileLifecycle {
         {
             return None;
         }
+        self.retire_changed_review(source);
         let generation = next_generation();
-        let picker = Picker::start(generation, source, kind == FileKind::SaveAs)?;
+        let mut picker = Picker::start(generation, source, kind == FileKind::SaveAs)?;
+        picker.create_only |= self.create_only
+            || self
+                .review
+                .as_ref()
+                .is_some_and(|r| r.bound_conflict && r.is_missing());
         self.generation = generation;
         self.phase = FilePhase::Picking(kind);
         Some(picker)
@@ -308,8 +333,10 @@ impl FileLifecycle {
         self.generation = next_generation();
         self.phase = match &self.review {
             Some(review)
-                if (review.can_replace() && source.accepts(&review.draft))
-                    || (!review.can_replace() && source.owns_session(&review.draft)) =>
+                if review.can_replace_for(source)
+                    || (!review.can_replace()
+                        && Some(review.draft.evidence()) == source.evidence()
+                        && source.owns_session(&review.draft)) =>
             {
                 FilePhase::Failed {
                     kind: review.kind,
@@ -395,7 +422,7 @@ impl FileLifecycle {
                 if let Some(conflict) = review.bound_conflict()
                     && let Some(presenter) = presenter
                 {
-                    presenter.note_disk_conflict(&review.draft, conflict);
+                    presenter.note_disk_conflict(&mut review.draft, conflict);
                 }
                 drop(review.lease.take());
                 self.review = Some(review);

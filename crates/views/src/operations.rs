@@ -233,6 +233,10 @@ impl<'a> FileSource<'a> {
         self.retry().is_some() || self.document().is_some_and(Presenter::protected)
     }
 
+    fn evidence(self) -> Option<u64> {
+        self.document()?.save_evidence()
+    }
+
     fn last_failure(self) -> Option<u64> {
         Some(self.document()?.save_refusal()?.latest.as_ref()?.id)
     }
@@ -388,6 +392,13 @@ pub struct FileReview {
 impl FileReview {
     pub fn can_replace(&self) -> bool {
         self.expected.is_some()
+    }
+
+    pub fn can_replace_for(&self, source: FileSource<'_>) -> bool {
+        self.can_replace()
+            && Some(self.draft.evidence()) == source.evidence()
+            && !source.create_only()
+            && source.accepts(&self.draft)
     }
 
     fn error(&self) -> FileError {
@@ -742,11 +753,13 @@ impl Picker {
             path,
             operation: match self.operation {
                 Operation::Read(source) => JobOperation::Read(source),
-                Operation::Create(_) => JobOperation::Write(Box::new(WriteJob {
+                Operation::Create(target) => JobOperation::Write(Box::new(WriteJob {
                     kind: FileKind::SaveAs,
                     draft: match current.document()?.draft() {
                         Ok(mut draft) => {
-                            draft.create_only = self.create_only || current.create_only();
+                            draft.create_only = self.create_only
+                                || current.create_only()
+                                || target.evidence != draft.evidence();
                             draft
                         }
                         Err(error) => return Some(Err(FileError::capture(error))),

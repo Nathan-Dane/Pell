@@ -1529,6 +1529,8 @@ impl Host {
                         window.focus(focus, cx);
                     } else if let Some(dialog) = &host.dialog {
                         window.focus(&dialog.cancel, cx);
+                    } else if let Some(panel) = &host.panel {
+                        window.focus(&panel.focus, cx);
                     } else if !host.menu_open() {
                         host.focus_screen(window, cx);
                     }

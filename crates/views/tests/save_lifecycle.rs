@@ -4042,3 +4042,109 @@ fn a_recheck_retires_the_whole_walk_when_the_only_reason_ends() {
     assert_eq!(w.cancel_close(), None);
     assert_eq!(w.count(), 1);
 }
+
+#[test]
+fn a_replacement_review_expires_when_the_original_disappears() {
+    for picking in [false, true] {
+        let mut w = WindowSessions::new(Screen::Example(opened()));
+        let mut flow = FileLifecycle::default();
+        install("other", "theirs");
+        flow.open_menu();
+        let p = editor(w.active_mut());
+        let job = select(&mut flow, p, "other");
+        assert!(matches!(finish(&mut flow, p, job), FileCompletion::Failed));
+        assert!(flow.review().expect("replace").can_replace());
+        let picker = picking.then(|| {
+            flow.start_picker(FileKind::SaveAs, w.file_source())
+                .expect("picker")
+        });
+        let original = take_file("bound");
+        assert!(recheck(&mut w));
+        flow.refresh_decision(editor(w.active_mut()));
+        if let Some(picker) = picker {
+            assert!(
+                flow.picked(picker, w.file_source(), Ok::<_, ()>(None))
+                    .is_none()
+            );
+        }
+        assert!(flow.review().is_none());
+        put_file("bound", original);
+        assert!(recheck(&mut w));
+        assert!(flow.confirm_replace(w.file_source()).is_none());
+        assert_eq!(on_disk("other").as_deref(), Some("theirs"));
+    }
+}
+
+#[test]
+fn restored_original_does_not_upgrade_a_missing_file_picker_to_replace() {
+    for refresh in [false, true] {
+        let mut w = WindowSessions::new(Screen::Example(opened()));
+        let mut flow = FileLifecycle::default();
+        let original = take_file("bound");
+        let p = editor(w.active_mut());
+        let job = save(&mut flow, p);
+        assert!(matches!(finish(&mut flow, p, job), FileCompletion::Failed));
+        assert!(flow.review().expect("missing").is_missing());
+        put_file("bound", original);
+        assert!(recheck(&mut w));
+        let p = editor(w.active_mut());
+        assert!(!p.original_unavailable());
+        if refresh {
+            flow.refresh_decision(p);
+            assert!(flow.review().is_none());
+        }
+        install("other", "keep");
+        let job = select(&mut flow, p, "other");
+        assert!(matches!(finish(&mut flow, p, job), FileCompletion::Failed));
+        assert_eq!(failure(&flow), Some(FileError::Exists));
+        assert!(flow.review().is_none());
+        assert!(flow.confirm_replace(Document(p)).is_none());
+        assert_eq!(on_disk("other").as_deref(), Some("keep"));
+    }
+}
+
+#[test]
+fn an_original_lost_and_restored_during_one_picker_still_requires_a_free_name() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let picker = flow
+        .start_picker(FileKind::SaveAs, w.file_source())
+        .expect("picker");
+    let original = take_file("bound");
+    assert!(recheck(&mut w));
+    put_file("bound", original);
+    assert!(recheck(&mut w));
+    install("other", "keep");
+    let Some(PickerCompletion::Job(job)) =
+        flow.picked(picker, w.file_source(), Ok::<_, ()>(Some("other".into())))
+    else {
+        panic!("picker")
+    };
+    assert!(matches!(
+        finish(&mut flow, editor(w.active_mut()), job),
+        FileCompletion::Failed
+    ));
+    assert!(flow.review().is_none());
+    assert_eq!(on_disk("other").as_deref(), Some("keep"));
+}
+
+#[test]
+fn an_answered_replace_cannot_start_after_the_bound_file_goes_missing() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let mut flow = FileLifecycle::default();
+    install("other", "theirs");
+    flow.open_menu();
+    let p = editor(w.active_mut());
+    let job = select(&mut flow, p, "other");
+    assert!(matches!(finish(&mut flow, p, job), FileCompletion::Failed));
+    let replace = flow.confirm_replace(w.file_source()).expect("confirmed");
+    take_file("bound");
+    assert!(recheck(&mut w));
+    assert!(matches!(
+        w.start_write(&mut flow, replace),
+        Err(FileError::Stale)
+    ));
+    assert!(w.writer().is_none());
+    assert_eq!(on_disk("other").as_deref(), Some("theirs"));
+}

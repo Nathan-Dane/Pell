@@ -109,7 +109,7 @@ impl Host {
         let review = self.file_lifecycle.review()?;
         let panel = self.panel.as_ref()?;
         let generation = self.file_lifecycle.generation();
-        let can_replace = review.can_replace();
+        let can_replace = review.can_replace_for(self.sessions.file_source());
         let path = CloseRequest::native_label(review.path().as_os_str());
         let title = if can_replace {
             text::REPLACE_TITLE
@@ -326,7 +326,7 @@ impl Host {
         match action {
             Action::Cancel => self.cancel_panel(window, cx),
             Action::SaveAs => self.pick_file(true, window, cx),
-            Action::Replace if review.can_replace() => {
+            Action::Replace if review.can_replace_for(self.sessions.file_source()) => {
                 if self.hold_file_work(cx) {
                     return;
                 }
@@ -362,7 +362,7 @@ impl Host {
                 self.cancel_panel(window, cx);
             }
         } else if crate::is_traversal(key) {
-            let handles: Vec<_> = actions(review.can_replace())
+            let handles: Vec<_> = actions(review.can_replace_for(self.sessions.file_source()))
                 .map(|action| action.focus(panel))
                 .collect();
             let current = handles.iter().position(|f| f.is_focused(window));

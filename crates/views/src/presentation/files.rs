@@ -235,6 +235,7 @@ impl Drop for WriteLease {
 
 /// A pending picker needs identity without retaining text or saved bytes.
 pub(crate) struct DraftTarget {
+    pub(crate) evidence: u64,
     snapshot: Snapshot,
     decision: Option<CloseRequest>,
     gate: Arc<WriteGate>,
@@ -243,6 +244,7 @@ pub(crate) struct DraftTarget {
 impl DraftTarget {
     fn new(e: &super::Editor) -> Self {
         Self {
+            evidence: e.evidence(),
             snapshot: e.session.actions.snapshot(),
             decision: e.close,
             gate: e.session.write_gate.clone(),
@@ -519,6 +521,13 @@ impl Presenter {
         ))
     }
 
+    pub(crate) fn save_evidence(&self) -> Option<u64> {
+        match &self.0 {
+            Model::Editor(e) => Some(e.evidence()),
+            Model::Gallery(_) => None,
+        }
+    }
+
     pub(crate) fn protected(&self) -> bool {
         matches!(&self.0, Model::Editor(e) if e.protected())
     }
@@ -595,6 +604,10 @@ pub struct Draft {
 }
 
 impl Draft {
+    pub(crate) fn evidence(&self) -> u64 {
+        self.target.evidence
+    }
+
     pub(crate) fn snapshot(&self) -> Snapshot {
         self.target.snapshot
     }
@@ -869,7 +882,7 @@ impl Presenter {
             if e.session.saved.as_ref().is_some_and(|saved| saved.version().is_some()))
     }
 
-    pub(crate) fn note_disk_conflict(&mut self, draft: &Draft, conflict: DiskConflict) {
+    pub(crate) fn note_disk_conflict(&mut self, draft: &mut Draft, conflict: DiskConflict) {
         if self.owns_baseline(draft)
             && let Model::Editor(e) = &mut self.0
         {
@@ -882,6 +895,9 @@ impl Presenter {
                     .get_or_insert_with(Default::default)
                     .set_missing(true);
             }
+            // The comparison includes its own finding. A subsequent change
+            // to this evidence will retire the comparison.
+            draft.target.evidence = e.evidence();
         }
     }
 

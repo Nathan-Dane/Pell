@@ -364,7 +364,7 @@ mod tests {
             lines: lines
                 .iter()
                 .enumerate()
-                .map(|(i, (text, w))| line(if i == 4 { fifth } else { *text }, *w))
+                .map(|(i, (text, w))| line(if i == 4 { fifth } else { text }, *w))
                 .collect(),
             ascent: 10.635,
             descent: 2.32,

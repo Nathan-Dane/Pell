@@ -38,4 +38,9 @@ fn every_alias_matches_in_any_ascii_case() {
     ] {
         assert_eq!(format.matches(extension.map(OsStr::new)), expected);
     }
+    let blank = Format {
+        id: "blank",
+        extensions: &[""],
+    };
+    assert!(!blank.matches(Some(OsStr::new(""))));
 }

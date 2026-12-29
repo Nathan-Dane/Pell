@@ -28,8 +28,11 @@ fn register(formats: &'static [Builtin]) -> Option<Files> {
             return None;
         }
         for ext in format.extensions {
-            // A final extension never contains a dot.
-            if ext.is_empty() || ext.contains('.') || !extensions.insert(ext.to_ascii_lowercase()) {
+            // No filename has a final extension with any of these characters.
+            if ext.is_empty()
+                || ext.contains(['.', '/', '\0'])
+                || !extensions.insert(ext.to_ascii_lowercase())
+            {
                 return None;
             }
         }
@@ -100,11 +103,13 @@ mod tests {
         const SHARED: Builtin = Builtin::Plain(&plain("ledger", &["book", "CSV"]));
         assert!(register(&[CSV, ALIASES]).is_some());
         assert!(register(&[CSV, SHARED]).is_none());
-        const UNREACHABLE: [&[Builtin]; 5] = [
+        const UNREACHABLE: [&[Builtin]; 7] = [
             &[Builtin::Plain(&plain("ledger", &[]))],
             &[Builtin::Plain(&plain("ledger", &["book", ""]))],
             &[Builtin::Plain(&plain("ledger", &["book", ".ledger"]))],
             &[Builtin::Plain(&plain("ledger", &["book", "tar.gz"]))],
+            &[Builtin::Plain(&plain("ledger", &["book", "a/b"]))],
+            &[Builtin::Plain(&plain("ledger", &["book", "a\0b"]))],
             &[Builtin::Plain(&plain("ledger", &["book", "BOOK"]))],
         ];
         for formats in UNREACHABLE {

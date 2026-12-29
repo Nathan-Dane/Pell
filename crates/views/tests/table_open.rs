@@ -393,6 +393,7 @@ fn every_alias_opens_the_same_format_with_and_without_write_access() {
         };
         let shown = i.shown().expect("display");
         assert_eq!(shown.recognized, None, "{name}");
+        assert_eq!(shown.display, Display::Bytes);
         assert_eq!(shown.offered, &[Display::Bytes]);
         assert!(i.table(id).is_none());
         assert!(i.present().edit_copy.is_none());
@@ -400,7 +401,7 @@ fn every_alias_opens_the_same_format_with_and_without_write_access() {
 }
 
 #[test]
-fn saving_under_another_alias_moves_the_file_and_keeps_format_and_history() {
+fn saving_under_another_alias_changes_the_destination_and_keeps_format_and_history() {
     let dir = Folder::new("alias-save");
     let text = "\u{feff}Item|Note\r\n1|two\n";
     let Opened::Editable(mut p) = dir.open_as(ALIASED, "rows.book", text.as_bytes(), true) else {

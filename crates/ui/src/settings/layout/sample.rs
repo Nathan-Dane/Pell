@@ -2,6 +2,7 @@
 use super::Layout;
 use gpui::{FontId, SharedString, Window, px};
 use pell_views::preferences::LineSpacing;
+use std::cell::RefCell;
 
 /// Keep this much space between a line and the counts beside it.
 const GAP: f32 = 6.;
@@ -47,14 +48,18 @@ pub(in crate::settings) struct Glyph {
     character: char,
 }
 
-impl Glyph {
-    /// How far the ink reaches below the baseline. An unknown glyph never
-    /// counts as clear.
-    pub fn depth(&self, w: &Window, size: f32) -> f32 {
-        w.text_system()
-            .typographic_bounds(self.font, px(size), self.character)
-            .map_or(f32::INFINITY, |b| (-f32::from(b.origin.y)).max(0.))
-    }
+/// How far a character's ink reaches below the baseline, as the platform
+/// reports it. Some platforms report zero even for descenders.
+pub(in crate::settings) fn depth(
+    w: &Window,
+    font: FontId,
+    size: f32,
+    character: char,
+) -> Option<f32> {
+    let bounds = w
+        .text_system()
+        .typographic_bounds(font, px(size), character);
+    bounds.ok().map(|b| (-f32::from(b.origin.y)).max(0.))
 }
 
 impl Line {
@@ -127,11 +132,12 @@ impl Sample {
     /// Lines to keep, or None if the whole text is clear of the counts and of
     /// the lower edge. A font box may reach into the counts while the letters
     /// there have nothing below the baseline, so only then measure their ink.
+    /// Trust the depths of a font only if it reports one for a descender.
     pub fn clamp(
         self,
         text: &Wrapped,
         chip: Option<f32>,
-        depth: impl Fn(&Glyph) -> f32,
+        depth: impl Fn(FontId, char) -> Option<f32>,
     ) -> Option<usize> {
         let chip = chip.map(|width| {
             (
@@ -147,6 +153,16 @@ impl Sample {
                     bottom <= top + TOLERANCE || self.text_left() + width + GAP <= left
                 })
         };
+        let probed = RefCell::new(Vec::<(FontId, bool)>::new());
+        let measured = |font: FontId| {
+            let mut probed = probed.borrow_mut();
+            if let Some((_, known)) = probed.iter().find(|(id, _)| *id == font) {
+                return *known;
+            }
+            let known = depth(font, 'p').is_some_and(|depth| depth > 0.);
+            probed.push((font, known));
+            known
+        };
         let ink_clear = |index: usize, line: &Line| {
             let baseline = top(index) + (self.leading - text.font()) / 2. + text.ascent;
             baseline + text.descent <= self.height
@@ -154,7 +170,11 @@ impl Sample {
                     line.glyphs
                         .iter()
                         .filter(|glyph| self.text_left() + glyph.right + GAP > left)
-                        .all(|glyph| baseline + depth(glyph) <= top)
+                        .all(|glyph| {
+                            measured(glyph.font)
+                                && depth(glyph.font, glyph.character)
+                                    .is_some_and(|depth| baseline + depth <= top)
+                        })
                 })
         };
         let whole = |(i, line): (usize, &Line)| clear(i, line.width) || ink_clear(i, line);
@@ -253,11 +273,11 @@ mod tests {
     }
 
     /// Ink below the baseline of the macOS system font at 11 pixels.
-    fn depth(glyph: &Glyph) -> f32 {
-        match glyph.character {
+    fn depth(_: FontId, character: char) -> Option<f32> {
+        Some(match character {
             'g' | 'j' | 'p' | 'q' | 'y' | ',' => 2.05,
             _ => 0.11,
-        }
+        })
     }
 
     #[test]
@@ -344,18 +364,34 @@ mod tests {
             lines: lines
                 .iter()
                 .enumerate()
-                .map(|(i, (text, w))| line(if i == 4 { fifth } else { *text }, *w))
+                .map(|(i, (text, w))| line(if i == 4 { fifth } else { text }, *w))
                 .collect(),
             ascent: 10.635,
             descent: 2.32,
         };
         let shipped = wrapped(lines[4].0);
         assert_eq!(narrow.clamp(&shipped, Some(COUNTS), depth), None);
-        // Descenders over the counts, or unknown ink, still shorten the text.
+        // Descenders over the counts still shorten the text.
         let page = wrapped("stopped to draw the bend in the page");
         assert_eq!(narrow.clamp(&page, Some(COUNTS), depth), Some(4));
-        let unknown = narrow.clamp(&shipped, Some(COUNTS), |_| f32::INFINITY);
-        assert_eq!(unknown, Some(4));
+        // So does a platform without depths, or one that reports zero for
+        // every character. Each font is probed once.
+        for reported in [None, Some(0.)] {
+            let asked = RefCell::new(Vec::new());
+            let kept = narrow.clamp(&shipped, Some(COUNTS), |_, character| {
+                asked.borrow_mut().push(character);
+                reported
+            });
+            assert_eq!(kept, Some(4));
+            assert_eq!(asked.into_inner(), ['p']);
+        }
+        let probes = RefCell::new(0);
+        let kept = narrow.clamp(&shipped, Some(COUNTS), |font, character| {
+            // Nothing over the counts is a "p", so this is only the probe.
+            *probes.borrow_mut() += usize::from(character == 'p');
+            depth(font, character)
+        });
+        assert_eq!((kept, probes.into_inner()), (None, 1));
     }
 
     #[test]

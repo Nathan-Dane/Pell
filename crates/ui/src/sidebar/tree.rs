@@ -119,7 +119,7 @@ pub(super) struct Stand {
 }
 
 impl Stand {
-    fn new(list: List, row: usize, scrolled: f32) -> Self {
+    pub fn new(list: List, row: usize, scrolled: f32) -> Self {
         Self {
             row,
             top: list.row_top(row, scrolled),
@@ -233,6 +233,7 @@ impl Frame {
             start: snap(self.start()),
             pitch: snap(ROW_PITCH),
             face: snap(ROW_HEIGHT),
+            bottom: snap(PANEL_PADDING),
             rows,
         }
     }
@@ -1426,6 +1427,7 @@ mod tests {
             start: 0.,
             pitch: ROW_PITCH,
             face: ROW_HEIGHT,
+            bottom: PANEL_PADDING,
             rows,
         }
     }

@@ -437,9 +437,10 @@ impl Popup {
     }
 
     /// Whether what it acts on has gone, or a folder's row has another place.
-    fn is_over(&self, browser: &Browser) -> bool {
+    /// `row` is where [`Kind::folder_row`] finds that folder now.
+    fn is_over(&self, row: Option<usize>, browser: &Browser) -> bool {
         match self.stand {
-            Some(stand) => self.kind.folder_row(browser) != Some(stand.row),
+            Some(stand) => row != Some(stand.row),
             None => self.kind.is_gone(browser),
         }
     }
@@ -569,8 +570,8 @@ impl Host {
             return;
         }
         let browser = self.sessions.browser();
-        if popup.client != window.viewport_size() || popup.is_over(browser) {
-            let row = popup.kind.folder_row(browser);
+        let row = popup.kind.folder_row(browser);
+        if popup.client != window.viewport_size() || popup.is_over(row, browser) {
             self.close_popup(window, cx);
             if let Some(row) = row {
                 self.scroll_tree(row);
@@ -1105,6 +1106,61 @@ mod tests {
         let target = outer.target;
         assert!(browser.visit_place(&target));
         assert!(nested.is_gone(&browser));
+        std::fs::remove_dir_all(&root).expect("clean up");
+    }
+
+    #[test]
+    fn a_folder_menu_is_over_once_its_row_has_another_place() {
+        let temporary = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary folder");
+        let root = temporary.join(format!("pell-moved-row-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("m")).expect("folder");
+        std::fs::write(root.join("a.md"), "").expect("file");
+        let finish = |browser: &mut Browser| {
+            while let Some(work) = browser.next_work() {
+                browser.deliver(work.run());
+            }
+        };
+        let mut browser = Browser::default();
+        let picker = browser.begin_choice();
+        assert!(browser.finish_choice(picker, Some(root.clone())));
+        finish(&mut browser);
+
+        let entry = browser.row(1).expect("folder").target;
+        assert!(browser.focus(&entry));
+        let list = browser::List {
+            viewport: 300.,
+            start: 0.,
+            pitch: browser::ROW_PITCH,
+            face: browser::ROW_HEIGHT,
+            bottom: browser::PANEL_PADDING,
+            rows: browser.count(),
+        };
+        let mut popup = Popup {
+            kind: Kind::Folder(entry, "m".into()),
+            ..Popup::at_origin()
+        };
+        popup.stand = Some(Stand::new(list, 1, 0.));
+        let found = |popup: &Popup, browser: &Browser| {
+            let row = popup.kind.folder_row(browser);
+            (row, popup.is_over(row, browser))
+        };
+        assert_eq!(found(&popup, &browser), (Some(1), false));
+        browser.refresh();
+        finish(&mut browser);
+        assert_eq!(found(&popup, &browser), (Some(1), false));
+
+        // The folder is still there, but another order gives it another row.
+        browser.set_folders_first(true);
+        assert_eq!(found(&popup, &browser), (Some(0), true));
+        browser.set_folders_first(false);
+        assert_eq!(found(&popup, &browser), (Some(1), false));
+
+        std::fs::remove_dir(root.join("m")).expect("remove");
+        browser.refresh();
+        finish(&mut browser);
+        assert_eq!(found(&popup, &browser), (None, true));
         std::fs::remove_dir_all(&root).expect("clean up");
     }
 

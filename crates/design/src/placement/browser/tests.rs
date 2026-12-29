@@ -276,6 +276,7 @@ fn rows(viewport: f32, rows: usize) -> List {
         start: 0.,
         pitch: ROW_PITCH,
         face: ROW_HEIGHT,
+        bottom: PANEL_PADDING,
         rows,
     }
 }
@@ -286,11 +287,18 @@ fn snapped(length: f32, scale: f32) -> f32 {
 }
 
 fn scaled(viewport: f32, rows: usize) -> impl Iterator<Item = List> {
-    SCALES.into_iter().map(move |scale| List {
+    SCALES
+        .into_iter()
+        .map(move |scale| at_scale(viewport, rows, scale))
+}
+
+fn at_scale(viewport: f32, rows: usize, scale: f32) -> List {
+    List {
         pitch: snapped(ROW_PITCH, scale),
         face: snapped(ROW_HEIGHT, scale),
+        bottom: snapped(PANEL_PADDING, scale),
         ..self::rows(viewport, rows)
-    })
+    }
 }
 
 fn near(a: f32, b: f32) -> bool {
@@ -303,11 +311,25 @@ fn a_list_rests_clear_of_the_search_and_the_panel_edge() {
         assert_eq!(list.row_top(0, 0.), SECTION_GAP);
         let last = list.row_top(39, list.end()) + list.face;
         let gap = list.pitch - list.face;
-        assert!(near(list.viewport - last, PANEL_PADDING + gap), "{list:?}");
+        assert!(near(list.viewport - last, list.bottom + gap), "{list:?}");
     }
     // Nothing to scroll.
     assert_eq!(rows(300., 3).end(), 0.);
     assert_eq!(rows(300., 0).end(), 0.);
+}
+
+#[test]
+fn a_list_ends_where_the_window_stops_scrolling_it() {
+    // The kit adds an empty row and lets the part of it beyond the padding hang
+    // below the viewport. GPUI then scrolls by its content less its height.
+    for scale in SCALES {
+        for viewport in [120., 300.] {
+            let list = at_scale(viewport, 40, scale);
+            let (pitch, padding) = (snapped(ROW_PITCH, scale), snapped(PANEL_PADDING, scale));
+            let height = viewport + pitch - padding - SECTION_GAP;
+            assert!(near(list.end(), 41. * pitch - height), "{list:?}");
+        }
+    }
 }
 
 #[test]
@@ -412,11 +434,7 @@ fn a_list_moves_only_when_it_has_to() {
 
 #[test]
 fn a_change_of_scale_keeps_a_deep_row_where_it_was() {
-    let at = |scale| List {
-        pitch: snapped(ROW_PITCH, scale),
-        face: snapped(ROW_HEIGHT, scale),
-        ..rows(300., 2000)
-    };
+    let at = |scale| at_scale(300., 2000, scale);
     let (one, larger) = (at(1.), at(1.25));
     assert!(
         near(larger.pitch, 33.6) && near(larger.face, 32.),
@@ -487,7 +505,14 @@ fn only_rows_that_show_something_are_in_view() {
             }
             .has_room()
         );
-        assert!(!rows(0., 40).has_room());
+        // A row can lie across a list that has no height left to show it.
+        for viewport in [0., line.start] {
+            let none = List { viewport, ..line };
+            let across = viewport - line.face / 2.;
+            assert!(line.touches(across + line.face) && !none.has_room());
+            assert!(!none.touches(across), "{none:?}");
+        }
+        assert!(!rows(0., 40).touches(-15.));
         // Rows that come or go leave the measures alone.
         assert!(line.measures_like(List { rows: 3, ..line }));
         assert!(!line.measures_like(list));

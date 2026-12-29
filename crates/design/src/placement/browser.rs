@@ -397,6 +397,8 @@ pub struct List {
     pub pitch: f32,
     /// [`ROW_HEIGHT`] as the window rounds it.
     pub face: f32,
+    /// [`PANEL_PADDING`] as the window rounds it, which follows the last row.
+    pub bottom: f32,
     pub rows: usize,
 }
 
@@ -418,7 +420,7 @@ impl List {
         if self.rows == 0 {
             return 0.;
         }
-        let content = SECTION_GAP + self.rows as f32 * self.pitch + PANEL_PADDING;
+        let content = SECTION_GAP + self.rows as f32 * self.pitch + self.bottom;
         (content - self.viewport).max(0.)
     }
 
@@ -432,9 +434,10 @@ impl List {
         top >= self.start && top + self.face <= self.viewport
     }
 
-    /// Whether any of a row whose face starts here is in view.
+    /// Whether any of a row whose face starts here is in view. A row can lie
+    /// across a list with no height, which still shows none of it.
     pub fn touches(self, top: f32) -> bool {
-        top + self.face > self.start && top < self.viewport
+        self.has_room() && top + self.face > self.start && top < self.viewport
     }
 
     /// The least scroll that leaves this row clear of both edges. At the very

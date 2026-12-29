@@ -1475,6 +1475,27 @@ fn put_file(path: &str, file: (u64, String)) {
 }
 
 #[test]
+fn missing_unchanged_note_requires_front_question_and_parked_review() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let note = w.active_id().expect("opened note");
+    take_file("bound");
+    assert!(recheck(&mut w));
+    assert!(!w.active().expect("unchanged").dirty());
+    let p = editor(w.active_mut());
+    let question = p.request_close();
+    if let Some(request) = question {
+        assert!(!p.answer_close(&request, CloseAnswer::Cancel));
+    }
+
+    w.add(Screen::Example(Presenter::untitled()));
+    w.begin_window_close();
+    assert_eq!(
+        (question.is_some(), w.finish_close()),
+        (true, pell_views::CloseStep::Review(note))
+    );
+}
+
+#[test]
 fn recheck_changes_only_the_warning_of_an_editable_checked_note() {
     let mut w = WindowSessions::new(Screen::Example(opened()));
     let id = w.active_id().expect("active item");

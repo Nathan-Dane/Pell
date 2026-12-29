@@ -1832,20 +1832,11 @@ impl Host {
     }
 }
 
-/// The desktop header only switches between Table and Source. The sample
-/// note also offers a destination, but uses its own controls.
 fn header_destination(screen: &Screen) -> Option<pell_views::presentation::Control> {
     let Screen::Example(presenter) = screen else {
         return None;
     };
-    if !presenter
-        .shown()?
-        .offered
-        .contains(&pell_views::surface::Display::Table)
-    {
-        return None;
-    }
-    presenter.present().view_destination()
+    presenter.header_destination()
 }
 
 /// GPUI traverses the mounted faces in child order. Omit folded faces

@@ -2,7 +2,7 @@
 use crate::{
     operations::{FileCommand, OpenId},
     presentation::{
-        Content, Intent,
+        Content, Control, Intent, Presentation,
         table_tools::{self, TableTool},
     },
     surface::{
@@ -77,6 +77,12 @@ impl Screen {
     }
 }
 
+fn view_commands(view: &Presentation) -> impl Iterator<Item = (Home, Control)> + '_ {
+    view.view_destinations()
+        .filter(|item| item.activation.is_some())
+        .map(|item| (Home::More, item))
+}
+
 /// The one list behind More and All actions. It holds only what the document
 /// supports now, so neither menu offers a command that cannot run.
 pub fn offers(screen: &Screen, pending: Pending, open: OpenId) -> Vec<(Home, Tool, Command)> {
@@ -100,7 +106,7 @@ pub fn offers(screen: &Screen, pending: Pending, open: OpenId) -> Vec<(Home, Too
     match screen {
         Screen::Example(presenter) => {
             let view = presenter.present();
-            controls.extend(view.view_destination().map(|item| (Home::More, item)));
+            controls.extend(view_commands(&view));
             controls.push((Home::Window, view.undo));
             if let Content::Note { redo, .. } | Content::Source { redo, .. } = view.content {
                 controls.push((Home::Window, redo));
@@ -240,6 +246,82 @@ mod tests {
         presenter.replace_source(&input, "text").expect("edit");
         let listed = all(&screen);
         assert!(listed.contains(&Tool::Undo) && !listed.contains(&Tool::Redo));
+    }
+
+    #[test]
+    fn extra_destination_keeps_its_order_and_disabled_identity() {
+        let mut sample = Presenter::source_fixture();
+        let mut view = sample.present();
+        let mut window = gallery_table::small_session();
+        let Some(Screen::Example(table)) = window.active_mut() else {
+            panic!("table")
+        };
+        let stale = table
+            .present()
+            .view_destination()
+            .expect("source")
+            .activation
+            .expect("switch");
+        table.activate(stale);
+        assert!(!table.accepts_document_intent(stale));
+        table.activate(stale);
+        let mut table_mode = table
+            .present()
+            .modes
+            .into_iter()
+            .find(|mode| mode.tool == Some(Tool::ViewTable))
+            .expect("table choice");
+        table.activate(table_mode.activation.expect("back to table"));
+        assert!(!table.accepts_document_intent(stale));
+        table.activate(stale);
+        assert_eq!(
+            table.header_destination().expect("still in table").tool,
+            Some(Tool::ViewSource)
+        );
+        // A synthetic third choice with the same caption as Note.
+        table_mode.label = view.modes[0].label;
+        view.modes.push(table_mode);
+        let commands = |view: &Presentation| {
+            view_commands(view)
+                .map(|(home, item)| (home, item.tool.expect("tool")))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            commands(&view),
+            [(More, Tool::ViewNote), (More, Tool::ViewTable)]
+        );
+        view.modes.reverse();
+        assert_eq!(
+            view.view_destination().expect("primary").tool,
+            Some(Tool::ViewTable)
+        );
+        assert_eq!(
+            commands(&view),
+            [(More, Tool::ViewTable), (More, Tool::ViewNote)]
+        );
+        view.modes[0].activation = None;
+        let disabled = view.view_destination().expect("disabled table");
+        assert_eq!(disabled.tool, Some(Tool::ViewTable));
+        assert!(disabled.activation.is_none());
+        assert_eq!(commands(&view), [(More, Tool::ViewNote)]);
+
+        let note = sample
+            .present()
+            .view_destination()
+            .expect("note")
+            .activation
+            .expect("enabled");
+        sample
+            .replace_source(&sample.source_input().expect("input"), "!")
+            .expect("edit");
+        assert!(!sample.accepts_document_intent(note));
+        sample.activate(note);
+        let changed = sample.present();
+        assert_eq!(
+            changed.view_destination().expect("disabled").tool,
+            Some(Tool::ViewNote)
+        );
+        assert!(commands(&changed).is_empty());
     }
 
     #[test]

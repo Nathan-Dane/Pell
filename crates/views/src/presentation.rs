@@ -206,28 +206,25 @@ pub enum Content {
 }
 
 impl Presentation {
-    /// The other representation, retaining its original identity and availability.
-    pub fn view_destination(&self) -> Option<Control> {
-        if matches!(self.content, Content::Gallery { .. }) {
-            return None;
-        }
-        let mode = self
-            .modes
-            .iter()
-            .find(|mode| matches!(mode.state, State::Selected(false)))?;
-        let tool = match mode.activation.map(|intent| intent.0) {
-            Some(Action::View(_, Display::Table)) => Tool::ViewTable,
-            Some(Action::View(_, Display::Text)) => Tool::ViewSource,
-            _ if matches!(self.content, Content::Source { .. }) => Tool::ViewNote,
-            _ => return None,
-        };
-        Some(Control {
-            id: mode.id,
-            label: tool.label(),
-            tool: Some(tool),
-            activation: mode.activation,
-            state: State::Normal,
+    /// Alternatives in pane order, including disabled choices with their own tool.
+    pub fn view_destinations(&self) -> impl Iterator<Item = Control> + '_ {
+        self.modes.iter().filter_map(|mode| {
+            if !matches!(mode.state, State::Selected(false)) {
+                return None;
+            }
+            let tool = mode.tool?;
+            Some(Control {
+                id: mode.id,
+                label: tool.label(),
+                tool: Some(tool),
+                activation: mode.activation,
+                state: State::Normal,
+            })
         })
+    }
+
+    pub fn view_destination(&self) -> Option<Control> {
+        self.view_destinations().next()
     }
 }
 
@@ -347,6 +344,15 @@ impl Presenter {
         presenter
     }
 
+    /// Sample and gallery switches belong to their own controls.
+    pub fn header_destination(&self) -> Option<Control> {
+        let Model::Editor(editor) = &self.0 else {
+            return None;
+        };
+        editor.pane.table.as_ref()?;
+        self.present().view_destination()
+    }
+
     /// Validate a displayed action before transferring native input or focus.
     pub fn accepts_document_intent(&self, Intent(action): Intent) -> bool {
         let Model::Editor(editor) = &self.0 else {
@@ -356,12 +362,7 @@ impl Presenter {
             return false;
         }
         match action {
-            Action::View(Some(target), display) => {
-                target == editor.view_target() && editor.can_switch(display)
-            }
-            Action::SampleNote(Some(target)) => {
-                editor.pane.view != PaneView::SampleNote && target == editor.view_target()
-            }
+            Action::View(..) | Action::SampleNote(_) => editor.destination(action).is_some(),
             Action::Edit(target, edit) => editor.check_edit(target, edit).is_ok(),
             Action::New(target) => target == editor.view_target(),
             _ => false,
@@ -403,17 +404,10 @@ impl Presenter {
 
     pub fn activate(&mut self, Intent(action): Intent) {
         match (&mut self.0, action) {
-            (Model::Editor(editor), Action::View(Some(target), display))
-                if editor.close.is_none()
-                    && target == editor.view_target()
-                    && editor.can_switch(display) =>
-            {
-                editor.switch(PaneView::Surface(ViewState { active: display }))
-            }
-            (Model::Editor(editor), Action::SampleNote(Some(target)))
-                if editor.close.is_none() && target == editor.view_target() =>
-            {
-                editor.switch(PaneView::SampleNote)
+            (Model::Editor(editor), Action::View(..) | Action::SampleNote(_)) => {
+                if let Some(view) = editor.destination(action) {
+                    editor.switch(view);
+                }
             }
             (Model::Editor(editor), Action::Edit(target, edit)) => {
                 let result = if editor.close.is_some() {
@@ -437,34 +431,10 @@ impl Presenter {
             Model::Editor(editor) => {
                 let sample_text = (!editor.session.source_only()).then(|| editor.session.text());
                 let available = sample_text.as_deref().is_some_and(editor::note_available);
-                let modes = if sample_text.is_some() {
-                    let mut controls = modes(editor.pane.view, Some(editor.view_target()));
-                    if !available {
-                        controls[0].activation = None;
-                    }
-                    controls
-                } else if editor.pane.table.is_some() {
-                    let target = Some(editor.view_target());
-                    [
-                        ("table", en::TABLE, Display::Table),
-                        ("source", en::SOURCE, Display::Text),
-                    ]
-                    .into_iter()
-                    .map(|(id, label, display)| {
-                        Control::new(
-                            id,
-                            label,
-                            State::Selected(
-                                editor.pane.view
-                                    == PaneView::Surface(ViewState { active: display }),
-                            ),
-                            Some(Action::View(target, display)),
-                        )
-                    })
-                    .collect()
-                } else {
-                    Vec::new()
-                };
+                let modes = editor
+                    .modes(available)
+                    .map(|(_, control)| control)
+                    .collect();
                 let target = editor.edit_target();
                 let history = |id, tool, command| {
                     let action = Action::Edit(target, EditIntent::History(command));
@@ -538,21 +508,83 @@ fn lines(text: &str, target: editor::EditTarget) -> Vec<Line> {
         .collect()
 }
 
-fn modes(view: PaneView, target: Option<(Snapshot, u64)>) -> Vec<Control> {
-    vec![
-        Control::new(
-            "note",
-            en::NOTE,
-            State::Selected(view == PaneView::SampleNote),
-            Some(Action::SampleNote(target)),
-        ),
-        Control::new(
+impl Editor {
+    fn modes(&self, note_available: bool) -> impl Iterator<Item = (PaneView, Control)> + '_ {
+        let sample = !self.session.source_only();
+        let table = self.pane.opened.filter(|_| self.pane.table.is_some());
+        let choices = SAMPLE_MODES.into_iter().filter(move |_| sample).chain(
+            table
+                .into_iter()
+                .flat_map(|shown| shown.offered)
+                .map(|&active| PaneView::Surface(ViewState { active })),
+        );
+        choices.filter_map(move |view| {
+            let enabled = self.close.is_none() && (view != PaneView::SampleNote || note_available);
+            let control = mode(view, self.pane.view, Some(self.view_target()), enabled)?;
+            Some((view, control))
+        })
+    }
+
+    fn destination(&self, action: Action) -> Option<PaneView> {
+        let (target, view) = match action {
+            Action::View(Some(target), active) => (target, PaneView::Surface(ViewState { active })),
+            Action::SampleNote(Some(target)) => (target, PaneView::SampleNote),
+            _ => return None,
+        };
+        if self.close.is_some() || target != self.view_target() || view == self.pane.view {
+            return None;
+        }
+        let note = view == PaneView::SampleNote
+            && !self.session.source_only()
+            && editor::note_available(&self.session.text());
+        self.modes(note).find_map(|(choice, control)| {
+            (choice == view && control.activation.is_some()).then_some(view)
+        })
+    }
+}
+
+fn mode(
+    view: PaneView,
+    current: PaneView,
+    target: Option<(Snapshot, u64)>,
+    enabled: bool,
+) -> Option<Control> {
+    let (id, label, tool, action) = match view {
+        PaneView::SampleNote => ("note", en::NOTE, Tool::ViewNote, Action::SampleNote(target)),
+        PaneView::SOURCE => (
             "source",
             en::SOURCE,
-            State::Selected(view == PaneView::SOURCE),
-            Some(Action::View(target, Display::Text)),
+            Tool::ViewSource,
+            Action::View(target, Display::Text),
         ),
-    ]
+        PaneView::TABLE => (
+            "table",
+            en::TABLE,
+            Tool::ViewTable,
+            Action::View(target, Display::Table),
+        ),
+        PaneView::Surface(ViewState {
+            active: Display::Bytes,
+        }) => return None,
+    };
+    let mut control = Control::new(
+        id,
+        label,
+        State::Selected(current == view),
+        enabled.then_some(action),
+    );
+    // The controls gallery uses plain segmented labels.
+    control.tool = target.map(|_| tool);
+    Some(control)
+}
+
+const SAMPLE_MODES: [PaneView; 2] = [PaneView::SampleNote, PaneView::SOURCE];
+
+fn modes(view: PaneView, target: Option<(Snapshot, u64)>) -> Vec<Control> {
+    SAMPLE_MODES
+        .into_iter()
+        .filter_map(|choice| mode(choice, view, target, true))
+        .collect()
 }
 
 #[cfg(test)]

@@ -249,7 +249,10 @@ fn failed_settings_reads_pause_writes_until_an_external_repair() -> io::Result<(
         assert_eq!(fs::read(&path)?, bytes);
 
         fs::write(&path, "version=1\ndraft_recovery=true\n")?;
-        assert_eq!(settings::draft_recovery(settings::read(&path))?, Setting::On);
+        assert_eq!(
+            settings::draft_recovery(settings::read(&path))?,
+            Setting::On
+        );
         keeper.check_setting();
         let protected = current(&mut session);
         fs::write(&path, "version=1\ndraft_recovery=false\n")?;

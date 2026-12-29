@@ -1,9 +1,10 @@
 //! All consumers of one recorded backdrop. Registration ends at first paint.
-//! A later layer with intervening ink needs its own source and batch.
+//! Each later batch sees a longer prefix of the same ordered paint list.
 use super::{Cache, Face, Ink, Output, Request, Reuse, Source};
 
 #[derive(Default)]
 pub(super) struct Batch {
+    stack: usize,
     requests: Vec<Request>,
     faces: Option<Vec<Face>>,
     painted: u8,
@@ -11,6 +12,31 @@ pub(super) struct Batch {
 }
 
 impl Batch {
+    pub(super) fn new(stack: usize) -> Self {
+        Self {
+            stack,
+            ..Self::default()
+        }
+    }
+    pub(super) fn len(&self) -> usize {
+        self.requests.len()
+    }
+    pub(super) fn started(&self) -> bool {
+        self.faces.is_some()
+    }
+
+    pub(super) fn finished(&self) -> bool {
+        !self.failed && self.painted.count_ones() as usize == self.requests.len()
+    }
+
+    pub(super) fn reusable(&self) -> bool {
+        self.finished()
+            && self
+                .faces
+                .as_ref()
+                .is_none_or(|faces| !faces.iter().any(|face| matches!(face, Face::Opaque)))
+    }
+
     pub(super) fn register(&mut self, request: Option<Request>) -> Option<usize> {
         let index = self.requests.len();
         if self.faces.is_some() || index >= 8 || request.is_none() {
@@ -24,37 +50,45 @@ impl Batch {
     pub(super) fn face(&mut self, cache: &mut Cache, source: &Source, index: usize) -> Face {
         // Overflow and unsupported faces make the request list incomplete.
         if self.failed && self.faces.is_none() {
-            cache.reuse = Reuse::default();
+            cache.reuse[self.stack] = Reuse::default();
         }
         let faces = self
             .faces
-            .get_or_insert_with(|| render(cache, source, &self.requests));
+            .get_or_insert_with(|| render(cache, self.stack, source, &self.requests));
         self.painted |= 1 << index;
         faces[index].clone()
     }
 
     pub(super) fn close(&mut self, cache: &mut Cache) {
-        if self.failed
-            || self.faces.is_none()
-            || self.painted.count_ones() as usize != self.requests.len()
-        {
-            cache.reuse = Reuse::default();
+        if !self.finished() || self.faces.is_none() {
+            cache.reuse[self.stack] = Reuse::default();
         }
         self.faces = None;
     }
 }
 
-fn render(cache: &mut Cache, source: &Source, requests: &[Request]) -> Vec<Face> {
+fn render(cache: &mut Cache, stack: usize, source: &Source, requests: &[Request]) -> Vec<Face> {
     let Cache {
         blur,
         images,
         reuse,
     } = cache;
+    let reuse = &mut reuse[stack];
     if let Some(faces) = reuse.repeat(images, source, requests) {
         return faces;
     }
     let mut faces = vec![Face::Opaque; requests.len()];
-    let mut pending = vec![true; requests.len()];
+    // Include kernel padding and both fractional sampling neighbours.
+    let mut pending: Vec<_> = requests
+        .iter()
+        .map(|r| {
+            let reach = r.bounds.dilate(gpui::px(5. * r.backdrop.blur.max(2.)));
+            !source
+                .missing
+                .iter()
+                .any(|area| !area.intersect(&reach).is_empty())
+        })
+        .collect();
     for (i, key) in requests.iter().enumerate() {
         if !pending[i] || key.scale != source.scale {
             continue;
@@ -76,7 +110,7 @@ fn render(cache: &mut Cache, source: &Source, requests: &[Request]) -> Vec<Face>
         }
         let Some(filtered) = blur.filter(
             &areas,
-            source.clip,
+            source.viewport.unwrap_or(source.clip),
             source.scale,
             key.paper,
             key.backdrop.blur,

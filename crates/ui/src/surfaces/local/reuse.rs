@@ -30,6 +30,8 @@ pub(super) enum Face {
 // A shaped row never changes while shared. The weak reference reserves its
 // address, so an equal pointer is the same row, but lets its text go.
 enum Mark {
+    Clip(Bounds<Pixels>),
+    Panel(Bounds<Pixels>, f32, Color, Option<Weak<RenderImage>>),
     Rect(Bounds<Pixels>, Color),
     Line(Point<Pixels>, Pixels, Weak<LineLayout>, Color),
 }
@@ -37,6 +39,10 @@ enum Mark {
 impl Mark {
     fn new(ink: &Ink) -> Self {
         match ink {
+            Ink::Clip(bounds) => Self::Clip(*bounds),
+            Ink::Panel(bounds, radius, color, image) => {
+                Self::Panel(*bounds, *radius, *color, image.as_ref().map(Arc::downgrade))
+            }
             Ink::Rect(bounds, color) => Self::Rect(*bounds, *color),
             Ink::Line(origin, height, layout, color) => {
                 Self::Line(*origin, *height, Arc::downgrade(layout), *color)
@@ -46,6 +52,13 @@ impl Mark {
 
     fn matches(&self, ink: &Ink) -> bool {
         match (self, ink) {
+            (Self::Clip(a), Ink::Clip(b)) => a == b,
+            (Self::Panel(a, r, c, image), Ink::Panel(b, s, d, other)) => {
+                a == b
+                    && r == s
+                    && c == d
+                    && image.as_ref().map(Weak::as_ptr) == other.as_ref().map(Arc::as_ptr)
+            }
             (Self::Rect(bounds, color), Ink::Rect(b, c)) => bounds == b && color == c,
             (Self::Line(origin, height, layout, color), Ink::Line(o, h, l, c)) => {
                 origin == o
@@ -62,19 +75,22 @@ struct Identity {
     clip: Bounds<Pixels>,
     scale: f32,
     marks: Vec<Mark>,
+    missing: Vec<Bounds<Pixels>>,
 }
 
 impl Identity {
     fn new(source: &Source) -> Self {
         Self {
-            clip: source.clip,
+            clip: source.viewport.unwrap_or(source.clip),
+            missing: source.missing.clone(),
             scale: source.scale,
             marks: source.ink.iter().map(Mark::new).collect(),
         }
     }
 
     fn matches(&self, source: &Source) -> bool {
-        self.clip == source.clip
+        self.clip == source.viewport.unwrap_or(source.clip)
+            && self.missing == source.missing
             && self.scale == source.scale
             && self.marks.len() == source.ink.len()
             && self

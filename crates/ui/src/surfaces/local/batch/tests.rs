@@ -33,7 +33,7 @@ fn cache() -> Cache {
     Cache {
         blur: Blur::new(Arc::new(gpui::NoopTextSystem)),
         images: Images::default(),
-        reuse: Reuse::default(),
+        reuse: Default::default(),
     }
 }
 
@@ -54,7 +54,12 @@ fn coincident_faces_share_one_pass_but_apply_their_own_limits_and_tint() {
     let mut other = first;
     other.limits.low = [255; 3];
     other.fill = Color { rgb: 0, alpha: 0.5 };
-    let faces = render(&mut cache, &source, &[first, other, request(7000., 7000.)]);
+    let faces = render(
+        &mut cache,
+        0,
+        &source,
+        &[first, other, request(7000., 7000.)],
+    );
     assert_eq!(cache.blur.passes, 1);
     let [
         Face::Image { image: a, .. },
@@ -103,7 +108,7 @@ fn a_changed_suffix_recomputes_the_union_once_and_late_registration_cannot_exten
     batch.face(&mut cache, &source, first);
     assert!(batch.register(Some(second)).is_none());
     batch.close(&mut cache);
-    assert!(cache.reuse.is_empty());
+    assert!(cache.reuse[0].is_empty());
 }
 
 #[test]
@@ -131,17 +136,17 @@ fn invalid_inputs_and_incomplete_paints_cannot_vouch_for_reuse() {
     ] {
         cache.blur.begin_frame();
         assert!(matches!(
-            render(&mut cache, &source, &[bad])[0],
+            render(&mut cache, 0, &source, &[bad])[0],
             Face::Opaque
         ));
-        assert!(cache.reuse.is_empty());
+        assert!(cache.reuse[0].is_empty());
     }
     let mut batch = Batch::default();
     let first = batch.register(Some(good)).expect("first");
     batch.register(Some(good)).expect("second");
     batch.face(&mut cache, &source, first);
     batch.close(&mut cache);
-    assert!(cache.reuse.is_empty());
+    assert!(cache.reuse[0].is_empty());
 }
 
 #[test]
@@ -153,7 +158,103 @@ fn distinct_kernels_share_the_frame_budget_and_saturation_needs_no_extra_pass() 
     second.backdrop.saturation = 0.;
     let mut third = first;
     third.backdrop.blur = 10.;
-    let faces = render(&mut cache, &source, &[first, third, second]);
+    let faces = render(&mut cache, 0, &source, &[first, third, second]);
     assert!(faces.iter().all(|face| matches!(face, Face::Image { .. })));
     assert_eq!(cache.blur.passes, 2);
+}
+
+#[test]
+fn the_next_stack_samples_the_clipped_document_scrim_and_resolved_panel_in_order() {
+    use super::super::Resolved;
+    let mut cache = cache();
+    let client = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+    let inside = request(320., 240.);
+    let outside = request(96., 240.);
+    let clip = Bounds::from_corners(point(px(280.), px(0.)), client.bottom_right());
+    let black = Color { rgb: 0, alpha: 1. };
+    let bytes = |face: &Face| {
+        let Face::Image { image, .. } = face else {
+            panic!("missing filtered face")
+        };
+        image.as_bytes(0).expect("image").to_vec()
+    };
+
+    let mut source = Source::new(clip, 2.);
+    source.rect(client, 0xff0000, 1.);
+    let document = render(&mut cache, 0, &source, &[inside, outside]);
+    assert!(matches!(document[1], Face::Clear));
+    source.begin_clip(client, client);
+    source.rect(client, 0, 0.3);
+    let dialog = render(&mut cache, 1, &source, &[inside, outside]);
+    assert_ne!(bytes(&dialog[0]), bytes(&document[0]));
+    assert_ne!(bytes(&dialog[0]), bytes(&dialog[1]));
+    let Face::Image { image, .. } = &dialog[0] else {
+        panic!("dialog")
+    };
+
+    // The local tile, including its tint, is the next painter's input.
+    // A clipped solid mark covers the left half of that layer only.
+    let popup = |opacity: f32, mark: Bounds<Pixels>| {
+        let mut source = Source::new(clip, 2.);
+        source.rect(client, 0xff0000, 1.);
+        source.begin_clip(client, client);
+        source.rect(client, 0, 0.3);
+        source.panel(
+            client,
+            opacity,
+            Resolved {
+                radius: 20.,
+                color: black,
+                image: Some(image.clone()),
+            },
+        );
+        source.begin_clip(client, mark);
+        source.rect(client, 0x0000ff, 1.);
+        source
+    };
+    let left = Bounds::from_corners(client.origin, point(px(240.), px(600.)));
+    let composite = popup(0.5, left);
+    let faces = render(&mut cache, 2, &composite, &[inside, outside]);
+    assert_eq!(cache.blur.passes, 3);
+    assert_ne!(bytes(&faces[0]), bytes(&faces[1]));
+    assert!(
+        bytes(&faces[1])
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[0] > pixel[2])
+    );
+
+    cache.blur.begin_frame();
+    cache.images.used = 0;
+    let repeated = render(&mut cache, 2, &composite, &[inside, outside]);
+    assert_eq!(cache.blur.passes, 0);
+    assert_eq!(bytes(&faces[0]), bytes(&repeated[0]));
+    let changed = render(&mut cache, 2, &popup(0., left), &[inside, outside]);
+    assert_eq!(cache.blur.passes, 1);
+    assert_eq!(bytes(&changed[0]), bytes(&dialog[0]));
+    assert_ne!(bytes(&changed[0]), bytes(&faces[0]));
+    let covered = render(&mut cache, 2, &popup(0., client), &[inside, outside]);
+    assert_eq!(cache.blur.passes, 2);
+    assert_eq!(bytes(&covered[0]), bytes(&covered[1]));
+}
+
+#[test]
+fn unrecorded_foreground_rejects_the_intersecting_halo_even_after_a_cache_hit() {
+    let mut cache = cache();
+    let mut source = source();
+    let requests = [request(16., 16.), request(704., 16.)];
+    source.rect(requests[1].bounds, 0, 1.);
+    for _ in 0..2 {
+        let faces = render(&mut cache, 1, &source, &requests);
+        assert!(faces.iter().all(|face| matches!(face, Face::Image { .. })));
+    }
+    assert_eq!(cache.blur.passes, 1);
+    source.missing(area(106., 16.));
+    let faces = render(&mut cache, 1, &source, &requests);
+    assert!(matches!(
+        faces.as_slice(),
+        [Face::Opaque, Face::Image { .. }]
+    ));
+    assert!(cache.reuse[1].is_empty());
 }

@@ -7,6 +7,8 @@ use pell_design::appearance::{Backdrop, Color};
 mod glyph;
 
 pub(crate) enum Primitive<'a> {
+    Clip(Bounds<Pixels>),
+    Panel(Bounds<Pixels>, f32, Color, Option<&'a gpui::RenderImage>),
     Rect(Bounds<Pixels>, Color),
     Line {
         origin: Point<Pixels>,
@@ -375,6 +377,54 @@ impl Grid {
                 channels(color.rgb),
                 color.alpha * part.size.width * part.size.height,
             )
+        })
+    }
+
+    // A locally rendered tile has one guard texel on each side. Sample
+    // its interior in window coordinates, at the resolution of this pass.
+    fn panel(
+        &mut self,
+        bounds: Bounds<f32>,
+        radius: f32,
+        color: Color,
+        image: Option<&gpui::RenderImage>,
+    ) -> Option<()> {
+        let tile = if let Some(image) = image {
+            let size = image.size(0);
+            let width = usize::try_from(size.width.0).ok()?;
+            let height = usize::try_from(size.height.0).ok()?;
+            let data = image.as_bytes(0)?;
+            if !(3..=512).contains(&width)
+                || !(3..=512).contains(&height)
+                || data.len() != width * height * 4
+            {
+                return None;
+            }
+            Some((width, height, data))
+        } else {
+            None
+        };
+        let radius = radius.min(bounds.size.width.min(bounds.size.height) * 0.5);
+        self.paint(bounds, |part| {
+            let x = part.left() + part.size.width * 0.5 - bounds.left();
+            let y = part.top() + part.size.height * 0.5 - bounds.top();
+            let corner = |at: f32, span: f32| (radius - at.min(span - at)).max(0.);
+            let dx = corner(x, bounds.size.width);
+            let dy = corner(y, bounds.size.height);
+            if dx * dx + dy * dy > radius * radius {
+                return ([0.; 3], 0.);
+            }
+            let rgb = if let Some((w, h, data)) = tile {
+                let index = |at: f32, span: f32, n: usize| {
+                    1 + ((at / span * (n - 2) as f32) as usize).min(n - 3)
+                };
+                let offset =
+                    4 * (index(y, bounds.size.height, h) * w + index(x, bounds.size.width, w));
+                [2, 1, 0].map(|i| data[offset + i] as f32)
+            } else {
+                channels(color.rgb)
+            };
+            (rgb, color.alpha * part.size.width * part.size.height)
         })
     }
 

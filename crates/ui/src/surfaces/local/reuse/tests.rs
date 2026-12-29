@@ -92,7 +92,7 @@ impl Window {
             cache: Cache {
                 blur: Blur::new(text.clone()),
                 images: Images::default(),
-                reuse: Reuse::default(),
+                reuse: Default::default(),
             },
             text,
         }
@@ -130,7 +130,7 @@ impl Pair {
     /// Check equal faces and return them with the work that reuse still did.
     fn frame(&mut self, page: &Page, requests: &[Request]) -> Frame {
         let live = self.0.frame(page, requests);
-        self.1.cache.reuse = Reuse::default();
+        self.1.cache.reuse = Default::default();
         let (faces, _) = self.1.frame(page, requests);
         assert!(live.0 == faces, "reuse changed a face");
         assert_eq!(self.0.cache.images.used, self.1.cache.images.used);
@@ -251,14 +251,14 @@ fn surfaces_can_come_go_and_change_order() {
     pair.frame(&page, &all);
     pair.frame(&page, &all[..2]);
     assert_eq!(
-        pair.0.cache.reuse.faces.len(),
+        pair.0.cache.reuse[0].faces.len(),
         2,
         "a closed sheet keeps no face"
     );
     assert!(pair.frame(&page, &all).1 > 0);
     pair.frame(&page, &[all[2], all[0], all[1]]);
     pair.frame(&page, &[]);
-    assert!(pair.0.cache.reuse.faces.is_empty());
+    assert!(pair.0.cache.reuse[0].faces.is_empty());
     assert!(pair.frame(&page, &all).1 > 0);
 }
 
@@ -283,7 +283,7 @@ fn reused_faces_still_count_towards_the_work_of_a_frame() {
         assert!(faces[fit - 1].is_some() && faces[fit].is_none());
         // An opaque face is tried again, together with its neighbors.
         assert!(work > 0);
-        assert!(pair.0.cache.reuse.source.is_none());
+        assert!(pair.0.cache.reuse[0].source.is_none());
     }
     pair.frame(&page, &sheets[..fit]);
     assert_eq!(pair.frame(&page, &sheets[..fit]).1, 0);
@@ -299,7 +299,7 @@ fn reused_faces_still_count_towards_the_work_of_a_frame() {
     let (faces, work) = pair.frame(&page, &islands);
     assert!(faces[..8].iter().all(Option::is_some));
     assert!(faces[8].is_none());
-    assert!(work > 0 && pair.0.cache.reuse.is_empty());
+    assert!(work > 0 && pair.0.cache.reuse[0].is_empty());
 }
 
 #[test]

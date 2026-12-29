@@ -87,12 +87,21 @@ impl Cache {
             .filter
             .checked_sub(grid.pixels.len() * 2 * grid.weights.len())?;
         let mut draws = Vec::new();
+        // Keep mask admission atomic. A panel reserves the same cell work
+        // as a solid quad and substitutes its tile only during replay.
+        let mut clips = Vec::new();
+        let mut panels = Vec::new();
         for (i, primitive) in source.into_iter().enumerate() {
             if i >= 512 {
                 return None;
             }
             budget.primitives = budget.primitives.checked_sub(1)?;
             match primitive {
+                Primitive::Clip(clip) => clips.push((draws.len(), clip.map(f32::from))),
+                Primitive::Panel(bounds, radius, color, image) => {
+                    panels.push((draws.len(), radius, image));
+                    draws.push(Draw::Rect(bounds.map(f32::from), color));
+                }
                 Primitive::Rect(bounds, color) => {
                     draws.push(Draw::Rect(bounds.map(f32::from), color))
                 }
@@ -112,9 +121,21 @@ impl Cache {
             |key| text.glyph_raster_bounds(key).ok(),
             |key, bounds| text.rasterize_glyph(key, bounds).ok(),
         )?;
-        for draw in draws {
+        let viewport = grid.viewport;
+        let mut clips = clips.into_iter().peekable();
+        let mut panels = panels.into_iter().peekable();
+        for (i, draw) in draws.into_iter().enumerate() {
+            while let Some((_, clip)) = clips.next_if(|(at, _)| *at == i) {
+                grid.viewport = viewport.intersect(&clip);
+            }
             match draw {
-                Draw::Rect(bounds, color) => grid.rect(bounds, color)?,
+                Draw::Rect(bounds, color) => {
+                    if let Some((_, radius, image)) = panels.next_if(|(at, _, _)| *at == i) {
+                        grid.panel(bounds, radius, color, image)?;
+                    } else {
+                        grid.rect(bounds, color)?;
+                    }
+                }
                 Draw::Glyph(key, origin, ink) => {
                     let mask = self.masks.get(&key)?;
                     let start = origin + mask.offset;
@@ -131,6 +152,7 @@ impl Cache {
                 }
             }
         }
+        grid.viewport = viewport;
         Some(())
     }
 
@@ -307,7 +329,10 @@ impl Mask {
         let alpha = sum(3);
         let coverage = alpha / (255. * scale * scale);
         if emoji && alpha > 0. {
-            (std::array::from_fn(|i| sum(i) * 255. / alpha), coverage)
+            (
+                std::array::from_fn(|i| sum(i) * 255. / alpha),
+                coverage * ink.alpha,
+            )
         } else {
             (channels(ink.rgb), coverage * ink.alpha)
         }

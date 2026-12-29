@@ -8,8 +8,11 @@ use super::{
     surfaces,
 };
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, Pixels, Role, ScrollHandle, Stateful, Window, div,
-    point, prelude::*, px, rgb,
+    Context, Div, FocusHandle, FontWeight, Pixels, Role, ScrollHandle, Stateful, Window,
+    accesskit::{Live, Node},
+    div, point,
+    prelude::*,
+    px, rgb,
 };
 use pell_design::appearance::SurfaceRole;
 use pell_views::operations::{
@@ -18,7 +21,7 @@ use pell_views::operations::{
 use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels, shell::OpenState};
 use pell_views::{file_type::FileType, tool::Tool};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -199,8 +202,22 @@ fn shown_alone(path: Option<&str>, files: &[(String, &'static str)]) -> bool {
     matches!((path, files), (Some(path), [(file, _)]) if file == path)
 }
 
-fn announce_card(node: &mut gpui::accesskit::Node) {
-    node.set_live(gpui::accesskit::Live::Polite);
+fn announce_question(node: &mut Node, opening: String) {
+    node.set_modal();
+    node.set_value(opening);
+    node.set_live(Live::Polite);
+}
+
+fn quiet_detail(node: &mut Node) {
+    node.set_live(Live::Off);
+}
+
+fn announce_feedback(node: &mut Node, failed: bool) {
+    node.set_live(if failed {
+        Live::Assertive
+    } else {
+        Live::Polite
+    });
 }
 
 fn affected_card(
@@ -232,10 +249,12 @@ fn affected_card(
         .id("affected-document")
         .role(Role::Label)
         .aria_value(value)
-        .a11y_synthetic_children(|builder| announce_card(builder.parent_node()))
+        .a11y_synthetic_children(|builder| quiet_detail(builder.parent_node()))
 }
 
 pub(super) struct Dialog {
+    // Rechecks can replace the request while the same question remains open.
+    opening: OnceCell<String>,
     pub cancel: FocusHandle,
     pub(super) note_backdrop_offset: Rc<Cell<Option<Pixels>>>,
     save: FocusHandle,
@@ -350,6 +369,7 @@ impl Host {
         self.tab_navigation = window.last_input_was_keyboard();
         self.file_lifecycle.set_decision(decision);
         let dialog = self.dialog.insert(Dialog {
+            opening: OnceCell::new(),
             cancel: cx.focus_handle().tab_stop(true),
             note_backdrop_offset: Rc::default(),
             save: cx.focus_handle().tab_stop(true),
@@ -510,6 +530,10 @@ impl Host {
             unreachable!("leave confirmation needs an editor");
         };
         let item = presenter.close_item(&request).expect("active leave item");
+        let opening = dialog
+            .opening
+            .get_or_init(|| request.opening_announcement(&item.0, save_command))
+            .clone();
         let shown = item.2;
         let files = presenter.close_files(request);
         let (here, elsewhere) = self.close_places(dialog, shown);
@@ -630,7 +654,9 @@ impl Host {
             .when(details_overflow, |el| {
                 el.aria_keyshortcuts("PageUp PageDown Home End")
             })
-            .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
+            .a11y_synthetic_children(move |builder| {
+                announce_question(builder.parent_node(), opening);
+            })
             .on_key_down(
                 cx.listener(move |host, event: &gpui::KeyDownEvent, window, cx| {
                     if let Some(escape) = super::modal::Escape::from_event(event) {
@@ -734,11 +760,7 @@ impl Host {
                                             .aria_label(message.clone())
                                             .aria_value(message)
                                             .a11y_synthetic_children(move |builder| {
-                                                builder.parent_node().set_live(if failed {
-                                                    gpui::accesskit::Live::Assertive
-                                                } else {
-                                                    gpui::accesskit::Live::Polite
-                                                });
+                                                announce_feedback(builder.parent_node(), failed);
                                             })
                                             .flex()
                                             .gap(px(FEEDBACK_GAP))
@@ -915,7 +937,7 @@ fn affected_item(
                             // Overflow can change after layout. Keep the cue
                             // readable without inheriting the live announcement.
                             .a11y_synthetic_children(|builder| {
-                                builder.parent_node().set_live(gpui::accesskit::Live::Off);
+                                quiet_detail(builder.parent_node());
                             })
                             .text_size(px(12.))
                             .line_height(px(DETAIL_LINE))
@@ -1127,6 +1149,28 @@ fn retry_and_save_as_keep_spoken_names_and_search_terms() {
     }
 }
 
+#[test]
+fn only_the_question_and_save_feedback_are_live() {
+    let mut dialog = Node::new(Role::AlertDialog);
+    announce_question(&mut dialog, "Question? Name. Choice.".into());
+    assert!(dialog.is_modal());
+    assert_eq!(dialog.value(), Some("Question? Name. Choice."));
+    assert_eq!(dialog.live(), Some(Live::Polite));
+
+    let mut cue = Node::new(Role::Label);
+    cue.set_value(CloseRequest::SCROLL_DETAILS);
+    quiet_detail(&mut cue);
+    assert_eq!(cue.live(), Some(Live::Off));
+    assert_eq!(cue.value(), Some(CloseRequest::SCROLL_DETAILS));
+
+    let mut status = Node::new(Role::Status);
+    announce_feedback(&mut status, false);
+    assert_eq!(status.live(), Some(Live::Polite));
+    let mut alert = Node::new(Role::Alert);
+    announce_feedback(&mut alert, true);
+    assert_eq!(alert.live(), Some(Live::Assertive));
+}
+
 #[cfg(test)]
 fn card_value(
     name: &str,
@@ -1135,10 +1179,7 @@ fn card_value(
     files: &[(String, &'static str)],
     summary: &str,
 ) -> String {
-    use gpui::{
-        Element,
-        accesskit::{Live, Node},
-    };
+    use gpui::Element;
 
     let card = affected_card(
         Palette::new(Default::default()),
@@ -1152,8 +1193,8 @@ fn card_value(
     let mut node = Node::new(role);
     card.write_a11y_info(&mut node);
     // GPUI applies the parent callback after writing the element attributes.
-    announce_card(&mut node);
-    assert_eq!(node.live(), Some(Live::Polite));
+    quiet_detail(&mut node);
+    assert_eq!(node.live(), Some(Live::Off));
     assert_eq!(role, Role::Label);
     assert_eq!(node.label(), None);
     assert_eq!(node.description(), None);

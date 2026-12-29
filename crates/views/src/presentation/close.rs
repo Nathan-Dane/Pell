@@ -1,4 +1,5 @@
 use super::{Model, Presenter, Snapshot, en, files::FileDetails, shell::OpenTabs};
+use crate::operations::FileCommand;
 use pell_actions::OpenId;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -118,6 +119,18 @@ impl CloseRequest {
             Destination::New => en::SAVE_BEFORE_NEW,
             Destination::Open => en::SAVE_BEFORE_OPEN,
         }
+    }
+
+    /// Use the displayed name from `close_item`. Paths and reasons stay on the file card.
+    pub fn opening_announcement(&self, name: &str, save: Option<FileCommand>) -> String {
+        let choice = match save {
+            None => en::CHOOSE_DISCARD,
+            Some(_) if !self.modified => en::CHOOSE_COPY,
+            Some(FileCommand::Save) if !self.protected => en::CHOOSE_SAVE,
+            // A protected Save is labelled Try again and accompanied by Save As.
+            Some(_) => en::CHOOSE_SAVE_AS,
+        };
+        en::close_announcement(self.title(save.is_some()), name, choice)
     }
 
     pub fn warning(&self) -> &'static str {
@@ -379,6 +392,102 @@ impl Presenter {
             && request.snapshot == editor.session.actions.snapshot()
             && request.evidence == editor.evidence()
     }
+}
+
+#[test]
+fn opening_uses_only_the_question_name_and_available_choices() {
+    use super::{
+        Inspection,
+        files::{CheckedFiles, DiskVersion, Files, Opened, Standing},
+    };
+    use pell_actions::files::{Fixture, Script};
+
+    let files = Files {
+        formats: &[],
+        inspect: |_| Inspection::scripted(Script::new(1, |_, _| Ok(vec![b'x']))),
+        checked: CheckedFiles::Fixture(Fixture {
+            probe: |_| Ok(DiskVersion::fixture("x", 1)),
+            same_destination: |_, _| unreachable!(),
+            same_object: |_, _| unreachable!(),
+            create: |_, _| unreachable!(),
+            replace: |_, _, _| unreachable!(),
+        }),
+    };
+    let open = |name| {
+        let Some(Opened::Editable(p)) = files.open(Path::new("private").join(name)) else {
+            panic!("editable fixture");
+        };
+        p
+    };
+    let edit = |p: &mut Presenter| {
+        p.insert_source(&p.source_capture().expect("source"), None, "edit")
+            .expect("insert");
+    };
+    let mut p = open("Refusal.md");
+    edit(&mut p);
+    let request = p.request_close().expect("edited");
+    let (name, _, _) = p.close_item(&request).expect("item");
+    assert_eq!(
+        request.opening_announcement(&name, Some(FileCommand::Save)),
+        "Save before closing? Refusal.md. Choose Save to keep your edits, or Discard to lose them."
+    );
+
+    for edited in [false, true] {
+        let mut p = open("M.md");
+        if edited {
+            edit(&mut p);
+        }
+        let held = p.held_file().expect("bound file").1.clone();
+        assert!(p.note_recheck(&held, Standing::Missing));
+        let request = p.request_close().expect("missing file");
+        let (name, _, _) = p.close_item(&request).expect("item");
+        assert_eq!(
+            p.close_files(request),
+            [(
+                CloseRequest::native_label(Path::new("private").join("M.md").as_os_str()),
+                en::file::ORIGINAL_UNAVAILABLE
+            )]
+        );
+        for command in [FileCommand::Save, FileCommand::SaveAs] {
+            assert_eq!(
+                request.opening_announcement(&name, Some(command)),
+                if edited {
+                    "Save before closing? M.md. Choose Save As to keep your edits, or Discard to lose them."
+                } else {
+                    "Close this document? M.md. Choose Save As to keep a copy, or Discard to continue without one."
+                }
+            );
+        }
+        if edited {
+            assert_eq!(
+                request.opening_announcement(&name, None),
+                "Discard unsaved changes? M.md. Choose Discard to continue, or Cancel to go back."
+            );
+        }
+    }
+}
+
+#[test]
+fn replacement_questions_use_the_displayed_name_without_a_destination() {
+    let mut note = Presenter::untitled();
+    note.insert_source(&note.source_capture().expect("source"), None, "edit")
+        .expect("insert");
+    let new = note.request_new().expect("edited note");
+    let (name, _, _) = note.close_item(&new).expect("item");
+    assert_eq!(
+        new.opening_announcement(&name, Some(FileCommand::SaveAs)),
+        "Save before starting a new note? Untitled. Choose Save As to keep your edits, or Discard to lose them."
+    );
+
+    let mut copy = Presenter::admit_copy(b"", "x".into(), "x").expect("copy");
+    copy.insert_source(&copy.source_capture().expect("source"), None, "edit")
+        .expect("insert");
+    let open = copy.request_open().expect("edited copy");
+    let (name, _, _) = copy.close_item(&open).expect("item");
+    assert_eq!(
+        open.opening_announcement(&name, Some(FileCommand::SaveAs)),
+        "Save before opening another file? Copy. Choose Save As to keep your edits, or Discard to lose them."
+    );
 }
 
 #[test]

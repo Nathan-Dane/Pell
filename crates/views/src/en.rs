@@ -40,6 +40,15 @@ pub const SCROLL_LEAVE_DETAILS: &str = "Scroll file details · Page Up / Page Do
 pub const CANCEL: &str = "Cancel";
 pub const DISCARD: &str = "Discard";
 
+pub const CHOOSE_SAVE: &str = "Choose Save to keep your edits, or Discard to lose them.";
+pub const CHOOSE_SAVE_AS: &str = "Choose Save As to keep your edits, or Discard to lose them.";
+pub const CHOOSE_COPY: &str = "Choose Save As to keep a copy, or Discard to continue without one.";
+pub const CHOOSE_DISCARD: &str = "Choose Discard to continue, or Cancel to go back.";
+
+pub fn close_announcement(title: &str, name: &str, choice: &str) -> String {
+    format!("{title} {name}. {choice}")
+}
+
 pub const READ_ONLY: &str = "Read-only";
 pub const EDIT_COPY: &str = "Edit a copy";
 pub const INSPECTION_COPY: &str = "Edits apply to a separate copy.";

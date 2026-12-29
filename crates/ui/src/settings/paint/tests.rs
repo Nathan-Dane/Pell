@@ -62,7 +62,8 @@ fn compose(panel: &Panel, touch: bool) -> Vec<(Target, Node)> {
     ports.0.into_inner()
 }
 
-/// Every target the visible content could offer.
+/// Every target that visible rows and the open list could offer. The header,
+/// rail, search and recovery controls are painted elsewhere.
 fn candidates(view: &Presentation<'_>) -> Vec<Target> {
     let mut targets = Vec::new();
     for row in visible_rows(view) {
@@ -112,7 +113,7 @@ fn act(panel: &mut Panel, target: Target, input: Input) {
 }
 
 #[test]
-fn every_offer_has_exactly_one_face_in_every_state() {
+fn each_offered_row_and_list_option_has_one_face() {
     for line_spacing in [
         LineSpacing::Compact,
         LineSpacing::Standard,
@@ -191,6 +192,33 @@ fn stepper_limits_and_plain_descriptions_offer_nothing() {
                 assert_eq!(shown, action.is_some());
             }
         }
+    }
+}
+
+#[test]
+fn an_unavailable_stepper_cannot_step_and_gives_its_reason() {
+    let panel = Panel::new(fixture::catalog());
+    let view = panel.present();
+    let mut row = visible_rows(&view).next().expect("stepper").clone();
+    for unavailable in [None, Some("Unavailable in this example.")] {
+        row.unavailable = unavailable;
+        let Control::Stepper {
+            decrease, increase, ..
+        } = &row.control
+        else {
+            panic!("stepper")
+        };
+        // The declared actions stay, as after a change of access.
+        for action in [decrease, increase] {
+            assert!(action.is_some());
+            assert_eq!(rows::can_step(&row, action), unavailable.is_none());
+        }
+        let group = accessibility::stepper(div().id("stepper"), &row, "12 pt");
+        let mut node = Node::new(group.a11y_role().expect("group"));
+        group.write_a11y_info(&mut node);
+        assert_eq!(node.role(), Role::Group);
+        assert_eq!(node.label(), Some("Size, 12 pt"));
+        assert_eq!(node.description(), unavailable);
     }
 }
 

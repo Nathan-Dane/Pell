@@ -70,7 +70,7 @@ pub struct DiskVersion(Arc<Evidence>);
 enum Evidence {
     Native(save::Version),
     #[cfg(feature = "test-support")]
-    Fixture(Arc<str>, u64),
+    Fixture(Arc<str>, u64, bool),
 }
 
 impl DiskVersion {
@@ -93,7 +93,17 @@ impl DiskVersion {
         match &*self.0 {
             Evidence::Native(version) => version.text(),
             #[cfg(feature = "test-support")]
-            Evidence::Fixture(text, _) => text,
+            Evidence::Fixture(text, ..) => text,
+        }
+    }
+
+    /// True only when this save verified the bytes and its syncs succeeded.
+    /// On Windows this confirms a file flush, without a power-loss guarantee.
+    pub fn is_settled(&self) -> bool {
+        match &*self.0 {
+            Evidence::Native(version) => version.is_settled(),
+            #[cfg(feature = "test-support")]
+            Evidence::Fixture(_, _, settled) => *settled,
         }
     }
     fn same_held(&self, other: &Self) -> io::Result<bool> {
@@ -119,11 +129,14 @@ impl DiskVersion {
 #[cfg(feature = "test-support")]
 impl DiskVersion {
     pub fn fixture(text: impl Into<Arc<str>>, generation: u64) -> Self {
-        Self(Arc::new(Evidence::Fixture(text.into(), generation)))
+        Self(Arc::new(Evidence::Fixture(text.into(), generation, false)))
+    }
+    pub fn settled_fixture(text: impl Into<Arc<str>>, generation: u64) -> Self {
+        Self(Arc::new(Evidence::Fixture(text.into(), generation, true)))
     }
     pub fn generation(&self) -> Option<&u64> {
         match &*self.0 {
-            Evidence::Fixture(_, id) => Some(id),
+            Evidence::Fixture(_, id, _) => Some(id),
             Evidence::Native(_) => None,
         }
     }
@@ -290,6 +303,18 @@ impl Publication<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn only_a_settled_fixture_confirms_a_save() {
+        let ordinary = DiskVersion::fixture("body", 1);
+        let saved = DiskVersion::settled_fixture("body", 1);
+        assert!(!ordinary.is_settled());
+        assert!(saved.clone().is_settled());
+        assert_eq!(ordinary.generation(), saved.generation());
+        assert!(!ordinary.same_capture(&saved));
+    }
+
     #[cfg(feature = "test-support")]
     #[test]
     fn simulated_evidence_cannot_authorize_native_replacement() {
@@ -327,9 +352,14 @@ mod tests {
             .canonicalize()?
             .join(format!("pell-capture-{}", std::process::id()));
         let original = "\u{feff}港\r\n🌱\re\u{301}\n";
-        save::save_new(&path, original)?;
         {
+            let document = pell_document::Document::new(original);
+            let saved = CheckedFiles::Native
+                .publish(&path, None, ("", document.content()))
+                .execute()?;
+            assert_eq!(saved.is_settled(), saved.version()?.is_settled());
             let disk = CheckedFiles::Native.probe(&path)?;
+            assert!(!disk.is_settled());
             assert_eq!(disk.text(), original);
             assert!(std::ptr::eq(disk.text(), disk.version()?.text()));
             assert!(disk.same_capture(&disk.clone()));

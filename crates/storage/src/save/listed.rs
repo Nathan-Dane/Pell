@@ -39,6 +39,7 @@ impl Version {
         Ok(Self {
             path: path.into(),
             text: text.into(),
+            settled: false,
             parent: Arc::new(reached),
             #[cfg(windows)]
             security: pell_file_metadata::metadata(captured.file.as_file())?.into(),
@@ -70,6 +71,7 @@ mod tests {
         };
         let bound = bind(&original.parent)?;
         assert_eq!(bound.text(), text);
+        assert!(!bound.is_settled());
         assert!(bound.same_held(&original)?);
         let other = root.join("other");
         fs::create_dir(&other)?;

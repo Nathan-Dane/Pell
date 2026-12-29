@@ -553,6 +553,16 @@ impl Library {
         target: &Target,
         change: Change,
     ) -> Result<Option<StyleId>, Error> {
+        self.change_with(expected, target, change, save::create)
+    }
+
+    fn change_with(
+        &mut self,
+        expected: Revision,
+        target: &Target,
+        change: Change,
+        create: impl FnOnce(&Path, &str) -> std::io::Result<save::Version>,
+    ) -> Result<Option<StyleId>, Error> {
         if expected != self.revision {
             return Err(Error::Stale);
         }
@@ -600,7 +610,7 @@ impl Library {
                     _ => Err(Error::Stale),
                 };
             }
-            None => save::create(&self.path, &text).map_err(TryLockError::Error),
+            None => create(&self.path, &text).map_err(TryLockError::Error),
         }
         .map_err(|error| match error {
             TryLockError::WouldBlock => Error::Busy,
@@ -629,4 +639,42 @@ impl Library {
         }
         Ok(created)
     }
+}
+
+#[test]
+fn unsettled_styles_apply_but_unclear_writes_fail() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut library = Library::load(&temp.path().canonicalize()?).expect("library");
+    let target = Target {
+        family: Key::new("table").expect("family"),
+        kind: Key::new("csv").expect("kind"),
+        file: 1,
+        fallback: Key::new("plain").expect("fallback"),
+    };
+    let picked = Reference::BuiltIn(Key::new("blue").expect("style"));
+    let revision = library.revision();
+    let unclear = library.change_with(revision, &target, Change::Pick(picked.clone()), |_, _| {
+        Err(save::SaveError::Unclear(ErrorKind::TimedOut.into()).into())
+    });
+    assert!(matches!(
+        unclear,
+        Err(Error::Unavailable(ErrorKind::TimedOut))
+    ));
+    assert!(!library.can_undo());
+    library
+        .change_with(
+            revision,
+            &target,
+            Change::Pick(picked.clone()),
+            |path, text| {
+                save::create(path, text)?;
+                save::probe(path)
+            },
+        )
+        .expect("verified style");
+    assert!(!library.disk.as_ref().expect("version").is_settled());
+    assert!(library.effective(&target).choice == Choice::Use(picked));
+    assert!(library.can_undo());
+    assert!(library.revision() != revision);
+    Ok(())
 }

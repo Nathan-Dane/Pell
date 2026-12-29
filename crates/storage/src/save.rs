@@ -7,6 +7,7 @@ use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -91,6 +92,7 @@ pub(crate) fn same_destination_held<P: std::borrow::Borrow<Handle>>(
 pub struct Version {
     path: PathBuf,
     text: Arc<str>,
+    settled: bool,
     parent: Arc<Handle>,
     file: Arc<Handle>,
     #[cfg(windows)]
@@ -101,6 +103,33 @@ pub struct Version {
 }
 
 impl Version {
+    /// Only a save can confirm its own syncs. A read carries no such evidence.
+    pub fn is_settled(&self) -> bool {
+        self.settled
+    }
+
+    fn settle(mut self, writer: &File, staged: bool) -> io::Result<Self> {
+        // A stage was synced before publication. Windows cannot sync the
+        // read-only parent, so flush the writable handle under the new name.
+        let synced = (cfg!(unix) && staged) || sync_saved(writer).is_ok();
+        #[cfg(unix)]
+        {
+            self.settled = sync_saved(self.parent.as_file()).is_ok() && synced;
+        }
+        #[cfg(windows)]
+        {
+            self.settled = synced;
+            capture(
+                &self.path,
+                parent_path(&self.path)?,
+                &self.parent,
+                Some(Expectation::Stage(&Expected::original(&self))),
+                EDITABLE_LIMIT,
+            )?;
+        }
+        Ok(self)
+    }
+
     /// Whether a listed read refers to this open object, even after a rename.
     /// Run on a worker. An identity query failure leaves the match unresolved.
     /// This neither checks the current destination nor authorizes a write.
@@ -170,6 +199,7 @@ pub fn probe_within(path: &Path, max_bytes: usize) -> io::Result<Version> {
     Ok(Version {
         path: path.into(),
         text: text.into(),
+        settled: false,
         parent,
         #[cfg(windows)]
         security: pell_file_metadata::metadata(captured.file.as_file())?.into(),
@@ -183,10 +213,10 @@ pub fn probe_within(path: &Path, max_bytes: usize) -> io::Result<Version> {
 /// Check the expected path, identity, exact bytes and permissions. An unchanged
 /// save still checks disk. A changed save syncs a sibling file, then publishes
 /// it by rename. The last check and rename are separate OS operations, so an
-/// external writer can still race between them. Directory durability is outside
-/// this contract. A replacement that cannot keep the original's access rules and
-/// supported metadata is refused. On macOS, it must retain the exact extended
-/// attributes visible on the original.
+/// external writer can still race between them. See [Version::is_settled]
+/// for sync confirmation. A replacement that cannot keep the original's
+/// access rules and supported metadata is refused. On macOS, it must retain
+/// the exact extended attributes visible on the original.
 pub fn replace(path: &Path, expected: &Version, text: &str) -> io::Result<Version> {
     replace_checked(path, expected, SaveText::Flat(text), |_| Ok(()))
 }
@@ -324,39 +354,45 @@ fn replace_with_writer<'a>(
     before_publish: impl FnOnce(&StageCleanup<'_>) -> io::Result<()>,
 ) -> Result<Version, TryLockError> {
     use TryLockError::Error;
-    text.validate().map_err(Error)?;
-    let dir = parent_path(path).map_err(Error)?;
-    if path != expected.path.as_path() {
-        return Err(Error(ErrorKind::AlreadyExists.into()));
-    }
-    let _save = serialize().map_err(Error)?;
-    let original = Expected::original(expected);
-    let captured = capture(
-        path,
-        dir,
-        &expected.parent,
-        Some(Expectation::Complete(&original)),
-        EDITABLE_LIMIT,
-    )
-    .map_err(Error)?;
-    if text.matches(expected.text().as_bytes()).map_err(Error)? {
-        return Ok(expected.clone());
-    }
+    catch_save(|| {
+        text.validate().map_err(Error)?;
+        let dir = parent_path(path).map_err(Error)?;
+        if path != expected.path.as_path() {
+            return Err(Error(ErrorKind::AlreadyExists.into()));
+        }
+        let _save = serialize().map_err(Error)?;
+        let original = Expected::original(expected);
+        let captured = capture(
+            path,
+            dir,
+            &expected.parent,
+            Some(Expectation::Complete(&original)),
+            EDITABLE_LIMIT,
+        )
+        .map_err(Error)?;
+        if text.matches(expected.text().as_bytes()).map_err(Error)? {
+            return expected
+                .clone()
+                .settle(captured.file.as_file(), false)
+                .map_err(Error);
+        }
 
-    let lock = match coordination {
-        Coordination::Process => None,
-        Coordination::Settings => Some(lock::Sibling::acquire(path, dir, &expected.parent)?),
-    };
-    publish_replacement(
-        path,
-        expected,
-        text,
-        captured,
-        lock.as_ref(),
-        write,
-        before_publish,
-    )
-    .map_err(Error)
+        let lock = match coordination {
+            Coordination::Process => None,
+            Coordination::Settings => Some(lock::Sibling::acquire(path, dir, &expected.parent)?),
+        };
+        publish_replacement(
+            path,
+            expected,
+            text,
+            captured,
+            lock.as_ref(),
+            write,
+            before_publish,
+        )
+        .map_err(Error)
+    })
+    .map_err(Error)?
 }
 
 fn publish_replacement<'a>(
@@ -368,7 +404,7 @@ fn publish_replacement<'a>(
     write: impl FnOnce(&mut StageCleanup<'a>, SaveText<'a>) -> io::Result<()>,
     before_publish: impl FnOnce(&StageCleanup<'_>) -> io::Result<()>,
 ) -> io::Result<Version> {
-    drop(captured.bytes);
+    drop((captured.bytes, captured.file));
     let dir = parent_path(path)?;
     let original = Expected::original(expected);
     let (stage, mut cleanup) = stage_in(dir, Arc::clone(&expected.parent), text)?;
@@ -396,7 +432,7 @@ fn publish_replacement<'a>(
     if let Some(lock) = lock {
         lock.check(dir, &expected.parent)?;
     }
-    cleanup.publish(|| {
+    cleanup.publish(|writer| {
         #[cfg(unix)]
         {
             let parent = expected.parent.as_file();
@@ -409,9 +445,8 @@ fn publish_replacement<'a>(
         }
         #[cfg(not(unix))]
         fs::rename(stage.path(), path)?;
-        Ok(())
-    })?;
-    Ok(version)
+        version.settle(writer, true)
+    })
 }
 
 /// A hint from the failed write worker. The picker may open much later,
@@ -462,49 +497,64 @@ fn publish_new(
     text: SaveText<'_>,
     before_publish: impl FnOnce(&StageCleanup<'_>) -> io::Result<()>,
 ) -> io::Result<Version> {
-    text.validate()?;
-    let dir = parent_path(path)?;
-    let _save = serialize()?;
-    let parent = Arc::new(directory(dir)?);
-    let (stage, mut cleanup) = stage_in(dir, parent, text)?;
-    write_stage(&mut cleanup, text)?;
-    let version = staged_version(
-        path,
-        dir,
-        text,
-        &mut cleanup,
-        None,
-        File::sync_all,
-        before_publish,
-    )?;
-    // Refuse a known collision while cleanup is still safe. Once publication
-    // starts even a failure may have installed a link to the stage.
-    match fs::symlink_metadata(path) {
-        Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
-        Err(error) if error.kind() == ErrorKind::NotFound => (),
-        Err(error) => return Err(error),
-    }
-    publish_exclusive(cleanup, stage, path)?;
-    Ok(version)
+    catch_save(|| {
+        text.validate()?;
+        let dir = parent_path(path)?;
+        let _save = serialize()?;
+        let parent = Arc::new(directory(dir)?);
+        let (stage, mut cleanup) = stage_in(dir, parent, text)?;
+        write_stage(&mut cleanup, text)?;
+        let version = staged_version(
+            path,
+            dir,
+            text,
+            &mut cleanup,
+            None,
+            File::sync_all,
+            before_publish,
+        )?;
+        // Refuse a known collision while cleanup is still safe. Once publication
+        // starts even a failure may have installed a link to the stage.
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        publish_exclusive(cleanup, stage, path, version)
+    })?
 }
 
 fn publish_exclusive(
     cleanup: StageCleanup<'_>,
     stage: tempfile::NamedTempFile,
     path: &Path,
-) -> io::Result<()> {
-    cleanup.publish(|| {
+    version: Version,
+) -> io::Result<Version> {
+    cleanup.publish(|writer| {
         stage
             .persist_noclobber(path)
             .map(drop)
-            .map_err(|error| error.error)
+            .map_err(|error| error.error)?;
+        version.settle(writer, true)
     })
 }
 
+fn sync_saved(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    return tests::SYNC.get()(file);
+    #[cfg(not(test))]
+    file.sync_all()
+}
+
+fn catch_save<T>(action: impl FnOnce() -> T) -> io::Result<T> {
+    catch_unwind(AssertUnwindSafe(action)).map_err(|_| ErrorKind::Other.into())
+}
+
 fn serialize() -> io::Result<MutexGuard<'static, ()>> {
-    SAVES
+    // The lock protects ordering only. There is no shared data to repair.
+    Ok(SAVES
         .lock()
-        .map_err(|_| io::Error::other("save lock poisoned"))
+        .unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
 #[derive(Clone, Copy)]
@@ -946,7 +996,12 @@ fn capture(
     }
     Ok(Captured {
         bytes,
-        file: current,
+        // An unchanged save needs the verified writable handle for its flush.
+        file: if matches!(expectation, Some(Expectation::Complete(_))) {
+            source
+        } else {
+            current
+        },
         metadata,
         #[cfg(target_os = "macos")]
         attributes,
@@ -1027,10 +1082,12 @@ impl Drop for StageCleanup<'_> {
 }
 
 impl StageCleanup<'_> {
-    fn publish(mut self, action: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    fn publish<T>(mut self, action: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
         // Even a reported failure can leave a published stage.
         self.count = None;
-        action().map_err(|error| io::Error::from(SaveError::Unclear(error)))
+        catch_save(|| action(self.written.as_file()))
+            .flatten()
+            .map_err(|error| io::Error::from(SaveError::Unclear(error)))
     }
 
     fn open_owned(&self) -> io::Result<Handle> {
@@ -1222,6 +1279,7 @@ fn staged_version(
     // publication could instead bind it to a subsequent writer's file.
     Ok(Version {
         path: path.into(),
+        settled: false,
         text: std::str::from_utf8(&verified.bytes)
             .map_err(|_| ErrorKind::InvalidData)?
             .into(),
@@ -1240,6 +1298,153 @@ mod tests {
     use super::*;
     use crate::inspection::Reader;
     use pell_document::Document;
+    use std::cell::Cell;
+
+    type SyncFile = fn(&File) -> io::Result<()>;
+    thread_local! {
+        pub(super) static SYNC: Cell<SyncFile> = const { Cell::new(File::sync_all) };
+        static FAILURE: Cell<ErrorKind> = const { Cell::new(ErrorKind::Other) };
+    }
+
+    #[test]
+    fn settlement_belongs_to_one_save() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?.join("note");
+        let first = Document::new("one");
+        let second = Document::new("two");
+        for kind in [ErrorKind::StorageFull, ErrorKind::Unsupported] {
+            let path = path.with_extension(format!("{kind:?}"));
+            FAILURE.set(kind);
+            SYNC.set(|file| {
+                if file.metadata()?.is_dir() == cfg!(unix) {
+                    return Err(FAILURE.get().into());
+                }
+                Ok(())
+            });
+            let created = create_snapshot(&path, "", first.content())?;
+            assert!(!created.is_settled());
+            assert_eq!(fs::read(&path)?, b"one");
+            let replaced = replace_snapshot(&path, &created, "", second.content())?;
+            assert!(!replaced.is_settled());
+            assert_eq!(fs::read(&path)?, b"two");
+            assert!(!replace(&path, &replaced, "two")?.is_settled());
+
+            SYNC.set(|_| Ok(()));
+            let retry = replace(&path, &replaced, "two")?;
+            assert!(retry.is_settled());
+            assert!(retry.same_held(&replaced)?);
+            assert!(!replaced.is_settled());
+            assert!(!probe(&path)?.is_settled());
+            let changed = replace(&path, &retry, "three")?;
+            assert!(changed.is_settled());
+            assert!(create(&path.with_extension(format!("{kind:?}-copy")), "three")?.is_settled());
+
+            SYNC.set(|file| {
+                if file.metadata()?.is_file() {
+                    Err(ErrorKind::StorageFull.into())
+                } else {
+                    Ok(())
+                }
+            });
+            let unchanged = replace(&path, &changed, "three")?;
+            SYNC.set(File::sync_all);
+            assert!(!unchanged.is_settled());
+            assert!(unchanged.same_held(&changed)?);
+            assert!(changed.is_settled());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_flush_rechecks_published_and_unchanged_files() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fn corrupt(mut file: &File) -> io::Result<()> {
+            use std::io::Seek;
+            file.rewind()?;
+            file.write_all(b"bad")
+        }
+        let flushes: [SyncFile; 3] = [
+            corrupt,
+            |file| {
+                corrupt(file)?;
+                Err(ErrorKind::StorageFull.into())
+            },
+            |_| {
+                Handle::fail_next_query(false);
+                Err(ErrorKind::StorageFull.into())
+            },
+        ];
+        for (i, flush) in flushes.into_iter().enumerate() {
+            let path = root.join(i.to_string());
+            let existing = create(&path, "old")?;
+            assert!(existing.is_settled());
+            let same = root.join(format!("same-{i}"));
+            let held = create(&same, "old")?;
+            SYNC.set(flush);
+            let created = create(&root.join(format!("copy-{i}")), "new");
+            let replaced = replace(&path, &existing, "new");
+            for result in [created, replaced] {
+                let error = SaveError::from(result.expect_err("failed verification"));
+                assert!(error.may_have_published());
+                assert_eq!(
+                    error.kind(),
+                    if i == 2 {
+                        ErrorKind::Other
+                    } else {
+                        ErrorKind::AlreadyExists
+                    }
+                );
+            }
+            let error = replace(&same, &held, held.text()).expect_err("unchanged verification");
+            assert!(!SaveError::from(error).may_have_published());
+            SYNC.set(File::sync_all);
+            let retry = replace(&path, &probe(&path)?, "retry")?;
+            assert!(retry.is_settled());
+            assert!(replace(&path, &retry, "retry")?.is_settled());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn save_panics_respect_publication_and_allow_retry() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let path = dir.join("note");
+        let text = SaveText::Flat("ours");
+        let refused = publish_new(&path, text, |_| panic!("before"));
+        assert!(!SaveError::from(refused.expect_err("before")).may_have_published());
+        assert!(!path.try_exists()?);
+        let held = create(&path, "old")?;
+        let refused = replace_checked(&path, &held, text, |_| panic!("before"));
+        assert!(!SaveError::from(refused.expect_err("before")).may_have_published());
+        assert_eq!(fs::read(&path)?, b"old");
+        let held = replace(&path, &held, "retry")?;
+
+        let (stage, mut cleanup) = stage_in(&dir, directory(&dir)?.into(), text)?;
+        write_stage(&mut cleanup, text)?;
+        let during: io::Result<()> = cleanup.publish(|_| panic!("during"));
+        assert!(SaveError::from(during.expect_err("during")).may_have_published());
+        assert_eq!(fs::read(stage.path())?, b"ours");
+        let held = replace(&path, &held, "again")?;
+
+        for expected in [None, Some(&held)] {
+            let copy = dir.join("copy");
+            let target = if expected.is_some() { &path } else { &copy };
+            SYNC.set(|_| panic!("after"));
+            let result = match expected {
+                Some(version) => replace(target, version, "ours"),
+                None => create(target, "ours"),
+            };
+            SYNC.set(File::sync_all);
+            assert!(SaveError::from(result.expect_err("after")).may_have_published());
+            assert_eq!(fs::read(target)?, b"ours");
+            replace(target, &probe(target)?, "retry")?;
+            assert_eq!(fs::read(target)?, b"retry");
+        }
+        Ok(())
+    }
 
     #[test]
     fn identity_is_checked_before_reading_and_never_weakens_replace() -> io::Result<()> {
@@ -1559,9 +1764,19 @@ mod tests {
         let (stage, mut cleanup) =
             stage_in(&dir, Arc::new(directory(&dir)?), SaveText::Flat("ours"))?;
         cleanup.write_all(b"ours")?;
+        let version = staged_version(
+            &hint,
+            &dir,
+            SaveText::Flat("ours"),
+            &mut cleanup,
+            None,
+            File::sync_all,
+            |_| Ok(()),
+        )?;
         fs::write(&hint, "theirs")?;
-        let error =
-            SaveError::from(publish_exclusive(cleanup, stage, &hint).expect_err("name taken"));
+        let error = SaveError::from(
+            publish_exclusive(cleanup, stage, &hint, version).expect_err("name taken"),
+        );
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
         assert!(error.may_have_published());
         assert_eq!(fs::read(hint)?, b"theirs");
@@ -1595,7 +1810,7 @@ mod tests {
             let (_stage, cleanup) = stage_in(&dir, Arc::new(directory(&dir)?), text)?;
             let error = SaveError::from(
                 cleanup
-                    .publish(|| Err(kind.into()))
+                    .publish::<()>(|_| Err(kind.into()))
                     .expect_err("publication failed"),
             );
             assert_eq!(error.kind(), kind);
@@ -1613,7 +1828,7 @@ mod tests {
         cleanup.write_all(b"ours")?;
         let name = stage.path().to_owned();
         let error = cleanup
-            .publish(|| Err(ErrorKind::TimedOut.into()))
+            .publish::<()>(|_| Err(ErrorKind::TimedOut.into()))
             .expect_err("publication outcome unknown");
         assert_eq!(error.kind(), ErrorKind::TimedOut);
         drop(stage);
@@ -2222,7 +2437,10 @@ mod tests {
             },
             |_| panic!("unexpected mode was overwritten"),
         );
-        assert!(result.is_err());
+        assert_eq!(
+            io::Error::from(result.expect_err("changed mode")).kind(),
+            ErrorKind::AlreadyExists
+        );
         assert_eq!(fs::read(path)?, b"original");
         assert_eq!(fs::read(&name)?, b"ours");
         assert_ne!(fs::metadata(name)?.permissions().mode() & 0o100, 0);
@@ -2258,7 +2476,10 @@ mod tests {
             },
             |_| panic!("competing attribute was overwritten"),
         );
-        assert!(result.is_err());
+        assert_eq!(
+            io::Error::from(result.expect_err("changed attributes")).kind(),
+            ErrorKind::AlreadyExists
+        );
         assert_eq!(fs::read(path)?, b"original");
         assert_eq!(fs::read(&name)?, b"ours");
         let attributes = mac_attributes(&File::open(name)?)?;

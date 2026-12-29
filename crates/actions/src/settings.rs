@@ -71,7 +71,7 @@ impl fmt::Display for ReadError {
 
 impl std::error::Error for ReadError {}
 
-/// Why a change was not saved. The file was left as it was.
+/// Why a change could not be confirmed.
 #[derive(Debug)]
 pub enum ChangeError {
     /// Saving would drop content this build cannot write back.
@@ -140,6 +140,14 @@ pub fn change(
     expected: &StoredSettings,
     settings: Settings,
 ) -> Result<StoredSettings, ChangeError> {
+    change_with(expected, settings, save::create)
+}
+
+fn change_with(
+    expected: &StoredSettings,
+    settings: Settings,
+    create: impl FnOnce(&Path, &str) -> io::Result<save::Version>,
+) -> Result<StoredSettings, ChangeError> {
     let text = expected
         .document
         .rewrite(settings)
@@ -170,7 +178,7 @@ pub fn change(
                 Err(error) => Err(error.into()),
             };
         }
-        None => save::create(path, &text)?,
+        None => create(path, &text)?,
     };
     Ok(StoredSettings {
         path: expected.path.clone(),
@@ -183,4 +191,31 @@ pub fn change(
 /// A document that cannot be rewritten is refused, never replaced.
 pub fn reset(expected: &StoredSettings) -> Result<StoredSettings, ChangeError> {
     change(expected, Settings::default())
+}
+
+#[test]
+fn unsettled_settings_apply_but_unclear_writes_fail() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().canonicalize()?.join("settings.toml");
+    let missing = read(&path).expect("missing");
+    let next = Settings {
+        contrast: ContrastChoice::AlwaysOn,
+        ..Settings::default()
+    };
+    let unclear = change_with(&missing, next, |_, _| {
+        Err(save::SaveError::Unclear(ErrorKind::TimedOut.into()).into())
+    });
+    assert!(matches!(unclear, Err(ChangeError::Io(e)) if e.kind() == ErrorKind::TimedOut));
+    let applied = change_with(&missing, next, |path, text| {
+        save::create(path, text)?;
+        save::probe(path)
+    })
+    .expect("verified settings");
+    assert!(!applied.disk.as_ref().expect("version").is_settled());
+    assert_eq!(applied.settings(), next);
+    assert_eq!(
+        reset(&applied).expect("reset").settings(),
+        Settings::default()
+    );
+    Ok(())
 }

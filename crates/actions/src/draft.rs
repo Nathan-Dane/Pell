@@ -132,9 +132,9 @@ pub(crate) struct Capture {
     edited: bool,
     #[cfg(test)]
     clock: Option<Instant>,
-    /// The revision of the last queued checkpoint. Refusals of earlier
-    /// changes are already covered by it.
-    checkpoint: Option<Revision>,
+    /// Outstanding FIFO write replies through the newest queued checkpoint.
+    /// An earlier edit can have the same revision as its replacement.
+    checkpoint_position: usize,
     durable: Option<u64>,
     /// The revision whose text `durable` holds, or the one recording began at.
     covered: Revision,
@@ -181,7 +181,7 @@ pub(crate) fn start(
         edited: false,
         #[cfg(test)]
         clock: None,
-        checkpoint: None,
+        checkpoint_position: 0,
         durable: None,
         covered: revision,
         failure: None,
@@ -306,10 +306,7 @@ impl Capture {
             epoch: self.epoch(),
             secure: None,
         };
-        if self.send(message) {
-            self.alignment = Alignment::Aligned;
-            self.checkpoint = Some(revision);
-        }
+        self.send(message);
     }
 
     fn epoch(&self) -> u64 {
@@ -318,9 +315,14 @@ impl Capture {
 
     /// A full or closed queue drops the message, including any reservation.
     fn send(&mut self, message: Message) -> bool {
+        let checkpoint = matches!(message.change, Change::Checkpoint { .. });
         match self.queue.try_send(message) {
             Ok(()) => {
                 self.pending += 1;
+                if checkpoint {
+                    self.checkpoint_position = self.pending;
+                    self.alignment = Alignment::Aligned;
+                }
                 if let Some(link) = &self.link {
                     link.wake();
                 }
@@ -356,6 +358,7 @@ impl Capture {
                 Err(TryRecvError::Disconnected) => {
                     self.cancel();
                     self.pending = 0;
+                    self.checkpoint_position = 0;
                     self.retry_at = None;
                     self.alignment = Alignment::Disconnected;
                     self.failure = Some(ErrorKind::BrokenPipe);
@@ -373,6 +376,7 @@ impl Capture {
         }
         if !matches!(reply.result, Written::VerificationFailed(_)) {
             self.pending = self.pending.saturating_sub(1);
+            self.checkpoint_position = self.checkpoint_position.saturating_sub(1);
         }
         let matching = reply.secure.is_some() && self.request == reply.secure;
         if matching && !matches!(reply.result, Written::Durable(_)) {
@@ -395,26 +399,22 @@ impl Capture {
                     }
                 }
             }
-            Written::Refused | Written::Paused => self.unwritten(reply.revision),
+            Written::Refused | Written::Paused => self.unwritten(),
             Written::Failed(kind) | Written::VerificationFailed(kind) => {
                 self.failure = Some(kind);
                 if self.link.is_some() {
                     self.retry_at = Some(self.now() + self.delay);
                     self.delay = (self.delay * 2).min(Duration::from_secs(60));
                 }
-                self.unwritten(reply.revision);
+                self.unwritten();
             }
         }
     }
 
-    /// The worker drops every edit until the next checkpoint succeeds, so only
-    /// a change at or after the last queued checkpoint needs another one.
-    fn unwritten(&mut self, revision: Revision) {
-        if self.request.is_none()
-            && self
-                .checkpoint
-                .is_none_or(|checkpoint| revision.0 >= checkpoint.0)
-        {
+    /// After consuming this reply, only a checkpoint still ahead can cover
+    /// the gap. Edits queued behind a failed checkpoint cannot repair it.
+    fn unwritten(&mut self) {
+        if self.request.is_none() && self.checkpoint_position == 0 {
             self.alignment = Alignment::Gapped;
         }
     }

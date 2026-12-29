@@ -80,8 +80,6 @@ impl Session {
             .expect("attached")
             .authorize(Some(request));
         capture.request = Some(request);
-        capture.alignment = Alignment::Aligned;
-        capture.checkpoint = Some(snapshot.revision);
         Ok(request)
     }
 

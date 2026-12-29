@@ -13,6 +13,20 @@ pub(super) fn color(p: Paint) -> Rgba {
     rgb(p.rgb).opacity(p.alpha)
 }
 
+impl Palette {
+    pub(crate) fn table_palette(self) -> ts::TablePalette {
+        ts::TablePalette {
+            theme: ts::Theme {
+                dark: range::dark(self),
+                contrast: contrast(self),
+            },
+            tint: self.accent,
+            solid: self.accent_solid,
+            on_solid: self.on_accent_solid,
+        }
+    }
+}
+
 pub(super) struct Skin<'a> {
     pub base: crate::surfaces::Layer,
     pub resolved: ts::Resolved,
@@ -21,7 +35,7 @@ pub(super) struct Skin<'a> {
     pub fonts: RoleMap<Font>,
     pub view: super::Viewport,
     pub palette: Palette,
-    theme: ts::Theme,
+    colors: ts::TablePalette,
     pub unit: f32,
     scale: f32,
     radius: f32,
@@ -43,14 +57,11 @@ impl<'a> Skin<'a> {
         layout: &Layout<'_>,
         frame: &super::super::Frame,
     ) -> Self {
-        let theme = ts::Theme {
-            dark: range::dark(p),
-            contrast: contrast(p),
-        };
+        let colors = p.table_palette();
         let view = frame.view;
         let style = grid.style();
         let geometry = super::style_layout(grid, view, layout);
-        let resolved = style.resolve(geometry, theme);
+        let resolved = style.resolve_with_palette(geometry, colors);
         let unit = layout.zoom();
         let radius = resolved.corners().radius(frame.view.compact) * unit;
         Self {
@@ -64,7 +75,7 @@ impl<'a> Skin<'a> {
             previous: Vec::new(),
             metrics,
             fonts: fonts.clone(),
-            theme,
+            colors,
             unit,
             scale: frame.scale,
             radius,
@@ -88,7 +99,7 @@ impl<'a> Skin<'a> {
         }
         use super::transition::{mix, rule};
         for (style, t) in layers {
-            let from = style.resolve(self.resolved.layout(), self.theme);
+            let from = style.resolve_with_palette(self.resolved.layout(), self.colors);
             self.previous.push((from, *t));
         }
         self.shadow = mix(
@@ -195,7 +206,7 @@ impl<'a> Skin<'a> {
             let ink = if !self.previous.is_empty() {
                 cell.ink
             } else {
-                self.theme.ink(
+                self.colors.ink(
                     cell.text.ink,
                     if cell.accent.is_some_and(|p| p.alpha == 1.) {
                         ts::Ground::Solid
@@ -340,7 +351,7 @@ impl Art {
         } else {
             Vec::new()
         };
-        let shadows = skin.theme.shadows().map(|(offset, blur, mut p)| {
+        let shadows = skin.colors.theme.shadows().map(|(offset, blur, mut p)| {
             p.alpha *= skin.shadow;
             BoxShadow::new(px(0.), px(offset), color(p).into()).blur_radius(px(blur))
         });
@@ -781,6 +792,39 @@ mod tests {
             }
         }
         pixels
+    }
+
+    #[test]
+    fn grid_and_style_previews_share_live_accents_through_transitions() {
+        with_sample(|grid, layout, frame, font, selection| {
+            let style = ts::Style::default();
+            grid.set_style(style.clone());
+            let metrics = Metrics::new(grid);
+            let fonts = metrics
+                .text
+                .map(|t| crate::content::table::typography::native_font(font, t));
+            for p in crate::controls::panel::test_palettes() {
+                let mut skin = Skin::new(grid, &metrics, &fonts, p, layout, frame);
+                let header = skin.cell(None, 1, "value", selection);
+                assert!(header.accent.is_none());
+                assert_eq!(header.below.expect("plain rule").paint.rgb, p.accent);
+
+                let preview = style.preview_with_palette(p.table_palette());
+                let (header, _) = preview.cell(0, 1, p.paper).expect("preview");
+                assert_eq!(header.below.expect("miniature rule").paint.rgb, p.accent);
+
+                let mut from = style.clone();
+                from.header = ts::Header::Tint;
+                skin.transition(&[(from, 0.5)]);
+                let header = skin.cell(None, 1, "value", selection);
+                assert_eq!(header.accent.expect("fading tint").rgb, p.accent);
+
+                let bold = Preset::Bold.style().preview_with_palette(p.table_palette());
+                let (header, glyph) = bold.cell(0, 1, p.paper).expect("solid header");
+                assert_eq!(header.accent.expect("fill").rgb, p.accent_solid);
+                assert_eq!(glyph.expect("glyph").paint.rgb, p.on_accent_solid);
+            }
+        });
     }
 
     #[test]

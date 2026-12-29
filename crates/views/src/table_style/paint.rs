@@ -90,7 +90,7 @@ impl Corners {
 pub struct Resolved {
     style: Style,
     layout: Layout,
-    theme: Theme,
+    palette: TablePalette,
     number: Text,
     pinned: Text,
     total: Text,
@@ -113,7 +113,11 @@ impl Style {
         }
     }
 
-    pub fn resolve(&self, mut layout: Layout, theme: Theme) -> Resolved {
+    pub fn resolve(&self, layout: Layout, theme: Theme) -> Resolved {
+        self.resolve_with_palette(layout, theme.into())
+    }
+
+    pub fn resolve_with_palette(&self, mut layout: Layout, palette: TablePalette) -> Resolved {
         let mut s = self.clone();
         layout.pins = layout.pins.min(layout.columns.saturating_sub(1));
         layout.total &= layout.rows > 0;
@@ -140,7 +144,7 @@ impl Style {
         s.edge = v.edge;
         Resolved {
             layout,
-            theme,
+            palette,
             number: s.resolved_text(Role::Number),
             pinned: s.resolved_text(Role::Pinned),
             total: s.resolved_text(Role::Total),
@@ -236,9 +240,9 @@ impl Resolved {
             return None;
         }
         let paint = if kind == HeaderLine::Thin && self.style.line_shade == Shade::Quiet {
-            self.theme.line()
+            self.palette.line()
         } else {
-            self.theme.end()
+            self.palette.end()
         };
         Some(Rule {
             paint,
@@ -251,7 +255,7 @@ impl Resolved {
         Rule {
             kind: HeaderLine::Thin,
             pattern: if solid { Pattern::Solid } else { s.pattern },
-            paint: self.theme.inner(
+            paint: self.palette.inner(
                 s.line_shade,
                 s.pattern,
                 s.columns == ColumnLines::All,
@@ -272,7 +276,7 @@ impl Resolved {
             Edge::None => None,
             Edge::Frame => Some(Rule {
                 kind,
-                paint: self.theme.line(),
+                paint: self.palette.line(),
                 pattern: Pattern::Solid,
             }),
             _ => self.rule(kind),
@@ -382,17 +386,18 @@ impl Resolved {
         };
         let face = if header && self.bare_header() {
             None
-        } else if !self.theme.dark && s.pieces == Pieces::Rows && s.surface == Surface::Pale {
-            Some(self.theme.stripe(Shade::Quiet))
+        } else if !self.palette.theme.dark && s.pieces == Pieces::Rows && s.surface == Surface::Pale
+        {
+            Some(self.palette.stripe(Shade::Quiet))
         } else {
-            self.theme.face(s.surface)
+            self.palette.theme.face(s.surface)
         };
         let accent = if header {
-            self.theme.header(s.header)
+            self.palette.header(s.header)
         } else if total && s.total_fill != Accent::None {
-            self.theme.accent(s.total_fill, s.header)
+            self.palette.accent(s.total_fill, s.header)
         } else if pinned {
-            self.theme.accent(s.pinned_fill, s.header)
+            self.palette.accent(s.pinned_fill, s.header)
         } else {
             None
         };
@@ -412,7 +417,7 @@ impl Resolved {
                         && (!header || s.header == Header::None && s.pieces == Pieces::Whole)
                 }
             };
-        let band = striped.then(|| self.theme.stripe(s.fill_shade));
+        let band = striped.then(|| self.palette.stripe(s.fill_shade));
         let solid = accent.is_some_and(|p| p.alpha == 1.);
         let mut decoration = if numeric
             && !header
@@ -426,10 +431,10 @@ impl Resolved {
                 Numbers::Bars => Some(Decoration::Bar {
                     from: m.from,
                     to: m.to,
-                    paint: self.theme.bar(),
+                    paint: self.palette.bar(),
                 }),
                 Numbers::Heat => Some(Decoration::Heat(
-                    self.theme
+                    self.palette
                         .slate(((0.05 + m.heat * 0.29) * 1000.).round() / 1000.),
                 )),
             }
@@ -445,7 +450,7 @@ impl Resolved {
         } else {
             self.ground(role)
         };
-        let ink = self.theme.ink(text.ink, ground);
+        let ink = self.palette.ink(text.ink, ground);
         let ink = match &mut decoration {
             Some(Decoration::Bar { paint, .. }) => ink.over_bar(bg, paint),
             Some(Decoration::Heat(paint)) => ink.readable(paint.over(bg)),

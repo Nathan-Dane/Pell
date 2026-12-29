@@ -186,45 +186,82 @@ impl Theme {
         let shadow = |a: f32, b: f32| paint(self.choose(0x172437, 0), self.choose(a, b) / 255.);
         [(0.5, 1., shadow(31., 85.)), (4., 9., shadow(33., 68.))]
     }
+}
+
+/// Semantic table colors are supplied at paint time and never stored in a style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TablePalette {
+    pub theme: Theme,
+    pub tint: u32,
+    pub solid: u32,
+    pub on_solid: u32,
+}
+
+impl From<Theme> for TablePalette {
+    fn from(theme: Theme) -> Self {
+        Self {
+            theme,
+            tint: theme.slate(1.).rgb,
+            solid: theme.choose(0x42536f, 0x586889),
+            on_solid: 0xffffff,
+        }
+    }
+}
+
+impl TablePalette {
+    pub fn ink(self, ink: Ink, ground: Ground) -> Paint {
+        let mut color = self.theme.ink(ink, ground);
+        if ground == Ground::Solid && matches!(ink, Ink::Normal | Ink::Quiet) {
+            color.rgb = self.on_solid;
+        }
+        color
+    }
+
+    pub(super) fn slate(self, alpha: f32) -> Paint {
+        paint(self.tint, alpha)
+    }
+
     pub(super) fn header(self, h: Header) -> Option<Paint> {
         Some(match h {
             Header::None => return None,
-            Header::Tint => self.slate(self.strength(self.choose(0.13, 0.14), 0.22)),
-            Header::Deep => self.slate(self.strength(self.choose(0.25, 0.23), 0.34)),
-            Header::Solid => paint(self.choose(0x42536f, 0x586889), 1.),
+            Header::Tint => self.slate(self.theme.strength(self.theme.choose(0.13, 0.14), 0.22)),
+            Header::Deep => self.slate(self.theme.strength(self.theme.choose(0.25, 0.23), 0.34)),
+            Header::Solid => paint(self.solid, 1.),
         })
     }
     pub(super) fn accent(self, a: Accent, h: Header) -> Option<Paint> {
         match a {
             Accent::None => None,
-            Accent::Soft => Some(self.slate(self.strength(self.choose(0.065, 0.07), 0.12))),
+            Accent::Soft => {
+                Some(self.slate(self.theme.strength(self.theme.choose(0.065, 0.07), 0.12)))
+            }
             Accent::Match => self.header(if h == Header::None { Header::Tint } else { h }),
         }
     }
     pub(super) fn stripe(self, s: Shade) -> Paint {
         self.slate(match s {
-            Shade::Quiet => self.choose(0.06, 0.05),
-            Shade::Clear => self.choose(0.11, 0.10),
+            Shade::Quiet => self.theme.choose(0.06, 0.05),
+            Shade::Clear => self.theme.choose(0.11, 0.10),
         })
     }
     pub(super) fn bar(self) -> Paint {
-        self.slate(self.strength(0.21, 0.34))
+        self.slate(self.theme.strength(0.21, 0.34))
     }
     pub(super) fn line(self) -> Paint {
-        self.slate(self.strength(0.34, 0.85))
+        self.slate(self.theme.strength(0.34, 0.85))
     }
     pub(super) fn end(self) -> Paint {
-        paint(self.slate(0.4).over(self.text()), 0.72)
+        paint(self.slate(0.4).over(self.theme.text()), 0.72)
     }
     pub(super) fn inner(self, shade: Shade, pattern: Pattern, grid: bool, solid: bool) -> Paint {
         if solid {
-            return paint(0xffffff, self.strength(56., 140.) / 255.);
+            return paint(self.on_solid, self.theme.strength(56., 140.) / 255.);
         }
         match (shade, pattern) {
             (Shade::Clear, Pattern::Dotted) => self.slate(0.60),
             (Shade::Clear, _) | (_, Pattern::Dotted) => self.line(),
-            _ if grid => self.slate(self.strength(0.22, 0.62)),
-            _ => self.slate(self.strength(0.15, 0.50)),
+            _ if grid => self.slate(self.theme.strength(0.22, 0.62)),
+            _ => self.slate(self.theme.strength(0.15, 0.50)),
         }
     }
 }
@@ -238,12 +275,12 @@ mod tests {
             dark: true,
             contrast: false,
         };
-        let mut bar = theme.bar();
+        let mut bar = TablePalette::from(theme).bar();
         let base = 0x757575;
         let ink = theme
             .ink(Ink::Normal, Ground::Deep)
             .over_bar(base, &mut bar);
-        assert_eq!(bar, theme.bar());
+        assert_eq!(bar, TablePalette::from(theme).bar());
         for bg in [base, bar.over(base)] {
             assert!(luminance(bg) + 0.05 >= 4.5 * (luminance(ink.over(bg)) + 0.05));
         }
@@ -293,7 +330,10 @@ mod tests {
                             let Some(Decoration::Bar { paint, .. }) = cell.decoration else {
                                 panic!("missing bar")
                             };
-                            assert!(paint.alpha > 0. && paint.alpha <= theme.bar().alpha);
+                            assert!(
+                                paint.alpha > 0.
+                                    && paint.alpha <= TablePalette::from(theme).bar().alpha
+                            );
                             check(paint.over(base));
                         }
                     }

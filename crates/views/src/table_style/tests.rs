@@ -13,6 +13,42 @@ const LIGHT: Theme = Theme {
 };
 
 #[test]
+fn semantic_colors_leave_authored_ink_empty_fills_and_style_bytes_intact() {
+    let palette = TablePalette {
+        theme: LIGHT,
+        tint: 0x347d27,
+        solid: 0xf0f0f0,
+        on_solid: 0x161616,
+    };
+    let mut style = Style::default();
+    style.row.ink = Ink::Purple;
+    let bytes = style.encode().expect("authored style");
+    let grid = style.resolve_with_palette(TABLE, palette);
+    let cell = grid
+        .cell(Row::Body(0), 1, false, None, 0xffffff)
+        .expect("row");
+    assert_eq!(cell.ink, LIGHT.ink(Ink::Purple, Ground::Plain));
+    assert_eq!((cell.face, cell.band, cell.accent), (None, None, None));
+    assert_eq!(cell.below.expect("line").paint.rgb, palette.tint);
+    assert_eq!(style.encode().expect("unchanged"), bytes);
+
+    let preview = Preset::Bold.style().preview_with_palette(palette);
+    let (header, glyph) = preview.cell(0, 1, 0xffffff).expect("solid header");
+    assert_eq!(header.accent.expect("fill").rgb, palette.solid);
+    assert_eq!(header.ink.rgb, palette.on_solid);
+    assert_eq!(glyph.expect("glyph").paint.rgb, palette.on_solid);
+
+    for preset in [Preset::Heat, Preset::Bars] {
+        let preview = preset.style().preview_with_palette(palette);
+        let (cell, _) = preview.cell(1, 1, 0xffffff).expect("number");
+        let paint = match cell.decoration.expect("mark") {
+            Decoration::Heat(paint) | Decoration::Bar { paint, .. } => paint,
+        };
+        assert_eq!(paint.rgb, palette.tint);
+    }
+}
+
+#[test]
 fn preset_catalog_and_layer_records() {
     // V1 layer bytes in gallery order, from decimals through corners.
     let expected = [

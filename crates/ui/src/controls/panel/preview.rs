@@ -1,17 +1,12 @@
 //! Miniatures use the same resolved fills, rules, marks and ink as the grid.
 use crate::Palette;
 use gpui::{Bounds, Pixels, Window, canvas, fill, outline, point, prelude::*, px, rgba, size};
-use pell_design::appearance::{BorderPolicy, ColorScheme};
 use pell_views::table_style::{
-    Decoration, Edge, HeaderLine, Paint, Pattern, Pieces, Preview, Rule, Style, Surface, Theme,
+    Decoration, Edge, HeaderLine, Paint, Pattern, Pieces, Preview, Rule, Style, Surface,
 };
 
 pub(crate) fn table(style: &Style, p: Palette) -> impl IntoElement + use<> {
-    let theme = Theme {
-        dark: p.theme.scheme == ColorScheme::Dark,
-        contrast: p.theme.borders == BorderPolicy::HighContrast,
-    };
-    let preview = style.preview(theme);
+    let preview = style.preview_with_palette(p.table_palette());
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {

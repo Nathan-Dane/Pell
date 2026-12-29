@@ -631,6 +631,9 @@ A successful write can update the baseline even when a pending close is stale.
    [Actions publication job](../crates/actions/src/files.rs) to
    [checked publication](../crates/storage/src/save.rs) and
    [metadata checks](../crates/storage/metadata/src/lib.rs).
+   For competing saves, follow the [document lock](../crates/storage/src/save/lock.rs)
+   from the writable original through settlement. Run
+   `cargo test --locked -p pell-storage --lib document_lock`.
 3. Follow a conflict into [review](../crates/ui/src/files/review.rs) or
    a pending decision into [close](../crates/views/src/presentation/close.rs).
    Busy must preserve the draft and any still-valid comparison.

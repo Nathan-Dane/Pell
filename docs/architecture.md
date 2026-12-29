@@ -510,11 +510,17 @@ save, which is shown first and also limits what a comparison may offer. A match
 clears only the recheck's own finding. No answer reaches the text, history,
 baseline, write gate, picker or focus.
 
-Storage serializes writes within the process. It syncs a sibling temporary
-file and rechecks the staged bytes and destination before rename. The last
-check and rename are separate filesystem operations. An unrelated writer
-can still race that interval. This does not guarantee directory durability
-on power loss. Storage rejects extended attributes on Linux. On macOS, bounded extended
+Storage serializes writes within the process. For changed documents it tries
+to lock the verified original before staging and holds it through rename and
+settlement. Contention refuses the save immediately. This advisory lock
+applies to local macOS volumes and Linux ext2/3/4, XFS, Btrfs, F2FS and
+tmpfs. Other volumes, failed volume queries and unsupported locks retain
+the existing checks. Storage syncs a sibling temporary file and rechecks
+the staged bytes and destination before rename. A writer that ignores the
+lock can still change the file between that check and rename. This does
+not guarantee directory durability on power loss.
+
+Storage rejects extended attributes on Linux. On macOS, bounded extended
 attributes must match the captured snapshot and survive staging exactly.
 Storage alone calls the file-metadata bridge. On Windows it rejects extra
 streams and unsupported attributes and compares the owner, group and DACL

@@ -89,7 +89,7 @@ so it is never saved, counted or selected, and it disappears
 with the first character, including one still being composed.
 The note's name appears in a tab at the top of the window, even when it is the
 only one. A dot marks unsaved edits, a save Pell could not confirm or an
-[unavailable original](#save-without-losing-either-version). It can stay after
+[unavailable original](#save-and-check-for-changes). It can stay after
 Undo and while you work in another tab. Use **+** after the tabs to create
 another note or open a file. Choose **Files** at the left to
 [browse a folder](#browse-a-folder) beside the note.
@@ -140,7 +140,7 @@ followed by Save, Save As, **File details** and Close tab. Details shows the ful
 path and [what Pell knows about the file](#check-file-details). A dot on the
 icon matches the tab's dot unless an exclamation mark takes its place. That means
 Pell [found the file changed or missing on
-disk](#save-without-losing-either-version). On Windows, File is hidden in full
+disk](#save-and-check-for-changes). On Windows, File is hidden in full
 screen and when the system draws the title bar. Use **More** or **+** for Save,
 Save As and File details there. Back from the details opens the rest of the File
 menu.
@@ -465,7 +465,7 @@ as you drag, unless row numbers are hidden. On supported Macs, the floating row
 softens the text behind it. Reduce Transparency keeps the row opaque, and
 Reduce Motion skips the lift, tilt and landing animations.
 A move changes the document. Both views share Undo, Redo and
-[Save](#save-without-losing-either-version).
+[Save](#save-and-check-for-changes).
 
 ### Style a table
 
@@ -589,7 +589,7 @@ Copy and paste use plain text where the platform supports it. Cut removes
 the selection only after Pell verifies the clipboard contents. If an
 operation is refused, check the selection and size limit before retrying.
 
-## Save without losing either version
+## Save and check for changes
 
 Use **Save** for the current destination. An untitled note needs a file name.
 Use **Save As** to choose a different destination. Picking an existing file
@@ -700,9 +700,12 @@ Choosing Open for a file that is already open returns to its tab with your edits
 and Undo intact. This works after a rename and through a link to the file. It
 does not cover files that opened read-only, which are matched by their path.
 
-Save checks the destination again before replacement. Avoid simultaneous
-writes from other programs. A change between the last check and the rename
-can still race the save.
+On supported local Mac disks, if another copy of Pell is already saving
+changes to the same note, Pell says the file is in use and keeps your edits.
+
+Pell checks the file again just before it replaces it. If another program
+saves in the instant after that check, its version can be lost. Avoid saving
+the same note from two programs at the same time.
 
 ### See what differs
 

@@ -890,3 +890,503 @@ fn ordinary_write_retires_verification_before_the_worker_replies() {
     assert!(!question(&mut w).1.offers_close_anyway());
     w.cancel_close();
 }
+
+fn durable(w: &mut WindowSessions, store: &Store) -> pell_actions::draft::DraftIdentity {
+    let owner = w.active_id().expect("owner");
+    store.wait(|| {
+        let mut pass = w.draft_pass();
+        while let Some(status) = w.refresh_draft(&mut pass) {
+            if status.open == owner {
+                let p = status.protection.expect("eligible").expect("attached");
+                if !p.pending && !p.owed && p.lag == 0 {
+                    return p.draft;
+                }
+            }
+        }
+        None
+    })
+}
+
+#[test]
+fn discard_only_retires_at_commit_and_close_anyway_keeps_the_parked_copy() {
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    for cancel in [false, true] {
+        let (store, mut w) = Store::new(|| Ok(Setting::On));
+        outstanding(&mut w);
+        let parked = w.active_id().expect("parked");
+        w.add(note("b"));
+        edit(&mut w);
+        let edited = editor(&mut w).draft().expect("draft").text().to_owned();
+        durable(&mut w, &store);
+        let mut old = w.draft_pass();
+        let check = store.check(&mut w, CloseScope::Window);
+        discard(&mut w);
+        assert_eq!(w.finish_close(), CloseStep::Review(parked));
+        assert!(w.activate(parked));
+        if cancel {
+            let (mut flow, request) = question(&mut w);
+            assert!(matches!(
+                flow.answer_leave(&mut w, request, CloseAnswer::Cancel),
+                Some(Transition::Stay)
+            ));
+            assert!(!w.is_terminal());
+            drop(w);
+            let mut expected = [TEXT, edited.as_str()];
+            expected.sort();
+            store.restored(&expected);
+        } else {
+            accept(&mut w);
+            let now = Instant::now();
+            assert_eq!(
+                store.wait(|| w.poll_finish_close(check, now)),
+                CloseStep::Window
+            );
+            assert_eq!(w.removal_deadline(), Some(now + Duration::from_secs(2)));
+            assert!(w.refresh_draft(&mut old).is_none());
+            for _ in 0..3 {
+                let mut pass = w.draft_pass();
+                assert!(w.refresh_draft(&mut pass).is_none());
+            }
+            store.wait(|| w.poll_removals(now).then_some(()));
+            drop(w);
+            store.restored(&[TEXT]);
+        }
+    }
+}
+
+#[test]
+fn system_arrivals_during_review_return_once_on_commit_or_open_here_after_cancel() {
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    for cancel in [false, true] {
+        let (store, mut w) = Store::new(|| Ok(Setting::On));
+        edit(&mut w);
+        assert!(w.queue_system_open("abandoned".into()));
+        let late = w.start_system_open().expect("earlier read");
+        assert!(w.queue_system_open("also abandoned".into()));
+        store.check(&mut w, CloseScope::Window);
+        let (mut flow, request) = question(&mut w);
+        let paths = [PathBuf::from("first"), PathBuf::from("second")];
+        for path in &paths {
+            assert!(w.queue_system_open(path.clone()));
+            assert!(w.start_system_open().is_none());
+        }
+        assert!(w.take_terminal_paths().is_empty());
+        if cancel {
+            assert!(matches!(
+                flow.answer_leave(&mut w, request, CloseAnswer::Cancel),
+                Some(Transition::Stay)
+            ));
+            for path in paths {
+                let reply = w
+                    .start_system_open()
+                    .expect("read after Cancel")
+                    .execute(FILES);
+                assert_eq!(reply.path(), path);
+                assert!(w.stage_system_reply(reply).is_none());
+                let Some((_, OpenResult::Opened(item, _))) = w.next_system_result() else {
+                    panic!("opened here")
+                };
+                w.add(item.into());
+                assert_eq!(w.active().expect("opened").path(), Some(path));
+            }
+            assert_eq!(w.count(), 3);
+            assert!(w.take_terminal_paths().is_empty());
+        } else {
+            assert!(matches!(
+                flow.answer_leave(&mut w, request, CloseAnswer::Discard),
+                Some(Transition::Proceed(_))
+            ));
+            assert_eq!(w.finish_close(), CloseStep::Window);
+            assert!(!w.queue_system_open("elsewhere".into()));
+            assert!(w.start_system_open().is_none());
+            assert_eq!(w.take_terminal_paths(), paths);
+            assert!(w.take_terminal_paths().is_empty());
+        }
+        assert!(matches!(
+            w.finish_open(late.execute(FILES)),
+            OpenResult::Ignore
+        ));
+        assert!(w.start_system_open().is_none());
+    }
+}
+
+#[test]
+fn terminal_window_refuses_input_work_and_late_results_even_after_timeout() {
+    use pell_actions::{Edit, command::DocumentPort};
+    use pell_views::{
+        presentation::find::{Case, Hit},
+        surface::ContentKey,
+        window::{HostInput, Shift},
+    };
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let (store, mut w) = Store::new(|| Ok(Setting::On));
+    edit(&mut w);
+    let id = w.active_id().expect("editor");
+    let mut reader = Inspection::new(|_| {
+        Ok(SourcePage {
+            offset: 0,
+            editable: None,
+            spans: vec![SourceSpan::Text("late".into())],
+            more: false,
+        })
+    });
+    let ticket = reader.page_id();
+    let page = reader.take_read().expect("page").execute();
+    let other = w.add_background(Screen::Inspection(reader));
+    let snapshot = w
+        .document_port(id, HostInput::Idle)
+        .snapshot()
+        .expect("snapshot");
+    let recheck = w.start_recheck().expect("check original");
+    store.check(&mut w, CloseScope::Window);
+    discard(&mut w);
+    assert_eq!(w.finish_close(), CloseStep::Window);
+    assert!(!w.finish_recheck(recheck.execute(comparison("missing"))));
+    assert_eq!(w.deliver_page(ticket, page), None);
+    let deadline = w.removal_deadline().expect("deadline");
+    for expired in [false, true] {
+        if expired {
+            assert!(w.poll_removals(deadline));
+        }
+        assert!(w.is_terminal());
+        assert!(w.active_mut().is_none());
+        assert!(w.active_table_mut().is_none());
+        assert!(matches!(w.table_work(), Ok(None)));
+        assert!(w.start_recheck().is_none());
+        assert!(w.take_listed_work().is_none());
+        assert!(!w.activate(other));
+        assert!(!w.move_tab(id, other));
+        assert!(!w.shift_tab(id, Shift::Later));
+        assert_eq!(w.items().map(|(id, _)| id).collect::<Vec<_>>(), [id, other]);
+        assert!(w.begin_close_check(CloseScope::Window, deadline).is_err());
+        assert_eq!(w.finish_close(), CloseStep::Stale);
+        assert_eq!(w.cancel_close(), None);
+        let mut flow = FileLifecycle::default();
+        let job = flow.start_save(w.file_source()).expect("prepare save");
+        assert!(w.start_write(&mut flow, job).is_err());
+        for launch in [true, false] {
+            let mut flow = FileLifecycle::default();
+            flow.open_menu();
+            let job = flow
+                .open_path(w.file_source(), "new".into())
+                .expect("prepare open");
+            assert!(
+                if launch {
+                    w.start_launch(&mut flow, job)
+                } else {
+                    w.start_open(&mut flow, job)
+                }
+                .is_err()
+            );
+        }
+        let key = ContentKey::Session(snapshot);
+        assert!(w.find_search(id, key, "note", Case::Exact).is_err());
+        assert!(w.find_reveal(id, key, Hit::Text(0..1)).is_err());
+        let mut port = w.document_port(id, HostInput::Idle);
+        assert!(port.edit(snapshot, Edit::Undo).is_err());
+        assert_eq!(port.snapshot(), Some(snapshot));
+    }
+    w.add(note("c"));
+    w.add_background(note("d"));
+    w.replace_active(note("e"));
+    assert!(w.is_terminal());
+    let mut pass = w.draft_pass();
+    assert!(w.refresh_draft(&mut pass).is_none());
+}
+
+#[test]
+fn unclear_save_from_question_renews_close_anyway_after_securing_edits() {
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let (store, mut w) = Store::new(|| Ok(Setting::On));
+    edit(&mut w);
+    store.check(&mut w, CloseScope::Tab);
+    let (mut flow, old) = question(&mut w);
+    assert!(!old.offers_close_anyway());
+    let mut files = FILES;
+    let CheckedFiles::Fixture(ref mut f) = files.checked else {
+        unreachable!()
+    };
+    f.replace = |_, _, _| Err(SaveError::unclear(ErrorKind::StorageFull.into()).into());
+    assert!(matches!(
+        write(&mut w, &mut flow, files),
+        FileCompletion::Failed
+    ));
+    let now = Instant::now();
+    store.wait(|| w.poll_renewal(&mut flow, now).is_none().then_some(()));
+    let renewed = flow.decision().expect("renewed").request();
+    assert!(renewed.offers_close_anyway());
+    assert!(w.close_anyway_enabled(renewed));
+}
+
+fn settled() -> Files {
+    let mut files = FILES;
+    let CheckedFiles::Fixture(ref mut f) = files.checked else {
+        unreachable!()
+    };
+    f.replace = |_, _, parts| Ok(DiskVersion::settled_fixture(unsettled(parts).text(), 2));
+    files
+}
+
+fn captured(
+    w: &mut WindowSessions,
+    owner: pell_actions::OpenId,
+) -> Option<pell_actions::draft::DraftIdentity> {
+    let mut pass = w.draft_pass();
+    while let Some(status) = w.refresh_draft(&mut pass) {
+        if status.open == owner {
+            return status
+                .protection
+                .expect("eligible")
+                .expect("attached")
+                .draft;
+        }
+    }
+    panic!("missing tab")
+}
+
+#[test]
+fn saved_answer_waits_for_the_entire_walk_then_cancel_needs_an_explicit_pass() {
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    for cancel in [true, false] {
+        let (store, mut w) = Store::new(|| Ok(Setting::On));
+        edit(&mut w);
+        let owner = w.active_id().expect("owner");
+        let draft = durable(&mut w, &store);
+        let next = w.add_background(note("b"));
+        assert!(w.activate(next));
+        edit(&mut w);
+        assert!(w.activate(owner));
+        store.check(&mut w, CloseScope::Window);
+        let (mut flow, _) = question(&mut w);
+        assert!(matches!(
+            write(&mut w, &mut flow, settled()),
+            FileCompletion::Proceed(Continuation::Close)
+        ));
+        assert_eq!(w.finish_close(), CloseStep::Review(next));
+        assert!(w.activate(next));
+        assert_eq!(captured(&mut w, owner), Some(draft));
+        if cancel {
+            let (mut flow, request) = question(&mut w);
+            assert!(matches!(
+                flow.answer_leave(&mut w, request, CloseAnswer::Cancel),
+                Some(Transition::Stay)
+            ));
+            let reader = Keeper::start(store.root.join("drafts"), || Ok(Setting::On), || {})
+                .expect("reader");
+            assert!(
+                reader
+                    .list()
+                    .expect("list")
+                    .recv_timeout(WAIT)
+                    .expect("reply")
+                    .expect("listing")
+                    .ids
+                    .contains(&draft)
+            );
+            assert_eq!(captured(&mut w, owner), None);
+        } else {
+            discard(&mut w);
+            assert_eq!(w.finish_close(), CloseStep::Window);
+            let now = Instant::now();
+            store.wait(|| w.poll_removals(now).then_some(()));
+            drop(w);
+            store.restored(&[]);
+        }
+    }
+}
+
+#[test]
+fn a_newer_edit_unsettled_receipt_or_original_conflict_preserves_the_capture() {
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    for case in ["late", "unsettled", "missing", "changed", "writing"] {
+        let (store, mut w) = Store::new(|| Ok(Setting::On));
+        edit(&mut w);
+        let owner = w.active_id().expect("owner");
+        let draft = durable(&mut w, &store);
+        let undo = |w: &mut WindowSessions| {
+            let p = editor(w);
+            p.source_command(&p.source_input().expect("input"), SourceCommand::Undo)
+                .expect("undo");
+        };
+        match case {
+            "missing" | "changed" => {
+                compare(&mut w, case);
+                undo(&mut w);
+            }
+            "unsettled" => outstanding(&mut w),
+            "late" | "writing" => {
+                let mut flow = FileLifecycle::default();
+                if case == "writing" {
+                    undo(&mut w);
+                }
+                let job = flow.start_save(w.file_source()).expect("save");
+                let work = w.start_write(&mut flow, job).expect("write");
+                assert_eq!(captured(&mut w, owner), Some(draft));
+                if case == "late" {
+                    edit(&mut w);
+                }
+                assert!(matches!(
+                    w.deliver_write(&mut flow, work.execute(settled())),
+                    Some((_, FileCompletion::Saved))
+                ));
+                if case == "writing" {
+                    assert_eq!(captured(&mut w, owner), None);
+                    continue;
+                }
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(durable(&mut w, &store), draft);
+        let text = editor(&mut w).draft().expect("text").text().to_owned();
+        drop(w);
+        store.restored(&[&text]);
+    }
+}
+
+#[test]
+fn tab_discard_returns_immediately_but_the_window_waits_for_its_receipt() {
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let (release, gate) = mpsc::channel();
+    let (entered, blocked) = mpsc::channel();
+    let mut first = true;
+    let (store, mut w) = Store::new(move || {
+        if std::mem::take(&mut first) {
+            entered.send(()).expect("entered");
+            gate.recv_timeout(WAIT).expect("release");
+        }
+        Ok(Setting::On)
+    });
+    let owner = w.active_id().expect("note");
+    edit(&mut w);
+    blocked.recv_timeout(WAIT).expect("keeper stalled");
+    store.check(&mut w, CloseScope::Tab);
+    discard(&mut w);
+    assert_eq!(w.finish_close(), CloseStep::Removed(owner));
+    assert_eq!(w.take_discard_result(), None);
+    let check = store.check(&mut w, CloseScope::Window);
+    let now = Instant::now();
+    assert_eq!(w.poll_finish_close(check, now), Some(CloseStep::Window));
+    assert!(!w.poll_removals(now));
+    assert!(!w.poll_removals(now + Duration::from_secs(1)));
+    assert!(w.poll_removals(now + Duration::from_secs(2)));
+    assert!(w.is_terminal());
+    release.send(()).expect("resume");
+    store.events.recv_timeout(WAIT).expect("wake");
+}
+
+#[test]
+fn saving_a_copy_keeps_the_draft_when_the_original_write_is_unclear() {
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let (store, mut w) = Store::new(|| Ok(Setting::On));
+    edit(&mut w);
+    let owner = w.active_id().expect("owner");
+    let draft = durable(&mut w, &store);
+    let mut files = FILES;
+    let CheckedFiles::Fixture(ref mut f) = files.checked else {
+        unreachable!()
+    };
+    f.replace = |_, _, _| Err(SaveError::unclear(ErrorKind::StorageFull.into()).into());
+    f.probe = |path| {
+        if path == std::path::Path::new("a") {
+            Ok(DiskVersion::fixture(TEXT, 1))
+        } else {
+            Err(ErrorKind::NotFound.into())
+        }
+    };
+    f.create = |_, parts| Ok(DiskVersion::settled_fixture(unsettled(parts).text(), 2));
+    let mut flow = FileLifecycle::default();
+    assert!(matches!(
+        write(&mut w, &mut flow, files),
+        FileCompletion::Failed
+    ));
+    assert_eq!(captured(&mut w, owner), Some(draft));
+    let source = w.file_source();
+    let picker = flow.start_picker(FileKind::SaveAs, source).expect("picker");
+    let Some(PickerCompletion::Job(job)) =
+        flow.picked(picker, source, Ok::<_, ()>(Some("copy".into())))
+    else {
+        panic!("copy")
+    };
+    let work = w.start_write(&mut flow, job).expect("save copy");
+    assert!(matches!(
+        w.deliver_write(&mut flow, work.execute(files)),
+        Some((_, FileCompletion::Saved))
+    ));
+    assert!(w.active().expect("note").needs_confirmation());
+    assert_eq!(captured(&mut w, owner), Some(draft));
+    let text = editor(&mut w).draft().expect("text").text().to_owned();
+    drop(w);
+    store.restored(&[&text]);
+}
+
+#[test]
+fn terminal_table_refuses_new_work_and_drops_pending_replies() {
+    use pell_format_core::Format;
+    use pell_format_tabular::Delimited;
+    use pell_views::{
+        presentation::TableEdit,
+        surface::{
+            Builtin,
+            table::{Accepted, Order},
+        },
+    };
+    const CSV: &[Builtin] = &[Builtin::Delimited(&Delimited {
+        format: Format {
+            id: "csv",
+            extensions: &["csv"],
+        },
+        delimiter: b',',
+        quote: Some(b'"'),
+        alternates: b";",
+    })];
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    for rebuild in [true, false] {
+        let (store, mut w) = Store::new(|| Ok(Setting::On));
+        let path = store.root.join("rows.csv");
+        fs::write(&path, "name,size\na,1\nb,2\n").expect("fixture");
+        let table = || Files::native(CSV).open(path.clone()).expect("table").into();
+        w.replace_active(table());
+        let mut grid = w.active_table_mut().expect("grid");
+        grid.set_selected(Some((1, 0)));
+        let key = grid.surface_key();
+        let edit = w
+            .start_table_edit(key, TableEdit::Replace("edited".into()))
+            .expect("edit");
+        assert_eq!(
+            w.deliver_table_move(edit.run(|| false).expect("plan")),
+            Ok(true)
+        );
+        let index = w.table_work().expect("work").expect("index").execute();
+        if rebuild {
+            store.check(&mut w, CloseScope::Window);
+            discard(&mut w);
+            assert_eq!(w.finish_close(), CloseStep::Window);
+            assert!(matches!(w.table_work(), Ok(None)));
+            assert_eq!(w.deliver_table(index), Accepted::Dropped);
+            continue;
+        }
+        assert_eq!(w.deliver_table(index), Accepted::Visible);
+        let mut grid = w.active_table_mut().expect("rebuilt");
+        grid.set_selected(Some((1, 0)));
+        let surface = grid.surface_key();
+        let late = w
+            .start_table_edit(surface, TableEdit::Replace("late".into()))
+            .expect("edit")
+            .run(|| false)
+            .expect("plan");
+        let order = w
+            .active_table_mut()
+            .expect("grid")
+            .start_order(Order::default())
+            .expect("order")
+            .run(|| false)
+            .expect("reply");
+        store.check(&mut w, CloseScope::Window);
+        discard(&mut w);
+        assert_eq!(w.finish_close(), CloseStep::Window);
+        assert!(w.capture_table_move(surface).is_err());
+        assert!(w.active_table_mut().is_none());
+        assert_eq!(w.deliver_order(order), Accepted::Dropped);
+        assert!(w.deliver_table_move(late).is_err());
+    }
+}

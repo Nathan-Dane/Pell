@@ -362,13 +362,15 @@ a narrow one. A press on its margin closes Files only in a narrow window. Hiding
 Files always ends it.
 
 `sidebar::tree` draws the window's [Browser](#one-browser-per-window) and passes
-on keys, presses and accessibility actions. It keeps only the search field, one
-focus handle for the whole tree and the scroll position. Files, links and
-unavailable items are drawn without an action. It runs every job on a background
-worker and delivers every reply. The search field and the browser's filter stay
-the same text, including when a new location empties the filter. A keyboard
-move, a row that moved or a new number of visible rows brings the focused row
-into view. Other redraws leave the scroll position alone.
+on keys, presses and accessibility actions. It keeps the search field, one
+focus handle for the whole tree and the scroll position. Activating a file
+requests an open by row. Links and unavailable items have no action. The host
+runs each job on a background worker and delivers every reply.
+
+The search field and the browser's filter stay in sync, including when a new
+location empties the filter. A keyboard move, a row that moved or a new number
+of visible rows brings the focused row into view. Other redraws leave the
+scroll position alone.
 
 `sidebar::popup` owns the three menus inside Files, for sorting and browsing, for
 the folders to browse and for one folder. An open one takes input from everything
@@ -693,8 +695,9 @@ refused. `mark_open` is the exception. It also accepts a known entry that is hid
 or belongs to an earlier location still in the history, because a checked Open can
 finish after the window has moved on.
 
-Focus moves to a nearby row if its own row disappears. Selection does not move. The
-document opened from a row is recorded separately from both.
+Focus moves to a nearby row if its own row disappears. Selection does not move.
+Callers can use `mark_open` to record a document separately from both. The
+desktop resolves ownership on each open without recording a document on the row.
 
 Each request replaces the earlier one for its folder. A reply applies only if this
 browser started the job and the request is still current. Pickers, replies and

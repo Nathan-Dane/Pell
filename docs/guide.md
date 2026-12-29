@@ -229,9 +229,10 @@ Files cannot create, rename, move or delete files.
 
 Press a file to open it in a tab. If you already have it open, Pell returns to
 that tab with your edits and Undo history intact. While the file loads, focus
-stays in the list. If you move to another row or start searching, a new tab
-opens in the background. Otherwise the document takes focus and a sheet or
-full sidebar gives way.
+stays in the list. If you move to another row or start searching, Pell opens
+the file in a background tab only if it isn't already open. Your current tab
+stays selected.
+Otherwise the document takes focus and a sheet or full sidebar gives way.
 
 A row shows a name. If another file takes that name before Pell opens it,
 Pell reads the file there now. If the name disappears, Pell reports the

@@ -106,7 +106,8 @@ fn history(sessions: &WindowSessions) -> Option<[Control; 2]> {
         return None;
     };
     let mut actions = [view.undo, redo];
-    if !active_editor(sessions) {
+    if history::table_key(sessions).is_none_or(|key| sessions.table_history_authority(key).is_err())
+    {
         for action in &mut actions {
             action.activation = None;
         }

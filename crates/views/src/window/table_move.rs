@@ -23,6 +23,13 @@ impl WindowSessions {
         }
     }
 
+    /// Undo and Redo act on document history even when the current index
+    /// stopped early or a new display order is pending.
+    pub fn table_history_authority(&self, surface: SurfaceKey) -> Result<(), Rejection> {
+        self.table_editor(surface.open)?;
+        self.current_table_grid(surface).map(|_| ())
+    }
+
     /// The window owns writer and review admission. The current grid also
     /// needs a complete index and a settled projection for cell edits.
     pub fn table_edit_authority(&self, surface: SurfaceKey) -> Result<(), Rejection> {

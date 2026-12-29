@@ -579,6 +579,10 @@ impl FileError {
         }
     }
 
+    fn refused(error: std::io::Error) -> Self {
+        Self::publication(pell_actions::files::SaveError::Refused(error))
+    }
+
     fn write(kind: ErrorKind) -> Self {
         match SaveCause::from(kind) {
             SaveCause::NoSpace => Self::NoSpace,
@@ -1079,7 +1083,7 @@ impl WriteJob {
         checked
             .same_destination(bound, path)
             .map(|same| same || bound == path)
-            .map_err(|error| FileError::write(error.kind()))
+            .map_err(FileError::refused)
     }
 
     fn review(&self, checked: CheckedFiles, path: &Path, bound: bool) -> WriteResult {
@@ -1104,7 +1108,7 @@ impl WriteJob {
             Err(error) if error.kind() == ErrorKind::Unsupported => {
                 return Failed(FileError::UnsupportedTarget);
             }
-            Err(error) => return Failed(FileError::write(error.kind())),
+            Err(error) => return Failed(FileError::refused(error)),
         };
         // A probe supplies comparison text, but only the captured version
         // authorizes replacement of the bound destination.
@@ -1132,7 +1136,7 @@ impl WriteJob {
             }
             return match create(path, self.draft.text()) {
                 Ok(()) => Saved(None),
-                Err(error) => Failed(FileError::write(error.kind())),
+                Err(error) => Failed(FileError::refused(error)),
             };
         };
         let bound = if self.kind == FileKind::Save {

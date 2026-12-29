@@ -171,9 +171,9 @@ impl CheckedFiles {
     }
 
     /// Whether a new destination can be compared at all, apart from any tab.
-    fn check_target(self, path: &Path) -> io::Result<()> {
+    fn check_target(self, path: &Path) -> Result<(), SaveError> {
         match self {
-            Self::Native => save::check_target(path),
+            Self::Native => save::check_target(path).map_err(SaveError::Refused),
             #[cfg(feature = "test-support")]
             Self::Fixture(_) | Self::CreateOnly(_) => Ok(()),
         }
@@ -261,6 +261,26 @@ mod tests {
             .publish(Path::new(""), Some(&version), ("", document.content()))
             .execute();
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_as_reports_a_sharing_violation_on_the_chosen_target() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("chosen");
+        let _held = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&path)?;
+        let result = Resolution::new(&path, &[], Intent::Write { bound: None })
+            .execute(CheckedFiles::Native);
+        assert!(matches!(
+            result,
+            Err(ResolveError::Target(io::ErrorKind::ResourceBusy))
+        ));
+        Ok(())
     }
 
     #[test]

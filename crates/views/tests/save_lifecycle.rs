@@ -3048,3 +3048,30 @@ fn retry_after_denied_save_as_reports_only_a_copy_away_from_the_bound_file() {
         }
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn save_as_reports_busy_during_binding_and_review() {
+    for review in [false, true] {
+        let mut p = opened();
+        insert(&mut p, "mine ");
+        let mut files = FILES;
+        let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
+            unreachable!()
+        };
+        if review {
+            fixture.probe = |_| Err(io::Error::from_raw_os_error(33));
+        } else {
+            fixture.same_destination = |_, _| Err(io::Error::from_raw_os_error(32));
+        }
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let job = select(&mut flow, &p, if review { "bound" } else { "other" });
+        assert!(matches!(
+            flow.deliver_document(job.execute(files), &mut p),
+            Some(FileCompletion::Failed)
+        ));
+        assert_eq!(failure(&flow), Some(FileError::InUse));
+        assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+    }
+}

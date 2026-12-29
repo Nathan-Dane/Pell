@@ -470,9 +470,9 @@ fn worker_step<T>(step: impl FnOnce() -> T) -> Result<T, ()> {
 impl WriteResult {
     fn conflict(checked: CheckedFiles, path: &Path, bound_conflict: bool) -> Self {
         Self::Review {
-            disk: worker_step(|| Found::probe(checked, path))
+            disk: worker_step(|| Found::probe(checked, path).ok())
                 .ok()
-                .and_then(Result::ok)
+                .flatten()
                 .unwrap_or(Found::Unreadable),
             expected: None,
             bound_conflict,
@@ -616,6 +616,14 @@ impl FileError {
     }
 
     fn publication(error: pell_actions::files::SaveError) -> Self {
+        let classified = Self::classify(&error);
+        // A custom I/O error may panic on drop. Preserve the result already
+        // reported by Storage, particularly a possible publication.
+        let _ = worker_step(|| drop(error));
+        classified
+    }
+
+    fn classify(error: &pell_actions::files::SaveError) -> Self {
         if error.may_have_published() {
             Self::Unclear(error.kind().into())
         } else {
@@ -1226,6 +1234,7 @@ impl WriteJob {
             {
                 self.draft.found_missing =
                     bound && matches!(&result, Err(error) if error.kind() == ErrorKind::NotFound);
+                let _ = worker_step(|| drop(result));
                 return WriteResult::conflict(checked, path, bound);
             }
             return WriteResult::written(result, &mut self.draft);
@@ -1254,6 +1263,7 @@ impl WriteJob {
                     && !error.may_have_published()
                     && error.kind() == ErrorKind::AlreadyExists =>
             {
+                let _ = worker_step(|| drop(error));
                 match self.is_bound_destination(checked, path) {
                     Ok(bound) => self.review(checked, path, bound),
                     Err(error) => Failed(error),
@@ -1565,9 +1575,33 @@ mod stopped_writer {
         ));
     }
 
+    #[derive(Debug)]
+    struct DropError;
+
+    impl std::fmt::Display for DropError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("custom error")
+        }
+    }
+
+    impl std::error::Error for DropError {}
+
+    impl Drop for DropError {
+        fn drop(&mut self) {
+            panic!("custom error destructor");
+        }
+    }
+
     #[test]
     fn stopped_worker_delivers_once_and_preserves_known_outcomes_and_newer_text() {
-        for stop in ["preparation", "verification", "suggestion", "unclear"] {
+        for stop in [
+            "preparation",
+            "verification",
+            "suggestion",
+            "drop_refusal",
+            "drop_unclear",
+            "unclear",
+        ] {
             let mut p = Presenter::untitled();
             p.insert_source(&p.source_input().expect("source"), None, "one")
                 .expect("edit");
@@ -1588,6 +1622,21 @@ mod stopped_writer {
                 "verification" => {
                     STOP_BEFORE_VERIFY.set(true);
                     FileError::Unclear(SaveCause::Other(ErrorKind::Other))
+                }
+                "drop_refusal" => {
+                    f.create =
+                        |_, _| Err(std::io::Error::new(ErrorKind::PermissionDenied, DropError));
+                    FileError::Denied
+                }
+                "drop_unclear" => {
+                    f.create = |_, _| {
+                        Err(pell_actions::files::SaveError::unclear(std::io::Error::new(
+                            ErrorKind::StorageFull,
+                            DropError,
+                        ))
+                        .into())
+                    };
+                    FileError::Unclear(SaveCause::NoSpace)
                 }
                 "suggestion" => {
                     STOP_SUGGESTION.set(true);

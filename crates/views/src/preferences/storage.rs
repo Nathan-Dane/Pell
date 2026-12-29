@@ -19,11 +19,50 @@ pub fn change(
 
 /// Recoverable publication conflicts always require an explicit reread.
 pub fn failure_label(error: &ChangeError) -> &'static str {
-    use super::labels;
-    match error {
-        ChangeError::Stale => labels::STALE,
-        ChangeError::Busy => labels::BUSY,
-        ChangeError::Refused(_) => labels::READ_ONLY,
-        ChangeError::Io(_) => labels::SAVE_FAILED,
+    ProfileIssue::change(error).message()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileIssue {
+    Startup,
+    Retained,
+    Protected,
+    Stale,
+    Busy,
+    Save,
+}
+
+impl ProfileIssue {
+    pub fn change(error: &ChangeError) -> Self {
+        match error {
+            ChangeError::Stale => Self::Stale,
+            ChangeError::Busy => Self::Busy,
+            ChangeError::Refused(_) => Self::Protected,
+            ChangeError::Io(_) => Self::Save,
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        use super::labels;
+        match self {
+            Self::Startup => labels::READ_FAILED,
+            Self::Retained => labels::READ_RETAINED,
+            Self::Protected => labels::READ_ONLY,
+            Self::Stale => labels::STALE,
+            Self::Busy => labels::BUSY,
+            Self::Save => labels::SAVE_FAILED,
+        }
+    }
+
+    pub fn notice(self) -> &'static str {
+        use super::labels;
+        match self {
+            Self::Startup => labels::STARTUP_NOTICE,
+            Self::Retained => labels::RETAINED_NOTICE,
+            Self::Protected => labels::PROTECTED_NOTICE,
+            Self::Stale => labels::STALE_NOTICE,
+            Self::Busy => labels::BUSY_NOTICE,
+            Self::Save => labels::SAVE_NOTICE,
+        }
     }
 }

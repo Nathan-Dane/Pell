@@ -22,6 +22,7 @@ pub enum Target {
     Increase(RowId),
     ResetAll,
     Close,
+    Reload,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +61,7 @@ pub enum Effect<'a, T> {
     Refresh,
     ScrollToTop,
     Close,
+    Reload,
     /// Resolve immediately through the checked host path. Replace the catalog
     /// on any change to values or capabilities, including pending writes.
     Propose(&'a T),
@@ -67,6 +69,7 @@ pub enum Effect<'a, T> {
 }
 
 pub struct Navigation {
+    pub icon: PageIcon,
     pub destination: Destination,
     pub name: &'static str,
     pub changed: usize,
@@ -79,6 +82,8 @@ pub struct Section<'a> {
 }
 
 pub struct VisibleGroup<'a> {
+    pub heading: Option<&'static str>,
+    pub description: Option<&'static str>,
     pub id: GroupId,
     pub name: &'static str,
     pub rows: Vec<&'a Row>,
@@ -88,6 +93,7 @@ pub struct VisibleGroup<'a> {
 /// Changed is always last. Only active controls have offers, including while
 /// a menu is open. Row actions supply labels, never authority to bypass dispatch.
 pub struct Presentation<'a> {
+    pub preview: Option<PreviewKind>,
     pub navigation: Vec<Navigation>,
     pub selected: Destination,
     pub narrow: bool,
@@ -196,9 +202,11 @@ impl Presentation<'_> {
 
 pub struct Panel<T = Settings> {
     catalog: Catalog<T>,
+    search_text: HashMap<RowId, String>,
     generation: Arc<()>,
     selected: Destination,
     pending_destination: Option<Destination>,
+    pending_reload_focus: bool,
     narrow: bool,
     folded: bool,
     query: String,
@@ -224,7 +232,9 @@ impl<T> Panel<T> {
     pub fn new(catalog: Catalog<T>) -> Self {
         Self {
             selected: initial(&catalog),
+            search_text: prepare_search(&catalog),
             pending_destination: None,
+            pending_reload_focus: false,
             catalog,
             generation: Arc::new(()),
             narrow: false,
@@ -250,6 +260,10 @@ impl<T> Panel<T> {
     }
 
     fn refresh(&mut self, catalog: Catalog<T>, publication_pending: bool) {
+        // A pending reread withdraws Reload. Keep its identity only until
+        // completion or deliberate navigation, never its previous offer.
+        let follow_reload = self.pending_reload_focus || self.focus == Target::Reload;
+        self.pending_reload_focus = follow_reload && publication_pending;
         let retained = self.change_focus.take();
         let old = self.present();
         let row = self.focus.row();
@@ -260,6 +274,7 @@ impl<T> Panel<T> {
             retained.is_none() && matches!(self.focus, Target::Increase(_) | Target::Decrease(_));
         let anchor = retained.or_else(|| row.and_then(|id| old.row_focus(id)));
         let focused_selection = self.focus == Target::Page(self.selected);
+        self.search_text = prepare_search(&catalog);
         self.catalog = catalog;
         // A temporary fallback page is not a user selection.
         if let Some(destination) = self.pending_destination.take() {
@@ -280,6 +295,10 @@ impl<T> Panel<T> {
         self.popup = None;
         self.generation = Arc::new(());
         let next = self.present();
+        if follow_reload && next.offer(Target::Reload).is_some() {
+            self.focus = Target::Reload;
+            return;
+        }
         let offered = next.offer(self.focus).is_some();
         // Repeating a step must never redirect to another control.
         if stepping {
@@ -345,6 +364,8 @@ impl<T> Panel<T> {
     }
 
     pub fn present(&self) -> Presentation<'_> {
+        #[cfg(test)]
+        PROJECTIONS.set(PROJECTIONS.get() + 1);
         let query = self.query.to_lowercase();
         let words: Vec<_> = query.split_whitespace().collect();
         let searching = !words.is_empty();
@@ -354,11 +375,15 @@ impl<T> Panel<T> {
         let mut count = 0;
         let mut can_reset = true;
         let mut title = en::CHANGED;
+        let mut preview = None;
         for page in pages(&self.catalog) {
             let destination = Destination::Category(page.id);
             let active = destination == self.selected;
             if active {
                 title = page.name;
+                if !searching {
+                    preview = page.preview;
+                }
             }
             let mut overrides = 0;
             let mut groups = Vec::new();
@@ -370,7 +395,8 @@ impl<T> Panel<T> {
                         can_reset &= row.reset.is_some() && row.unavailable.is_none();
                     }
                     let visible = if searching {
-                        matches_query(page, group, row, &words)
+                        let text = &self.search_text[&row.id];
+                        words.iter().all(|word| text.contains(word))
                     } else {
                         active || (self.selected == Destination::Changed && row.changed)
                     };
@@ -381,6 +407,8 @@ impl<T> Panel<T> {
                 }
                 if !rows.is_empty() {
                     groups.push(VisibleGroup {
+                        heading: group.heading,
+                        description: group.description,
                         id: group.id,
                         name: group.name,
                         rows,
@@ -396,12 +424,14 @@ impl<T> Panel<T> {
             }
             changed += overrides;
             navigation.push(Navigation {
+                icon: page.icon,
                 destination,
                 name: page.name,
                 changed: overrides,
             });
         }
         navigation.push(Navigation {
+            icon: PageIcon::Changed,
             destination: Destination::Changed,
             name: en::CHANGED,
             changed,
@@ -414,6 +444,7 @@ impl<T> Panel<T> {
             && (self.catalog.reset_all.is_some() || can_reset);
         let stops = focus::stops(self, &navigation, &sections, reset_all);
         Presentation {
+            preview,
             navigation,
             selected: self.selected,
             narrow: self.narrow,
@@ -450,22 +481,42 @@ impl Panel<Settings> {
     }
 }
 
-fn matches_query(page: &Page, group: &Group, row: &Row, words: &[&str]) -> bool {
-    let mut labels = vec![page.name, group.name, row.name];
-    labels.extend_from_slice(row.aliases);
-    match &row.control {
-        Control::Choice(options) | Control::Menu(options) => {
-            labels.extend(options.iter().map(|o| o.label))
+#[cfg(test)]
+thread_local! {
+    static PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn prepare_search<T>(catalog: &Catalog<T>) -> HashMap<RowId, String> {
+    let mut index = HashMap::new();
+    for page in pages(catalog) {
+        for group in &page.groups {
+            for row in &group.rows {
+                #[cfg(test)]
+                PREPARATIONS.set(PREPARATIONS.get() + 1);
+                let mut labels = vec![page.name, group.name, row.name];
+                labels.extend(group.heading);
+                labels.extend(group.description);
+                labels.extend_from_slice(row.aliases);
+                match &row.control {
+                    Control::Choice(options) | Control::Menu(options) => {
+                        labels.extend(options.iter().map(|o| o.label))
+                    }
+                    Control::Description { text, .. } => labels.push(text),
+                    Control::Stepper { unit, .. } => labels.push(unit),
+                    Control::Switch { .. } => {}
+                }
+                index.insert(row.id, labels.join(" ").to_lowercase());
+            }
         }
-        Control::Description { text, .. } => labels.push(text),
-        Control::Stepper { unit, .. } => labels.push(unit),
-        Control::Switch { .. } => {}
     }
-    let text = labels.join(" ").to_lowercase();
-    words.iter().all(|word| text.contains(word))
+    index
 }
 
 mod focus;
+
+#[cfg(test)]
+mod workload;
 
 #[cfg(test)]
 impl Presentation<'_> {

@@ -216,7 +216,7 @@ impl RowLook {
         } else {
             (face.fill, face.hover, face.pressed, face.hover)
         };
-        let edge = (current && !troubled && high_contrast(p))
+        let edge = (current && high_contrast(p))
             .then(|| p.theme.border(BorderRole::Entity))
             .flatten();
         Self {
@@ -2283,7 +2283,10 @@ mod tests {
             assert_eq!(current.fill.rgb, p.accent_soft);
             assert_eq!([current.ink, current.icon, current.mark], [warning; 3]);
             assert_eq!([plain.ink, plain.icon, plain.mark], [warning; 3]);
-            assert_eq!((current.edge, current.selected), (None, None));
+            let edge = high_contrast(p).then(|| p.theme.border(BorderRole::Entity));
+            assert_eq!(current.edge, edge.flatten());
+            assert_eq!(current.edge.is_some(), high_contrast(p));
+            assert_eq!((plain.edge, current.selected), (None, None));
             assert!(contrast_ratio(warning, p.accent_soft) >= 4.5);
         }
         assert_eq!(accents.len(), 10, "five accents, light and dark");

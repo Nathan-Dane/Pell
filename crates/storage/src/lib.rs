@@ -2,6 +2,7 @@
 
 pub mod draft;
 mod handle;
+pub mod history;
 pub mod inspection;
 pub mod listing;
 pub mod save;

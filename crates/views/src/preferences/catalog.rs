@@ -36,194 +36,295 @@ impl Catalog {
         let mut catalog = Self {
             pages: vec![],
             bindings: vec![],
-            reset_all: unavailable.is_none().then(|| Settings {
-                transparency: if show_transparency {
-                    TransparencyChoice::default()
-                } else {
-                    settings.transparency
-                },
-                ..Settings::default()
-            }),
+            reload: false,
+            reset_all: None,
         };
-        let mut appearance = vec![
-            catalog.options(
-                row("theme", en::THEME, unavailable),
-                settings.theme,
-                &[
-                    (ThemeChoice::FollowSystem, "follow-system", en::SYSTEM),
-                    (ThemeChoice::Light, "light", en::LIGHT),
-                    (ThemeChoice::Dark, "dark", en::DARK),
-                ],
-                |theme| Settings { theme, ..settings },
-            ),
-            catalog.options(
-                Row {
-                    aliases: en::ALIASES,
-                    help: Some(en::HELP),
-                    ..row("contrast", en::CONTRAST, unavailable)
-                },
-                settings.contrast,
-                &[
-                    (ContrastChoice::FollowSystem, "follow-system", en::FOLLOW),
-                    (ContrastChoice::AlwaysOn, "always-on", en::ALWAYS),
-                ],
-                |contrast| Settings {
-                    contrast,
-                    ..settings
-                },
-            ),
-        ];
-        if show_transparency {
-            let forced = increased || settings.contrast == ContrastChoice::AlwaysOn;
-            let mut transparency = row("transparency", en::TRANSPARENCY, unavailable);
-            transparency.help = Some(en::TRANSPARENCY_HELP);
-            if forced {
-                transparency.unavailable = unavailable.or(Some(en::FORCED_SOLID));
+        let forced = increased || settings.contrast == ContrastChoice::AlwaysOn;
+        let mut reset = settings;
+
+        // Bind identity, stored value, proposal and reset to the same field.
+        // Destructuring checks that each field is declared exactly once.
+        macro_rules! rows {
+            ($($field:ident: $spec:expr),+ $(,)?) => {
+                let Settings { $($field),+ } = settings;
+                $(let $field = {
+                    let spec = $spec;
+                    spec.supported.then(|| {
+                        reset.$field = Settings::default().$field;
+                        spec.project(
+                            &mut catalog,
+                            RowId(Settings::KEYS.$field),
+                            unavailable,
+                            $field,
+                            |value| Settings { $field: value, ..settings },
+                        )
+                    })
+                };)+
             }
-            let mut transparency = catalog.options(
-                transparency,
-                if forced {
-                    TransparencyChoice::AlwaysSolid
-                } else {
-                    settings.transparency
-                },
-                &[
-                    (
-                        TransparencyChoice::FollowSystem,
-                        "follow-system",
-                        en::SYSTEM,
-                    ),
-                    (TransparencyChoice::AlwaysSolid, "always-solid", en::REDUCED),
-                ],
-                |transparency| Settings {
-                    transparency,
-                    ..settings
-                },
-            );
-            // Changed reflects the stored preference even while contrast
-            // holds the control at Reduced.
-            transparency.changed = settings.transparency != TransparencyChoice::default();
-            appearance.push(transparency);
         }
-        let spacing = catalog.options(
-            row("line_spacing", en::LINE_SPACING, unavailable),
-            settings.line_spacing,
-            &[
-                (LineSpacing::Compact, "compact", en::COMPACT),
-                (LineSpacing::Standard, "standard", en::STANDARD),
-                (LineSpacing::Relaxed, "relaxed", en::RELAXED),
-            ],
-            |line_spacing| Settings {
-                line_spacing,
-                ..settings
-            },
-        );
-        let counts = catalog.options(
-            row("status_counts", en::STATUS_COUNTS, unavailable),
-            settings.status_counts,
-            &[
-                (
-                    StatusCounts::WordsAndCharacters,
-                    "words-and-characters",
-                    en::WORDS_AND_CHARACTERS,
-                ),
-                (StatusCounts::Words, "words", en::WORDS),
-                (StatusCounts::Hidden, "hidden", en::HIDDEN),
-            ],
-            |status_counts| Settings {
-                status_counts,
-                ..settings
-            },
-        );
-        let mut folders = row("folders_first", en::FOLDERS_FIRST, unavailable);
-        folders.help = Some(en::FOLDERS_HELP);
-        folders.changed = settings.folders_first;
-        let on = settings.folders_first;
-        let next = Settings {
-            folders_first: !on,
-            ..settings
-        };
-        folders.preview = Some(Preview::Files {
-            description: if on { en::ON } else { en::OFF },
-        });
-        folders.control = Control::Switch {
-            on,
-            toggle: unavailable
-                .is_none()
-                .then(|| catalog.bind(folders.id, folders.name.into(), next)),
-        };
-        if on && unavailable.is_none() {
-            folders.reset = Some(catalog.bind(folders.id, en::reset(folders.name, en::OFF), next));
+
+        rows! {
+            theme: options(en::THEME, Preview::appearance, Control::Choice,
+                ThemeChoice::ALL, ThemeChoice::id, |value| match value {
+                    ThemeChoice::FollowSystem => en::SYSTEM,
+                    ThemeChoice::Light => en::LIGHT,
+                    ThemeChoice::Dark => en::DARK,
+                }),
+            contrast: options(en::CONTRAST, Preview::appearance, Control::Choice,
+                ContrastChoice::ALL, ContrastChoice::id, |value| match value {
+                    ContrastChoice::FollowSystem => en::FOLLOW,
+                    ContrastChoice::AlwaysOn => en::ALWAYS,
+                }).help(en::HELP).aliases(en::ALIASES),
+            transparency: options(en::TRANSPARENCY, Preview::appearance, Control::Choice,
+                TransparencyChoice::ALL, TransparencyChoice::id, |value| match value {
+                    TransparencyChoice::FollowSystem => en::SYSTEM,
+                    TransparencyChoice::AlwaysSolid => en::REDUCED,
+                }).help(en::TRANSPARENCY_HELP).supported(show_transparency)
+                  .held(forced.then_some((TransparencyChoice::AlwaysSolid, en::FORCED_SOLID))),
+            line_spacing: options(en::LINE_SPACING, Preview::reading, Control::Choice,
+                LineSpacing::ALL, LineSpacing::id, |value| match value {
+                    LineSpacing::Compact => en::COMPACT,
+                    LineSpacing::Standard => en::STANDARD,
+                    LineSpacing::Relaxed => en::RELAXED,
+                }),
+            status_counts: options(en::STATUS_COUNTS, Preview::reading, Control::Menu,
+                StatusCounts::ALL, StatusCounts::id, |value| match value {
+                    StatusCounts::WordsAndCharacters => en::WORDS_AND_CHARACTERS,
+                    StatusCounts::Words => en::WORDS,
+                    StatusCounts::Hidden => en::HIDDEN,
+                }),
+            folders_first: switch(en::FOLDERS_FIRST, |description| Preview::Files { description })
+                .help(en::FOLDERS_HELP),
         }
+
+        catalog.reset_all = unavailable.is_none().then_some(reset);
         catalog.pages = vec![
-            page("appearance", en::APPEARANCE, appearance),
-            page("reading", en::READING, vec![spacing, counts]),
-            page("files", en::FILES, vec![folders]),
+            page(
+                "appearance",
+                en::APPEARANCE,
+                PageIcon::Appearance,
+                Some(PreviewKind::Workspace),
+                vec![group(
+                    "appearance",
+                    en::APPEARANCE,
+                    None,
+                    None,
+                    [theme, contrast, transparency],
+                )],
+            ),
+            page(
+                "reading",
+                en::READING,
+                PageIcon::Reading,
+                Some(PreviewKind::Workspace),
+                vec![group(
+                    "reading",
+                    en::READING,
+                    None,
+                    None,
+                    [line_spacing, status_counts],
+                )],
+            ),
+            page(
+                "files",
+                en::FILES,
+                PageIcon::Files,
+                Some(PreviewKind::Workspace),
+                vec![group("files", en::FILES, None, None, [folders_first])],
+            ),
         ];
         catalog
     }
-
-    fn options<T: Copy + Default + Eq>(
-        &mut self,
-        mut row: Row,
-        current: T,
-        values: &[(T, &'static str, &'static str)],
-        proposal: impl Fn(T) -> Settings,
-    ) -> Row {
-        row.changed = current != T::default();
-        let mut choices = Vec::new();
-        for &(value, id, label) in values {
-            let selected = value == current;
-            if selected {
-                row.preview = Some(match row.id.0 {
-                    "line_spacing" | "status_counts" => Preview::Reading { description: label },
-                    _ => Preview::Appearance { description: label },
-                });
-            }
-            if value == T::default() && row.changed && row.unavailable.is_none() {
-                row.reset = Some(self.bind(row.id, en::reset(row.name, label), proposal(value)));
-            }
-            let select = (!selected && row.unavailable.is_none())
-                .then(|| self.bind(row.id, en::select(row.name, label), proposal(value)));
-            choices.push(Choice {
-                id: OptionId(id),
-                label,
-                selected,
-                select,
-            });
-        }
-        row.control = if row.id.0 == "status_counts" {
-            Control::Menu(choices)
-        } else {
-            Control::Choice(choices)
-        };
-        row
-    }
 }
 
-fn row(id: &'static str, name: &'static str, unavailable: Option<&'static str>) -> Row {
-    Row {
-        id: RowId(id),
-        name,
-        aliases: &[],
-        help: None,
-        scope: Scope::Global,
-        unavailable,
-        changed: false,
-        reset: None,
-        preview: None,
-        control: Control::Choice(vec![]),
-    }
-}
+type Text = &'static str;
 
-fn page(id: &'static str, name: &'static str, rows: Vec<Row>) -> Page {
+fn page(
+    id: Text,
+    name: Text,
+    icon: PageIcon,
+    preview: Option<PreviewKind>,
+    groups: Vec<Group>,
+) -> Page {
     Page {
         id: PageId(id),
         name,
-        groups: vec![Group {
-            id: GroupId(id),
+        icon,
+        preview,
+        groups,
+    }
+}
+
+fn group(
+    id: Text,
+    name: Text,
+    heading: Option<Text>,
+    description: Option<Text>,
+    rows: impl IntoIterator<Item = Option<Row>>,
+) -> Group {
+    Group {
+        id: GroupId(id),
+        name,
+        heading,
+        description,
+        rows: rows.into_iter().flatten().collect(),
+    }
+}
+
+impl Preview {
+    fn appearance(description: Text) -> Self {
+        Self::Appearance { description }
+    }
+    fn reading(description: Text) -> Self {
+        Self::Reading { description }
+    }
+}
+
+struct Spec<T: 'static> {
+    name: Text,
+    aliases: &'static [Text],
+    help: Option<Text>,
+    supported: bool,
+    held: Option<(T, Text)>,
+    preview: fn(Text) -> Preview,
+    label: fn(T) -> Text,
+    control: Editor<T>,
+}
+
+enum Editor<T: 'static> {
+    Options {
+        render: fn(Vec<Choice>) -> Control,
+        values: &'static [T],
+        id: fn(T) -> Text,
+    },
+    Switch {
+        on: fn(T) -> bool,
+        toggle: fn(T) -> T,
+    },
+}
+
+fn options<T>(
+    name: Text,
+    preview: fn(Text) -> Preview,
+    render: fn(Vec<Choice>) -> Control,
+    values: &'static [T],
+    id: fn(T) -> Text,
+    label: fn(T) -> Text,
+) -> Spec<T> {
+    Spec::new(name, preview, label, Editor::Options { render, values, id })
+}
+
+fn switch(name: Text, preview: fn(Text) -> Preview) -> Spec<bool> {
+    Spec::new(
+        name,
+        preview,
+        |on| if on { en::ON } else { en::OFF },
+        Editor::Switch {
+            on: |value| value,
+            toggle: |value| !value,
+        },
+    )
+}
+
+impl<T: 'static> Spec<T> {
+    fn new(
+        name: Text,
+        preview: fn(Text) -> Preview,
+        label: fn(T) -> Text,
+        control: Editor<T>,
+    ) -> Self {
+        Self {
             name,
-            rows,
-        }],
+            aliases: &[],
+            help: None,
+            supported: true,
+            held: None,
+            preview,
+            label,
+            control,
+        }
+    }
+
+    fn help(mut self, help: Text) -> Self {
+        self.help = Some(help);
+        self
+    }
+    fn aliases(mut self, aliases: &'static [Text]) -> Self {
+        self.aliases = aliases;
+        self
+    }
+    fn supported(mut self, supported: bool) -> Self {
+        self.supported = supported;
+        self
+    }
+    fn held(mut self, held: Option<(T, Text)>) -> Self {
+        self.held = held;
+        self
+    }
+
+    fn project(
+        self,
+        catalog: &mut Catalog,
+        id: RowId,
+        unavailable: Option<Text>,
+        stored: T,
+        proposal: impl Fn(T) -> Settings,
+    ) -> Row
+    where
+        T: Copy + Default + Eq,
+    {
+        let current = self.held.map_or(stored, |(value, _)| value);
+        let unavailable = unavailable.or(self.held.map(|(_, reason)| reason));
+        let changed = stored != T::default();
+        let reset = (changed && unavailable.is_none()).then(|| {
+            catalog.bind(
+                id,
+                en::reset(self.name, (self.label)(T::default())),
+                proposal(T::default()),
+            )
+        });
+        let control = match self.control {
+            Editor::Options {
+                render,
+                values,
+                id: option_id,
+            } => render(
+                values
+                    .iter()
+                    .map(|&value| {
+                        let selected = value == current;
+                        let label = (self.label)(value);
+                        let select = (!selected && unavailable.is_none()).then(|| {
+                            catalog.bind(id, en::select(self.name, label), proposal(value))
+                        });
+                        Choice {
+                            id: OptionId(option_id(value)),
+                            label,
+                            selected,
+                            select,
+                            unavailable,
+                        }
+                    })
+                    .collect(),
+            ),
+            Editor::Switch { on, toggle } => Control::Switch {
+                on: on(current),
+                toggle: unavailable
+                    .is_none()
+                    .then(|| catalog.bind(id, self.name.into(), proposal(toggle(current)))),
+            },
+        };
+        Row {
+            id,
+            name: self.name,
+            aliases: self.aliases,
+            help: self.help,
+            scope: Scope::Global,
+            unavailable,
+            changed,
+            reset,
+            preview: Some((self.preview)((self.label)(current))),
+            control,
+        }
     }
 }

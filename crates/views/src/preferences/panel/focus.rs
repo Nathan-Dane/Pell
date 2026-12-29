@@ -68,7 +68,9 @@ pub(super) fn stops<'a, T>(
             super::Control::Choice(options) | super::Control::Menu(options) => {
                 let menu = row.control.is_menu(panel.folded);
                 if menu && panel.popup != Some(Control(id)) {
-                    if options.iter().any(|o| o.select.is_some())
+                    if options
+                        .iter()
+                        .any(|o| o.select.is_some() && o.unavailable.is_none())
                         && let Some(current) = options.iter().find(|o| o.selected)
                     {
                         stops.push(
@@ -86,7 +88,9 @@ pub(super) fn stops<'a, T>(
                         stops.push(
                             Stop::named(target, en::select(row.name, option.label)).primary(),
                         );
-                    } else if let Some(action) = &option.select {
+                    } else if option.unavailable.is_none()
+                        && let Some(action) = &option.select
+                    {
                         stops.push(Stop::bound(target, action));
                     }
                 }
@@ -121,6 +125,9 @@ pub(super) fn stops<'a, T>(
         stops.push(Stop::named(ResetAll, en::RESET_ALL));
     }
     stops.push(Stop::named(Close, en::CLOSE));
+    if panel.catalog.reload {
+        stops.push(Stop::named(Reload, en::RELOAD));
+    }
     stops
 }
 
@@ -147,7 +154,11 @@ impl Presentation<'_> {
             })
     }
 
-    pub(super) fn primary(&self, id: RowId) -> Option<Target> {
+    pub fn first_primary(&self) -> Option<Target> {
+        self.stops.iter().find(|s| s.primary).map(|s| s.target)
+    }
+
+    pub fn primary(&self, id: RowId) -> Option<Target> {
         self.stops
             .iter()
             .find(|s| s.primary && s.target.row() == Some(id))
@@ -166,7 +177,7 @@ impl Presentation<'_> {
                     Page(self.selected)
                 })
             } else {
-                self.stops.iter().find(|s| s.primary).map(|s| s.target)
+                self.first_primary()
             };
         }
         let tab = matches!(direction, Next | Previous);
@@ -204,7 +215,7 @@ impl Presentation<'_> {
                         current == s.target
                     }
                     Choice(..) | Decrease(_) | Increase(_) => s.primary,
-                    _ => tab || !matches!(s.target, Search | Clear | Selector | Close),
+                    _ => tab || !matches!(s.target, Search | Clear | Selector | Close | Reload),
                 }
             })
             .map(|s| s.target)
@@ -268,6 +279,7 @@ impl<T> Panel<T> {
             }
             Event::Activate => match target {
                 Close => effect = Effect::Close,
+                Reload => effect = Effect::Reload,
                 Clear => {
                     self.query.clear();
                     focus = Search;
@@ -320,6 +332,7 @@ impl<T> Panel<T> {
         }
         if !keep_focus {
             self.pending_destination = None;
+            self.pending_reload_focus = false;
             self.change_focus = change_focus;
         }
         self.focus = focus;

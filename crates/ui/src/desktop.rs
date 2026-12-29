@@ -53,6 +53,7 @@ struct NativeState {
     rebuild: crate::content::table::Rebuild,
     scroll: ScrollHandle,
     byte_metrics: crate::content::ByteMetrics,
+    attention: frame::status::Attention,
 }
 
 impl NativeState {
@@ -60,10 +61,12 @@ impl NativeState {
         &mut self,
         scroll: &mut ScrollHandle,
         byte_metrics: &mut crate::content::ByteMetrics,
+        attention: &mut frame::status::Attention,
         viewport: impl FnOnce(&mut editor::SavedViewport),
     ) {
         std::mem::swap(&mut self.scroll, scroll);
         std::mem::swap(&mut self.byte_metrics, byte_metrics);
+        std::mem::swap(&mut self.attention, attention);
         viewport(&mut self.viewport);
     }
 }
@@ -73,6 +76,7 @@ pub(super) struct Tabs {
     pub(super) checking: Option<super::close::Checking>,
     styles: styles::State,
     pub(super) byte_metrics: crate::content::ByteMetrics,
+    pub(super) attention: frame::status::Attention,
     /// Native state of every inactive tab. `WindowSessions` alone owns their order.
     parked: HashMap<OpenId, NativeState>,
     recent: Vec<PathBuf>,
@@ -251,9 +255,12 @@ impl Host {
     fn exchange(&mut self, mut native: NativeState) -> NativeState {
         self.rebuild.unmount(self.table.take());
         std::mem::swap(&mut self.rebuild, &mut native.rebuild);
-        native.exchange(&mut self.scroll, &mut self.tabs.byte_metrics, |viewport| {
-            self.editor.exchange(viewport)
-        });
+        native.exchange(
+            &mut self.scroll,
+            &mut self.tabs.byte_metrics,
+            &mut self.tabs.attention,
+            |viewport| self.editor.exchange(viewport),
+        );
         native
     }
 
@@ -3685,9 +3692,12 @@ mod tests {
     fn native_state_follows_its_tab_and_retires_with_it() {
         // Stand in for the fields `Host` mounts, which need a window to build.
         fn mount(mounted: &mut NativeState, mut next: NativeState) -> NativeState {
-            next.exchange(&mut mounted.scroll, &mut mounted.byte_metrics, |viewport| {
-                std::mem::swap(viewport, &mut mounted.viewport)
-            });
+            next.exchange(
+                &mut mounted.scroll,
+                &mut mounted.byte_metrics,
+                &mut mounted.attention,
+                |viewport| std::mem::swap(viewport, &mut mounted.viewport),
+            );
             next
         }
         let at = |y| gpui::point(px(0.), px(y));
@@ -3699,6 +3709,10 @@ mod tests {
         mounted.scroll.set_offset(gpui::point(px(-87.), px(-40.)));
         mounted.byte_metrics = crate::content::ByteMetrics::fixture(first, px(850.));
 
+        let warning = Some(("Nothing inserted.", 1));
+        assert_eq!(mounted.attention.live(warning, false), Some(1));
+        assert_eq!(mounted.attention.live(None, true), None);
+
         // A new tab starts clean and leaves the previous state parked.
         let second = workspace.add(untitled());
         let outgoing = mount(&mut mounted, NativeState::default());
@@ -3706,6 +3720,7 @@ mod tests {
         assert_eq!(mounted.viewport.offset, at(0.));
         assert_eq!(mounted.scroll.offset(), at(0.));
         assert_eq!(mounted.byte_metrics.width(), None);
+        assert_eq!(mounted.attention.live(warning, false), Some(1));
         mounted.viewport.offset = at(7.);
         mounted.viewport.follow = true;
         mounted.scroll.set_offset(at(-9.));
@@ -3719,6 +3734,7 @@ mod tests {
         assert!(!mounted.viewport.follow);
         assert_eq!(mounted.scroll.offset(), gpui::point(px(-87.), px(-40.)));
         assert_eq!(mounted.byte_metrics.width(), Some(px(850.)));
+        assert_eq!(mounted.attention.live(warning, false), None);
 
         // Closing the mounted tab restores its successor and keeps nothing else.
         crate::close::checked_close(&mut workspace, pell_views::operations::CloseScope::Tab);
@@ -3730,6 +3746,7 @@ mod tests {
         assert!(mounted.viewport.follow);
         assert_eq!(mounted.scroll.offset(), at(-9.));
         assert_eq!(mounted.byte_metrics.width(), Some(px(515.)));
+        assert_eq!(mounted.attention.live(warning, false), Some(1));
         assert!(tabs.parked.is_empty());
     }
 

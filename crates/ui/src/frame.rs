@@ -259,19 +259,43 @@ impl Host {
             Some(text) => Some((text, self.background_icon())),
             None => status.map(|text| (text, Icon::Info)),
         };
+        let sheet = self.sheet_open();
+        let table_backdrop =
+            table.is_some() && (self.dialog.is_some() || self.file_lifecycle.review().is_some());
+        let visibility = status::Visibility::new(
+            self.panel.is_some(),
+            self.showing_document_details(),
+            sheet || self.dialog.is_some() || table_backdrop,
+        );
+        let attention = file_feedback.is_some() || view.status_is_refusal || view.near_limit;
+        let live = if cfg!(target_os = "macos") {
+            let current = feedback.filter(|_| attention).map(|(text, _)| {
+                let serial = if file_feedback.is_some() {
+                    self.save_refusal()
+                        .filter(|failure| failure.message() == text)
+                        .map(|failure| failure.id)
+                } else {
+                    presenter.refusal_serial()
+                };
+                (text, serial.unwrap_or_default())
+            });
+            self.tabs.attention.live(current, visibility.covered())
+        } else {
+            (attention && !visibility.panel_cover).then_some(0)
+        };
         let (lower, status_island) = status::layout(
             window,
             p,
             (feedback, notice),
-            file_feedback.is_some() || view.status_is_refusal || view.near_limit,
+            attention,
             metrics,
             status::StatusPane {
                 counts: self.settings().status_counts,
                 layer: layer.clone(),
                 width: pane.width(),
                 source: lines.is_none() && table.is_none(),
-                // Document details leaves the row it explains in place.
-                sheet_open: self.panel.is_some() && !self.showing_document_details(),
+                sheet_open: visibility.panel_cover,
+                live,
             },
             details,
         );
@@ -283,7 +307,7 @@ impl Host {
         );
         insets.leading = px(pane.start);
         insets.clear_top(obstruction);
-        if table.is_some() && (self.dialog.is_some() || self.file_lifecycle.review().is_some()) {
+        if table_backdrop {
             let body = self.desktop_grid(p, insets.start, lower, window, cx);
             return (
                 content::mount(content_layer("document-backdrop", p), pane, body, None),
@@ -321,7 +345,6 @@ impl Host {
         }
         // A sheet shows the file messages itself and covers the rest, which
         // screen readers must not reach either.
-        let sheet = self.sheet_open();
         let body = if table.is_some() {
             self.note_focus = None;
             self.desktop_grid(p, insets.start, lower, window, cx)

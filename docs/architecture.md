@@ -1058,8 +1058,9 @@ UI paints the grid beneath the floating panel or sheet to the window edges.
 Input and scrolling use the smaller viewport. Artwork sits beneath selection
 and text. A new pick blends from the last presented artwork for 160 ms with
 at most eight prior layers. Changing pieces retires incompatible rules.
-Rule patterns, geometry, hit testing and values use the current target
-throughout. Replay both input events and presented frames when
+Rule patterns and thickness, hit geometry and values switch to the target
+on the first frame. Removed rules keep their prior geometry while fading
+on compatible pieces. Replay both input events and presented frames when
 testing an interruption. Input times alone cannot identify the visible blend.
 Reduced motion skips the blend.
 

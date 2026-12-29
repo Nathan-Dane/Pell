@@ -745,10 +745,7 @@ fn live_blur_keeps_geometry_and_respects_high_contrast_without_a_bound() {
         for role in ROLES {
             let solid = theme.surface(role);
             let glass = theme.blurred_surface(role);
-            if matches!(
-                role,
-                SurfaceRole::Island | SurfaceRole::Window | SurfaceRole::Space
-            ) {
+            if matches!(role, SurfaceRole::Island | SurfaceRole::Window) {
                 assert!(glass.backdrop.is_some());
                 assert!(glass.fill.alpha < 1.);
                 assert_eq!(
@@ -967,31 +964,21 @@ fn assert_files_controls(theme: Theme, parent: u32) {
 }
 
 #[test]
-fn a_docked_sidebar_shows_the_desktop_through_the_window_tint_and_stays_readable() {
+fn files_resting_color_is_independent_of_width_desktop_and_filter_availability() {
     for scheme in [ColorScheme::Light, ColorScheme::Dark] {
         let theme = Theme {
             scheme,
             ..Theme::default()
         };
         let solid = theme.surface(SurfaceRole::Space);
-        let glass = theme.blurred_surface(SurfaceRole::Space);
-        assert_eq!(glass.fill.rgb, solid.fill.rgb);
-        let window = theme.blurred_surface(SurfaceRole::Window).fill;
-        let [black, white] = [0, 0xffffff].map(|desktop| {
-            let parents = composite_variants(window, desktop);
-            for parent in parents {
-                for face in composite_variants(glass.fill, parent) {
-                    assert_files_controls(theme, face);
-                }
-            }
-            composite(glass.fill, parents[0])
-        });
-        for shift in [0_u32, 8, 16] {
-            let channel = |rgb: u32| (rgb >> shift) & 255;
-            assert!(channel(white) - channel(black) >= 8);
-            // Whatever is behind the window, the face stays near its solid tone.
-            for face in [black, white] {
-                assert!(channel(face).abs_diff(channel(solid.fill.rgb)) <= 20);
+        for role in [SurfaceRole::Space, SurfaceRole::SpaceSheet] {
+            assert_eq!(theme.surface(role), solid);
+            assert_eq!(theme.blurred_surface(role), solid);
+            let local = theme.local_surface(role).expect("filtered Files");
+            assert_eq!(local.clear, solid.fill);
+            for blank in composite_variants(local.recipe.fill, theme.palette().paper) {
+                assert_eq!(blank, solid.fill.rgb);
+                assert_files_controls(theme, blank);
             }
         }
     }
@@ -1000,13 +987,12 @@ fn a_docked_sidebar_shows_the_desktop_through_the_window_tint_and_stays_readable
 #[test]
 fn files_backgrounds_brighten_only_the_sidebar_and_protect_pressed_rows() {
     use SurfaceRole::*;
-    for (scheme, rgb, panel, alpha, native, bound) in [
+    for (scheme, rgb, panel, alpha, bound) in [
         (
             ColorScheme::Light,
             0xffffff,
             0xebebeb,
             0.80,
-            0.50,
             Underlay::Light { min_channel: 192 },
         ),
         (
@@ -1014,7 +1000,6 @@ fn files_backgrounds_brighten_only_the_sidebar_and_protect_pressed_rows() {
             0x292929,
             0x202020,
             0.78,
-            0.60,
             Underlay::Dark { max_channel: 64 },
         ),
     ] {
@@ -1031,14 +1016,13 @@ fn files_backgrounds_brighten_only_the_sidebar_and_protect_pressed_rows() {
             assert_eq!(theme.surface(role).fill, Color::opaque(panel));
             assert_eq!(glass.surface(role).fill, Color::new(panel, alpha));
         }
-        assert_eq!(theme.blurred_surface(Space).fill, Color::new(rgb, native));
         for role in [Space, SpaceSheet] {
             assert_eq!(theme.surface(role).fill, Color::opaque(rgb));
             assert_eq!(glass.surface(role).fill, Color::new(rgb, alpha));
             let local = theme.local_surface(role).expect("filtered Files");
             let (bounded, filtered) = match scheme {
-                ColorScheme::Light => (0xc0c0c0, 0xbebebe),
-                ColorScheme::Dark => (0x404040, 0x5b5b5b),
+                ColorScheme::Light => (0xc0c0c0, 0x9d9d9d),
+                ColorScheme::Dark => (0x404040, 0x303030),
             };
             for (fill, backdrop) in [
                 (glass.surface(role).fill, bounded),
@@ -1054,48 +1038,27 @@ fn files_backgrounds_brighten_only_the_sidebar_and_protect_pressed_rows() {
 
 #[test]
 fn files_shows_ink_beneath_it_and_stays_readable() {
-    for (scheme, role, density, visible) in [
-        (ColorScheme::Light, SurfaceRole::SpaceSheet, 0.15, 8),
-        (ColorScheme::Dark, SurfaceRole::SpaceSheet, 0.15, 6),
-        (ColorScheme::Light, SurfaceRole::Space, 0.1, 8),
-        (ColorScheme::Dark, SurfaceRole::Space, 0.1, 6),
-    ] {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
         let theme = Theme {
             scheme,
             ..Theme::default()
         };
-        let p = theme.palette();
-        let local = theme.local_surface(role).expect("standard contrast");
-        assert_eq!(
-            local.recipe.fill.rgb,
-            match scheme {
-                ColorScheme::Light => 0xffffff,
-                ColorScheme::Dark => 0x212121,
+        for role in [SurfaceRole::Space, SurfaceRole::SpaceSheet] {
+            let local = theme.local_surface(role).expect("standard contrast");
+            for [r, g, b] in [local.min_rgb, local.max_rgb] {
+                for face in composite_variants(local.recipe.fill, u32::from_be_bytes([0, r, g, b]))
+                {
+                    assert_files_controls(theme, face);
+                }
             }
-        );
-        let low = u32::from_be_bytes([0, local.min_rgb[0], local.min_rgb[1], local.min_rgb[2]]);
-        let high = u32::from_be_bytes([0, local.max_rgb[0], local.max_rgb[1], local.max_rgb[2]]);
-        for pixel in [low, high, p.paper] {
-            for face in composite_variants(local.recipe.fill, pixel) {
-                assert_files_controls(theme, face);
-            }
-        }
-        let blank = composite(local.recipe.fill, p.paper);
-        assert_eq!(local.clear, Color::opaque(blank));
-        if role == SurfaceRole::Space {
-            // The native dock has its own aperture over the window tint.
-            let window = composite(theme.blurred_surface(SurfaceRole::Window).fill, p.paper);
-            let resting = composite(theme.blurred_surface(role).fill, window);
-            assert!((resting & 255).abs_diff(blank & 255) <= 5);
-        }
-        // Ordinary prose stays inside the limits, so its shape survives them.
-        // Prose covers about a tenth of its paper.
-        let prose = composite(Color::new(p.ink, density * local.ink_gain), p.paper);
-        let inked = composite(local.recipe.fill, prose);
-        for shift in [8_u32, 16] {
-            let channel = |rgb: u32| (rgb >> shift) & 255;
-            assert!((channel(low)..=channel(high)).contains(&channel(prose)));
-            assert!(channel(blank).abs_diff(channel(inked)) >= visible);
+            // Check the available range here. The raster tests cover the
+            // nonlinear response to individual prose densities.
+            let (limit, shift) = match scheme {
+                ColorScheme::Light => (0x9d9d9d, 29),
+                ColorScheme::Dark => (0x303030, 5),
+            };
+            let ink = composite(local.recipe.fill, limit);
+            assert_eq!((ink & 255).abs_diff(local.clear.rgb & 255), shift);
         }
     }
 }
@@ -1172,7 +1135,8 @@ fn accents_keep_neutral_containers_and_legible_actions() {
                 use SurfaceRole::*;
                 let (light, dark) = match role {
                     Island | Menu | Popup => (0.72, 0.70),
-                    Space | SpaceSheet | Panel | Dock(_) => (0.80, 0.78),
+                    Space | SpaceSheet => (0.70, 0.78),
+                    Panel | Dock(_) => (0.80, 0.78),
                     Sheet | Dialog => (0.78, 0.76),
                     _ => panic!("unexpected local face {role:?}"),
                 };

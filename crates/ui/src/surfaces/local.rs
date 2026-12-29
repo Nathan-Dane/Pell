@@ -3,7 +3,7 @@
 use super::{
     Palette,
     blur::{Blur, Limits, Output, Primitive},
-    color, docked_face, layers, paint_glass, paint_outside, recipe,
+    color, layers, paint_outside, recipe,
 };
 use gpui::{
     App, BorderStyle, Bounds, Canvas, Corners, Div, LineLayout, ParentElement, Pixels, Point,
@@ -80,6 +80,32 @@ const STACKS: usize = 3;
 
 #[derive(Default, Clone)]
 pub(crate) struct Layer(Option<Rc<Frame>>, usize);
+
+#[derive(Clone, Copy)]
+pub(crate) enum DialogBackdrop {
+    Question(Color),
+    Settings(Color),
+}
+
+impl DialogBackdrop {
+    fn local(self, p: Palette) -> Option<LocalSurface> {
+        let mut local = p.theme.local_surface(SurfaceRole::Dialog)?;
+        if matches!(self, Self::Settings(_)) {
+            local.ink_gain = 2.4;
+        }
+        Some(local)
+    }
+
+    fn prepare(self, layer: &Layer, client: Bounds<Pixels>, scale: f32, alpha: f32) {
+        // Advance the stack even without a scrim. Settings samples the
+        // undimmed document, while questions include the dimmed backdrop.
+        layer.append_to(client, client, scale, |source| {
+            if let Self::Question(scrim) = self {
+                source.rect(client, scrim.rgb, scrim.alpha * alpha);
+            }
+        });
+    }
+}
 
 struct Frame {
     cache: Rc<RefCell<Cache>>,
@@ -192,13 +218,13 @@ impl Layer {
     pub(crate) fn dialog(
         card: gpui::Stateful<Div>,
         p: Palette,
-        scrim: Color,
+        backdrop: DialogBackdrop,
         alpha: f32,
         layer: impl FnOnce(&Window, &App) -> Layer + 'static,
     ) -> gpui::Stateful<Div> {
         let role = SurfaceRole::Dialog;
         let opaque = recipe(p, role);
-        let Some(local) = p.theme.local_surface(role) else {
+        let Some(local) = backdrop.local(p) else {
             return super::paint(card, opaque);
         };
         let face = canvas(
@@ -208,18 +234,19 @@ impl Layer {
                 (layer, index)
             },
             move |bounds, (layer, index), window, _| {
-                // Both scrim siblings together cover the client. The card's
-                // mask would otherwise crop their contribution to the halo.
                 let client = Bounds::new(Default::default(), window.viewport_size());
-                layer.append_clipped(window, client, |source| {
-                    source.rect(client, scrim.rgb, scrim.alpha * alpha);
-                });
+                backdrop.prepare(&layer, client, window.scale_factor(), alpha);
                 let output = layer.face(index);
                 let fill = paint_face(opaque, Some(local), bounds, output, false, window);
                 // The card supplies its face. A higher consumer also needs
                 // the foreground controls, which are not recorded here.
                 let next = layer.above();
                 if next.has_requests() {
+                    if let DialogBackdrop::Settings(scrim) = backdrop {
+                        next.append_clipped(window, client, |source| {
+                            source.rect(client, scrim.rgb, scrim.alpha * alpha);
+                        });
+                    }
                     next.append(window, |source| {
                         source.panel(bounds, alpha, fill);
                         source.missing(bounds);
@@ -881,10 +908,8 @@ impl Layer {
         .inset_0()
     }
 
-    /// The face of a docked sidebar, mounted like [`Self::backdrop`]. It shows
-    /// the window's own blur until text scrolls beneath it, then the filtered
-    /// text. `covered` says whether text can be there when the filter cannot, and
-    /// is asked while painting. None means that the ordinary recipe applies.
+    /// A dock and a sheet share the same local backdrop. Without a local
+    /// source both use opaque paint, independent of the desktop behind them.
     pub(crate) fn dock(
         &self,
         p: Palette,
@@ -895,64 +920,15 @@ impl Layer {
         self.panel_dock(p, capabilities, radius, None, covered)
     }
 
-    /// Like `panel_backdrop`, for the dock. Native glass is unknown, so
-    /// it cannot vouch for a local sample above that region.
     pub(crate) fn panel_dock(
         &self,
         p: Palette,
-        capabilities: pell_platform::MaterialCapabilities,
+        _capabilities: pell_platform::MaterialCapabilities,
         radius: f32,
         alpha: Option<f32>,
-        covered: impl Fn(&App) -> bool + 'static,
+        _covered: impl Fn(&App) -> bool + 'static,
     ) -> Option<Canvas<Option<usize>>> {
-        let glass = docked_face(p, capabilities, radius);
-        let frame = self.enabled().then(|| self.clone());
-        if glass.is_none() && frame.is_none() {
-            return None;
-        }
-        let (opaque, local) = faces(p, SurfaceRole::Space, radius);
-        let prepaint = frame.clone();
-        Some(
-            canvas(
-                move |bounds, window, _| {
-                    prepaint
-                        .as_ref()
-                        .and_then(|frame| frame.register(bounds, local, p, window.scale_factor()))
-                },
-                move |bounds, index, window, cx| {
-                    let face = frame
-                        .as_ref()
-                        .map_or(Face::Opaque, |frame| frame.face(index));
-                    if let Some(glass) = glass.filter(|_| shows_window(&face, || covered(cx))) {
-                        paint_glass(glass, bounds, window);
-                        if let Some(frame) = &frame
-                            && frame.above().has_requests()
-                        {
-                            frame
-                                .above()
-                                .append(window, |source| source.missing(bounds));
-                        }
-                    } else {
-                        let fill = paint_face(opaque, local, bounds, face, true, window);
-                        if let Some(frame) = &frame {
-                            frame.finish_panel(bounds, window, fill, alpha);
-                        }
-                    }
-                },
-            )
-            .absolute()
-            .inset_0(),
-        )
-    }
-}
-
-/// Whether a dock can show the window's own blur. Sharp text must never show
-/// through it, so without a filtered face it needs to know that none is there.
-fn shows_window(face: &Face, covered: impl FnOnce() -> bool) -> bool {
-    match face {
-        Face::Clear => true,
-        Face::Opaque => !covered(),
-        Face::Image { .. } => false,
+        self.panel_backdrop(p, SurfaceRole::Space, radius, alpha)
     }
 }
 
@@ -1194,25 +1170,66 @@ mod tests {
 
     #[test]
     fn sharp_text_never_shows_through_a_dock() {
-        let filtered = || Face::Image {
-            width: 1,
-            height: 1,
-            image: Arc::new(RenderImage::new(Vec::<image::Frame>::new())),
-        };
-        for covered in [false, true] {
-            // A complete frame with no ink in reach needs no other answer.
-            assert!(shows_window(&Face::Clear, || panic!("asked")));
-            assert!(!shows_window(&filtered(), || covered));
-            assert_eq!(shows_window(&Face::Opaque, || covered), !covered);
-        }
         let layer = Layer::default();
         let p = Palette::for_scheme(pell_design::appearance::ColorScheme::Light);
         let blurred = pell_platform::MaterialCapabilities {
             window_blur: true,
             local_blur: false,
         };
-        assert!(layer.dock(p, blurred, 16., |_| false).is_some());
+        assert!(layer.dock(p, blurred, 16., |_| false).is_none());
+        assert!(layer.dock(p, blurred, 16., |_| true).is_none());
         assert!(layer.dock(p, Default::default(), 16., |_| false).is_none());
+    }
+
+    #[test]
+    fn settings_samples_document_ink_before_dimming_and_questions_keep_the_scrim() {
+        use pell_design::appearance::ColorScheme;
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let p = Palette::for_scheme(scheme);
+            let scrim = Color {
+                rgb: 0,
+                alpha: 0.30,
+            };
+            let settings = DialogBackdrop::Settings(scrim);
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(480.), px(240.)));
+            for backdrop in [settings, DialogBackdrop::Question(p.theme.decision_scrim())] {
+                let cache = Rc::new(RefCell::new(Cache {
+                    blur: Blur::new(Arc::new(gpui::NoopTextSystem)),
+                    images: Images::default(),
+                    reuse: Default::default(),
+                }));
+                let base = Layer::new(cache.clone());
+                let layer = base.above();
+                let index = layer.register(bounds, backdrop.local(p), p, 1.);
+                let mut source = Source::new(bounds, 1.);
+                source.rect(
+                    Bounds::new(bounds.origin, size(px(240.), px(240.))),
+                    p.ink,
+                    0.10,
+                );
+                base.publish(source);
+                backdrop.prepare(&layer, bounds, 1., 1.);
+                let Face::Image { image, .. } = layer.face(index) else {
+                    panic!("missing dialog tile")
+                };
+                assert_eq!(cache.borrow().blur.passes, 1);
+                let bytes = image.as_bytes(0).expect("pixels");
+                let green = bytes.chunks_exact(4).map(|p| p[1]);
+                if matches!(backdrop, DialogBackdrop::Settings(_)) {
+                    let range = green.clone().max().expect("pixels") - green.min().expect("pixels");
+                    assert!(range >= 7, "{scheme:?} shift {range}");
+                } else {
+                    let Coverage::Complete(source) =
+                        &*base.0.as_ref().expect("layer").source.borrow()
+                    else {
+                        panic!("missing source")
+                    };
+                    assert!(
+                        matches!(source.ink.last(), Some(Ink::Rect(_, color)) if *color == p.theme.decision_scrim())
+                    );
+                }
+            }
+        }
     }
 
     #[test]

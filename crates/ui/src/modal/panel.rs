@@ -126,7 +126,7 @@ impl Shell {
             surfaces::Layer::dialog(
                 card,
                 self.palette,
-                scrim_color(self.palette),
+                surfaces::DialogBackdrop::Settings(scrim_color(self.palette)),
                 self.alpha,
                 move |_, _| layer,
             )

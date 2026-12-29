@@ -1,7 +1,7 @@
 //! Paint portable surface recipes onto existing GPUI elements.
 mod blur;
 mod local;
-pub(crate) use local::{Layer, Local, Source};
+pub(crate) use local::{DialogBackdrop, Layer, Local, Source};
 
 use super::Palette;
 use gpui::{
@@ -20,36 +20,6 @@ pub(super) fn window_recipe(p: Palette, capabilities: MaterialCapabilities) -> S
     } else {
         recipe(p, SurfaceRole::Window)
     }
-}
-
-/// The docked sidebar's face over the window tint, or none when the window is
-/// opaque. [`Layer::dock`] chooses between it and the filtered text.
-fn docked_face(
-    p: Palette,
-    capabilities: MaterialCapabilities,
-    radius: f32,
-) -> Option<SurfaceRecipe> {
-    let mut face = capabilities
-        .window_blur
-        .then(|| p.theme.blurred_surface(SurfaceRole::Space))
-        .filter(|face| face.backdrop.is_some())?;
-    face.geometry.radius = radius;
-    Some(face)
-}
-
-fn paint_glass(face: SurfaceRecipe, bounds: Bounds<Pixels>, window: &mut Window) {
-    let corners = Corners::from(px(face.geometry.radius));
-    let shadows = layers(face, false);
-    paint_outside(bounds, face.geometry.radius, &shadows, window);
-    window.paint_quad(quad(
-        bounds,
-        corners,
-        color(face.fill),
-        px(0.),
-        transparent_black(),
-        BorderStyle::default(),
-    ));
-    window.paint_inset_shadows(bounds, corners, &shadows);
 }
 
 /// The drop shadows that every floating surface casts, for an opaque face with
@@ -808,22 +778,8 @@ mod tests {
     }
 
     #[test]
-    fn a_docked_face_needs_window_blur_and_keeps_its_shadow_outside() {
-        let blurred = MaterialCapabilities {
-            window_blur: true,
-            local_blur: false,
-        };
-        let p = Palette::for_scheme(ColorScheme::Light);
+    fn translucent_shadows_stay_outside_the_rounded_face() {
         let radius = pell_design::placement::browser::PANEL_RADIUS;
-        let face = docked_face(p, blurred, radius).expect("translucent dock");
-        assert_eq!(face.geometry.radius, radius);
-        assert!(docked_face(p, MaterialCapabilities::default(), radius).is_none());
-        let high = Palette::new(Theme {
-            borders: BorderPolicy::HighContrast,
-            ..Theme::default()
-        });
-        assert!(docked_face(high, blurred, radius).is_none());
-
         let client = Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(300.), px(200.)));
         let face = Bounds::new(gpui::point(px(8.), px(48.)), gpui::size(px(244.), px(144.)));
         for (scale, radius) in [(1., radius), (1.25, radius), (2., radius), (2., 12.)] {

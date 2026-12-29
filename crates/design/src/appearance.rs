@@ -318,7 +318,9 @@ impl Theme {
         // row states in Files, and small shortcuts and fields in overlays.
         let (floor, ceiling, ink_gain) = match role {
             Island => (157, 96, 2.),
-            Space | SpaceSheet | Panel | Dock(_) => (190, 91, 1.9),
+            Space | SpaceSheet if self.scheme == ColorScheme::Light => (157, 255, 2.4),
+            Space | SpaceSheet => (0, 48, 0.7),
+            Panel | Dock(_) => (190, 91, 1.9),
             Menu | Popup | Sheet | Dialog => (192, 60, 1.),
             _ => return None,
         };
@@ -327,11 +329,14 @@ impl Theme {
             ColorScheme::Dark => ([0; 3], [ceiling; 3]),
         };
         let mut recipe = self.surface_recipe(role, true);
-        // Local blur can reach 91 per channel, above the 64 allowed for
-        // bounded glass. Keep the tinted face at or below 46 so pressed
-        // current rows retain 4.5:1 contrast with Ember text.
-        if self.scheme == ColorScheme::Dark && matches!(role, Space | SpaceSheet) {
-            recipe.fill.rgb = 0x212121;
+        if matches!(role, Space | SpaceSheet) {
+            // Blank tiles must composite to the opaque Files face. In dark
+            // mode compensate for paper at 23 and cap the result at 46 to
+            // protect pressed Ember text. In light mode let more ink through.
+            recipe.fill = match self.scheme {
+                ColorScheme::Light => Color::new(0xffffff, 0.70),
+                ColorScheme::Dark => Color::new(0x2e2e2e, 0.78),
+            };
         }
         let clear = match role {
             Island => self.blurred_surface(Island).fill,
@@ -361,9 +366,6 @@ impl Theme {
             (Dark, Window) => Color::new(0x1b1b1b, 0.90),
             (Light, Island) => Color::new(0xffffff, 0.90),
             (Dark, Island) => Color::new(0x252525, 0.90),
-            // Preserve the dock's aperture over the already tinted window.
-            (Light, Space) => Color::new(recipe.fill.rgb, 0.50),
-            (Dark, Space) => Color::new(recipe.fill.rgb, 0.60),
             (_, SelectedTab) => recipe.fill,
             _ => return self.surface_recipe(role, false),
         };

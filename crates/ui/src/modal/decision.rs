@@ -48,7 +48,7 @@ impl DecisionLayout {
         surfaces::Layer::dialog(
             card.id(id),
             p,
-            p.theme.decision_scrim(),
+            surfaces::DialogBackdrop::Question(p.theme.decision_scrim()),
             1.,
             |window, cx| {
                 window

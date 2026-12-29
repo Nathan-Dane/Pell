@@ -16,8 +16,8 @@ pub const CONTROL_HEIGHTS: [f32; 4] = [24., crate::CONTROL_HEIGHT, 32., 36.];
 pub const ICON_SIZES: [f32; 3] = [16., 18., 24.];
 /// Chevrons, close, checks and other small controls.
 pub const CONTROL_ICON_SIZES: [f32; 3] = [10., 12., 14.];
-/// The weight of every icon, on the scale fonts use. Any value from 500 to 700 works.
-pub const ICON_WEIGHT: f32 = 600.;
+/// Standard icon weight on the font weight scale.
+pub const ICON_WEIGHT: f32 = 500.;
 pub const MENU_ROW_HEIGHT: f32 = CONTROL_HEIGHTS[1];
 pub const COARSE_MENU_ROW_HEIGHT: f32 = CONTROL_HEIGHTS[3];
 pub const MENU_GROUP_GAP: f32 = 7.;
@@ -269,6 +269,14 @@ pub struct Theme {
 }
 
 impl Theme {
+    pub fn icon_weight(self) -> f32 {
+        if self.borders == BorderPolicy::HighContrast {
+            600.
+        } else {
+            ICON_WEIGHT
+        }
+    }
+
     pub fn warning(self) -> Color {
         Color::opaque(match self.scheme {
             ColorScheme::Light => 0x80420c,

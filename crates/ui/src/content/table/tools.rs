@@ -250,7 +250,12 @@ impl Item {
         } else {
             control(kind)
         };
-        face.child(icon::icon(self.icon, IconSize::Medium, ink))
+        face.child(icon::weighted_icon(
+            self.icon,
+            IconSize::Small,
+            p.theme.icon_weight(),
+            ink,
+        ))
     }
 }
 

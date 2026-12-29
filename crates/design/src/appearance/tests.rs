@@ -36,6 +36,25 @@ fn samples_backdrop(role: SurfaceRole) -> bool {
 }
 
 #[test]
+fn toolbar_weight_tracks_contrast_in_both_schemes() {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        assert_eq!(theme.icon_weight(), 500.);
+        assert_eq!(
+            Theme {
+                borders: BorderPolicy::HighContrast,
+                ..theme
+            }
+            .icon_weight(),
+            600.
+        );
+    }
+}
+
+#[test]
 fn theme_axes_change_independently() {
     let theme = Theme {
         material: Material::Translucent(Underlay::Light { min_channel: 0xc0 }),

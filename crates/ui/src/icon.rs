@@ -302,7 +302,7 @@ pub(super) fn face(icon: Icon, button: Stateful<Div>, p: Palette, enabled: bool)
         .px_0()
         .size(px(CONTROL_HEIGHT))
         .flex_none()
-        .child(self::icon(icon, size, ink))
+        .child(weighted_icon(icon, size, p.theme.icon_weight(), ink))
 }
 
 #[test]

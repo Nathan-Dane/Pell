@@ -110,6 +110,31 @@ impl Placed {
     }
 }
 
+/// Where a folder's row stands while its options are open beside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Stand {
+    pub row: usize,
+    top: f32,
+    list: List,
+}
+
+impl Stand {
+    fn new(list: List, row: usize, scrolled: f32) -> Self {
+        Self {
+            row,
+            top: list.row_top(row, scrolled),
+            list,
+        }
+    }
+
+    /// Whether the row or its viewport is elsewhere in this frame. The list
+    /// also moves when rows below leave it shorter than it was scrolled.
+    fn moved(self, list: List, scrolled: f32) -> bool {
+        let top = list.row_top(self.row, scrolled.min(list.end()));
+        !self.list.measures_like(list) || (top - self.top).abs() >= 1.
+    }
+}
+
 /// Everything about a row that its place in the list and its entry decide. The
 /// drawing reads this and looks nothing up again.
 #[derive(Clone, Debug, PartialEq)]
@@ -819,8 +844,8 @@ impl Host {
                 .drawn
                 .unwrap_or_else(|| frame.list(area.height, count, window))
         };
-        let shown = list.row_top(index, list.reveal(index, view.scrolled()));
-        let top = area.top + shown.clamp(0., (list.viewport - list.pitch).max(0.));
+        let stand = Stand::new(list, index, list.reveal(index, view.scrolled()));
+        let top = area.top + stand.top.clamp(0., (list.viewport - list.pitch).max(0.));
         let context = browser::row(area.width, depth, RowKind::Folder).context;
         let anchor = Area {
             left: area.left + context.left,
@@ -829,6 +854,7 @@ impl Host {
         };
         self.scroll_tree(index);
         self.open_popup(Kind::Folder(*entry, name), anchor, window, cx);
+        self.sidebar.stand_beside(stand);
     }
 
     // Drawing
@@ -884,6 +910,7 @@ impl Host {
             view,
             rows: count,
             focused,
+            stand: self.sidebar.popup.as_ref().and_then(|popup| popup.stand),
             frame,
             p,
         };
@@ -1326,6 +1353,8 @@ struct Ground<'a> {
     rows: usize,
     /// The row with focus, if this frame has looked for it already.
     focused: Option<Option<usize>>,
+    /// The row that an open folder menu stands beside.
+    stand: Option<Stand>,
     frame: Frame,
     p: Palette,
 }
@@ -1337,6 +1366,7 @@ impl Ground<'_> {
             view,
             rows,
             focused,
+            stand,
             frame,
             p,
         } = self;
@@ -1358,6 +1388,13 @@ impl Ground<'_> {
                 placed.set(next);
                 if settled != at {
                     handle.set_offset(point(px(0.), px(-settled)));
+                }
+                // The menu was placed before this was known. End it once this
+                // frame is drawn.
+                if stand.is_some_and(|stand| stand.moved(list, settled)) {
+                    window.defer(cx, move |window, cx| {
+                        host.update(cx, |host, cx| host.leave_folder_options(stand, window, cx));
+                    });
                 }
             },
             move |bounds, (), window, _| {
@@ -1469,6 +1506,28 @@ mod tests {
         assert_eq!(shown, long.reveal(30, 60.));
         assert_eq!(state.reveal, None);
         assert_eq!(state.place(long, 60., || None), 60.);
+    }
+
+    #[test]
+    fn a_folder_menu_stands_only_while_its_row_and_viewport_do() {
+        let long = list(300., 40);
+        // Opening it brings the row into view, which is where it stands.
+        let mut state = Placed {
+            reveal: Some(20),
+            ..placed(long)
+        };
+        let stand = Stand::new(long, 20, long.reveal(20, 0.));
+        let at = state.place(long, 0., || None);
+        assert!(!stand.moved(long, at));
+        assert!(!stand.moved(list(300., 60), at), "rows arrived below");
+        // A warning in the sheet leaves less height without a resize.
+        let shorter = list(240., 40);
+        let at = state.place(shorter, at, || None);
+        assert!(stand.moved(shorter, at));
+        // Its row moves with a scroll, or when too few rows are left below it.
+        let at = long.reveal(20, 0.);
+        assert!(stand.moved(long, at + 34.));
+        assert!(stand.moved(list(300., 21), at));
     }
 
     #[test]
@@ -1817,11 +1876,20 @@ mod tests {
         finish(&mut browser);
         assert!(!menu.is_gone(&browser));
 
+        // An entry above it moves its row, though it is the same folder.
+        assert_eq!(menu.folder_row(&browser), Some(0));
+        fs::create_dir(folder.0.join("a new one")).expect("folder");
+        browser.refresh();
+        finish(&mut browser);
+        assert!(!menu.is_gone(&browser));
+        assert_eq!(menu.folder_row(&browser), Some(1));
+
         fs::remove_dir_all(folder.0.join("first")).expect("remove");
         browser.refresh();
         assert!(!menu.is_gone(&browser), "nothing has arrived yet");
         finish(&mut browser);
         assert!(menu.is_gone(&browser));
+        assert_eq!(menu.folder_row(&browser), None);
         assert!(!Kind::Sort { full: false }.is_gone(&browser));
     }
 

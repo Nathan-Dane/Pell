@@ -1,6 +1,6 @@
 //! The menus that open from the sidebar's own controls: sorting and browsing,
 //! and a folder's options. They list only what works now.
-use super::{BROWSE, CONTROLS, FIRST_ITEM, Mode, SORT, Sidebar, control_id, lines};
+use super::{BROWSE, CONTROLS, FIRST_ITEM, Mode, SORT, Sidebar, control_id, lines, tree::Stand};
 use crate::{
     Host, Palette,
     controls::{self, MENU_LINE_HEIGHT},
@@ -75,6 +75,8 @@ pub(super) struct Popup {
     /// The control it opened from, in the window it was measured in.
     anchor: Area,
     client: Size<Pixels>,
+    /// The row that a folder's options opened beside.
+    pub stand: Option<Stand>,
     /// A caption too tall for the window. Every menu starts at its first line.
     caption: ScrollHandle,
     /// The menu itself, when long names leave it taller than the window.
@@ -219,13 +221,21 @@ impl Kind {
     /// belong to another location. Opening a folder's options focused its row,
     /// and that focus moves on only when the row is gone.
     pub(super) fn is_gone(&self, browser: &Browser) -> bool {
-        let entry = match self {
-            Self::Sort { .. } => return false,
-            Self::Browse { places, .. } => return *places != browser.places(),
-            Self::Folder(entry, _) => entry,
+        match self {
+            Self::Sort { .. } => false,
+            Self::Browse { places, .. } => *places != browser.places(),
+            Self::Folder(..) => self.folder_row(browser).is_none(),
+        }
+    }
+
+    /// Where the folder this menu acts on is listed now.
+    pub(super) fn folder_row(&self, browser: &Browser) -> Option<usize> {
+        let Self::Folder(entry, _) = self else {
+            return None;
         };
-        let row = browser.focused_row().and_then(|row| browser.row(row));
-        row.is_none_or(|row| row.kind != EntryKind::Folder || row.target.key() != entry.key())
+        let index = browser.focused_row()?;
+        let row = browser.row(index)?;
+        (row.kind == EntryKind::Folder && row.target.key() == entry.key()).then_some(index)
     }
 }
 
@@ -400,6 +410,13 @@ impl Sidebar {
             if shown.key() == entry.key())
     }
 
+    /// Remember where the row of the folder menu that just opened stands.
+    pub(super) fn stand_beside(&mut self, stand: Stand) {
+        if let Some(popup) = &mut self.popup {
+            popup.stand = Some(stand);
+        }
+    }
+
     /// Whether the open menu belongs to this button.
     pub(super) fn opened_from(&self, slot: usize) -> bool {
         let trigger = self.popup.as_ref().and_then(|popup| popup.kind.trigger());
@@ -413,8 +430,17 @@ impl Popup {
             kind,
             anchor,
             client,
+            stand: None,
             caption: ScrollHandle::new(),
             scroll: ScrollHandle::new(),
+        }
+    }
+
+    /// Whether what it acts on has gone, or a folder's row has another place.
+    fn is_over(&self, browser: &Browser) -> bool {
+        match self.stand {
+            Some(stand) => self.kind.folder_row(browser) != Some(stand.row),
+            None => self.kind.is_gone(browser),
         }
     }
 
@@ -542,8 +568,13 @@ impl Host {
             self.sidebar.popup = None;
             return;
         }
-        if popup.client != window.viewport_size() || popup.kind.is_gone(self.sessions.browser()) {
+        let browser = self.sessions.browser();
+        if popup.client != window.viewport_size() || popup.is_over(browser) {
+            let row = popup.kind.folder_row(browser);
             self.close_popup(window, cx);
+            if let Some(row) = row {
+                self.scroll_tree(row);
+            }
             return;
         }
         let count = popup.kind.items().count();
@@ -561,6 +592,22 @@ impl Host {
         if let (Some(anchor), Some(popup)) = (anchor, &mut self.sidebar.popup) {
             popup.anchor = anchor;
         }
+    }
+
+    /// End a folder's options when the list moved under them, and show the folder
+    /// again. A menu that has replaced them since stays.
+    pub(super) fn leave_folder_options(
+        &mut self,
+        stand: Option<Stand>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let popup = self.sidebar.popup.as_ref();
+        let Some(stand) = stand.filter(|_| popup.is_some_and(|popup| popup.stand == stand)) else {
+            return;
+        };
+        self.close_popup(window, cx);
+        self.scroll_tree(stand.row);
     }
 
     /// Keep window and document shortcuts from acting behind an open menu,

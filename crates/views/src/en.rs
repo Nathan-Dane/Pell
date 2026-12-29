@@ -398,12 +398,12 @@ pub mod file {
     pub const COPY_UNCLEAR: &str =
         "Copy saved. Check the original before you close. Pell cannot confirm the earlier save.";
     pub const COPY_SAVED: &str = "Copy saved. The earlier save did not change this file.";
-    pub const NO_SPACE: &str = "Not enough space to save here. Your edits are still open.";
-    pub const DENIED: &str = "Pell cannot write here. Your edits are still open.";
-    pub const IN_USE: &str = "This file is in use. Try again or save under a new name.";
-    pub const UNSAFE_REPLACE: &str = "Pell cannot safely replace this file. Save under a new name.";
+    pub const NO_SPACE: &str = "Not enough space here. Your edits are open. Use Save As.";
+    pub const DENIED: &str = "Pell cannot write here. Your edits are open. Use Save As.";
+    pub const IN_USE: &str = "This file is in use. Try again or use Save As.";
+    pub const UNSAFE_REPLACE: &str = "Pell cannot safely replace this file. Use Save As.";
     pub const UNCLEAR_SAVE: &str =
-        "Pell cannot confirm this save. Check the file before you close.";
+        "Pell cannot confirm this save. Check the file before you close. Use Save As for a copy.";
     pub const UNCLEAR_COLLISION: &str = "This name is taken. Pell cannot confirm this save. Check the file and choose another name.";
     pub const WRITE: &str = "Could not save. Choose a different location and try again.";
     pub const EXISTS: &str = "A file already exists here. Choose another name or location.";

@@ -1392,7 +1392,7 @@ mod tests {
         base.start_base(viewport, 2.);
         assert!(matches!(base.face(first), Face::Opaque));
         {
-            let frame = base.0.as_ref().unwrap();
+            let frame = base.0.as_ref().expect("base layer should have a frame");
             let mut coverage = frame.source.borrow_mut();
             let Coverage::Recording(source) = &mut *coverage else {
                 panic!("no base")

@@ -5,6 +5,9 @@
 //! enter this inventory. A plan describes only this inventory and grants no
 //! authority to remove files.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod store;
+
 use std::collections::HashMap;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 

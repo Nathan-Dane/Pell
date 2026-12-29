@@ -12,6 +12,7 @@
 //! byte range in its predecessor with the remaining payload after two u32
 //! offsets. Checksums detect accidental damage, not malicious substitution.
 
+use crate::crc32;
 use pell_document::{EDITABLE_LIMIT, is_raw_control};
 
 pub mod store;
@@ -218,16 +219,4 @@ fn encode(
     let checksum = crc32(&frame);
     frame.extend(checksum.to_le_bytes());
     frame
-}
-
-// Reflected IEEE CRC-32.
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ if crc & 1 == 1 { 0xedb8_8320 } else { 0 };
-        }
-    }
-    !crc
 }

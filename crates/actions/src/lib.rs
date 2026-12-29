@@ -4,6 +4,8 @@ pub mod command;
 mod disposal;
 pub mod draft;
 pub mod files;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod history;
 mod resources;
 pub mod settings;
 pub mod styles;

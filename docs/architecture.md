@@ -494,9 +494,9 @@ captured revision and decision.
 ## Folder browsing
 
 Storage reads folders, Actions hides how, and Views owns what a window shows.
-The desktop's Files sidebar draws this tree and lists folders, but does not open
-files from it. Actions can read a listed file and tell which open item holds it. No
-tab, Save or other write accepts one, and nothing in the desktop asks for either.
+The desktop's Files sidebar draws the tree and requests an open by row. Actions
+checks which item owns the file before Views installs a tab. Save still requires
+its own checked destination.
 `Tree` in Views' `shell` module is separate. It filters rows supplied by its own
 tests and never reads a folder.
 
@@ -540,7 +540,7 @@ open parent. A link, reparse point, folder or special file in its place is
 refused. Unix looks before opening, does not follow a link or wait for a pipe, and
 checks the opened object again. Windows checks the opened handle.
 
-The result holds that one file open for reading, along with its identity. Two
+The result keeps the parent and the file open and records their identities. Two
 results match if they opened the same file, by any name. Holding the file keeps
 its identifier from being reused, and a match never permits a write. On Windows
 this needs the full identifier described above, so a volume without it refuses
@@ -555,6 +555,12 @@ and reader are gone. Until then Windows refuses to rename the folders above it.
 
 Names cannot show that a real file was exchanged for another between the listing
 and the open. The file that has the name at that moment is the one opened.
+
+For an editable open, Storage descends from the checked root again and compares
+the reached parent with the held parent. `Version::from_listed` requires write
+access and checks the file against the pin before reading the bytes for the
+version. Inspection reads from the pin itself. Neither route retries a failed
+identity check by opening the displayed path.
 
 ### Actions boundary
 
@@ -606,17 +612,29 @@ The order of the items does not matter. Several matches from one item still coun
 as one owner. A failed query is never read as a different file, so one match beside
 a failure stays `Unknown`. The scripted versions used in tests always fail this way.
 
-An inspection opened by path holds no file, so it has nothing to supply. The caller
-must account for it separately. `Unmatched` does not show that such an inspection
-shows another file, or that no item claims this one.
+An inspection opened by path also keeps its reader's file open. The handle-only
+lookup above does not include that reader or a claim on a destination by name.
+
+`OpenTarget::listed_owner` checks the pin against editable versions and inspection
+readers on a worker. An editable item can also claim its destination after a
+replacement. Competing owners block the open. If only an earlier inspection
+claims the name, the user must close it before opening the replacement.
+
+For a possible spelling alias after replacement, Storage compares the parent
+identities. If they differ, it checks that the original parent still occupies
+its location. Within one parent it can look for two distinct spellings in up to
+65,536 directory entries. If that pass cannot settle the collision, the open
+fails without guessing whether the volume distinguishes case.
 
 No outcome admits a file to a tab, names a save destination or grants a write. A
 write still needs its own checked destination. This lookup is also separate from
 `Resolution`, which starts from a selected path. The answer describes the supplied
 files at the time of the call, so compare again if the open items change.
 
-Both calls query open handles and can block. Run them on a worker, never on the
-input thread.
+If the open items change while a reply waits, repeat the comparison on a worker.
+Keep the pin or the loaded version through every retry, even when an intermediate
+reply would have activated an existing tab. This preserves both claims when a
+file moves and another item takes its old name.
 
 ### One browser per window
 
@@ -626,11 +644,18 @@ filter. Its only way to a new root is the answer to its own latest folder picker
 The current location stays until the new one has opened. Entering a listed folder
 keeps the same root.
 
-So does visiting a place. `places` names the picked folder and the current one
-inside it, never an earlier location or pick. `visit_place` accepts only a target
+Visiting a place keeps the same root. `places` names the picked folder and the
+current one inside it, never an earlier location or pick. `visit_place` accepts only a target
 issued for the current location and starts a new tree from the same root. Storage
 checks that root again when it lists, so a replaced folder reports itself. The
 current place changes nothing.
+
+`WindowSessions::start_listed_open` resolves a current file target before
+reserving one of the window's eight shared read slots. A stale target or a full
+queue fails immediately. In the desktop, Enter and Space activate on release.
+The window clears the held key before checking the focused row in every layout.
+A click during the press cancels activation. Moving away while an open is pending
+can leave its result in the background without transferring keyboard focus.
 
 The host takes jobs from `next_work`, runs each on a worker and passes every reply
 to `deliver`, even after the window has moved on. A job keeps its slot until then.

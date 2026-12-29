@@ -215,12 +215,20 @@ impl Sidebar {
         }
     }
 
-    pub(super) fn release_file_key(&mut self, key: &str) {
+    // Release and consume the press together. A sheet and the window can
+    // share a capture element, so separate callbacks cannot assume an order.
+    fn release_file_key(
+        &mut self,
+        key: &str,
+    ) -> Option<(u64, pell_views::presentation::sidebar::Target)> {
         match key {
             "enter" => self.held_enter = false,
             "space" => self.held_space = false,
-            _ => {}
+            _ => return None,
         }
+        let (epoch, entry, enter) = self.file_key.take()?;
+        (enter == (key == "enter") && !self.held_enter && !self.held_space)
+            .then_some((epoch, entry))
     }
 
     pub(super) fn deactivate_files(&mut self) {
@@ -691,6 +699,12 @@ impl Host {
         if self.escape_sidebar_drag(event, window, cx) {
             return;
         }
+        // In a sheet this handler can run before the window repeat guard.
+        if self.sidebar.holds_file_key(&event.keystroke.key) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         // Controls see this key later and can start their own press.
         files::retire_press(&mut self.modal_press, event);
         files::retire_press(&mut self.sidebar.file_key, event);
@@ -1065,10 +1079,7 @@ impl Host {
         let splitter = self.sidebar_splitter(&place, p, window, cx);
         let popup = self.popup_layer(p, window, cx);
         let root = if mode == Mode::Dock {
-            let keys = |el: Stateful<Div>| {
-                el.capture_key_down(cx.listener(Self::sidebar_key))
-                    .capture_key_up(cx.listener(Self::tree_key_up))
-            };
+            let keys = |el: Stateful<Div>| el.capture_key_down(cx.listener(Self::sidebar_key));
             root.child(keys(panel))
                 .children(self.sidebar_edge(splitter.map(keys)))
                 .children(popup.map(keys))
@@ -1076,7 +1087,6 @@ impl Host {
             // The document behind takes no keys, so the root hears every one.
             // Escape closes a sheet from the header too.
             root.capture_key_down(cx.listener(Self::sidebar_key))
-                .capture_key_up(cx.listener(Self::tree_key_up))
                 .child(panel)
                 .children(notices)
                 .children(self.sidebar_edge(splitter))

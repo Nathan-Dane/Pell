@@ -747,9 +747,9 @@ impl Render for Host {
                     cx.stop_propagation();
                 }
             }))
-            .capture_key_up(cx.listener(|host, event: &gpui::KeyUpEvent, _, _| {
-                host.sidebar.release_file_key(&event.keystroke.key);
+            .capture_key_up(cx.listener(|host, event: &gpui::KeyUpEvent, window, cx| {
                 host.launch_keys.release(&event.keystroke.key);
+                host.tree_key_up(event, window, cx);
             }))
             // Native caption presses fall outside the client hitbox.
             .on_mouse_down_out(cx.listener(clear_focus_cues))

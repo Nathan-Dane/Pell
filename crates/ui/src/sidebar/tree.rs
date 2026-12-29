@@ -518,21 +518,16 @@ impl Host {
         cx.notify();
     }
 
-    pub(super) fn tree_key_up(
+    pub(crate) fn tree_key_up(
         &mut self,
         event: &gpui::KeyUpEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = event.keystroke.key.as_str();
-        if !matches!(key, "enter" | "space") {
-            return;
-        }
-        let Some((epoch, entry, enter)) = self.sidebar.file_key.take() else {
+        let Some((epoch, entry)) = self.sidebar.release_file_key(&event.keystroke.key) else {
             return;
         };
-        if enter == (key == "enter")
-            && self.sidebar_current(epoch)
+        if self.sidebar_current(epoch)
             && self
                 .tree_focus()
                 .is_some_and(|tree| tree.is_focused(window))
@@ -1263,9 +1258,34 @@ mod tests {
             // file even though the first cancelled the row's activation.
             assert!(sidebar.holds_file_key(key));
             assert!(!sidebar.accepts_file_activation());
-            sidebar.release_file_key(key);
+            assert_eq!(sidebar.release_file_key(key), None);
             assert!(sidebar.accepts_file_activation());
             assert!(!sidebar.holds_file_key(key));
+        }
+    }
+
+    #[test]
+    fn release_opens_once_and_leaves_clicks_available_in_every_sidebar_mode() {
+        use crate::sidebar::{Mode, Sidebar};
+        let folder = Folder::new("release", &["note.txt"]);
+        let entry = browse(&folder.0).row(0).expect("note").target;
+        for mode in [Mode::Dock, Mode::Sheet, Mode::Full] {
+            let mut sidebar = Sidebar::default();
+            sidebar.settle(mode != Mode::Sheet, false);
+            sidebar.show();
+            if mode == Mode::Full {
+                sidebar.toggle_full();
+            }
+            assert_eq!(sidebar.mode(), mode);
+            for key in ["enter", "space"] {
+                sidebar.press_file(entry, key == "enter");
+                let epoch = sidebar.epoch;
+                assert_eq!(sidebar.release_file_key(key), Some((epoch, entry)));
+                assert!(sidebar.accepts_file_activation());
+                assert_eq!(sidebar.release_file_key(key), None);
+                // The next accessibility click uses this same guard.
+                assert!(sidebar.accepts_file_activation());
+            }
         }
     }
 

@@ -80,7 +80,14 @@ pub struct Intent(Action);
 
 impl Intent {
     pub(crate) fn is_history(self) -> bool {
-        matches!(self.0, Action::Edit(_, EditIntent::History(_)))
+        self.history().is_some()
+    }
+
+    pub(crate) fn history(self) -> Option<HistoryCommand> {
+        match self.0 {
+            Action::Edit(_, EditIntent::History(command)) => Some(command),
+            _ => None,
+        }
     }
 
     pub fn is_new(self) -> bool {

@@ -23,7 +23,7 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 | Package group | Responsibility |
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
-| actions, mcp | Session-bound edits, opt-in draft capture and restore, file jobs, folder reads, checked settings and style changes and admission in Actions, an in-process edit grant in MCP |
+| actions, mcp | Session-bound edits, opt-in draft capture and restore, file jobs, folder reads, checked settings and style changes and admission in Actions, in-process command discovery and grants in MCP |
 | storage | Bounded inspection, folder listing, reads of listed files, disk versions, checked file publication and draft journals |
 | file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
 | navigation | Source anchors, grapheme movement and literal search with exact or case-insensitive matching |
@@ -105,12 +105,28 @@ accept other sizes.
 
 ## In-process editing grant
 
-The standalone [MCP crate](../crates/mcp/src/lib.rs) provides a host-created grant that borrows one
-actions session in process. Desktop and gallery run without that grant.
-Its authority covers editing and history, with external access disabled and
-saving outside the grant. Before enabling a second writer,
-route accepted operations through the owning session and deliver each outcome
-exactly once and in order to every affected pane, including undo and redo.
+[Actions](../crates/actions/src/command.rs) defines the document port and
+command metadata. The [MCP client](../crates/mcp/src/lib.rs) depends only on
+Actions. It lists Read, Replace, Undo and Redo without a grant. A host grants
+read or edit access to one open item and session. Edit includes reading.
+Revocation, a different target or insufficient access returns `Denied` before
+checking the requested revision. Saving stays outside the grant. Desktop and
+gallery create no client and there is no listener.
+
+[Window sessions](../crates/views/src/window/edit.rs) bind a fresh port to
+the named tab without changing focus. Reads copy at most 128 KiB of committed
+text, excluding the BOM and preedit. A closed tab or stale snapshot requires
+a fresh target. Inspections and bundled notes without file details cannot
+supply a grant. Edits wait during tab or window close, a pending close
+decision, a parked comparison or composition. A save blocks a table edit
+while Source remains editable.
+
+A host must report `HostInput::Held` on each request while it holds unfinished
+input for that document, even in a hidden pane. This includes cell, heading,
+filter and width input, pending clipboard work, drags, queued commits or saves,
+the Rows and columns menu, file pickers, comparisons and modal decisions.
+Reads remain available. Repaint after an accepted change. The editor delivers
+each outcome once to the pane and updates table history even in background tabs.
 For a passive pane, each outcome must start at the pane's snapshot.
 Navigation checks scalar boundaries and maps anchors by byte offset. At an
 insertion or inside replaced text, affinity chooses the side. If endpoints

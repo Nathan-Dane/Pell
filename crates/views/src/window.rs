@@ -18,6 +18,8 @@ use std::{
 };
 
 pub mod browser;
+mod edit;
+pub use edit::HostInput;
 mod table_move;
 
 /// The native host fits the display name to the available title width.

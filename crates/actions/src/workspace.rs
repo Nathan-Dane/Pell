@@ -60,6 +60,10 @@ impl<T> Workspace<T> {
     pub fn active_mut(&mut self) -> Option<&mut T> {
         self.items.get_mut(self.active).map(|(_, item)| item)
     }
+    pub fn is_closing(&self) -> bool {
+        self.closing.is_some()
+    }
+
     pub fn active_id(&self) -> Option<OpenId> {
         self.items.get(self.active).map(|(id, _)| *id)
     }

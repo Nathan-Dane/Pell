@@ -490,7 +490,14 @@ One session owns mutation. Undo restores text from an earlier root while the
 revision advances. A retained text snapshot alone cannot authorize an edit.
 
 1. [Session::apply](../crates/actions/src/lib.rs) checks identity and policy.
-   The [in-process grant](../crates/mcp/src/lib.rs) borrows this same path.
+   Follow the [command definitions and port](../crates/actions/src/command.rs)
+   from the [in-process client](../crates/mcp/src/lib.rs) to the
+   [named tab](../crates/views/src/window/edit.rs). Check grants and revocation
+   with `cargo test --locked -p pell-mcp`. Native [menu commands](../crates/views/src/commands.rs)
+   take Undo and Redo identities from their history intents. Both routes reach
+   [Editor::settle](../crates/views/src/presentation/editor.rs) after applying
+   history. Run `cargo test --locked -p pell-views --test shared_commands` for
+   background edits, input, close and save admission and table order.
 2. [Document](../crates/document/src/lib.rs) publishes outcomes and
    [TextSnapshot](../crates/document/src/text.rs) exposes borrowed reads.
    Keep the following representation details inside this crate.

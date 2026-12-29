@@ -1,5 +1,6 @@
 //! The shared mutation path. Callers must authorize access before dispatch.
 pub mod browse;
+pub mod command;
 mod disposal;
 pub mod draft;
 pub mod files;
@@ -10,6 +11,7 @@ mod workspace;
 
 pub use workspace::{CloseStep, Workspace};
 
+use command::{Access, Definition};
 pub use pell_document::{Delta, EDITABLE_LIMIT, Rejection, TextSnapshot, is_raw_control};
 use pell_document::{Document, Revision};
 use resources::OwnedDocument;
@@ -235,11 +237,42 @@ fn check_text(value: &str) -> Result<(), Rejection> {
     Ok(())
 }
 
+pub const DOCUMENT_READ: Definition = Definition {
+    id: "document.read",
+    access: &[Access::Read],
+    purpose: "Read committed text and its snapshot.",
+};
+pub const DOCUMENT_REPLACE: Definition = Definition {
+    id: "document.replace",
+    access: &[Access::Edit],
+    purpose: "Replace a UTF-8 byte range in the document.",
+};
+pub const DOCUMENT_UNDO: Definition = Definition {
+    id: "document.undo",
+    access: &[Access::Edit],
+    purpose: "Undo the last document edit.",
+};
+pub const DOCUMENT_REDO: Definition = Definition {
+    id: "document.redo",
+    access: &[Access::Edit],
+    purpose: "Redo the last undone document edit.",
+};
+
 #[derive(Debug)]
 pub enum Edit<'a> {
     Replace { range: Range<usize>, value: &'a str },
     Undo,
     Redo,
+}
+
+impl Edit<'_> {
+    pub fn definition(&self) -> Definition {
+        match self {
+            Self::Replace { .. } => DOCUMENT_REPLACE,
+            Self::Undo => HistoryCommand::Undo.definition(),
+            Self::Redo => HistoryCommand::Redo.definition(),
+        }
+    }
 }
 
 /// A history intent to pair with the snapshot captured by the caller.
@@ -250,6 +283,13 @@ pub enum HistoryCommand {
 }
 
 impl HistoryCommand {
+    pub fn definition(self) -> Definition {
+        match self {
+            Self::Undo => DOCUMENT_UNDO,
+            Self::Redo => DOCUMENT_REDO,
+        }
+    }
+
     /// Reports whether the captured revision has history in this direction.
     pub fn is_available(self, session: &Session, expected: Snapshot) -> Result<bool, Rejection> {
         if expected != session.snapshot() {

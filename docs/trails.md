@@ -558,9 +558,11 @@ For recovery and save capacity, run
 
 1. Given a known draft identity, follow
    [DraftStore::restore](../crates/actions/src/draft/restore.rs) on the worker.
-   Check the verified sequence and any stopped replay or newer journal that
-   recovery could not use. The worker holds the original lease until the new
-   copy has a durable checkpoint. The original stays on disk.
+   Check the display label, verified sequence and any stopped replay or
+   newer journal that recovery could not use. Restore must release the
+   lease and leave the original unchanged. With the draft store full or
+   recovery off, verify that an admitted copy opens without creating a
+   second draft. Protection of the copy is a separate step.
 2. [Presenter::restored](../crates/views/src/presentation/editor.rs) takes the
    new session and its encoding prefix. Even an empty copy starts modified
    because it has no saved baseline or destination.

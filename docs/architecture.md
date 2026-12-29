@@ -193,12 +193,13 @@ On disconnect it drains pending replies, reports a broken pipe alongside the
 last durable sequence and stops reserving checkpoints. Editing continues.
 Dropping either side keeps the draft.
 
-Off the input thread, Actions can restore a known draft identity. Storage
-leases the original and verifies its journal. Actions admits a new bounded
-session with fresh history and checkpoints its bytes under a new draft
-identity before releasing the original lease. The original stays intact even
-when admission or quota prevents the copy. The handoff includes the capture
-worker and the original's verified sequence and replay diagnostics.
+Off the input thread, Storage leases the original draft and verifies its
+journal. Actions opens the verified text in a bounded session with fresh
+history and returns the encoding prefix, display label, verified sequence
+and replay diagnostics. Restore releases the lease before returning and
+leaves the original intact. It writes no checkpoint, so it works even when
+the draft store is full or recovery is off. Session admission can still
+fail. The host can protect the modified copy separately.
 
 Views adopts the session as an untitled Source document with the recovered
 BOM and first logical newline policy. It starts without a saved baseline,

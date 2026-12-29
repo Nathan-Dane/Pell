@@ -547,7 +547,11 @@ fn sync_saved(file: &File) -> io::Result<()> {
 }
 
 fn catch_save<T>(action: impl FnOnce() -> T) -> io::Result<T> {
-    catch_unwind(AssertUnwindSafe(action)).map_err(|_| ErrorKind::Other.into())
+    catch_unwind(AssertUnwindSafe(action)).map_err(|payload| {
+        // Accept a rare small leak because dropping the payload can panic again.
+        std::mem::forget(payload);
+        ErrorKind::Other.into()
+    })
 }
 
 fn serialize() -> io::Result<MutexGuard<'static, ()>> {
@@ -1407,19 +1411,62 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_flush_rejects_different_identity_with_identical_bytes() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let path = dir.join("note");
+        let other = create(&dir.join("other"), "same")?;
+        let text = SaveText::Flat(other.text());
+        let (stage, mut cleanup) = stage_in(&dir, directory(&dir)?.into(), text)?;
+        write_stage(&mut cleanup, text)?;
+        let mut version = staged_version(
+            &path,
+            &dir,
+            text,
+            &mut cleanup,
+            None,
+            File::sync_all,
+            |_| Ok(()),
+        )?;
+        Arc::get_mut(&mut version.file)
+            .expect("one owner")
+            .set_full(Some(&other.file));
+        assert!(!version.file.same(&cleanup.written)?);
+        let error = SaveError::from(
+            publish_exclusive(cleanup, stage, &path, version).expect_err("different identity"),
+        );
+        assert!(error.may_have_published());
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path)?, other.text().as_bytes());
+        Ok(())
+    }
+
     #[test]
     fn save_panics_respect_publication_and_allow_retry() -> io::Result<()> {
+        use std::panic::panic_any;
+
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("panic payload dropped");
+            }
+        }
+
         let temp = tempfile::tempdir()?;
         let dir = temp.path().canonicalize()?;
         let path = dir.join("note");
         let text = SaveText::Flat("ours");
-        let refused = publish_new(&path, text, |_| panic!("before"));
+        let refused = publish_new(&path, text, |_| panic_any(PanicOnDrop));
         assert!(!SaveError::from(refused.expect_err("before")).may_have_published());
         assert!(!path.try_exists()?);
+        assert_eq!(dir.read_dir()?.count(), 0);
         let held = create(&path, "old")?;
-        let refused = replace_checked(&path, &held, text, |_| panic!("before"));
+        let refused = replace_checked(&path, &held, text, |_| panic_any(PanicOnDrop));
         assert!(!SaveError::from(refused.expect_err("before")).may_have_published());
         assert_eq!(fs::read(&path)?, b"old");
+        assert_eq!(dir.read_dir()?.count(), 1);
         let held = replace(&path, &held, "retry")?;
 
         let (stage, mut cleanup) = stage_in(&dir, directory(&dir)?.into(), text)?;
@@ -1432,7 +1479,7 @@ mod tests {
         for expected in [None, Some(&held)] {
             let copy = dir.join("copy");
             let target = if expected.is_some() { &path } else { &copy };
-            SYNC.set(|_| panic!("after"));
+            SYNC.set(|_| panic_any(PanicOnDrop));
             let result = match expected {
                 Some(version) => replace(target, version, "ours"),
                 None => create(target, "ours"),

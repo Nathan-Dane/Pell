@@ -123,7 +123,11 @@ impl FileMenu {
         source: FileSource<'_>,
         scope: FileScope,
     ) -> impl Iterator<Item = FileCommand> {
-        FileCommand::ALL.into_iter().filter(move |&command| {
+        let mut commands = FileCommand::ALL;
+        if source.retry().is_some() {
+            commands.swap(FileCommand::Save.index(), FileCommand::SaveAs.index());
+        }
+        commands.into_iter().filter(move |&command| {
             let belongs = match self {
                 Self::Leading => matches!(command, FileCommand::New | FileCommand::Open),
                 Self::LeadingFallback => true,

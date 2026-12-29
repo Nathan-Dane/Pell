@@ -2485,6 +2485,13 @@ fn refusal_retry_cannot_replace_even_if_taken_after_the_picker() {
         finish(&mut flow, &mut p, first),
         FileCompletion::Failed
     ));
+    let source = Document(&p);
+    let menu = pell_views::operations::FileMenu::File;
+    assert_eq!(
+        menu.commands(source.target(flow.scope()), source, flow.scope())
+            .collect::<Vec<_>>(),
+        [FileCommand::SaveAs, FileCommand::Save]
+    );
     let copy = select(&mut flow, &p, "Note 2.md");
     install("Note 2.md", "other writer");
     assert!(matches!(
@@ -2496,7 +2503,7 @@ fn refusal_retry_cannot_replace_even_if_taken_after_the_picker() {
     assert!(flow.confirm_replace(Document(&p)).is_none());
     assert_eq!(on_disk("Note 2.md").as_deref(), Some("other writer"));
     let copy = select(&mut flow, &p, "Note 3.md");
-    let captured = p.draft().unwrap().text().to_owned();
+    let captured = p.draft().expect("draft").text().to_owned();
     insert(&mut p, "later ");
     assert!(matches!(
         finish(&mut flow, &mut p, copy),
@@ -2506,6 +2513,9 @@ fn refusal_retry_cannot_replace_even_if_taken_after_the_picker() {
     assert_eq!(on_disk("Note 3.md"), Some(captured));
     assert_eq!(p.save_status(), labels::MODIFIED);
     assert_eq!(on_disk("bound").as_deref(), Some(INITIAL));
+    let refusal = p.save_refusal().expect("copy details");
+    assert_eq!(refusal.message(), labels::COPY_SAVED);
+    assert!(refusal.detail().contains("bound"));
 }
 
 fn uncertain_files() -> Files {
@@ -2533,42 +2543,52 @@ fn unclear_save_survives_cancel_stale_picker_retry_and_copy() {
         flow.deliver_document(reply, &mut p),
         Some(FileCompletion::Failed)
     ));
-    let original = p.save_refusal().unwrap().original.clone();
+    let original = p.save_refusal().expect("refusal").original.clone();
     assert_eq!(original.error, FileError::Unclear(ErrorKind::StorageFull));
     assert_eq!(original.id, attempt);
     assert_eq!(original.owner, owner);
     assert_eq!(original.name(), "bound");
-    let picker = flow.start_picker(FileKind::SaveAs, Document(&p)).unwrap();
+    let picker = flow
+        .start_picker(FileKind::SaveAs, Document(&p))
+        .expect("picker");
     assert!(
         flow.picked(picker, Document(&p), Ok::<_, ()>(None))
             .is_none()
     );
     flow.open_menu();
-    let stale = flow.start_picker(FileKind::SaveAs, Document(&p)).unwrap();
+    let stale = flow
+        .start_picker(FileKind::SaveAs, Document(&p))
+        .expect("picker");
     insert(&mut p, "newest ");
     assert!(matches!(
         flow.picked(stale, Document(&p), Ok::<_, ()>(Some("late".into()))),
         Some(PickerCompletion::Failed)
     ));
     assert_eq!(failure(&flow), Some(FileError::Stale));
-    assert_eq!(p.save_refusal().unwrap().original, original);
+    assert_eq!(p.save_refusal().expect("refusal").original, original);
     DISK.with_borrow_mut(|disk| disk.deny = true);
     let retry = save(&mut flow, &p);
     assert!(matches!(
         finish(&mut flow, &mut p, retry),
         FileCompletion::Failed
     ));
-    let refusal = p.save_refusal().unwrap();
+    let refusal = p.save_refusal().expect("refusal");
     assert_eq!(refusal.original, original);
-    assert_ne!(refusal.latest.as_ref().unwrap().snapshot, original.snapshot);
+    assert_ne!(
+        refusal.latest.as_ref().expect("denied retry").snapshot,
+        original.snapshot
+    );
     let copy = select(&mut flow, &p, "fresh");
     assert!(matches!(
         finish(&mut flow, &mut p, copy),
         FileCompletion::Saved
     ));
     assert_eq!(p.destination(), Some(Path::new("fresh")));
-    assert_eq!(on_disk("fresh").as_deref(), Some(p.draft().unwrap().text()));
-    let refusal = p.save_refusal().unwrap();
+    assert_eq!(
+        on_disk("fresh").as_deref(),
+        Some(p.draft().expect("draft").text())
+    );
+    let refusal = p.save_refusal().expect("refusal");
     assert_eq!(refusal.original, original);
     assert_eq!(refusal.message(), labels::COPY_UNCLEAR);
     assert!(!refusal.message().contains("unchanged"));
@@ -2578,11 +2598,11 @@ fn unclear_save_survives_cancel_stale_picker_retry_and_copy() {
 #[test]
 fn parked_uncertainty_stays_with_its_owner_through_repeated_close_and_cancel() {
     let mut w = WindowSessions::new(Screen::Example(opened()));
-    let owner = w.active_id().unwrap();
+    let owner = w.active_id().expect("owner");
     let mut flow = FileLifecycle::default();
     insert(editor(w.active_mut()), "mine ");
     let job = save(&mut flow, editor(w.active_mut()));
-    let work = w.start_write(&mut flow, job).unwrap();
+    let work = w.start_write(&mut flow, job).expect("write");
     let other = w.add(Screen::Example(Presenter::untitled()));
     assert!(
         matches!(w.deliver_write(&mut flow, work.execute(uncertain_files())), Some((id, FileCompletion::Failed)) if id == owner)
@@ -2597,7 +2617,7 @@ fn parked_uncertainty_stays_with_its_owner_through_repeated_close_and_cancel() {
     flow.open_menu();
     let picker = flow
         .start_picker(FileKind::SaveAs, w.file_source())
-        .unwrap();
+        .expect("picker");
     assert!(w.activate(other));
     assert!(
         flow.picked(picker, w.file_source(), Ok::<_, ()>(Some("wrong".into())))
@@ -2605,7 +2625,7 @@ fn parked_uncertainty_stays_with_its_owner_through_repeated_close_and_cancel() {
     );
     assert!(w.activate(owner));
     let p = editor(w.active_mut());
-    let original = Document(p).retry().unwrap().clone();
+    let original = Document(p).retry().expect("retry").clone();
     assert_eq!(original.owner, owner);
     for _ in 0..2 {
         let Transition::Confirm(d) = Decision::start(p, Continuation::Close) else {
@@ -2619,14 +2639,16 @@ fn parked_uncertainty_stays_with_its_owner_through_repeated_close_and_cancel() {
         ));
         assert_eq!(Document(p).leave_save(request), Some(FileCommand::SaveAs));
         flow.open_menu();
-        let picker = flow.start_picker(FileKind::SaveAs, Document(p)).unwrap();
+        let picker = flow
+            .start_picker(FileKind::SaveAs, Document(p))
+            .expect("picker");
         assert!(
             flow.picked(picker, Document(p), Ok::<_, ()>(None))
                 .is_none()
         );
         assert!(matches!(
             flow.take_decision()
-                .unwrap()
+                .expect("close decision")
                 .answer(p, request, CloseAnswer::Cancel),
             Transition::Stay
         ));

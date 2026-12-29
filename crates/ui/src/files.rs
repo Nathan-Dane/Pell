@@ -26,7 +26,7 @@ use pell_views::operations::{
 };
 use pell_views::presentation::{
     CloseRequest, FileFact, FileFacts, Intent, NoteIdentity,
-    files::{Comparison, FileDetails, Opened, labels as text},
+    files::{Comparison, FileDetails, Opened, SaveRefusal, labels as text},
 };
 use pell_views::tool::Tool;
 use std::cell::Cell;
@@ -574,8 +574,31 @@ impl Host {
         }
     }
 
+    pub(super) fn save_refusal(&self) -> Option<&SaveRefusal> {
+        let Screen::Example(p) = self.sessions.active()? else {
+            return None;
+        };
+        let refusal = p.save_refusal()?;
+        match self.file_lifecycle.phase() {
+            FilePhase::Working { .. } | FilePhase::Picking(_) => None,
+            FilePhase::Failed { .. } => {
+                let latest = refusal.latest.as_ref().unwrap_or(&refusal.original);
+                (latest.id == self.file_lifecycle.generation()).then_some(refusal)
+            }
+            FilePhase::Idle | FilePhase::Menu => (refusal.retry().is_some()
+                || refusal.original.may_have_published())
+            .then_some(refusal),
+        }
+    }
+
     /// The icon beside [`Self::background_file_feedback`].
     pub(super) fn background_icon(&self) -> Icon {
+        if self.displayed_phase().and_then(feedback).is_none()
+            && self.save_refusal().is_some()
+            && !self.sessions.opening()
+        {
+            return Icon::Warning;
+        }
         self.displayed_phase().map_or(Icon::Loading, feedback_icon)
     }
 
@@ -914,9 +937,36 @@ impl Host {
         if began_empty && let Some(reply) = self.acknowledge_launch(Some(command)) {
             self.open_result(reply, files, window, cx);
         }
-        let picker = pell_platform::pick_file(cx, save);
+        let retry = self
+            .sessions
+            .file_source()
+            .retry()
+            .filter(|_| save)
+            .map(|attempt| attempt.destination.clone());
+        let picker = retry
+            .is_none()
+            .then(|| pell_platform::pick_file(cx, save, None));
         cx.spawn_in(window, async move |host, cx| {
-            let selected = picker.await;
+            let selected = if let Some(picker) = picker {
+                picker.await
+            } else {
+                let path = retry.expect("retry destination");
+                let hint = cx
+                    .background_spawn(async move { pell_views::operations::suggest_copy(&path) })
+                    .await;
+                let Ok(Some(picker)) = host.update_in(cx, |host, _, cx| {
+                    if !host.file_lifecycle.awaits(&request) {
+                        return None;
+                    }
+                    let suggestion = hint
+                        .as_deref()
+                        .and_then(|path| Some((path.parent()?, path.file_name()?.to_str()?)));
+                    Some(pell_platform::pick_file(cx, true, suggestion))
+                }) else {
+                    return;
+                };
+                picker.await
+            };
             let _ = host.update_in(cx, |host, window, cx| {
                 // A superseded reply leaves the newer attempt and focus alone,
                 // whether or not a document is open.
@@ -1011,6 +1061,10 @@ impl Host {
                 }
             ) {
                 self.file_notice.replace(message.map(Into::into));
+            } else if let Some(refusal) = self.save_refusal() {
+                let latest = refusal.latest.as_ref().unwrap_or(&refusal.original);
+                let notice = frame::FileNotice::named(latest.name(), refusal.message());
+                self.file_notice.replace(Some(notice));
             } else {
                 self.file_failure = message;
             }
@@ -1327,6 +1381,18 @@ impl Host {
             self.sessions.browser_mut().refresh();
             self.run_browser(window, cx);
         }
+        if matches!(result, FileCompletion::Saved)
+            && let Some((_, Screen::Example(p))) =
+                self.sessions.items().find(|(id, _)| *id == owner)
+            && let Some(refusal) = p
+                .save_refusal()
+                .filter(|r| r.copied || r.original.may_have_published())
+        {
+            self.file_notice.replace(Some(frame::FileNotice::named(
+                refusal.original.name(),
+                refusal.message(),
+            )));
+        }
         if Some(owner) != self.sessions.active_id() {
             self.settle_parked_save(owner, result);
             return;
@@ -1545,6 +1611,13 @@ impl Host {
         self.displayed_phase()
             .and_then(feedback)
             .or_else(|| self.sessions.opening().then_some(text::OPENING))
+            .or_else(|| {
+                if self.file_failure.is_none() && self.file_notice.as_ref().is_none() {
+                    self.save_refusal().map(SaveRefusal::message)
+                } else {
+                    None
+                }
+            })
     }
 
     fn close_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1599,9 +1672,13 @@ impl Host {
         } else {
             text::START
         };
-        let status = feedback(phase)
-            .or(self.file_failure)
-            .or(self.hold_feedback());
+        let refusal = self.save_refusal();
+        let kept = self
+            .file_failure
+            .or_else(|| refusal.map(SaveRefusal::message));
+        let status = feedback(phase).or(kept).or(self.hold_feedback());
+        let named =
+            |message: &'static str| refusal.map_or_else(|| message.to_owned(), SaveRefusal::detail);
         let base = |key| {
             file_card((key, id), p, &fit)
                 .track_focus(&panel.focus)
@@ -1619,8 +1696,8 @@ impl Host {
                     style,
                     details,
                     self.details_state(details),
-                    details_failure(phase, self.file_failure).map(|message| {
-                        feedback_line(id, message, true, None, DETAILS_LINE_HEIGHT, p)
+                    details_failure(phase, kept).map(|message| {
+                        feedback_line(id, named(message), true, None, DETAILS_LINE_HEIGHT, p)
                             .px_0()
                             .py_0()
                     }),
@@ -1693,7 +1770,7 @@ impl Host {
                 .when_some(status, |el, message| {
                     el.child(modal::menu_rule(p)).child(feedback_line(
                         id,
-                        message,
+                        named(message),
                         true,
                         None,
                         FEEDBACK_LINE_HEIGHT,
@@ -2356,14 +2433,15 @@ const FEEDBACK_LINE_HEIGHT: f32 = 16.;
 
 fn feedback_line(
     attempt: u64,
-    message: &'static str,
+    message: impl Into<gpui::SharedString>,
     failed: bool,
     destination: Option<&Path>,
     line_height: f32,
     p: Palette,
 ) -> gpui::Stateful<Div> {
     // The attempt ID stays stable on redraw and changes for an identical retry.
-    let value = destination.map_or_else(|| message.to_owned(), |path| path.display().to_string());
+    let message = message.into();
+    let value = destination.map_or_else(|| message.to_string(), |path| path.display().to_string());
     div()
         .id(("file-feedback", attempt))
         .px(px(MENU_ROW_PADDING))
@@ -2374,7 +2452,7 @@ fn feedback_line(
         .text_color(rgb(if failed { p.danger } else { p.quiet }))
         .when(failed, |el| el.font_weight(FontWeight::MEDIUM))
         .role(Role::Status)
-        .aria_label(message)
+        .aria_label(message.clone())
         .aria_value(value)
         .a11y_synthetic_children(|b| {
             b.parent_node().set_live(gpui::accesskit::Live::Polite);
@@ -2387,7 +2465,7 @@ fn feedback_line(
             div()
                 .min_w_0()
                 .when(destination.is_some(), |el| el.flex_none())
-                .child(gpui::Text::new_inaccessible(message.into())),
+                .child(gpui::Text::new_inaccessible(message)),
         )
         .when_some(destination.and_then(Path::file_name), |el, basename| {
             let basename = basename.to_string_lossy();
@@ -2692,4 +2770,26 @@ fn popup_tracks_its_invoker_and_stays_inside_the_client() {
             assert!(fit.origin(px(180.)).x + fit.width() <= more.right());
         }
     }
+}
+
+#[test]
+fn refusal_status_exposes_the_name_and_the_save_as_shortcut() {
+    let error = FileError::Unclear(std::io::ErrorKind::PermissionDenied);
+    let reason = text::save_reason("Note.md", failure(FileKind::Save, error));
+    let line = feedback_line(
+        7,
+        reason.clone(),
+        true,
+        None,
+        FEEDBACK_LINE_HEIGHT,
+        Palette::for_scheme(pell_design::appearance::ColorScheme::Light),
+    );
+    let mut node = gpui::accesskit::Node::new(Role::Status);
+    line.write_a11y_info(&mut node);
+    assert_eq!(node.label(), Some(reason.as_str()));
+    assert_eq!(node.value(), Some(reason.as_str()));
+    assert!(reason.contains(text::UNCLEAR_SAVE));
+    let command = FileCommand::shortcut("s", true).expect("Save As");
+    assert_eq!(command.label(), text::SAVE);
+    assert!(command.accessible_shortcuts().ends_with("+Shift+S"));
 }

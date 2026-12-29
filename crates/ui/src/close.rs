@@ -32,6 +32,10 @@ fn leave_save_in_flight(phase: &FilePhase) -> bool {
     matches!(phase, FilePhase::Picking(_) | FilePhase::Working { .. })
 }
 
+fn answer_locked(busy: bool, answer: CloseAnswer) -> bool {
+    busy && matches!(answer, CloseAnswer::Discard)
+}
+
 fn detail_offset(offset: Pixels, lines: f32, limit: Pixels) -> Pixels {
     let line = (offset.as_f32() / DETAIL_LINE).round();
     px((line + lines) * DETAIL_LINE).clamp(-limit, px(0.))
@@ -299,7 +303,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.panel.is_some() || self.leave_actions_locked() {
+        if self.panel.is_some() || answer_locked(self.leave_actions_locked(), answer) {
             return;
         }
         let Some(dialog) = self.dialog.take() else {
@@ -346,7 +350,8 @@ impl Host {
             return;
         };
         // After a disk warning, saving may be refused. Return to the safe answer.
-        let focus = if self.disk_warning().is_none()
+        let focus = if self.save_refusal().is_none()
+            && self.disk_warning().is_none()
             && self.leave_save_command(decision.request()).is_some()
         {
             &dialog.save
@@ -414,7 +419,21 @@ impl Host {
         let phase = self.file_lifecycle.phase();
         let shown = dialog.item.2.as_deref();
         let (here, elsewhere) = self.close_places(dialog);
-        let feedback = leave_save_feedback(phase, shown, elsewhere);
+        let feedback = if let Some(refusal) = self.save_refusal() {
+            Some(Feedback {
+                message: if refusal.latest.is_none()
+                    && shown == Some(refusal.original.destination.as_path())
+                {
+                    refusal.message().to_owned()
+                } else {
+                    refusal.detail()
+                },
+                location: None,
+                failed: true,
+            })
+        } else {
+            leave_save_feedback(phase, shown, elsewhere)
+        };
         let attempt = self.file_lifecycle.generation();
         let title = request.title(can_save);
         let summary = if note_discard {
@@ -425,6 +444,9 @@ impl Host {
         let details = dialog.details.clone();
         let wheel_remainder = dialog.wheel_remainder.clone();
         let answer_button = |id: &'static str, label: &'static str, answer| {
+            // Cancel retires the close request. An admitted write can still
+            // update its own baseline but can no longer close the window.
+            let busy = answer_locked(busy, answer);
             let (kind, focus) = match answer {
                 CloseAnswer::Cancel => (ButtonKind::Normal, &dialog.cancel),
                 CloseAnswer::Discard if note_discard => (ButtonKind::Discard, &dialog.discard),
@@ -467,6 +489,7 @@ impl Host {
                 &dialog.save,
             )
             .min_h(px(32.))
+            .aria_keyshortcuts(command.accessible_shortcuts())
             .min_w(px(88.))
             .px_3()
             .font_weight(FontWeight::SEMIBOLD)
@@ -896,6 +919,11 @@ fn a_failed_save_keeps_every_word_of_its_reason_in_a_narrow_window() {
     use pell_views::operations::FileError;
 
     for error in [
+        FileError::NoSpace,
+        FileError::Denied,
+        FileError::CannotReplace,
+        FileError::InUse,
+        FileError::Unclear(std::io::ErrorKind::StorageFull),
         FileError::OwnMoved,
         FileError::OpenElsewhere,
         FileError::Unverified,
@@ -930,4 +958,16 @@ fn wheel_accumulates_a_full_line_and_clears_outward_motion_at_an_edge() {
     let (offset, remainder) = wheel_offset(offset, remainder - 10., limit);
     assert_eq!((offset, remainder), (px(-18.), -2.));
     assert_eq!(wheel_offset(offset, remainder - 30., limit), (px(-36.), 0.));
+}
+
+#[test]
+fn cancel_remains_available_during_the_picker_and_write() {
+    for phase in [
+        FilePhase::Picking(FileKind::SaveAs),
+        saving(Path::new("copy.md")),
+    ] {
+        let busy = leave_save_in_flight(&phase);
+        assert!(answer_locked(busy, CloseAnswer::Discard));
+        assert!(!answer_locked(busy, CloseAnswer::Cancel));
+    }
 }

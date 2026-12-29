@@ -292,6 +292,16 @@ pub struct SaveRefusal {
 }
 
 impl SaveRefusal {
+    pub fn detail(&self) -> String {
+        let attempt = self.latest.as_ref().unwrap_or(&self.original);
+        let reason = labels::save_reason(&attempt.name(), self.message());
+        if self.latest.is_some() && self.original.may_have_published() {
+            labels::earlier_save(&reason, &self.original.name())
+        } else {
+            reason
+        }
+    }
+
     pub fn message(&self) -> &'static str {
         if let Some(latest) = &self.latest {
             latest.error.message()

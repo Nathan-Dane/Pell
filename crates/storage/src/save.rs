@@ -1540,7 +1540,8 @@ mod tests {
             stage_in(&dir, Arc::new(directory(&dir)?), SaveText::Flat("ours"))?;
         cleanup.write_all(b"ours")?;
         fs::write(&hint, "theirs")?;
-        let error = SaveError::from(publish_exclusive(cleanup, stage, &hint).unwrap_err());
+        let error =
+            SaveError::from(publish_exclusive(cleanup, stage, &hint).expect_err("name taken"));
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
         assert!(error.may_have_published());
         assert_eq!(fs::read(hint)?, b"theirs");
@@ -1572,7 +1573,11 @@ mod tests {
                 assert!(!error.may_have_published());
             }
             let (_stage, cleanup) = stage_in(&dir, Arc::new(directory(&dir)?), text)?;
-            let error = SaveError::from(cleanup.publish(|| Err(kind.into())).unwrap_err());
+            let error = SaveError::from(
+                cleanup
+                    .publish(|| Err(kind.into()))
+                    .expect_err("publication failed"),
+            );
             assert_eq!(error.kind(), kind);
             assert!(error.may_have_published());
         }

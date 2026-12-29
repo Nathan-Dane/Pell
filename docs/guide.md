@@ -598,7 +598,20 @@ There is no check while you stay in the same tab and window, and none for tabs
 in the background. A check that cannot read the file, or finds only its
 permissions or other metadata changed, leaves the message as it was. The message
 goes away when a later check finds the same file with the same content again. If a
-save was refused, its message stays until a save succeeds.
+save found a change on disk, that warning stays until a save succeeds.
+
+When there is too little space, access is denied, the file is in use or Pell
+cannot replace it safely, your edits stay open. Check **File** for the reason.
+**Save As** now suggests a new name in the same folder when possible. You can
+choose another folder. This attempt only creates a new file, even if the
+system picker offers **Replace**. If the name is taken, choose another one.
+Cancel keeps the draft open. Canceling a close request does not stop a write
+that has already started.
+
+If Pell cannot confirm a save, check the named file before closing. A new copy
+saves only the text captured for that copy. It cannot tell you what happened to
+the original. The warning belongs to the open tab. Closing the tab after saving
+a copy can lose that reminder without another question.
 
 - **Modified after saving?** If you kept typing while a save ran, the file
   contains the earlier draft. Save again to include the newer edits.

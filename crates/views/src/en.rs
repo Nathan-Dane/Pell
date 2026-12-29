@@ -389,6 +389,12 @@ pub mod file {
     pub const FILES_BUSY: &str = "Files are opening. Try again shortly.";
     pub const SAVE_BUSY: &str = "Save busy. Try again shortly.";
     pub const SAVE_UNAVAILABLE: &str = "Save unavailable. Your edits are still open.";
+    pub fn save_reason(name: &str, reason: &str) -> String {
+        format!("{name} · {reason}")
+    }
+    pub fn earlier_save(reason: &str, name: &str) -> String {
+        format!("{reason} Check {name} before you close. Pell cannot confirm the earlier save.")
+    }
     pub const COPY_UNCLEAR: &str =
         "Copy saved. Check the original before you close. Pell cannot confirm the earlier save.";
     pub const COPY_SAVED: &str = "Copy saved. The earlier save did not change this file.";

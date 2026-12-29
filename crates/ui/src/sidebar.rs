@@ -567,6 +567,10 @@ impl Host {
             self.modal_press = None;
         }
         self.settle_popup(window, cx);
+        // A different control can take focus before GPUI delivers the return.
+        if let Some(view) = &mut self.sidebar.view {
+            view.keep_scroll_on_focus &= view.tree.is_focused(window);
+        }
     }
 
     /// Where everything goes inside the open panel.
@@ -689,6 +693,30 @@ impl Host {
                     .is_some_and(|tree| tree.is_focused(window))
                 && self.focused_file() == Some(entry)
         }))
+    }
+
+    /// Capture row and button presses before GPUI can transfer focus. Only a
+    /// press that no row took can bubble to the list's empty space.
+    fn context_press(
+        &mut self,
+        epoch: u64,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !crate::content::table::secondary_press(event) {
+            return false;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        if !self.sidebar_current(epoch) {
+            return false;
+        }
+        self.press = None;
+        self.modal_press = None;
+        self.sidebar.file_key = None;
+        self.end_sidebar_drag(cx);
+        true
     }
 
     fn sidebar_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -888,9 +916,22 @@ impl Host {
                     .child(gpui::Text::new_inaccessible(name.into())),
             );
         let open = self.sidebar.opened_from(BROWSE);
+        let epoch = self.sidebar.epoch();
         row.push(
             self.tool(tool, origin, live, p, cx)
-                .when(live, |el| el.aria_description(path).aria_expanded(open))
+                .when(live, |el| {
+                    el.aria_description(path)
+                        .aria_expanded(open)
+                        .capture_any_mouse_down(cx.listener(move |host, event, window, cx| {
+                            if host.context_press(epoch, event, window, cx) {
+                                host.show_location_options(
+                                    popup::LocationOrigin::Button,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
+                })
                 .child(label),
         );
         row
@@ -954,11 +995,7 @@ impl Host {
             place: contents.sort,
             radius: TOOL_RADIUS,
             icon: Tool::Sort.icon(),
-            activate: |host, window, cx| {
-                let anchor = host.sidebar_contents(window, cx).sort.target;
-                let full = host.sidebar.full;
-                host.open_popup(popup::Kind::Sort { full }, anchor, window, cx);
-            },
+            activate: Self::show_sort,
         };
         let open = self.sidebar.opened_from(SORT);
         let sort = self.tool(tool, origin, live, p, cx);
@@ -1360,7 +1397,21 @@ mod tests {
         let mut sidebar = wide();
         sidebar.show();
         let epoch = sidebar.epoch();
-        let behind = [None, Some(BACK), Some(SORT), Some(CHOOSE), Some(SPLITTER)];
+        assert_eq!(
+            [
+                BACK, BROWSE, CLEAR, SORT, CHOOSE, SPLITTER, FIRST_ITEM, CONTROLS
+            ],
+            [0, 1, 2, 3, 4, 5, 6, 11]
+        );
+        let behind = [
+            None,
+            Some(BACK),
+            Some(BROWSE),
+            Some(CLEAR),
+            Some(SORT),
+            Some(CHOOSE),
+            Some(SPLITTER),
+        ];
         let items = [Some(FIRST_ITEM), Some(CONTROLS - 1)];
         let admitted = |sidebar: &Sidebar, open: bool| {
             for slot in behind {

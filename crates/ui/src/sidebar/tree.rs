@@ -1,7 +1,11 @@
 //! The folder tree and the search above it, bound to the window's browser. The
 //! browser owns every row, its focus and its filter. This draws them, passes on
 //! keys and presses, and runs the browser's work away from the input thread.
-use super::{BACK, BUTTON_BORDER, CHOOSE, popup::Kind, within};
+use super::{
+    BACK, BUTTON_BORDER, CHOOSE,
+    popup::{Kind, LocationOrigin},
+    within,
+};
 use crate::{
     Host, Palette, button,
     controls::ButtonKind,
@@ -58,6 +62,8 @@ pub(super) struct View {
     pub search: Entity<TextField>,
     /// The tree is one stop. The browser knows which of its rows has focus.
     pub tree: FocusHandle,
+    /// Returning from Refresh is not a request to reveal a row.
+    pub keep_scroll_on_focus: bool,
     scroll: UniformListScrollHandle,
     placed: Rc<Cell<Placed>>,
     _focus: Subscription,
@@ -442,6 +448,22 @@ fn folder_note(row: &Row<'_>) -> Option<&'static str> {
     }
 }
 
+fn folder_target(row: &Row<'_>) -> Option<Entry> {
+    (row.kind == EntryKind::Folder).then_some(row.target)
+}
+
+fn context_key(event: &KeyDownEvent) -> bool {
+    let key = &event.keystroke;
+    let m = key.modifiers;
+    !m.control
+        && !m.alt
+        && !m.platform
+        && ((m.shift && key.key == "f10")
+            || (cfg!(any(target_os = "windows", target_os = "linux"))
+                && !m.shift
+                && key.key == "menu"))
+}
+
 fn tree_move(key: &str) -> Option<Move> {
     Some(match key {
         "up" => Move::Previous,
@@ -473,12 +495,20 @@ impl Host {
         cx.on_blur(&tree, window, |host, _, _| host.cancel_listed_focus())
             .detach();
         let focused = cx.on_focus(&tree, window, |host, window, cx| {
-            host.hold_row(None, window);
+            let returning = host
+                .sidebar
+                .view
+                .as_mut()
+                .is_some_and(|view| std::mem::take(&mut view.keep_scroll_on_focus));
+            if !returning {
+                host.hold_row(None, window);
+            }
             cx.notify();
         });
         self.sidebar.view = Some(View {
             search,
             tree,
+            keep_scroll_on_focus: false,
             scroll: UniformListScrollHandle::new(),
             placed: Rc::default(),
             _focus: focused,
@@ -820,7 +850,7 @@ impl Host {
     fn focused_folder(&self) -> Option<Entry> {
         let browser = self.sessions.browser();
         let row = browser.row(browser.focused_row()?)?;
-        (row.kind == EntryKind::Folder).then_some(row.target)
+        folder_target(&row)
     }
 
     /// Down enters the tree from the search. In the tree, arrows, Home and End
@@ -838,18 +868,27 @@ impl Host {
         let key = &event.keystroke;
         let inside = view.tree.is_focused(window);
         let m = key.modifiers;
-        if m.control || m.alt || m.platform {
-            return false;
-        }
-        if inside && key.key == "f10" && m.shift {
-            if !event.is_held
-                && let Some(entry) = self.focused_folder()
-            {
+        if context_key(event) {
+            let sort = self.sidebar_control_focused(super::SORT, window);
+            let location = self.sidebar_control_focused(super::BROWSE, window);
+            if !(inside || sort || location) {
+                return false;
+            }
+            if event.is_held || !self.sidebar_current(self.sidebar.epoch()) {
+                return true;
+            }
+            if sort {
+                self.show_sort(window, cx);
+            } else if location {
+                self.show_location_options(LocationOrigin::Button, window, cx);
+            } else if let Some(entry) = self.focused_folder() {
                 self.show_folder_options(&entry, window, cx);
+            } else if self.sessions.browser().count() == 0 {
+                self.show_location_options(LocationOrigin::List, window, cx);
             }
             return true;
         }
-        if m.shift {
+        if m.shift || m.control || m.alt || m.platform {
             return false;
         }
         if key.key == "down" && view.search.read(cx).focus().is_focused(window) {
@@ -1083,6 +1122,15 @@ impl Host {
             .flex_shrink(1000.)
             .when(live, |el| {
                 el.group(TREE)
+                    .on_any_mouse_down(cx.listener(move |host, event, window, cx| {
+                        if host.context_press(epoch, event, window, cx) {
+                            host.show_location_options(
+                                LocationOrigin::Pointer(event.position),
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
                     .track_focus(&view.tree)
                     .role(Role::Tree)
                     .aria_label(label)
@@ -1201,10 +1249,21 @@ impl Host {
                 if !frame.contrast {
                     look = look.faded(list, frame.end);
                 }
+                let epoch = self.sidebar.epoch();
+                let folder = folder_target(&row);
                 div()
                     .relative()
                     .w_full()
                     .h(px(ROW_PITCH))
+                    .when(live, |el| {
+                        el.capture_any_mouse_down(cx.listener(move |host, event, window, cx| {
+                            if host.context_press(epoch, event, window, cx)
+                                && let Some(entry) = folder
+                            {
+                                host.show_folder_options(&entry, window, cx);
+                            }
+                        }))
+                    })
                     .child(self.tree_row(&row, look, live, focused, p, cx))
                     .into_any_element()
             })
@@ -1216,8 +1275,7 @@ impl Host {
             .collect()
     }
 
-    /// One entry. Only a folder reacts to the pointer. A file, link or
-    /// unavailable item can be read, and nothing here opens it.
+    /// A folder has a separate options button. Only files and folders act on a click.
     fn tree_row(
         &self,
         row: &Row<'_>,
@@ -1716,6 +1774,42 @@ mod tests {
     }
 
     #[test]
+    fn only_a_folder_offers_row_options() {
+        let folder = Folder::new("context", &["outer/file.md", "other.md"]);
+        let mut browser = browse(&folder.0);
+        let outer = target(&browser, "outer");
+        let file = target(&browser, "other.md");
+        assert!(browser.focus(&outer) && browser.select(&file));
+        let before = (browser.focused_row(), browser.selected_row());
+        let row = browser.row(before.0.expect("focus")).expect("folder");
+        assert_eq!(folder_target(&row), Some(outer));
+        let mut row = browser.row(before.1.expect("selection")).expect("file");
+        for kind in [EntryKind::File, EntryKind::Link, EntryKind::Unavailable] {
+            row.kind = kind;
+            assert_eq!(folder_target(&row), None);
+        }
+        assert_eq!((browser.focused_row(), browser.selected_row()), before);
+        assert!(browser.next_work().is_none());
+    }
+
+    #[test]
+    fn context_keys_require_the_exact_modifiers() {
+        let key = |key| KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).expect("key"),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert!(context_key(&key("shift-f10")));
+        for other in ["f10", "alt-shift-f10", "ctrl-shift-f10", "shift-menu"] {
+            assert!(!context_key(&key(other)));
+        }
+        assert_eq!(
+            context_key(&key("menu")),
+            cfg!(any(target_os = "windows", target_os = "linux"))
+        );
+    }
+
+    #[test]
     fn pressing_a_file_revokes_a_slow_click_before_key_release() {
         let folder = Folder::new("held-key", &["note.txt"]);
         let browser = browse(&folder.0);
@@ -1991,7 +2085,7 @@ mod tests {
         finish(&mut browser);
         assert!(menu.is_gone(&browser));
         assert_eq!(menu.folder_row(&browser), None);
-        assert!(!Kind::Sort { full: false }.is_gone(&browser));
+        assert!(!Kind::sort(crate::sidebar::Mode::Dock, &browser).is_gone(&browser));
     }
 
     #[test]
@@ -2174,6 +2268,52 @@ mod tests {
         finish(&mut browser);
         assert_eq!(marked_for(&browser, &other).as_deref(), Some("other.md"));
         assert_eq!(marked_for(&browser, &deep).as_deref(), Some("outer"));
+    }
+
+    #[test]
+    fn refresh_keeps_filtered_rows_and_collapse_reveals_the_current_folder() {
+        let folder = Folder::new("menu-actions", &["outer/inner/deep.md", "other.md"]);
+        let path = folder.0.join("outer/inner/deep.md");
+        let mut browser = browse(&folder.0);
+        toggle(&mut browser, "outer");
+        toggle(&mut browser, "inner");
+        let deep = target(&browser, "deep.md");
+        assert!(browser.focus(&deep));
+        filter(&mut browser, "deep");
+        let before = labels(&browser);
+        let focused = browser.focused_row();
+        browser.refresh();
+        let stale = browser.next_work().expect("listing");
+        for _ in 0..3 {
+            browser.refresh();
+            assert_eq!(labels(&browser), before);
+        }
+        browser.deliver(stale.run());
+        finish(&mut browser);
+        assert_eq!(browser.filter(), "deep");
+        assert_eq!(labels(&browser), before);
+        assert_eq!(browser.focused_row(), focused);
+        assert_eq!(row_showing(&browser, &path), Some(deep));
+        assert!(browser.collapse_all());
+        assert_eq!(labels(&browser), before);
+        assert_eq!(browser.focused_row(), focused);
+        filter(&mut browser, "");
+        let row = browser
+            .row(browser.focused_row().expect("focus"))
+            .expect("listed");
+        assert_eq!(row.label, "outer");
+        assert_eq!(marked_for(&browser, &path).as_deref(), Some("outer"));
+        toggle(&mut browser, "outer");
+        toggle(&mut browser, "inner");
+        assert!(browser.focus(&deep));
+        assert!(browser.collapse_all());
+        assert_eq!(
+            browser
+                .row(browser.focused_row().expect("focus"))
+                .expect("listed")
+                .label,
+            "outer"
+        );
     }
 
     #[test]

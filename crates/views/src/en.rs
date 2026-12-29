@@ -345,6 +345,8 @@ pub mod file {
     pub const FULL_SIDEBAR: &str = "Full sidebar";
     pub const RESTORE_SIDEBAR: &str = "Restore sidebar";
     pub const SORT_BY: &str = "Sort by";
+    pub const REFRESH: &str = "Refresh";
+    pub const COLLAPSE_ALL: &str = "Collapse all";
     pub const SORT_NAME: &str = "Name";
     pub const BROWSE_FOLDERS: &str = "Browse folders…";
     /// Names the menu that lists the folders. It opens nothing itself.

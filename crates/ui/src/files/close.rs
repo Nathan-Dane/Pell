@@ -1,6 +1,8 @@
 //! Exercise the host's mount and write policies with actual close decisions.
 use super::Notices;
+use crate::close::{Checking, checked_close};
 use crate::desktop::Mount;
+use pell_views::operations::{ClosePoll, CloseScope};
 use pell_views::{
     CloseStep,
     operations::{
@@ -10,6 +12,7 @@ use pell_views::{
     window::{Screen, WindowSessions},
 };
 use std::fs;
+use std::time::{Duration, Instant};
 
 fn editor(sessions: &mut WindowSessions) -> &mut Presenter {
     let Some(Screen::Example(p)) = sessions.active_mut() else {
@@ -60,8 +63,11 @@ fn delivery_focus(sessions: &mut WindowSessions) -> bool {
     focus
 }
 
-#[test]
-fn window_close_asks_about_a_missing_parked_file_without_a_prior_comparison() {
+// Close readers share a process limit. Keep the two-reader case independent
+// of tests that deliberately hold a reply across the deadline.
+static READS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn notes() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
@@ -73,18 +79,24 @@ fn window_close_asks_about_a_missing_parked_file_without_a_prior_comparison() {
     let parked = dir.join("parked.txt");
     fs::write(&front, "front").expect("front note");
     fs::write(&parked, "parked").expect("parked note");
+    (dir, front, parked)
+}
+
+#[test]
+fn window_close_asks_about_a_missing_parked_file_without_a_prior_comparison() {
+    let _guard = READS.lock().expect("readers");
+    let (dir, front, parked) = notes();
     let files = Files::native(&[]);
     let mut sessions = WindowSessions::new(files.open(front).expect("front").into());
     let id = sessions.add_background(files.open(parked.clone()).expect("parked").into());
     fs::remove_file(&parked).expect("remove only the parked file");
 
-    sessions.begin_window_close();
+    checked_close(&mut sessions, CloseScope::Window);
     assert!(matches!(
         Decision::start(editor(&mut sessions), Continuation::Close),
         Transition::Proceed(Continuation::Close)
     ));
     let step = sessions.finish_close();
-    fs::remove_dir_all(dir).expect("remove fixtures");
     assert_eq!(step, CloseStep::Review(id));
     mount(&mut sessions, &mut Notices::default(), id, Mount::Automatic);
     let request = prompt(&mut sessions).request();
@@ -93,6 +105,197 @@ fn window_close_asks_about_a_missing_parked_file_without_a_prior_comparison() {
         .close_item(&request)
         .expect("question");
     assert_eq!(path, Some(parked.as_path()));
+    drop(sessions);
+    fs::remove_dir_all(dir).expect("remove fixtures");
+}
+
+#[test]
+fn close_checks_the_front_note_even_with_an_earlier_comparison_in_flight() {
+    let _guard = READS.lock().expect("readers");
+    for scope in [CloseScope::Window, CloseScope::Tab] {
+        for comparing in [false, true] {
+            let (dir, front, _) = notes();
+            let files = Files::native(&[]);
+            let mut sessions =
+                WindowSessions::new(files.open(front.clone()).expect("front").into());
+            let earlier =
+                comparing.then(|| sessions.start_recheck().expect("comparison").execute(files));
+            fs::remove_file(front).expect("missing");
+            checked_close(&mut sessions, scope);
+            if let Some(reply) = earlier {
+                assert!(!sessions.finish_recheck(reply));
+            }
+            let decision = prompt(&mut sessions);
+            assert!(!decision.request().has_edits());
+            assert!(editor(&mut sessions).original_unavailable());
+            drop(sessions);
+            fs::remove_dir_all(dir).expect("remove fixtures");
+        }
+    }
+}
+
+#[test]
+fn close_survives_idle_frames_and_a_new_reading_position() {
+    use pell_views::presentation::{Affinity, Anchor};
+    let _guard = READS.lock().expect("readers");
+    let (dir, front, _) = notes();
+    let files = Files::native(&[]);
+    let mut sessions = WindowSessions::new(files.open(front).expect("front").into());
+    let now = Instant::now();
+    let mut pending = Checking::begin(&mut sessions, CloseScope::Window, now).expect("check");
+    let ClosePoll::Work(read) = sessions.poll_close_check(pending.check, now) else {
+        panic!("read")
+    };
+    for byte in [0, 0, 2, 2] {
+        let Some(Screen::Example(p)) = sessions.active() else {
+            panic!("note")
+        };
+        let capture = p.source_capture().expect("text");
+        sessions
+            .adopt_source_frame(
+                &capture,
+                Anchor {
+                    byte,
+                    affinity: Affinity::After,
+                },
+            )
+            .expect("frame");
+        assert!(sessions.checking_close());
+    }
+    assert!(sessions.deliver_close_check(read.execute(files), now));
+    assert!(matches!(
+        sessions.poll_close_check(pending.check, now),
+        ClosePoll::Ready
+    ));
+    assert!(!pending.reveal(now));
+    assert_eq!(sessions.finish_close(), CloseStep::Window);
+    drop(sessions);
+    fs::remove_dir_all(dir).expect("remove fixtures");
+}
+
+#[test]
+fn close_deadline_asks_without_a_reply_and_discard_does_not_wait() {
+    let _guard = READS.lock().expect("readers");
+    let (dir, front, _) = notes();
+    let files = Files::native(&[]);
+    let mut sessions = WindowSessions::new(files.open(front).expect("front").into());
+    let now = Instant::now();
+    let mut pending = Checking::begin(&mut sessions, CloseScope::Window, now).expect("check");
+    let check = pending.check;
+    let ClosePoll::Work(read) = sessions.poll_close_check(check, now) else {
+        panic!("read")
+    };
+    assert!(matches!(
+        sessions.poll_close_check(check, now),
+        ClosePoll::Wait
+    ));
+    assert!(!pending.reveal(now + Duration::from_millis(149)));
+    assert!(pending.reveal(now + Duration::from_millis(150)));
+    assert!(!pending.reveal(now + Duration::from_millis(151)));
+    assert!(Checking::begin(&mut sessions, CloseScope::Window, now).is_err());
+    assert!(matches!(
+        sessions.poll_close_check(check, check.deadline()),
+        ClosePoll::Ready
+    ));
+    let decision = prompt(&mut sessions);
+    let request = decision.request();
+    assert!(matches!(
+        sessions.file_source().leave_save(request),
+        Some(pell_views::operations::FileCommand::SaveAs)
+    ));
+    assert!(matches!(
+        sessions.answer_decision(decision, request, CloseAnswer::Discard),
+        Transition::Proceed(Continuation::Close)
+    ));
+    assert_eq!(sessions.finish_close(), CloseStep::Window);
+    drop(sessions);
+    let _late = read.execute(files);
+    fs::remove_dir_all(dir).expect("remove fixtures");
+}
+
+#[test]
+fn cancel_or_typing_retires_the_read_and_allows_an_immediate_retry() {
+    let _guard = READS.lock().expect("readers");
+    for delay in [None, Some(0), Some(150)] {
+        let (dir, front, _) = notes();
+        let files = Files::native(&[]);
+        let mut sessions = WindowSessions::new(files.open(front).expect("front").into());
+        let now = Instant::now();
+        let mut pending = Checking::begin(&mut sessions, CloseScope::Window, now).expect("check");
+        let ClosePoll::Work(read) = sessions.poll_close_check(pending.check, now) else {
+            panic!("read")
+        };
+        if let Some(ms) = delay {
+            assert_eq!(pending.reveal(now + Duration::from_millis(ms)), ms == 150);
+            sessions.cancel_close_check();
+            assert!(sessions.start_recheck().is_some());
+        } else {
+            edit(editor(&mut sessions));
+            assert!(
+                editor(&mut sessions)
+                    .source_input()
+                    .expect("input")
+                    .text
+                    .contains('x')
+            );
+        }
+        assert!(!sessions.deliver_close_check(read.execute(files), now));
+        assert!(matches!(
+            sessions.poll_close_check(pending.check, now),
+            ClosePoll::Stale
+        ));
+        checked_close(&mut sessions, CloseScope::Window);
+        if delay.is_none() {
+            assert!(prompt(&mut sessions).request().has_edits());
+        } else {
+            assert_eq!(sessions.finish_close(), CloseStep::Window);
+        }
+        drop(sessions);
+        fs::remove_dir_all(dir).expect("remove fixtures");
+    }
+}
+
+#[test]
+fn dropped_window_read_cannot_answer_a_new_window() {
+    let _guard = READS.lock().expect("readers");
+    let (dir, front, _) = notes();
+    let files = Files::native(&[]);
+    let open = || WindowSessions::new(files.open(front.clone()).expect("front").into());
+    let now = Instant::now();
+    let mut first = open();
+    let old = Checking::begin(&mut first, CloseScope::Window, now).expect("first");
+    let ClosePoll::Work(read) = first.poll_close_check(old.check, now) else {
+        panic!("read")
+    };
+    drop(first);
+    let mut next = open();
+    let current = Checking::begin(&mut next, CloseScope::Window, now).expect("second");
+    assert!(!next.deliver_close_check(read.execute(files), now));
+    assert!(matches!(
+        next.poll_close_check(current.check, now),
+        ClosePoll::Work(_)
+    ));
+    drop(next);
+    fs::remove_dir_all(dir).expect("remove fixtures");
+}
+
+#[test]
+fn refused_window_check_identifies_the_parked_question() {
+    let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    let mut other = Presenter::untitled();
+    edit(&mut other);
+    let _question = other.request_close().expect("question");
+    let parked = sessions.add_background(Screen::Example(other));
+    assert!(
+        matches!(Checking::begin(&mut sessions, CloseScope::Window, Instant::now()), Err(Some(id)) if id == parked)
+    );
+    mount(
+        &mut sessions,
+        &mut Notices::default(),
+        parked,
+        Mount::Choose,
+    );
+    assert!(editor(&mut sessions).pending_close().is_some());
 }
 
 #[test]
@@ -103,9 +306,9 @@ fn cancel_close_preserves_focus_only_for_an_unchanged_automatic_restore() {
             let mut notices = Notices::default();
             edit(editor(&mut sessions));
             if window {
-                sessions.begin_window_close();
+                checked_close(&mut sessions, CloseScope::Window);
             } else {
-                sessions.begin_tab_close();
+                checked_close(&mut sessions, CloseScope::Tab);
             }
             let decision = prompt(&mut sessions);
             assert!(sessions.queue_system_open("Cargo.toml".into()));
@@ -230,9 +433,9 @@ fn close_notice_survives_discard_save_and_failed_save_with_a_successor_or_empty_
             let origin = sessions.add(files.open(path.clone()).expect("first").into());
             edit(editor(&mut sessions));
             if window {
-                sessions.begin_window_close();
+                checked_close(&mut sessions, CloseScope::Window);
             } else {
-                sessions.begin_tab_close();
+                checked_close(&mut sessions, CloseScope::Tab);
             }
             let first = prompt(&mut sessions);
             let mut notices = Notices::default();
@@ -306,7 +509,7 @@ mod native {
     #[ignore = "requires a Windows desktop session"]
     fn a_missing_comparison_after_cancel_waits_for_the_mark_to_commit() {
         check_host(|host, window, cx, path| {
-            host.sessions.begin_window_close();
+            checked_close(&mut host.sessions, CloseScope::Window);
             let d = prompt(&mut host.sessions);
             let request = d.request();
             let flow = &mut host.file_lifecycle;
@@ -357,7 +560,7 @@ mod native {
             let work = host.sessions.start_recheck().expect("comparison");
             fs::remove_file(path).expect("missing");
             let reply = work.execute(Files::native(&[]));
-            host.sessions.begin_window_close();
+            checked_close(&mut host.sessions, CloseScope::Window);
             let d = prompt(&mut host.sessions);
             let request = d.request();
             assert!(matches!(

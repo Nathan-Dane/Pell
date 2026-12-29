@@ -70,6 +70,7 @@ impl NativeState {
 
 #[derive(Default)]
 pub(super) struct Tabs {
+    pub(super) checking: Option<super::close::Checking>,
     styles: styles::State,
     pub(super) byte_metrics: crate::content::ByteMetrics,
     /// Native state of every inactive tab. `WindowSessions` alone owns their order.
@@ -197,6 +198,7 @@ impl Host {
     }
 
     pub(super) fn switch_tab(&mut self, id: OpenId, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_check(cx);
         if self.commit_table_input(window, cx) {
             return;
         }
@@ -435,6 +437,9 @@ impl Host {
     }
 
     fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.checking_close(cx) {
+            return;
+        }
         if self.commit_table_input(window, cx) {
             return;
         }
@@ -450,9 +455,7 @@ impl Host {
             CloseRoute::Tab => self.sessions.yield_focus(),
         }
         self.leave_sheet(window, cx);
-        self.sessions.begin_tab_close();
-        self.end_input(window, cx);
-        self.request_leave(Continuation::Close, None, window, cx);
+        self.start_close_check(pell_views::operations::CloseScope::Tab, window, cx);
     }
 }
 
@@ -914,6 +917,13 @@ impl Host {
     }
 
     fn activate_desktop(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, Action::Close) {
+            if self.checking_close(cx) {
+                return;
+            }
+        } else {
+            self.cancel_check(cx);
+        }
         if !action.allowed(&self.sessions) {
             return;
         }
@@ -1198,6 +1208,11 @@ impl Host {
         }
         let k = &event.keystroke;
         let m = k.modifiers;
+        if k.key == "escape" && self.cancel_visible_check(cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
         if let Some(close) = close_request(event, true) {
             if close {
                 self.close_tab(window, cx);
@@ -1530,6 +1545,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        self.checking_close(cx);
         // The comparison callback has no Window. Restore focus once the
         // new controls have been painted, before the next input.
         if std::mem::take(&mut self.tabs.recheck_focus) {
@@ -1863,6 +1879,7 @@ impl Host {
             )
             .child(strip)
             .child(trailing)
+            .children(self.check_notice(p, cx))
             .when(!passive, |root| root.child(self.move_status()));
         if self.style_open() {
             return root;
@@ -3111,7 +3128,7 @@ mod tests {
         assert!(!saved.contains(text::MODIFIED) && !saved.contains(text::NO_DESTINATION));
 
         assert!(sessions.activate(id));
-        sessions.begin_tab_close();
+        crate::close::checked_close(&mut sessions, pell_views::operations::CloseScope::Tab);
         assert!(matches!(sessions.finish_close(), CloseStep::Removed(closed) if closed == id));
         assert_eq!(current_hint(&sessions, id), None);
         assert_eq!(current_hint(&sessions, other), Some(clean));
@@ -3199,7 +3216,7 @@ mod tests {
         assert_eq!(mounted.byte_metrics.width(), Some(px(850.)));
 
         // Closing the mounted tab restores its successor and keeps nothing else.
-        workspace.begin_tab_close();
+        crate::close::checked_close(&mut workspace, pell_views::operations::CloseScope::Tab);
         assert!(matches!(workspace.finish_close(), CloseStep::Removed(id) if id == first));
         assert_eq!(workspace.active_id(), Some(second));
         let next = tabs.unpark(second);
@@ -3228,7 +3245,7 @@ mod tests {
         let previous = workspace.add(untitled());
         let target = workspace.add(Screen::Inspection(reader));
         assert!(workspace.activate(previous));
-        workspace.begin_tab_close();
+        crate::close::checked_close(&mut workspace, pell_views::operations::CloseScope::Tab);
         assert!(matches!(workspace.finish_close(), CloseStep::Removed(id) if id == previous));
         // Deliver to a parked reader, after its position changed.
         let (first, _) = workspace.at(0).expect("remaining tab");

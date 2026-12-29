@@ -16,14 +16,16 @@ use gpui::{
 };
 use pell_design::appearance::SurfaceRole;
 use pell_views::operations::{
-    Continuation, Decision, FileCommand, FileKind, FilePhase, Transition,
+    CloseCheck, ClosePoll, CloseScope, Continuation, Decision, FileCommand, FileKind, FilePhase,
+    OpenId, Transition,
 };
 use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels, shell::OpenState};
-use pell_views::{file_type::FileType, tool::Tool};
+use pell_views::{file_type::FileType, tool::Tool, window::WindowSessions};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 const DETAIL_LINE: f32 = 18.;
@@ -292,9 +294,224 @@ impl Dialog {
     }
 }
 
+const NOTICE_DELAY: Duration = Duration::from_millis(150);
+
+pub(super) struct Checking {
+    pub(super) check: CloseCheck,
+    visible: bool,
+    notice_at: Instant,
+    _wake: Option<[gpui::Task<()>; 2]>,
+}
+
+impl Checking {
+    pub(super) fn begin(
+        sessions: &mut WindowSessions,
+        scope: CloseScope,
+        now: Instant,
+    ) -> Result<Self, Option<OpenId>> {
+        let Some(check) = sessions.begin_close_check(scope, now) else {
+            let question = sessions.items().find_map(|(id, screen)| {
+                if matches!(scope, CloseScope::Tab) && Some(id) != sessions.active_id() {
+                    return None;
+                }
+                match screen {
+                    Screen::Example(p) => p.pending_close().map(|_| id),
+                    _ => None,
+                }
+            });
+            return Err(question);
+        };
+        Ok(Self {
+            check,
+            visible: false,
+            notice_at: now + NOTICE_DELAY,
+            _wake: None,
+        })
+    }
+
+    pub(super) fn reveal(&mut self, now: Instant) -> bool {
+        now >= self.notice_at && !std::mem::replace(&mut self.visible, true)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn checked_close(sessions: &mut WindowSessions, scope: CloseScope) {
+    let now = Instant::now();
+    let pending = Checking::begin(sessions, scope, now).expect("admitted");
+    loop {
+        match sessions.poll_close_check(pending.check, now) {
+            ClosePoll::Work(read) => {
+                let reply = read.execute(pell_views::presentation::files::Files::native(&[]));
+                assert!(sessions.deliver_close_check(reply, now));
+            }
+            ClosePoll::Ready => return,
+            _ => panic!("synchronous close should finish"),
+        }
+    }
+}
+
 impl Host {
+    pub(super) fn checking_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.tabs.checking.is_some() && !self.sessions.checking_close() {
+            self.file_failure = Some(labels::CLOSE_CHANGED);
+            self.cancel_check(cx);
+        }
+        self.tabs.checking.is_some()
+    }
+
+    pub(super) fn cancel_check(&mut self, cx: &mut Context<Self>) {
+        if self.tabs.checking.take().is_some() {
+            self.sessions.cancel_close_check();
+            self.recheck_file(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn start_close_check(
+        &mut self,
+        scope: CloseScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let mut pending = match Checking::begin(&mut self.sessions, scope, now) {
+            Ok(pending) => pending,
+            Err(question) => {
+                if let Some(id) = question {
+                    self.switch_tab(id, window, cx);
+                }
+                self.file_failure = Some(labels::CLOSE_CHANGED);
+                self.recheck_file(cx);
+                cx.notify();
+                return;
+            }
+        };
+        let check = pending.check;
+        // Arm both clocks before dispatch. Neither waits for a reader slot.
+        pending._wake = Some([pending.notice_at, check.deadline()].map(|at| {
+            let executor = cx.background_executor().clone();
+            let timer = executor.timer(at.saturating_duration_since(Instant::now()));
+            cx.spawn_in(window, async move |host, cx| {
+                timer.await;
+                // Some platform timers round down to whole milliseconds.
+                while let Some(left) = at.checked_duration_since(Instant::now()) {
+                    executor.timer(left.max(Duration::from_millis(1))).await;
+                }
+                let _ = host.update_in(cx, |host, window, cx| {
+                    if !host.owns_check(check) || !host.checking_close(cx) {
+                        return;
+                    }
+                    host.poll_close(check, window, cx);
+                    if let Some(current) = &mut host.tabs.checking
+                        && current.check == check
+                        && current.reveal(Instant::now())
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+        }));
+        self.file_failure = None;
+        self.tabs.checking = Some(pending);
+        self.poll_close(check, window, cx);
+    }
+
+    fn owns_check(&self, check: CloseCheck) -> bool {
+        self.tabs
+            .checking
+            .as_ref()
+            .is_some_and(|c| c.check == check)
+    }
+
+    fn poll_close(&mut self, check: CloseCheck, window: &mut Window, cx: &mut Context<Self>) {
+        loop {
+            match self.sessions.poll_close_check(check, Instant::now()) {
+                ClosePoll::Work(work) => {
+                    let Some(files) = self.files else {
+                        // A non-desktop presenter has no reader. Let the deadline
+                        // produce the same safe question as an unanswered read.
+                        continue;
+                    };
+                    let reply = cx.background_spawn(async move { work.execute(files) });
+                    cx.spawn_in(window, async move |host, cx| {
+                        let reply = reply.await;
+                        let _ = host.update_in(cx, |host, window, cx| {
+                            if host.owns_check(check) && host.checking_close(cx) {
+                                host.sessions.deliver_close_check(reply, Instant::now());
+                                host.poll_close(check, window, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                ClosePoll::Wait => return,
+                ClosePoll::Stale => {
+                    self.file_failure = Some(labels::CLOSE_CHANGED);
+                    self.cancel_check(cx);
+                    return;
+                }
+                ClosePoll::Ready => {
+                    self.tabs.checking = None;
+                    self.file_lifecycle.dismiss();
+                    self.modal_press = None;
+                    self.press = None;
+                    self.end_input(window, cx);
+                    self.request_leave(Continuation::Close, None, window, cx);
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(super) fn cancel_visible_check(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.tabs.checking.as_ref().is_some_and(|c| c.visible) {
+            return false;
+        }
+        self.cancel_check(cx);
+        true
+    }
+
+    pub(super) fn check_notice(&self, p: Palette, cx: &Context<Self>) -> Option<Div> {
+        let current = self.tabs.checking.as_ref().filter(|c| c.visible)?;
+        let check = current.check;
+        let label = div()
+            .id("checking-files")
+            .role(Role::Status)
+            .aria_label(labels::CHECKING_FILES)
+            .a11y_synthetic_children(|b| b.parent_node().set_live(Live::Polite))
+            .child(gpui::Text::new_inaccessible(labels::CHECKING_FILES.into()));
+        let cancel = button(
+            false,
+            cx,
+            p,
+            "cancel-check",
+            CloseRequest::CANCEL,
+            ButtonKind::Normal,
+        )
+        .child(CloseRequest::CANCEL)
+        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+            window.prevent_default()
+        })
+        .on_click(cx.listener(move |host, _, _, cx| {
+            if host.owns_check(check) {
+                host.cancel_check(cx);
+            }
+        }));
+        Some(
+            super::island(p)
+                .absolute()
+                .bottom(px(48.))
+                .right(px(16.))
+                .items_center()
+                .gap_2()
+                .px_2()
+                .child(label)
+                .child(cancel),
+        )
+    }
+
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dismiss_settings(window, cx) {
+        if self.checking_close(cx) || self.dismiss_settings(window, cx) {
             return;
         }
         if self.commit_table_input(window, cx) {
@@ -322,12 +539,7 @@ impl Host {
             return;
         }
         self.leave_sheet(window, cx);
-        self.sessions.begin_window_close();
-        self.file_lifecycle.dismiss();
-        self.modal_press = None;
-        self.press = None;
-        self.end_input(window, cx);
-        self.request_leave(Continuation::Close, None, window, cx);
+        self.start_close_check(CloseScope::Window, window, cx);
     }
 
     pub(super) fn request_leave(
@@ -440,6 +652,7 @@ impl Host {
             }
             Transition::Stay => {
                 self.file_failure = None;
+                self.recheck_file(cx);
                 self.tab_navigation = window.last_input_was_keyboard();
                 if self.files.is_some() && !replacement {
                     self.restore_close_focus(origin, window, cx);
@@ -1169,9 +1382,7 @@ fn retry_and_save_as_keep_spoken_names_and_search_terms() {
 
 #[test]
 fn renewed_questions_follow_the_file_and_retire_only_the_footer() {
-    use pell_views::{
-        operations::FileLifecycle, presentation::files::Files, window::WindowSessions,
-    };
+    use pell_views::{operations::FileLifecycle, presentation::files::Files};
     use std::{fs, time::SystemTime};
 
     let unique = SystemTime::now()

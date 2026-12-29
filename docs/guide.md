@@ -599,8 +599,8 @@ changed, replaced or removed the file, a message says **Changed on disk** or
 **Missing on disk**. This check only reads. Your text, Undo and unsaved edits stay
 as they were, and nothing opens or asks for an answer.
 
-There is no check while you stay in the same tab and window, and none for tabs
-in the background. A check that cannot read the file, or finds only its
+Pell does not keep checking while you work. It also checks files when you
+close a tab or window. A check that cannot read the file, or finds only its
 permissions or other metadata changed, leaves the message as it was. The message
 goes away when a later check finds the same file with the same content again. If a
 save found a change on disk, that warning stays until a save succeeds.
@@ -614,6 +614,18 @@ Cancel keeps the draft open. Canceling a close request does not stop a write
 that has already started.
 
 ### Check before closing
+
+When you close a tab, Pell checks its original file even if you made no edits.
+Closing a window includes the tabs in the background. Pell skips read-only
+inspections and notes that already need a close question. The check takes up
+to two seconds. If **Checking open files…** appears, choose **Cancel** or
+press Escape to keep everything open. Typing also stops the close.
+
+If the original changed, was replaced, went missing or could not be checked,
+Pell asks before closing. Choose **Save As** to keep a new copy, **Discard**
+to close without saving, or **Cancel** to keep all the tabs open. Pell cannot
+notice a file disappearing between its check and the close. Quitting the app
+does not run this check.
 
 If the tab still has a dot after saving or undoing your edits, check the files
 listed in the close question. Scroll long names and lists with Page Up and Page

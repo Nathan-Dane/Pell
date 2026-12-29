@@ -142,6 +142,28 @@ impl WindowSessions {
         self.checking = None;
         self.workspace.active_mut()
     }
+
+    /// A frame may move the reading anchor without granting editing authority.
+    pub fn adopt_source_frame(
+        &mut self,
+        input: &crate::presentation::SourceCapture,
+        reading: crate::presentation::Anchor,
+    ) -> Result<(), pell_actions::Rejection> {
+        match self.workspace.active_mut() {
+            Some(Screen::Example(p)) => p.adopt_source_frame(input, reading),
+            _ => Err(pell_actions::Rejection::Stale),
+        }
+    }
+
+    pub fn checking_close(&self) -> bool {
+        self.checking.is_some()
+    }
+
+    /// Retire only preflight reads, never a captured close or a live question.
+    pub fn cancel_close_check(&mut self) {
+        self.checking = None;
+    }
+
     pub fn active_id(&self) -> Option<OpenId> {
         self.workspace.active_id()
     }
@@ -248,7 +270,7 @@ impl WindowSessions {
         let Some(id) = self.active_id() else {
             return Ok(None);
         };
-        match self.active_mut() {
+        match self.workspace.active_mut() {
             Some(Screen::Example(p)) => p.table_work(id),
             _ => Ok(None),
         }
@@ -262,7 +284,9 @@ impl WindowSessions {
 
     pub fn active_table_mut(&mut self) -> Option<GridState<'_, &mut TablePane>> {
         let open = self.active_id()?;
-        self.active_mut()?.table_mut(open)
+        // Layout, hover and scrolling also borrow the pane. CloseBinding
+        // validates selection, and starting an edit takes input authority.
+        self.workspace.active_mut()?.table_mut(open)
     }
 
     /// Apply to the originating pane without activating it. Only a visible

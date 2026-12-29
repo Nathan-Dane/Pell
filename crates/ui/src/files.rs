@@ -629,6 +629,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_check(cx);
         let target = FileTarget::displayed(intent);
         let file_visible = self.chrome(window).show_identity;
         let menu = if file_visible && invoker == FILE_BUTTON {
@@ -814,6 +815,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_check(cx);
         if self.file_in_flight() {
             if self.hold_file_work(cx) {
                 self.cancel_panel(window, cx);
@@ -1346,8 +1348,10 @@ impl Host {
                     host.tabs.rechecked = true;
                     let before = host.file_lifecycle.decision().map(|d| d.request());
                     let reviewing = host.file_lifecycle.review().is_some();
-                    host.sessions
-                        .refresh_file_decision(&mut host.file_lifecycle);
+                    if before.is_some() || reviewing {
+                        host.sessions
+                            .refresh_file_decision(&mut host.file_lifecycle);
+                    }
                     if reviewing && host.file_lifecycle.review().is_none() {
                         host.modal_press = None;
                         if host.dialog.is_some() {

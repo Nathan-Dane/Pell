@@ -421,6 +421,11 @@ impl Theme {
             _ => BorderPlacement::Inset,
         };
         let border = match (self.borders, role) {
+            (BorderPolicy::Subtle | BorderPolicy::Minimal, _)
+                if border_placement == BorderPlacement::Outside =>
+            {
+                None
+            }
             (BorderPolicy::Subtle, FileRow { active: true }) => Some(Stroke {
                 color: self.current(),
                 width: 1.,

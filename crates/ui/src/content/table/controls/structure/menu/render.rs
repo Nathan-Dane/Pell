@@ -389,26 +389,24 @@ impl Menu {
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .children(self.preview(l, g, p))
             .child(
-                div()
-                    .id("table-structure")
-                    .role(Role::Group)
-                    .aria_label(SharedString::from(title))
-                    .track_focus(&self.root)
-                    .absolute()
-                    .left(px(x.clamp(8., (w - width - 8.).max(8.))))
-                    .top(px(y.clamp(8., (h - height - 8.).max(8.))))
-                    .w(px(width))
-                    .h(px(height))
-                    .p(px(7.))
-                    .bg(rgb(p.card))
-                    .text_color(rgb(p.ink))
-                    .border_1()
-                    .border_color(rgb(p.line).opacity(0.35))
-                    .rounded(px(12.))
-                    .shadow_lg()
-                    .occlude()
-                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                    .child(body),
+                crate::surfaces::paint(
+                    div(),
+                    crate::surfaces::recipe(p, pell_design::appearance::SurfaceRole::Menu),
+                )
+                .id("table-structure")
+                .role(Role::Group)
+                .aria_label(SharedString::from(title))
+                .track_focus(&self.root)
+                .absolute()
+                .left(px(x.clamp(8., (w - width - 8.).max(8.))))
+                .top(px(y.clamp(8., (h - height - 8.).max(8.))))
+                .w(px(width))
+                .h(px(height))
+                .p(px(8.))
+                .text_color(rgb(p.ink))
+                .occlude()
+                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                .child(body),
             )
     }
 }

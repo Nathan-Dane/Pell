@@ -601,14 +601,8 @@ fn list_details_and_scroll_indicators_stay_visible_in_both_themes() {
 }
 
 #[test]
-fn elevated_surfaces_keep_exact_keylines_light_and_drop_layers() {
+fn floating_surfaces_keep_elevation_without_standard_outlines() {
     use SurfaceRole::*;
-    let stroke = |value| {
-        Some(Stroke {
-            color: Color::hex(value),
-            width: 1.,
-        })
-    };
     let layer = |value, offset_y, blur, spread, inset| Shadow {
         color: Color::hex(value),
         offset_y,
@@ -616,19 +610,15 @@ fn elevated_surfaces_keep_exact_keylines_light_and_drop_layers() {
         spread,
         inset,
     };
-    for (scheme, edge, overlay, soft, near, deep) in [
+    for (scheme, soft, near, deep) in [
         (
             ColorScheme::Light,
-            0x0000000f,
-            0x0000001f,
             layer(0x0000001c, 2., 8., -2., false),
             layer(0x0000000f, 1., 2., 0., false),
             layer(0x00000045, 16., 40., -14., false),
         ),
         (
             ColorScheme::Dark,
-            0xffffff12,
-            0xffffff21,
             layer(0x00000070, 2., 10., -2., false),
             layer(0x0000004d, 1., 2., 0., false),
             layer(0x000000a6, 20., 52., -14., false),
@@ -641,7 +631,18 @@ fn elevated_surfaces_keep_exact_keylines_light_and_drop_layers() {
         for role in [Island, Space, SpaceSheet, Popup, Sheet, Menu, Dialog] {
             let face = theme.surface(role);
             let island = matches!(role, Island | Space | SpaceSheet);
-            assert_eq!(face.border, stroke(if island { edge } else { overlay }));
+            assert_eq!(face.border, None);
+            assert_eq!(
+                theme
+                    .local_surface(role)
+                    .expect("local surface")
+                    .recipe
+                    .border,
+                None
+            );
+            for borders in [BorderPolicy::Defined, BorderPolicy::HighContrast] {
+                assert!(Theme { borders, ..theme }.surface(role).border.is_some());
+            }
             assert_eq!(face.border_placement, BorderPlacement::Outside);
             assert_eq!(face.shadow, Some(if role == Dialog { deep } else { soft }));
             if role == Dialog {

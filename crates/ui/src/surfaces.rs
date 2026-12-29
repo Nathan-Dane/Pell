@@ -454,23 +454,17 @@ mod tests {
 
     #[test]
     fn menu_outline_uses_the_nearest_device_width_at_the_window_scale() {
-        for (scheme, rgb, alpha) in [
-            (ColorScheme::Light, 0x000000, 31.),
-            (ColorScheme::Dark, 0xffffff, 33.),
-        ] {
-            let native = Palette::for_scheme(scheme);
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let native = Palette::new(Theme {
+                scheme,
+                borders: BorderPolicy::Defined,
+                ..Theme::default()
+            });
             let portable = native.theme.surface(SurfaceRole::Menu);
-            let border = portable.border.expect("portable menu outline");
-            assert_eq!(
-                border,
-                Stroke {
-                    width: 1.,
-                    color: Color {
-                        rgb,
-                        alpha: alpha / 255.
-                    }
-                }
-            );
+            let border = portable.border.expect("defined menu outline");
+            assert_eq!(border.width, 1.);
+            assert_eq!(border.color.rgb, native.ink);
+            assert_eq!(border.color.alpha, 0.52);
 
             for (scale_factor, pixels) in DEVICE_WIDTHS {
                 let p = Palette {
@@ -679,6 +673,7 @@ mod tests {
     #[test]
     fn translucent_contours_leave_the_center_clear_without_changing_elevation() {
         let theme = Theme {
+            borders: BorderPolicy::Defined,
             material: Material::Translucent(Underlay::Light { min_channel: 192 }),
             ..Theme::default()
         };

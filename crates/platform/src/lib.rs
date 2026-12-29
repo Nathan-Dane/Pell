@@ -16,6 +16,14 @@ pub fn run<V: Render + 'static>(
     run_window(title, false, move |_| build);
 }
 
+fn launch_size(accept_files: bool) -> gpui::Size<gpui::Pixels> {
+    if accept_files {
+        size(px(1080.), px(720.))
+    } else {
+        size(px(740.), px(510.))
+    }
+}
+
 pub fn run_window<V: Render + 'static, B>(
     title: &'static str,
     accept_files: bool,
@@ -41,7 +49,7 @@ pub fn run_window<V: Render + 'static, B>(
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(740.), px(510.)), cx);
+        let bounds = Bounds::centered(None, launch_size(accept_files), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(430.), px(390.))),
@@ -265,4 +273,10 @@ impl Clipboard {
     pub fn exchange(self, write: Option<&str>, limit: usize) -> Result<String, ClipboardError> {
         pell_clipboard::exchange(self.0, write, limit)
     }
+}
+
+#[test]
+fn launch_size_is_larger_only_for_the_desktop() {
+    assert_eq!(launch_size(true), size(px(1080.), px(720.)));
+    assert_eq!(launch_size(false), size(px(740.), px(510.)));
 }

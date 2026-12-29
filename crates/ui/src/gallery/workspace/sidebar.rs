@@ -93,7 +93,7 @@ pub(super) fn git_height(changes: usize) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Width {
     pub(super) saved: f32,
-    /// The width the document gave up. A sheet takes the desktop's instead.
+    /// The fitted dock width in saved units. Sheets use desktop placement.
     pub(super) docked: Option<f32>,
     /// Fill the window, over a document that stays where it is.
     pub(super) full: bool,
@@ -111,9 +111,9 @@ impl Frame {
     ) -> Self {
         let mut place = browser::place(client, caption_depth, width.saved);
         if let Some(width) = width.docked {
-            let change = width - pell_design::placement::EDGE - place.panel.width;
+            let change = width - browser::SAVED_WIDTH_OFFSET - place.panel.width;
             place.panel.width += change;
-            place.pane.start = width;
+            place.pane.start = place.panel.right();
             if let Some(splitter) = &mut place.splitter {
                 splitter.left += change;
             }
@@ -1130,13 +1130,15 @@ fn usual(saved: f32, docked: Option<f32>) -> Width {
 
 #[test]
 fn the_sidebar_is_inset_below_the_header_and_its_tools_fill_the_row() {
-    use pell_design::placement::{EDGE, GROUP, TOP};
+    use pell_design::placement::{GROUP, TOP, header};
     for (client, docked) in [(1250., Some(274.)), (735., Some(274.)), (430., None)] {
         for filter in [false, true] {
             let frame = Frame::new((client, 720.), 0., usual(274., docked), filter, None, false);
             let panel = frame.place.panel;
-            assert_eq!((panel.left, panel.top), (EDGE, TOP + GROUP + EDGE));
-            assert_eq!(panel.bottom(), 720. - EDGE);
+            let edge = header(client).edge;
+            assert_eq!(panel.width, 260.);
+            assert_eq!((panel.left, panel.top), (edge, TOP + GROUP + edge));
+            assert_eq!(panel.bottom(), 720. - edge);
             let search = frame.contents.search;
             let toggle = frame.contents.sort.target;
             assert_eq!(toggle.right(), panel.right() - PANEL_PADDING);
@@ -1176,7 +1178,8 @@ fn a_narrower_dock_narrows_the_panel_and_carries_its_edge() {
         splitter.left + splitter.width / 2. - frame.place.panel.right()
     };
     assert_eq!((edge(&alone), edge(&shared)), (0., 0.));
-    assert_eq!(shared.place.pane.start, 260.);
+    assert_eq!(shared.place.panel.width, 246.);
+    assert_eq!(shared.place.pane.start, shared.place.panel.right());
 }
 
 #[test]
@@ -1260,7 +1263,7 @@ mod tests {
         for client in [(430., 390.), (734., 720.), (735., 720.), (1080., 720.)] {
             let usual = frame(client, false, false);
             let full = frame(client, true, false);
-            let edge = pell_design::placement::EDGE;
+            let edge = pell_design::placement::header(client.0).edge;
             assert_eq!(full.place.panel.left, edge);
             assert_eq!(full.place.panel.right(), client.0 - edge);
             assert_eq!(full.place.pane, usual.place.pane);

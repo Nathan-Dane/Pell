@@ -1,12 +1,14 @@
 //! The Files browser in logical pixels: its inset panel, the controls above the
-//! tree and the parts of each row. A saved width is measured from the window
-//! edge, so it includes the inset before the visible panel.
+//! tree and the parts of each row. Saved widths include a fixed offset
+//! independent of the window inset.
 use super::{
-    EDGE, GROUP, TOP,
+    GROUP, TOP, header,
     panels::{Bounds, MAX_WIDTH, MIN_WIDTH},
 };
 
-/// The width to save on reset. The visible panel is [`EDGE`] narrower.
+/// Added to the visible panel width to preserve the original saved widths.
+pub const SAVED_WIDTH_OFFSET: f32 = 14.;
+/// The width to save on reset, including [`SAVED_WIDTH_OFFSET`].
 pub const DEFAULT_WIDTH: f32 = 266.;
 /// One keyboard resize.
 pub const RESIZE_STEP: f32 = 12.;
@@ -60,8 +62,8 @@ const SPLITTER_WIDTH: f32 = 8.;
 const SPLITTER_INSET: f32 = 12.;
 /// The browser docks from this client width and is a sheet below it.
 const DOCK_MIN_CLIENT: f32 = 735.;
-/// Room kept beside a dock and beside a sheet, measured from the saved width's
-/// edge. [`MIN_WIDTH`] takes priority.
+/// Room kept beside a dock and beside a sheet, in saved width units.
+/// [`MIN_WIDTH`] takes priority.
 const DOCK_REVEAL: f32 = 405.;
 const SHEET_REVEAL: f32 = 65.;
 
@@ -123,14 +125,14 @@ pub fn place(client: (f32, f32), caption_depth: f32, saved: f32) -> Placement {
     let (width, height) = client;
     let width = width.max(0.);
     let docked = docks(width);
-    let reserved = fit(width, saved);
-    let top = (TOP + GROUP + EDGE).max(caption_depth);
-    let visible = (reserved - EDGE).min(width - 2. * EDGE);
-    let panel = Area::new(EDGE, top, visible, height - EDGE - top);
+    let edge = header(width).edge;
+    let top = (TOP + GROUP + edge).max(caption_depth);
+    let visible = (fit(width, saved) - SAVED_WIDTH_OFFSET).min(width - 2. * edge);
+    let panel = Area::new(edge, top, visible, height - edge - top);
     Placement {
         panel,
         pane: Bounds {
-            start: if docked { reserved } else { 0. },
+            start: if docked { panel.right() } else { 0. },
             end: width,
         },
         docked,
@@ -143,8 +145,8 @@ pub fn place(client: (f32, f32), caption_depth: f32, saved: f32) -> Placement {
     }
 }
 
-/// The width a dock or sheet shows and the widest it can show, both measured
-/// from the window edge like the saved width.
+/// The width a dock or sheet shows and the widest it can show, both in saved
+/// width units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
     pub width: f32,
@@ -159,7 +161,7 @@ pub fn limits(client_width: f32, saved: f32) -> Limits {
 }
 
 /// The width to save for a drag, key or reset, or none if it is already saved.
-/// Measure a drag or key step from the visible [`Limits::width`] and a drag's
+/// Measure a drag or key step from the fitted [`Limits::width`] and a drag's
 /// movement from where it began. The result can exceed [`Limits::max`], and a
 /// wider window then shows the rest. A window that narrows on its own never
 /// calls this, so the saved width returns with the space.
@@ -235,7 +237,7 @@ impl Placement {
     pub fn full(self) -> Self {
         Self {
             panel: Area {
-                width: (self.pane.end - 2. * EDGE).max(0.),
+                width: (self.pane.end - 2. * self.panel.left).max(0.),
                 ..self.panel
             },
             splitter: None,

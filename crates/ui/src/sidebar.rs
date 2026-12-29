@@ -1558,7 +1558,7 @@ mod tests {
             end: client,
         };
         let mut sidebar = Sidebar::default();
-        for (client, start) in [(734., None), (735., Some(266.)), (1080., Some(266.))] {
+        for (client, start) in [(734., None), (735., Some(260.)), (1080., Some(260.))] {
             let place = sidebar.place(gpui::size(px(client), px(720.)), px(0.));
             let fits = place.docked;
             assert_eq!(fits, start.is_some());
@@ -1582,11 +1582,11 @@ mod tests {
         use pell_design::placement::panels::MAX_WIDTH;
         for (client, saved, beside) in [
             (430., DEFAULT_WIDTH, true),
-            (430., 274., true),
-            (430., 275., false),
+            (430., 284., true),
+            (430., 285., false),
             (430., MAX_WIDTH, false),
-            (575., MAX_WIDTH, false),
-            (576., MAX_WIDTH, true),
+            (565., MAX_WIDTH, false),
+            (566., MAX_WIDTH, true),
             (734., MAX_WIDTH, true),
         ] {
             let sidebar = Sidebar {

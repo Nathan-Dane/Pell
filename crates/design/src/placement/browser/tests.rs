@@ -23,28 +23,46 @@ fn open(client: (f32, f32)) -> Placement {
 
 #[test]
 fn the_panel_keeps_one_inset_at_every_size() {
-    for (client, docked, height) in [
-        (SMALLEST, false, 311.),
-        (DEFAULT, true, 431.),
-        (WIDE, true, 641.),
+    for (client, docked, edge, top) in [
+        (SMALLEST, false, 4., 46.),
+        ((630., 510.), false, 4., 46.),
+        ((630.5, 510.), false, 8., 50.),
+        ((734., 510.), false, 8., 50.),
+        ((735., 510.), true, 8., 50.),
+        (DEFAULT, true, 8., 50.),
+        (WIDE, true, 8., 50.),
     ] {
         let place = open(client);
-        assert_eq!(place.panel, area(14., 65., 252., height));
-        assert_eq!(place.splitter, Some(area(262., 77., 8., height - 24.)));
+        let height = client.1 - top - edge;
+        assert_eq!(place.panel, area(edge, top, 252., height));
+        assert_eq!(
+            place.splitter,
+            Some(area(edge + 248., top + 12., 8., height - 24.))
+        );
         assert_eq!(place.docked, docked);
-        let start = if docked { DEFAULT_WIDTH } else { 0. };
+        let start = if docked { 260. } else { 0. };
         assert_eq!((place.pane.start, place.pane.end), (start, client.0));
     }
 }
 
 #[test]
 fn a_full_panel_covers_the_document_without_moving_it() {
-    for client in [SMALLEST, (734., 510.), (735., 510.), DEFAULT, WIDE] {
-        for (caption, top) in [(0., 65.), (48., 65.), (80., 80.)] {
+    for client in [
+        SMALLEST,
+        (630., 510.),
+        (630.5, 510.),
+        (734., 510.),
+        (735., 510.),
+        DEFAULT,
+        WIDE,
+    ] {
+        let edge = header(client.0).edge;
+        for caption in [0_f32, 48., 80.] {
+            let top = caption.max(42. + edge);
             for saved in [MIN_WIDTH, DEFAULT_WIDTH, MAX_WIDTH] {
                 let usual = place(client, caption, saved);
                 let full = usual.full();
-                let expected = area(14., top, client.0 - 28., client.1 - 14. - top);
+                let expected = area(edge, top, client.0 - 2. * edge, client.1 - edge - top);
                 assert_eq!(full.panel, expected);
                 assert_eq!(full.splitter, None);
                 assert_eq!((full.pane, full.docked), (usual.pane, usual.docked));
@@ -90,9 +108,13 @@ fn a_saved_width_is_capped_by_the_room_beside_a_dock_or_sheet() {
     ] {
         let place = place((client, 510.), 0., saved);
         assert_eq!(place.docked, docked, "{client}");
-        assert_eq!(place.panel.right(), reserved, "{client}");
+        assert_eq!(
+            place.panel.right(),
+            header(client).edge + reserved - 14.,
+            "{client}"
+        );
         assert_eq!(place.panel.width, reserved - 14.);
-        let start = if docked { reserved } else { 0. };
+        let start = if docked { place.panel.right() } else { 0. };
         assert_eq!((place.pane.start, place.pane.end), (start, client));
     }
 }
@@ -116,6 +138,23 @@ fn panel_widths_are_whole_pixels() {
 fn a_window_that_narrows_on_its_own_keeps_the_saved_width() {
     let shown = [1080., 735., 734., 430., 1080.].map(|client| limits(client, MAX_WIDTH).width);
     assert_eq!(shown, [420., 330., 420., 365., 420.]);
+}
+
+#[test]
+fn crossing_the_header_breakpoint_keeps_the_saved_width() {
+    let saved = 300.;
+    for client in [630., 631.] {
+        let fitted = limits(client, saved).width;
+        assert_eq!(resize(saved, fitted), None);
+        let visible = |width| place((client, 510.), 0., width).panel.width;
+        assert_eq!(visible(saved), 286.);
+        assert_eq!(visible(resize(saved, fitted + 20.).expect("drag")), 306.);
+        assert_eq!(
+            visible(resize(saved, fitted - RESIZE_STEP).expect("key")),
+            274.
+        );
+        assert_eq!(visible(resize(saved, DEFAULT_WIDTH).expect("reset")), 252.);
+    }
 }
 
 #[test]
@@ -177,9 +216,9 @@ fn reset_saves_the_default_once() {
 
 #[test]
 fn a_deeper_native_caption_lowers_the_panel_but_not_its_bottom() {
-    for (depth, top) in [(0., 65.), (48., 65.), (65., 65.), (80.5, 80.5)] {
+    for (depth, top) in [(0., 50.), (48., 50.), (50., 50.), (80.5, 80.5)] {
         let panel = place(DEFAULT, depth, DEFAULT_WIDTH).panel;
-        assert_eq!((panel.top, panel.bottom()), (top, 496.));
+        assert_eq!((panel.top, panel.bottom()), (top, 502.));
     }
 }
 
@@ -188,13 +227,13 @@ fn the_toolbar_keeps_its_place_while_filtering() {
     let place = open(DEFAULT);
     let empty = place.contents(LocationRow::Hidden, false);
     assert_eq!(empty.location, None);
-    assert_eq!(empty.search.field, area(22., 73., 206., 30.));
-    assert_eq!(empty.search.icon, area(30., 80., 16., 16.));
-    assert_eq!(empty.search.input, area(52., 73., 168., 30.));
+    assert_eq!(empty.search.field, area(16., 58., 206., 30.));
+    assert_eq!(empty.search.icon, area(24., 65., 16., 16.));
+    assert_eq!(empty.search.input, area(46., 58., 168., 30.));
     assert_eq!(empty.search.clear, None);
     assert_eq!(
         empty.sort,
-        button(area(230., 73., 28., 30.), area(236., 80., 16., 16.))
+        button(area(224., 58., 28., 30.), area(230., 65., 16., 16.))
     );
     // The row is full: only the usual gap separates search from Sort, and Sort
     // ends level with the tree.
@@ -202,10 +241,10 @@ fn the_toolbar_keeps_its_place_while_filtering() {
     assert_eq!(empty.sort.target.right(), empty.tree.right());
 
     let filtered = place.contents(LocationRow::Hidden, true);
-    assert_eq!(filtered.search.input, area(52., 73., 134., 30.));
+    assert_eq!(filtered.search.input, area(46., 58., 134., 30.));
     assert_eq!(
         filtered.search.clear,
-        Some(button(area(192., 76., 28., 24.), area(198., 80., 16., 16.)))
+        Some(button(area(186., 61., 28., 24.), area(192., 65., 16., 16.)))
     );
     assert_eq!(filtered.search.field, empty.search.field);
     assert_eq!(filtered.sort, empty.sort);
@@ -220,22 +259,22 @@ fn a_location_row_moves_the_toolbar_and_tree_together() {
     let location = away.location.expect("location row");
     assert_eq!(
         location.back,
-        Some(button(area(22., 72., 26., 30.), area(30., 79., 16., 16.)))
+        Some(button(area(16., 57., 26., 30.), area(24., 64., 16., 16.)))
     );
     assert_eq!(
         location.browse,
-        button(area(50., 72., 208., 30.), area(56., 79., 16., 16.))
+        button(area(44., 57., 208., 30.), area(50., 64., 16., 16.))
     );
-    assert_eq!(location.label, area(80., 72., 172., 30.));
+    assert_eq!(location.label, area(74., 57., 172., 30.));
     assert_eq!(away.search.field.top, root.search.field.top + 36.);
-    assert_eq!(away.sort.target.top, 109.);
-    assert_eq!(away.tree.top, 147.);
+    assert_eq!(away.sort.target.top, 94.);
+    assert_eq!(away.tree.top, 132.);
 
     // Without history the location uses the whole row.
     let current = place.contents(LocationRow::Current, false);
     let location = current.location.expect("location row");
     assert_eq!(location.back, None);
-    assert_eq!(location.browse.target, area(22., 72., 236., 30.));
+    assert_eq!(location.browse.target, area(16., 57., 236., 30.));
     assert_eq!(current.tree, away.tree);
 }
 
@@ -263,7 +302,7 @@ fn the_list_fills_the_panel_from_the_search_at_every_height() {
         }
     }
     // A deep caption can leave no height at all.
-    let short = place((430., 160.), 80., DEFAULT_WIDTH).contents(LocationRow::Current, false);
+    let short = place((430., 158.), 80., DEFAULT_WIDTH).contents(LocationRow::Current, false);
     assert_eq!((short.list.height, short.tree.height), (0., 0.));
 }
 
@@ -580,7 +619,7 @@ fn a_popup_starts_with_its_trigger_and_stays_in_the_window() {
         .sort
         .target;
     let placed = popup(DEFAULT, sort, 120.);
-    assert_eq!((placed.left, placed.top), (230., 109.));
+    assert_eq!((placed.left, placed.top), (224., 94.));
     assert_eq!((placed.width, placed.max_height), (294., 430.));
 
     // In the smallest window the same control is past the middle. Its menu would

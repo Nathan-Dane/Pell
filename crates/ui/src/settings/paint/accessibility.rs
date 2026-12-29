@@ -63,6 +63,18 @@ pub(super) fn passive(
         .a11y_synthetic_children(|b| disable(b.parent_node()))
 }
 
+/// The named group around a stepper's two buttons. An unavailable row keeps its
+/// name and value but reports that neither can change.
+pub(super) fn stepper(group: Stateful<Div>, row: &Row, value: &str) -> Stateful<Div> {
+    group
+        .role(Role::Group)
+        .aria_label(labels::select(row.name, value))
+        .when_some(row.unavailable.or(row.help), |g, h| g.aria_description(h))
+        .when(row.unavailable.is_some(), |g| {
+            g.a11y_synthetic_children(|b| disable(b.parent_node()))
+        })
+}
+
 pub(super) fn toggled(
     button: Stateful<Div>,
     view: &Presentation<'_>,

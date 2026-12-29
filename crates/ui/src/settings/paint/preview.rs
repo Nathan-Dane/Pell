@@ -82,7 +82,9 @@ impl Scene<'_> {
             )
         });
         let wrapped = sample::wrap(w, paragraph.clone(), sample.text_size, sample.text_width());
-        let clamp = sample.clamp(&wrapped, chip.as_ref().map(|(width, _)| *width));
+        let clamp = sample.clamp(&wrapped, chip.as_ref().map(|(width, _)| *width), |glyph| {
+            glyph.depth(w, sample.text_size)
+        });
         let paper = div()
             .absolute()
             .left(px(sample.inset))

@@ -21,6 +21,11 @@ pub(super) fn explanations(row: &Row) -> Vec<&'static str> {
     lines
 }
 
+/// An unavailable row may still declare its actions. None of them applies.
+pub(super) fn can_step(row: &Row, action: &Option<Action>) -> bool {
+    row.unavailable.is_none() && action.is_some()
+}
+
 impl Scene<'_> {
     /// The rounded well shared by inline options and steppers.
     fn well(&self, id: &'static str) -> Stateful<Div> {
@@ -133,20 +138,16 @@ impl Scene<'_> {
             }))
     }
 
-    fn step(&self, target: Target, icon: Icon, action: &Option<Action>) -> Stateful<Div> {
+    fn step(&self, target: Target, icon: Icon, enabled: bool) -> Stateful<Div> {
         let p = self.palette();
-        let ink = if action.is_some() {
-            p.quiet
-        } else {
-            p.disabled
-        };
+        let ink = if enabled { p.quiet } else { p.disabled };
         self.ports.mount(
             target,
             self.face(target)
                 .w(px(if self.style.touch { 40. } else { 30. }))
                 .min_h(px(if self.style.touch { 40. } else { 26. }))
                 .flex_none()
-                .when(action.is_some() && self.view.popup.is_none(), |b| {
+                .when(enabled && self.view.popup.is_none(), |b| {
                     b.hover(|b| b.bg(rgb(p.pressed)))
                 })
                 .child(icon::lead(icon, ink)),
@@ -162,11 +163,13 @@ impl Scene<'_> {
     ) -> Stateful<Div> {
         self.well("settings-stepper")
             .when(self.view.popup.is_none(), |g| {
-                g.role(Role::Group)
-                    .aria_label(labels::select(row.name, &value))
-                    .when_some(row.unavailable.or(row.help), |g, h| g.aria_description(h))
+                accessibility::stepper(g, row, &value)
             })
-            .child(self.step(Target::Decrease(row.id), Icon::Minus, decrease))
+            .child(self.step(
+                Target::Decrease(row.id),
+                Icon::Minus,
+                can_step(row, decrease),
+            ))
             .child(
                 line()
                     .justify_center()
@@ -174,7 +177,11 @@ impl Scene<'_> {
                     .px(px(4.))
                     .child(gpui::Text::new_inaccessible(value.into())),
             )
-            .child(self.step(Target::Increase(row.id), Icon::Plus, increase))
+            .child(self.step(
+                Target::Increase(row.id),
+                Icon::Plus,
+                can_step(row, increase),
+            ))
     }
 
     /// An action shows its text as a button. Plain text has no role or stop.

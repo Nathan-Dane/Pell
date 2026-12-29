@@ -289,6 +289,7 @@ impl SaveAttempt {
 pub struct SaveRefusal {
     bound: Option<PathBuf>,
     pub latest: Option<SaveAttempt>,
+    retry: Option<SaveAttempt>,
     pub unclear: Vec<SaveAttempt>,
 }
 
@@ -301,40 +302,43 @@ impl SaveRefusal {
             .expect("a successful receipt has a bound path")
     }
 
-    pub fn name(&self) -> String {
-        let path = self.destination();
-        if self
-            .bound
-            .iter()
-            .chain(self.unclear.iter().map(|a| &a.destination))
-            .any(|other| other != path && other.file_name() == path.file_name())
-        {
-            CloseRequest::native_label(path.as_os_str())
+    fn label(&self, path: &Path, parked: bool) -> String {
+        let full = parked
+            || self
+                .bound
+                .iter()
+                .map(PathBuf::as_path)
+                .chain(std::iter::once(self.destination()))
+                .chain(self.unclear.iter().map(|a| a.destination.as_path()))
+                .any(|other| other != path && other.file_name() == path.file_name());
+        CloseRequest::native_label(if full {
+            path.as_os_str()
         } else {
-            CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()))
-        }
+            path.file_name().unwrap_or(path.as_os_str())
+        })
     }
 
-    pub fn earlier(&self) -> Option<String> {
+    fn earlier(&self, parked: bool) -> Option<String> {
         let names: Vec<_> = self
             .unclear
             .iter()
             .filter(|a| self.latest.as_ref().is_none_or(|latest| latest.id != a.id))
-            .map(|a| CloseRequest::native_label(a.destination.as_os_str()))
+            .map(|a| self.label(&a.destination, parked))
             .collect();
         (!names.is_empty()).then(|| names.join(", "))
     }
 
-    pub fn notice_name(&self) -> String {
-        match self.earlier() {
-            Some(earlier) => labels::notice_with_earlier(&self.name(), &earlier),
-            None => self.name(),
+    pub fn notice_name(&self, parked: bool) -> String {
+        let name = self.label(self.destination(), parked);
+        match self.earlier(parked) {
+            Some(earlier) => labels::notice_with_earlier(&name, &earlier),
+            None => name,
         }
     }
 
-    pub fn detail(&self) -> String {
-        let reason = labels::save_reason(&self.name(), self.message());
-        match self.earlier() {
+    pub fn detail(&self, message: &str) -> String {
+        let reason = labels::save_reason(&self.label(self.destination(), false), message);
+        match self.earlier(false) {
             Some(names) => labels::earlier_save(&reason, &names),
             None => reason,
         }
@@ -347,7 +351,7 @@ impl SaveRefusal {
     }
 
     pub fn retry(&self) -> Option<&SaveAttempt> {
-        self.latest.as_ref()
+        self.retry.as_ref()
     }
 }
 
@@ -368,6 +372,7 @@ impl Presenter {
             Box::new(SaveRefusal {
                 bound: None,
                 latest: None,
+                retry: None,
                 unclear: Vec::new(),
             })
         });
@@ -377,6 +382,9 @@ impl Presenter {
                 .unclear
                 .retain(|a| a.destination != attempt.destination);
             refusal.unclear.push(attempt.clone());
+        }
+        if attempt.error.offers_copy() {
+            refusal.retry = Some(attempt.clone());
         }
         refusal.latest = Some(attempt);
     }
@@ -610,6 +618,7 @@ impl Presenter {
                 e.session.save_refusal = None;
             } else {
                 refusal.latest = None;
+                refusal.retry = None;
                 refusal.bound = Some(path.clone());
             }
         }

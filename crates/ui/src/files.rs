@@ -278,8 +278,8 @@ impl Render for FileHint {
     }
 }
 
-fn save_notice(refusal: &SaveRefusal) -> frame::FileNotice {
-    frame::FileNotice::named(refusal.notice_name(), refusal.message())
+fn save_notice(refusal: &SaveRefusal, parked: bool) -> frame::FileNotice {
+    frame::FileNotice::named(refusal.notice_name(parked), refusal.message())
 }
 
 pub(super) fn failure(kind: FileKind, error: FileError) -> &'static str {
@@ -582,15 +582,7 @@ impl Host {
         let Screen::Example(p) = self.sessions.active()? else {
             return None;
         };
-        let refusal = p.save_refusal()?;
-        match self.file_lifecycle.phase() {
-            FilePhase::Working { .. } | FilePhase::Picking(_) => None,
-            FilePhase::Failed { .. } => {
-                let latest = refusal.latest.as_ref()?;
-                (latest.id == self.file_lifecycle.generation()).then_some(refusal)
-            }
-            FilePhase::Idle | FilePhase::Menu => Some(refusal),
-        }
+        self.file_lifecycle.save_feedback(p)
     }
 
     /// The icon beside [`Self::background_file_feedback`].
@@ -1044,7 +1036,7 @@ impl Host {
             ) {
                 self.file_notice.replace(message.map(Into::into));
             } else if let Some(refusal) = self.save_refusal() {
-                let notice = save_notice(refusal);
+                let notice = save_notice(refusal, false);
                 self.file_notice.replace(Some(notice));
             } else {
                 self.file_failure = message;
@@ -1362,14 +1354,15 @@ impl Host {
             self.sessions.browser_mut().refresh();
             self.run_browser(window, cx);
         }
+        let parked = Some(owner) != self.sessions.active_id();
         if matches!(result, FileCompletion::Saved)
             && let Some((_, Screen::Example(p))) =
                 self.sessions.items().find(|(id, _)| *id == owner)
             && let Some(refusal) = p.save_refusal()
         {
-            self.file_notice.replace(Some(save_notice(refusal)));
+            self.file_notice.replace(Some(save_notice(refusal, parked)));
         }
-        if Some(owner) != self.sessions.active_id() {
+        if parked {
             self.settle_parked_save(owner, result);
             return;
         }
@@ -1653,8 +1646,9 @@ impl Host {
             .file_failure
             .or_else(|| refusal.map(SaveRefusal::message));
         let status = feedback(phase).or(kept).or(self.hold_feedback());
-        let named =
-            |message: &'static str| refusal.map_or_else(|| message.to_owned(), SaveRefusal::detail);
+        let named = |message: &'static str| {
+            refusal.map_or_else(|| message.to_owned(), |r| r.detail(message))
+        };
         let base = |key| {
             file_card((key, id), p, &fit)
                 .track_focus(&panel.focus)

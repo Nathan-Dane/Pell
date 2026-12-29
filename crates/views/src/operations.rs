@@ -231,6 +231,10 @@ impl<'a> FileSource<'a> {
         self.document()?.save_refusal()?.retry()
     }
 
+    fn last_failure(self) -> Option<u64> {
+        Some(self.document()?.save_refusal()?.latest.as_ref()?.id)
+    }
+
     fn document(self) -> Option<&'a Presenter> {
         match self {
             Self::Document(p) => Some(p),
@@ -300,7 +304,7 @@ impl Operation {
 }
 
 pub struct Picker {
-    retry: Option<u64>,
+    last_failure: Option<u64>,
     id: u64,
     operation: Operation,
 }
@@ -557,7 +561,7 @@ impl FileError {
         }
     }
 
-    fn offers_copy(self) -> bool {
+    pub(crate) fn offers_copy(self) -> bool {
         matches!(
             self,
             Self::Write
@@ -648,11 +652,11 @@ impl Picker {
             FileSource::Empty if !save => Operation::Read(ReadSource::Empty),
             _ => return None,
         };
-        let retry = source.retry().filter(|_| save).map(|attempt| attempt.id);
+
         Some(Self {
             id,
             operation,
-            retry,
+            last_failure: source.last_failure(),
         })
     }
 
@@ -671,7 +675,7 @@ impl Picker {
             Operation::Read(source) if source.matches(current) => FileError::Read,
             Operation::Create(target)
                 if current.document()?.accepts_target(target)
-                    && current.retry().map(|attempt| attempt.id) == self.retry =>
+                    && current.last_failure() == self.last_failure =>
             {
                 FileError::Write
             }
@@ -693,7 +697,7 @@ impl Picker {
                     kind: FileKind::SaveAs,
                     draft: match current.document()?.draft() {
                         Ok(mut draft) => {
-                            draft.create_only = self.retry.is_some();
+                            draft.create_only = current.retry().is_some();
                             draft
                         }
                         Err(error) => return Some(Err(FileError::capture(error))),
@@ -1053,14 +1057,18 @@ impl FileJob {
             }
         };
         let failure = match &result {
-            Completed::Write(job, WriteResult::Failed(error), _) if error.offers_copy() => {
+            Completed::Write(job, WriteResult::Failed(error), _) => {
                 Some(crate::presentation::files::SaveAttempt {
                     id: self.id,
                     owner: active,
                     snapshot: job.draft.snapshot(),
                     error: *error,
                     destination: self.path.clone(),
-                    suggestion: pell_actions::files::suggest_copy(&self.path),
+                    suggestion: if error.offers_copy() {
+                        pell_actions::files::suggest_copy(&self.path)
+                    } else {
+                        None
+                    },
                 })
             }
             _ => None,

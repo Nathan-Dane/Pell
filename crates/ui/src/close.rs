@@ -417,11 +417,12 @@ impl Host {
         let shown = dialog.item.2.as_deref();
         let (here, elsewhere) = self.close_places(dialog);
         let feedback = if let Some(refusal) = self.save_refusal() {
+            let reason = self.file_failure.unwrap_or_else(|| refusal.message());
             Some(Feedback {
                 message: if refusal.unclear.is_empty() && shown == Some(refusal.destination()) {
-                    refusal.message().to_owned()
+                    reason.to_owned()
                 } else {
-                    refusal.detail()
+                    refusal.detail(reason)
                 },
                 location: None,
                 failed: true,

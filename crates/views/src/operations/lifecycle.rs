@@ -9,7 +9,10 @@ use super::{
     Continuation, CreateReceipt, Decision, DeliveryOutcome, FileDelivery, FileError, FileJob,
     FileOutcome, FileReview, FileScope, FileSource, Picker, Transition,
 };
-use crate::presentation::{CloseAnswer, CloseRequest, Inspection, Presenter, files::Opened};
+use crate::presentation::{
+    CloseAnswer, CloseRequest, Inspection, Presenter,
+    files::{Opened, SaveRefusal},
+};
 use crate::window::{Screen, WindowSessions};
 use std::{
     path::{Path, PathBuf},
@@ -85,6 +88,19 @@ impl FileLifecycle {
 
     pub fn phase(&self) -> &FilePhase {
         &self.phase
+    }
+
+    /// Transient failures and reviews own their feedback until dismissal.
+    /// Only a matching write may add its recorded destination and history.
+    pub fn save_feedback<'a>(&self, presenter: &'a Presenter) -> Option<&'a SaveRefusal> {
+        let refusal = presenter.save_refusal()?;
+        match self.phase {
+            FilePhase::Working { .. } | FilePhase::Picking(_) => None,
+            FilePhase::Failed { .. } => {
+                (refusal.latest.as_ref()?.id == self.generation).then_some(refusal)
+            }
+            FilePhase::Idle | FilePhase::Menu => Some(refusal),
+        }
     }
 
     pub fn review(&self) -> Option<&FileReview> {
@@ -405,29 +421,17 @@ impl WindowSessions {
     ) -> Option<(String, FileKind, FileError)> {
         let flow = self.parked.get(&owner)?;
         let path = flow.phase().path()?;
-        let duplicate = self.items().any(|(_, screen)| {
-            screen
-                .path()
-                .is_some_and(|other| other != path && other.file_name() == path.file_name())
-        });
-        let mut name = CloseRequest::native_label(if duplicate {
-            path.as_os_str()
-        } else {
-            path.file_name().unwrap_or(path.as_os_str())
-        });
-        if let Some((_, Screen::Example(p))) = self.items().find(|(id, _)| *id == owner)
-            && let Some(refusal) = p.save_refusal()
-            && refusal
-                .latest
-                .as_ref()
-                .is_some_and(|a| a.id == flow.generation())
-        {
-            if !duplicate {
-                name = refusal.notice_name();
-            } else if let Some(earlier) = refusal.earlier() {
-                name = super::labels::notice_with_earlier(&name, &earlier);
-            }
-        }
+        let name = self
+            .items()
+            .find(|(id, _)| *id == owner)
+            .and_then(|(_, screen)| match screen {
+                Screen::Example(p) => flow.save_feedback(p),
+                _ => None,
+            })
+            .map_or_else(
+                || CloseRequest::native_label(path.as_os_str()),
+                |r| r.notice_name(true),
+            );
         let (kind, error) = self.take_parked_error(owner)?;
         Some((name, kind, error))
     }

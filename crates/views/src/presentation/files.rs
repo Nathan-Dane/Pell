@@ -287,7 +287,7 @@ impl SaveAttempt {
 /// Latest feedback and unsettled destinations have different lifetimes.
 /// Only another unclear attempt at the same path supersedes its evidence.
 pub struct SaveRefusal {
-    original: Option<PathBuf>,
+    bound: Option<PathBuf>,
     pub latest: Option<SaveAttempt>,
     pub unclear: Vec<SaveAttempt>,
 }
@@ -296,16 +296,15 @@ impl SaveRefusal {
     pub fn destination(&self) -> &Path {
         self.latest
             .as_ref()
-            .or_else(|| self.unclear.last())
             .map(|a| a.destination.as_path())
-            .or(self.original.as_deref())
-            .expect("copy feedback without a failed attempt names the original")
+            .or(self.bound.as_deref())
+            .expect("a successful receipt has a bound path")
     }
 
     pub fn name(&self) -> String {
         let path = self.destination();
         if self
-            .original
+            .bound
             .iter()
             .chain(self.unclear.iter().map(|a| &a.destination))
             .any(|other| other != path && other.file_name() == path.file_name())
@@ -317,17 +316,10 @@ impl SaveRefusal {
     }
 
     pub fn earlier(&self) -> Option<String> {
-        let current = self.destination();
         let names: Vec<_> = self
             .unclear
             .iter()
-            .filter(|a| {
-                a.destination != current
-                    || self
-                        .latest
-                        .as_ref()
-                        .is_some_and(|last| !last.may_have_published())
-            })
+            .filter(|a| self.latest.as_ref().is_none_or(|latest| latest.id != a.id))
             .map(|a| CloseRequest::native_label(a.destination.as_os_str()))
             .collect();
         (!names.is_empty()).then(|| names.join(", "))
@@ -349,13 +341,9 @@ impl SaveRefusal {
     }
 
     pub fn message(&self) -> &'static str {
-        if let Some(latest) = &self.latest {
-            latest.error.message()
-        } else if self.unclear.is_empty() {
-            labels::COPY_SAVED
-        } else {
-            labels::SAVED_UNCLEAR
-        }
+        self.latest
+            .as_ref()
+            .map_or(labels::SAVED_UNCLEAR, |a| a.error.message())
     }
 
     pub fn retry(&self) -> Option<&SaveAttempt> {
@@ -375,15 +363,15 @@ impl Presenter {
         let Model::Editor(e) = &mut self.0 else {
             return;
         };
-        let original = e.session.saved.as_ref().map(|saved| saved.path.clone());
+        let bound = e.session.saved.as_ref().map(|saved| saved.path.clone());
         let refusal = e.session.save_refusal.get_or_insert_with(|| {
             Box::new(SaveRefusal {
-                original: None,
+                bound: None,
                 latest: None,
                 unclear: Vec::new(),
             })
         });
-        refusal.original = original;
+        refusal.bound = bound;
         if attempt.may_have_published() {
             refusal
                 .unclear
@@ -396,7 +384,6 @@ impl Presenter {
 
 pub struct Draft {
     pub(crate) create_only: bool,
-    pub(crate) recreated_binding: bool,
     target: DraftTarget,
     prefix: &'static str,
     content: SavedText,
@@ -525,7 +512,6 @@ impl Presenter {
         DRAFT_CAPTURES.set(DRAFT_CAPTURES.get() + 1);
         Ok(Draft {
             create_only: false,
-            recreated_binding: false,
             target: DraftTarget::new(e),
             prefix: e.session.prefix(),
             content: e.session.actions.capture()?,
@@ -620,16 +606,11 @@ impl Presenter {
         };
         let recognized = resolve(&path, formats);
         if let Some(refusal) = &mut e.session.save_refusal {
-            let copy = draft.create_only
-                && !draft.recreated_binding
-                && refusal
-                    .original
-                    .as_deref()
-                    .is_some_and(|original| original != path);
-            if copy || !refusal.unclear.is_empty() {
-                refusal.latest = None;
-            } else {
+            if refusal.unclear.is_empty() {
                 e.session.save_refusal = None;
+            } else {
+                refusal.latest = None;
+                refusal.bound = Some(path.clone());
             }
         }
         e.session.set_saved(Saved {

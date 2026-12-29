@@ -589,9 +589,7 @@ impl Host {
                 let latest = refusal.latest.as_ref()?;
                 (latest.id == self.file_lifecycle.generation()).then_some(refusal)
             }
-            FilePhase::Idle | FilePhase::Menu => {
-                (refusal.retry().is_some() || !refusal.unclear.is_empty()).then_some(refusal)
-            }
+            FilePhase::Idle | FilePhase::Menu => Some(refusal),
         }
     }
 

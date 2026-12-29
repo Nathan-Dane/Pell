@@ -2513,9 +2513,7 @@ fn refusal_retry_cannot_replace_even_if_taken_after_the_picker() {
     assert_eq!(on_disk("Note 3.md"), Some(captured));
     assert_eq!(p.save_status(), labels::MODIFIED);
     assert_eq!(on_disk("bound").as_deref(), Some(INITIAL));
-    let refusal = p.save_refusal().expect("copy details");
-    assert_eq!(refusal.message(), labels::COPY_SAVED);
-    assert!(refusal.detail().contains("bound"));
+    assert!(p.save_refusal().is_none());
 }
 
 fn uncertain_files() -> Files {
@@ -2660,6 +2658,13 @@ fn parked_uncertainty_stays_with_its_owner_through_repeated_close_and_cancel() {
 
 #[test]
 fn cancel_during_copy_restores_the_window_origin_and_keeps_the_parked_receipt() {
+    for (first, copy) in [("original.md", "copy.md"), ("a/Note", "b/Note")] {
+        parked_copy(first, copy);
+    }
+}
+
+fn parked_copy(first: &str, saved: &str) {
+    DISK.set(Disk::default());
     use pell_views::CloseStep;
     let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
     let owner = w.active_id().expect("owner");
@@ -2667,13 +2672,13 @@ fn cancel_during_copy_restores_the_window_origin_and_keeps_the_parked_receipt() 
     let origin = w.add(Screen::Example(Presenter::untitled()));
     insert(editor(w.active_mut()), "keep this too");
     w.begin_window_close();
-    let Transition::Confirm(first) = Decision::start(editor(w.active_mut()), Continuation::Close)
+    let Transition::Confirm(initial) = Decision::start(editor(w.active_mut()), Continuation::Close)
     else {
         panic!("first decision")
     };
-    let request = first.request();
+    let request = initial.request();
     assert!(matches!(
-        w.answer_decision(first, request, CloseAnswer::Discard),
+        w.answer_decision(initial, request, CloseAnswer::Discard),
         Transition::Proceed(_)
     ));
     assert_eq!(w.finish_close(), CloseStep::Review(owner));
@@ -2686,7 +2691,7 @@ fn cancel_during_copy_restores_the_window_origin_and_keeps_the_parked_receipt() 
     let request = d.request();
     flow.set_decision(d);
     flow.open_menu();
-    let job = select(&mut flow, editor(w.active_mut()), "original.md");
+    let job = select(&mut flow, editor(w.active_mut()), first);
     let mut files = FILES;
     let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
         unreachable!()
@@ -2703,7 +2708,7 @@ fn cancel_during_copy_restores_the_window_origin_and_keeps_the_parked_receipt() 
         Some(FileError::Unclear(SaveCause::NameTaken))
     );
     assert!(flow.review().is_none());
-    let copy = select(&mut flow, editor(w.active_mut()), "copy.md");
+    let copy = select(&mut flow, editor(w.active_mut()), saved);
     let work = w.start_write(&mut flow, copy).expect("admitted copy");
     assert!(
         flow.answer_leave(&mut w, request, CloseAnswer::Discard)
@@ -2720,6 +2725,14 @@ fn cancel_during_copy_restores_the_window_origin_and_keeps_the_parked_receipt() 
         matches!(w.deliver_write(&mut flow, work.execute(FILES)), Some((id, FileCompletion::Saved)) if id == owner)
     );
     assert_eq!(w.active_id(), Some(origin));
+    let (_, Screen::Example(parked)) = w.items().find(|(id, _)| *id == owner).expect("owner")
+    else {
+        panic!("editor")
+    };
+    assert_eq!(
+        parked.save_refusal().expect("parked").notice_name(),
+        labels::notice_with_earlier(saved, first)
+    );
     assert_eq!(w.finish_close(), CloseStep::Stale);
     assert_eq!(
         editor(w.active_mut()).draft().expect("other draft").text(),
@@ -2727,11 +2740,16 @@ fn cancel_during_copy_restores_the_window_origin_and_keeps_the_parked_receipt() 
     );
     assert!(w.activate(owner));
     let p = editor(w.active_mut());
-    assert_eq!(p.destination(), Some(Path::new("copy.md")));
-    assert_eq!(on_disk("copy.md").as_deref(), Some("draft"));
+    assert_eq!(p.destination(), Some(Path::new(saved)));
+    assert_eq!(on_disk(saved).as_deref(), Some("draft"));
     assert_eq!(p.save_status(), labels::MODIFIED);
     let refusal = p.save_refusal().expect("original remains unclear");
-    assert_eq!(refusal.name(), "original.md");
+    assert_eq!(refusal.name(), saved);
+    assert_eq!(refusal.earlier().as_deref(), Some(first));
+    assert_eq!(
+        refusal.detail(),
+        labels::earlier_save(&labels::save_reason(saved, labels::SAVED_UNCLEAR), first)
+    );
     assert_eq!(refusal.message(), labels::SAVED_UNCLEAR);
     assert!(matches!(
         Decision::start(p, Continuation::Close),
@@ -2794,13 +2812,7 @@ fn parked_save_as_keeps_both_unclear_destinations_after_denial_or_success() {
                 id
             );
         }
-        let mut files = FILES;
-        if denied {
-            let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
-                unreachable!()
-            };
-            fixture.create = |_, _| Err(ErrorKind::PermissionDenied.into());
-        }
+        let files = if denied { denied_create() } else { FILES };
         flow.open_menu();
         let job = select(&mut flow, editor(w.active_mut()), "c.md");
         let work = w.start_write(&mut flow, job).expect("third destination");
@@ -2827,11 +2839,7 @@ fn failed_worker_delivers_a_ready_picker_hint_and_refreshes_it_on_collision() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
     let mut flow = FileLifecycle::default();
-    let mut files = FILES;
-    let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
-        unreachable!()
-    };
-    fixture.create = |_, _| Err(ErrorKind::PermissionDenied.into());
+    let mut files = denied_create();
     for (chosen, suggested) in [("Note.md", "Note 2.md"), ("Other.md", "Other 2.md")] {
         flow.open_menu();
         let path = dir.join(chosen);
@@ -2937,7 +2945,7 @@ fn ordinary_save_keeps_the_earlier_unclear_attempt_at_the_same_path() {
     assert!(feedback.retry().is_none());
     assert_eq!(
         feedback.detail(),
-        "bound · Saved. Pell cannot confirm an earlier save. Check the file before you close."
+        "bound · Saved. Pell cannot confirm an earlier save. Check the file before you close. Earlier saves to check before closing · bound"
     );
 }
 
@@ -3014,37 +3022,6 @@ fn denied_save_as_distinguishes_the_bound_name_before_and_after_switching_tabs()
             );
             assert!(w.activate(other));
             assert!(w.activate(owner));
-        }
-    }
-}
-
-#[test]
-fn retry_after_denied_save_as_reports_only_a_copy_away_from_the_bound_file() {
-    for name in ["bound", "BOUND", "new"] {
-        let mut p = opened();
-        insert(&mut p, "mine ");
-        let mut flow = FileLifecycle::default();
-        flow.open_menu();
-        let first = select(&mut flow, &p, "denied");
-        assert!(matches!(
-            flow.deliver_document(first.execute(denied_create()), &mut p),
-            Some(FileCompletion::Failed)
-        ));
-        if name != "new" {
-            DISK.with_borrow_mut(|disk| disk.files.clear());
-        }
-        let retry = select(&mut flow, &p, name);
-        assert!(matches!(
-            finish(&mut flow, &mut p, retry),
-            FileCompletion::Saved
-        ));
-        if name == "new" {
-            assert_eq!(
-                p.save_refusal().expect("copy").detail(),
-                "bound · Copy saved. Pell did not change the original."
-            );
-        } else {
-            assert!(p.save_refusal().is_none());
         }
     }
 }

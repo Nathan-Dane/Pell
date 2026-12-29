@@ -1180,8 +1180,6 @@ impl WriteJob {
             ) {
                 return review;
             }
-            // The chosen spelling may be an alias of the missing bound file.
-            self.draft.recreated_binding = true;
         }
         match checked.publish(path, None, self.draft.parts()).execute() {
             Err(error)

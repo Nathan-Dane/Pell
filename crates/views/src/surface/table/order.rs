@@ -79,7 +79,7 @@ pub struct OrderReply {
 
 pub(super) struct Projection {
     pub(super) order: Arc<Order>,
-    pub(super) records: Vec<usize>,
+    pub(super) records: Arc<Vec<usize>>,
     pub(super) rows: Vec<Option<usize>>,
     pub(super) stale: Stale,
 }
@@ -251,23 +251,31 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
             || self.state.projection.is_some()
     }
 
-    // Keep record zero's ordinary rank so switching headers requires no scan.
-    pub fn display_rows(&self) -> usize {
-        self.state.projection.as_ref().map_or_else(
-            || self.index.records(),
-            |p| p.records.len() + usize::from(self.state.header && p.rows.first() == Some(&None)),
-        )
+    fn mapped_records<'a, R>(
+        &'a self,
+        capture: impl FnOnce(&'a Arc<Vec<usize>>) -> R,
+    ) -> DisplayRecords<R> {
+        match &self.state.projection {
+            None => DisplayRecords::Identity(self.index.records()),
+            Some(p) => DisplayRecords::Projected {
+                records: capture(&p.records),
+                heading: match (self.state.header, p.rows.first()) {
+                    (true, Some(Some(rank))) => Heading::Rank(*rank),
+                    (true, Some(None)) => Heading::Filtered,
+                    _ => Heading::Absent,
+                },
+            },
+        }
+    }
+    pub(super) fn shared_records(&self) -> DisplayRecords<Arc<Vec<usize>>> {
+        self.mapped_records(Arc::clone)
     }
 
+    pub fn display_rows(&self) -> usize {
+        self.mapped_records(Arc::as_ref).len()
+    }
     pub fn file_record(&self, row: usize) -> Option<usize> {
-        let Some(p) = &self.state.projection else {
-            return (row < self.index.records()).then_some(row);
-        };
-        if self.state.header && row == 0 {
-            return (!p.rows.is_empty()).then_some(0);
-        }
-        let shifted = self.state.header && p.rows.first()?.is_none_or(|rank| row <= rank);
-        p.records.get(row - usize::from(shifted)).copied()
+        self.mapped_records(Arc::as_ref).file_record(row)
     }
 
     pub fn display_row(&self, record: usize) -> Option<usize> {
@@ -275,6 +283,44 @@ impl<S: Deref<Target = TablePane>> GridState<'_, S> {
             return (record < self.index.records()).then_some(record);
         };
         p.display_row(record, self.state.header)
+    }
+}
+
+/// A heading is either absent, filtered out of the ordinary ranks, or
+/// temporarily moved from its saved rank to display row zero.
+#[derive(Clone, Copy)]
+pub(super) enum Heading {
+    Absent,
+    Filtered,
+    Rank(usize),
+}
+
+pub(super) enum DisplayRecords<R> {
+    Identity(usize),
+    Projected { records: R, heading: Heading },
+}
+impl<R: Deref<Target = Vec<usize>>> DisplayRecords<R> {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Identity(n) => *n,
+            Self::Projected { records, heading } => {
+                records.len() + usize::from(matches!(heading, Heading::Filtered))
+            }
+        }
+    }
+    pub(super) fn file_record(&self, row: usize) -> Option<usize> {
+        match self {
+            Self::Identity(n) => (row < *n).then_some(row),
+            Self::Projected { records, heading } => {
+                let shifted = match heading {
+                    Heading::Absent => false,
+                    _ if row == 0 => return Some(0),
+                    Heading::Filtered => true,
+                    Heading::Rank(rank) => row <= *rank,
+                };
+                records.get(row - usize::from(shifted)).copied()
+            }
+        }
     }
 }
 
@@ -359,7 +405,7 @@ impl Projection {
         }
         Ok(Self {
             order,
-            records,
+            records: Arc::new(records),
             rows,
             stale: Stale::Current,
         })
@@ -441,7 +487,7 @@ pub(super) enum Stale {
 }
 
 pub(super) struct SortCheck {
-    records: Vec<usize>,
+    records: Arc<Vec<usize>>,
     column: usize,
     direction: Direction,
 }
@@ -469,7 +515,7 @@ impl SortCheck {
         let mut previous = None;
         let mut zero = None;
         let mut stale = Stale::Current;
-        for &record in &self.records {
+        for &record in self.records.iter() {
             if canceled() || record >= index.records() {
                 return Err(TableError::Stale);
             }

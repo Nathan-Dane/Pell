@@ -155,21 +155,22 @@ impl Change {
                 rank,
             } => {
                 if let Some(p) = &mut pane.projection {
+                    let records = Arc::make_mut(&mut p.records);
                     if *insert {
-                        for id in &mut p.records {
+                        for id in records.iter_mut() {
                             if *id >= *record {
                                 *id += 1;
                             }
                         }
                         p.rows.insert(*record, None);
-                        let at = rank.unwrap_or(p.records.len()).min(p.records.len());
-                        p.records.insert(at, *record);
+                        let at = rank.unwrap_or(records.len()).min(records.len());
+                        records.insert(at, *record);
                     } else {
                         *rank = p.rows.remove(*record);
                         if let Some(at) = *rank {
-                            p.records.remove(at);
+                            records.remove(at);
                         }
-                        for id in &mut p.records {
+                        for id in records.iter_mut() {
                             if *id > *record {
                                 *id -= 1;
                             }
@@ -177,16 +178,16 @@ impl Change {
                         if initial {
                             let column = pane.cursor.selected.expect("deletion target").1;
                             let at = rank.unwrap_or(0);
-                            let next = p.records[at..]
+                            let next = records[at..]
                                 .iter()
-                                .chain(p.records[..at].iter().rev())
+                                .chain(records[..at].iter().rev())
                                 .copied()
                                 .find(|&id| !pane.header || id != 0)
                                 .or(pane.header.then_some(0));
                             pane.cursor.selected = next.map(|id| (id, column));
                         }
                     }
-                    for (i, &id) in p.records.iter().enumerate() {
+                    for (i, &id) in records.iter().enumerate() {
                         p.rows[id] = Some(i);
                     }
                 }

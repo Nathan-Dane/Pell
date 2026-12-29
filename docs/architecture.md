@@ -107,7 +107,11 @@ accept other sizes.
 
 [Actions](../crates/actions/src/command.rs) defines the document port and
 command metadata. The [MCP client](../crates/mcp/src/lib.rs) depends only on
-Actions. It lists Read, Replace, Undo and Redo without a grant. A host grants
+Actions in production. Only an explicit dev-dependency lets its
+[integration tests](../crates/mcp/tests/shared_commands.rs) use Views to
+check shared undo history and grant isolation across real windows.
+
+The client lists Read, Replace, Undo and Redo without a grant. A host grants
 read or edit access to one open item and session. Edit includes reading.
 The trusted host builds the `Client` and passes only that client to request
 handlers. A raw port already gives full document editing authority without

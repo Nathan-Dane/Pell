@@ -3699,6 +3699,7 @@ name = "pell-mcp"
 version = "0.0.1"
 dependencies = [
  "pell-actions",
+ "pell-views",
 ]
 
 [[package]]

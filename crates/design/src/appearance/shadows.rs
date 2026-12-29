@@ -26,6 +26,8 @@ const LIGHT_NEAR: Shadow = drop(0x0000000f, 1., 2., 0.);
 const DARK_SOFT: Shadow = drop(0x00000070, 2., 10., -2.);
 const DARK_NEAR: Shadow = drop(0x0000004d, 1., 2., 0.);
 const DARK_ISLAND: &[Shadow] = &[DARK_NEAR, light(0xffffff0a, 1.)];
+const LIGHT_SPACE_NEAR: Shadow = drop(0x00000018, 0., 4., 0.);
+const DARK_SPACE_NEAR: Shadow = drop(0x00000050, 0., 3., 0.);
 const DIALOG_NEAR: Shadow = drop(0x00000014, 1., 3., 0.);
 
 impl Theme {
@@ -40,6 +42,9 @@ impl Theme {
             (_, Flat | SelectedTab) => return None,
             (Light, Island | Popup | Menu) => LIGHT_SOFT,
             (Dark, Island | Popup | Menu) => DARK_SOFT,
+            // Keep the offset small so the sidebar also separates at the top.
+            (Light, Space) => drop(0x00000030, 2., 16., 0.),
+            (Dark, Space) => drop(0x00000078, 2., 14., -1.),
             // A decision stands above everything else, so it also casts this far.
             (Light, Dialog) => drop(0x00000045, 16., 40., -14.),
             (Dark, Dialog) => drop(0x000000a6, 20., 52., -14.),
@@ -55,6 +60,8 @@ impl Theme {
         }
         match (self.scheme, elevation) {
             (Light, Island | Popup | Menu) => &[LIGHT_NEAR],
+            (Light, Space) => &[LIGHT_SPACE_NEAR],
+            (Dark, Space) => &[DARK_SPACE_NEAR],
             (Dark, Island) => DARK_ISLAND,
             (Dark, Menu | Popup) => &[DARK_NEAR],
             (_, Dialog) => &[DIALOG_NEAR],

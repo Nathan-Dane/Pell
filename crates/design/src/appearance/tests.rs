@@ -523,7 +523,7 @@ fn files_rows_have_distinct_inset_edges_and_docks_have_one_inside_rule() {
 }
 
 #[test]
-fn the_sidebar_uses_panel_geometry_and_island_elevation() {
+fn the_sidebar_keeps_island_border_policy_with_its_own_geometry_and_shadow() {
     for scheme in [ColorScheme::Light, ColorScheme::Dark] {
         for borders in [
             BorderPolicy::Subtle,
@@ -539,10 +539,13 @@ fn the_sidebar_uses_panel_geometry_and_island_elevation() {
             let island = theme.surface(SurfaceRole::Island);
             let space = theme.surface(SurfaceRole::Space);
             assert_ne!(space.fill, island.fill);
+            assert_ne!(space.shadow, island.shadow);
             assert_eq!(
                 SurfaceRecipe {
                     fill: island.fill,
                     geometry: island.geometry,
+                    shadow: island.shadow,
+                    shadow_details: island.shadow_details,
                     ..space
                 },
                 island
@@ -649,7 +652,17 @@ fn floating_surfaces_keep_elevation_without_standard_outlines() {
         };
         for role in [Island, Space, SpaceSheet, Popup, Sheet, Menu, Dialog] {
             let face = theme.surface(role);
-            let island = matches!(role, Island | Space | SpaceSheet);
+            let (soft, near) = match (role, scheme) {
+                (Space | SpaceSheet, ColorScheme::Light) => (
+                    layer(0x00000030, 2., 16., 0., false),
+                    layer(0x00000018, 0., 4., 0., false),
+                ),
+                (Space | SpaceSheet, ColorScheme::Dark) => (
+                    layer(0x00000078, 2., 14., -1., false),
+                    layer(0x00000050, 0., 3., 0., false),
+                ),
+                _ => (soft, near),
+            };
             assert_eq!(face.border, None);
             assert_eq!(
                 theme
@@ -666,7 +679,7 @@ fn floating_surfaces_keep_elevation_without_standard_outlines() {
             assert_eq!(face.shadow, Some(if role == Dialog { deep } else { soft }));
             if role == Dialog {
                 assert_eq!(face.shadow_details, &[layer(0x00000014, 1., 3., 0., false)]);
-            } else if island && scheme == ColorScheme::Dark {
+            } else if role == Island && scheme == ColorScheme::Dark {
                 assert_eq!(
                     face.shadow_details,
                     &[near, layer(0xffffff0a, 1., 0., 0., true)]
@@ -681,6 +694,43 @@ fn floating_surfaces_keep_elevation_without_standard_outlines() {
             assert_eq!(tab.shadow, None);
             assert!(tab.shadow_details.is_empty());
             contrast(theme.selected_tab_foreground().rgb, tab.fill.rgb, 4.5);
+        }
+    }
+}
+
+#[test]
+fn files_shadows_match_across_opaque_and_blurred_faces_and_respect_flat_mode() {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        let theme = Theme {
+            scheme,
+            ..Theme::default()
+        };
+        let flat = Theme {
+            elevation: ElevationPolicy::Flat,
+            ..theme
+        };
+        for role in [SurfaceRole::Space, SurfaceRole::SpaceSheet] {
+            let faces = |t: Theme| {
+                [
+                    t.surface(role),
+                    t.blurred_surface(role),
+                    t.local_surface(role).expect("local blur").recipe,
+                ]
+            };
+            let opaque = theme.surface(role);
+            for (raised, flat) in faces(theme).into_iter().zip(faces(flat)) {
+                assert_eq!(raised.shadow, opaque.shadow);
+                assert_eq!(raised.shadow_details, opaque.shadow_details);
+                assert_eq!(raised.border, None);
+                assert_eq!(
+                    flat,
+                    SurfaceRecipe {
+                        shadow: None,
+                        shadow_details: &[],
+                        ..raised
+                    }
+                );
+            }
         }
     }
 }

@@ -111,7 +111,7 @@ impl Geometry {
 pub enum SurfaceRole {
     Window,
     Island,
-    /// The inset sidebar. Quieter than an island, with the same edge and shadow.
+    /// The inset sidebar casts a broader shadow than a toolbar island.
     Space,
     /// The sidebar while it covers the document. It keeps the edge and shadow.
     SpaceSheet,
@@ -164,6 +164,7 @@ pub enum ElevationPolicy {
 pub enum Elevation {
     Flat,
     Island,
+    Space,
     Popup,
     Menu,
     Dialog,
@@ -385,7 +386,7 @@ impl Theme {
                 panel_radius,
                 SPACE_INSET,
                 Some(BorderRole::Surface),
-                Elevation::Island,
+                Elevation::Space,
             ),
             Panel | Dock(_) => (0., 12., Some(BorderRole::Divider), Elevation::Flat),
             Sheet => (0., 12., Some(BorderRole::Overlay), Elevation::Popup),

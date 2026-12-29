@@ -195,19 +195,35 @@ mod tests {
         crate::close::checked_close(&mut sessions, pell_views::operations::CloseScope::Window);
         sessions.cancel_close();
         assert!(sessions.queue_system_open("later".into()));
-        let later = sessions.start_system_open().expect("new batch");
-        assert!(
-            sessions
-                .stage_system_reply(later.execute(files()))
-                .is_none()
-        );
+        let first = sessions
+            .start_system_open()
+            .expect("restored launch")
+            .execute(files());
+        let later = sessions
+            .start_system_open()
+            .expect("later arrival")
+            .execute(files());
+        assert_eq!(first.path(), std::path::Path::new("first"));
+        assert_eq!(later.path(), std::path::Path::new("later"));
+        let first_id = first.generation();
+        let later_id = later.generation();
+        assert!(sessions.stage_system_reply(later).is_none());
+        assert!(sessions.next_system_result().is_none());
+        assert!(sessions.stage_system_reply(first).is_none());
         assert!(matches!(
             sessions.next_system_result(),
-            Some((_, OpenResult::Opened(_, true)))
+            Some((id, OpenResult::Opened(_, false))) if id == first_id
+        ));
+        assert!(matches!(
+            sessions.next_system_result(),
+            Some((id, OpenResult::Opened(_, true))) if id == later_id
         ));
         read(files());
         let late = gpui::block_on(pending.expect("launch").delivery.receive()).expect("late");
+        assert_ne!(late.generation(), first_id);
         assert!(matches!(sessions.finish_open(late), OpenResult::Ignore));
+        assert!(sessions.next_system_result().is_none());
+        assert!(sessions.start_system_open().is_none());
     }
 
     #[test]

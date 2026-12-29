@@ -160,7 +160,10 @@ Escape closes the menu and returns to More. Undo and Redo return to the text.
 You can open another file while the first loads. Keep typing or switch
 tabs and the incoming files will open in the background. Up to eight
 files can load at once. Wait for them to finish before saving or closing a tab.
-Closing the window cancels pending Opens, even if you then cancel the close.
+If you cancel a window close, Pell retries any pending requests to open the
+file you launched Pell with or files sent by the system. They open in the
+background in the order they arrived. If a file you chose in the file picker
+or the **Files** sidebar was still loading, open it again.
 You can also switch tabs during a regular save. The save stays with the
 original tab.
 

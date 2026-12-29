@@ -68,8 +68,10 @@ fn coincident_faces_share_one_pass_but_apply_their_own_limits_and_tint() {
     assert!(
         b.as_bytes(0)
             .expect("tile")
-            .chunks_exact(4)
-            .all(|p| p == [128, 128, 128, 255])
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [128, 128, 128, 255])
     );
 }
 

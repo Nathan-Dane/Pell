@@ -342,7 +342,10 @@ fn check_group<'a>(
                 bgra,
             } if *ink => {
                 assert_eq!(bgra.len(), (width * height * 4) as usize);
-                assert!(bgra.chunks_exact(4).any(|pixel| pixel[1] < 255), "{area:?}");
+                assert!(
+                    bgra.as_chunks::<4>().0.iter().any(|pixel| pixel[1] < 255),
+                    "{area:?}"
+                );
             }
             Output::Clear if !ink => {}
             _ => panic!("unexpected filter output at {area:?}"),

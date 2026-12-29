@@ -48,10 +48,11 @@ pub fn place(input: Input, status_height: impl FnOnce(f32) -> f32) -> Option<Pla
     let right = input.pane.end - edge - ISLAND_INSET;
     let row_top = top + ISLAND_INSET;
     let status = input.status_width.map(|width| {
-        if width + GAP + input.query_min <= room {
+        let remaining = room - (GAP + width);
+        if remaining >= input.query_min {
             let height = status_height(width);
             row = row.max(height);
-            query_room -= GAP + width;
+            query_room = remaining;
             Area {
                 left: right - buttons - width,
                 top: row_top + (row - height) / 2.,
@@ -194,6 +195,18 @@ mod tests {
         assert_eq!(status.right(), narrow.close.right());
         assert_eq!(status.top, narrow.query.bottom() + GAP);
         check_targets(narrow);
+    }
+
+    #[test]
+    fn next_width_above_exact_fit_preserves_query_minimum() {
+        let mut request = input(430.);
+        request.status_width = Some(184_f32.next_up());
+        let fit = place(request, |_| 16.).expect("second row");
+        assert!(fit.query.width >= request.query_min);
+        let status = fit.status.expect("count");
+        assert_eq!(status.top, fit.query.bottom() + GAP);
+        assert_eq!(status.width, 416.);
+        check_targets(fit);
     }
 
     #[test]

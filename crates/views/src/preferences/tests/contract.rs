@@ -306,13 +306,11 @@ fn hidden_recovery_is_neither_counted_nor_reset_by_the_panel() {
             draft_recovery,
             ..Settings::default()
         };
-        let catalog = Catalog::new(
-            Settings {
-                theme: ThemeChoice::Dark,
-                ..hidden
-            },
-            Access::Editable,
-        );
+        let one_change = Settings {
+            theme: ThemeChoice::Dark,
+            ..hidden
+        };
+        let catalog = Catalog::new(one_change, Access::Editable);
         assert!(
             catalog
                 .pages()
@@ -324,6 +322,15 @@ fn hidden_recovery_is_neither_counted_nor_reset_by_the_panel() {
         let mut panel = Panel::new(catalog);
         activate(&mut panel, CHANGED);
         assert_eq!(panel.present().count, 1);
+        assert!(panel.present().offer(Target::ResetAll).is_none());
+
+        let two_changes = Settings {
+            folders_first: true,
+            ..one_change
+        };
+        let mut panel = Panel::new(Catalog::new(two_changes, Access::Editable));
+        activate(&mut panel, CHANGED);
+        assert_eq!(panel.present().count, 2);
         assert_eq!(activate(&mut panel, Target::ResetAll), Effect::ResetAll);
         assert_eq!(panel.reset_proposal(), Some(hidden));
     }

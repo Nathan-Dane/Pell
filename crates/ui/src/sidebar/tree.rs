@@ -2249,31 +2249,42 @@ mod tests {
     #[test]
     fn current_rows_speak_the_problem_first_and_keep_the_original_tooltip() {
         let folder = Folder::new("current-problem", &["a.md", "outer/deep.md"]);
-        let browser = browse(&folder.0);
-        let p = Palette::for_scheme(pell_design::appearance::ColorScheme::Light);
+        let mut browser = browse(&folder.0);
+        let path = folder.0.join("outer/deep.md");
+        fs::remove_dir_all(folder.0.join("outer")).expect("remove");
+        toggle(&mut browser, "outer");
+        toggle(&mut browser, "outer");
+
+        let current = row_showing(&browser, &path).expect("closed folder");
+        let closed = browser
+            .rows(0..browser.count())
+            .find(|row| row.target == current)
+            .expect("listed folder");
+        assert_eq!(closed.expanded, Some(false));
+        let Some(FolderState::Failed(error)) = closed.state else {
+            panic!("reading the removed folder should fail")
+        };
+
+        // Simulate the current file here because active_state returns Missing
+        // for unavailable entries.
         let mut file = browser.row(0).expect("file");
-        let mut closed = browser.row(1).expect("folder");
         file.kind = EntryKind::Unavailable;
-        closed.state = Some(FolderState::Failed(BrowseError::Denied));
-        for (row, spoken, hint) in [
-            (
-                file,
-                "Unavailable item. Current file",
-                "a.md\nUnavailable item",
-            ),
-            (
-                closed,
-                "Folder access denied. Contains the current file",
-                "outer\nFolder access denied",
-            ),
+        let p = Palette::for_scheme(pell_design::appearance::ColorScheme::Light);
+        for (row, problem, label) in [
+            (file, "Unavailable item", "Current file"),
+            (closed, browse_error(error), "Contains the current file"),
         ] {
             let look = RowLook::new(&row, 240., 0., Some(row.target), p);
             let detail = row_detail(&row);
+            assert_eq!(detail, Some(problem));
             assert_eq!(
-                text::row_description(detail, look.current_label).as_deref(),
-                Some(spoken)
+                text::row_description(detail, look.current_label),
+                Some(format!("{problem}. {label}"))
             );
-            assert_eq!(row_hint(&look.label, detail).as_ref(), hint);
+            assert_eq!(
+                row_hint(&look.label, detail).as_ref(),
+                format!("{}\n{problem}", row.label)
+            );
             assert_eq!(look.note, None);
             assert_eq!(look.selected, None);
         }

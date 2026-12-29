@@ -268,6 +268,32 @@ fn test_support_is_dev_only() {
 }
 
 #[test]
+fn feature_chains_cannot_enable_fixtures() {
+    let check = |owner, package: &serde_json::Value| {
+        super::check_dependencies(owner, package, "=0.3.0", &super::sample_adapters())
+    };
+    for owner in ["actions", "views"] {
+        let provider = serde_json::json!({"dependencies": [], "features": {
+            "default": ["examples"], "examples": ["test-support"], "test-support": []
+        }});
+        assert!(check(owner, &provider).is_err());
+    }
+    for (alias, edge) in [
+        (None, "pell-views/test-support"),
+        (Some("v"), "v/test-support"),
+        (Some("v"), "v?/test-support"),
+    ] {
+        let mut package = serde_json::json!({"dependencies": [
+            {"name": "pell-views", "rename": alias, "kind": null, "features": []},
+            {"name": "pell-views", "rename": alias, "kind": "dev", "features": ["test-support"]}
+        ]});
+        assert!(check("ui", &package).is_ok());
+        package["features"] = serde_json::json!({"default": ["examples"], "examples": [edge]});
+        assert!(check("ui", &package).is_err());
+    }
+}
+
+#[test]
 fn storage_is_private() {
     let adapters = super::sample_adapters();
     assert!(super::check_edge("storage", "pell-platform", &adapters).is_err());

@@ -82,6 +82,23 @@ fn check_dependencies(
     version: &str,
     adapters: &HashSet<String>,
 ) -> Result<()> {
+    // Check the final edge of every feature chain, including defaults.
+    let enables_fixture = |dependency: Option<&str>| {
+        package["features"]
+            .as_object()
+            .into_iter()
+            .flat_map(|features| features.values())
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|edge| match edge.split_once('/') {
+                Some((name, "test-support")) => Some(name.trim_end_matches('?')) == dependency,
+                _ => dependency.is_none() && edge == "test-support",
+            })
+    };
+    if matches!(owner, "actions" | "views") && enables_fixture(None) {
+        return Err(format!("{owner} cannot enable test-support through another feature").into());
+    }
     for dep in package["dependencies"]
         .as_array()
         .ok_or("missing dependencies")?
@@ -89,10 +106,11 @@ fn check_dependencies(
         let target = dep["name"].as_str().ok_or("missing dependency name")?;
         check_edge(owner, target, adapters)?;
         if matches!(target, "pell-actions" | "pell-views")
-            && dep["kind"] != "dev"
-            && dep["features"]
-                .as_array()
-                .is_some_and(|features| features.iter().any(|name| name == "test-support"))
+            && (enables_fixture(Some(dep["rename"].as_str().unwrap_or(target)))
+                || dep["kind"] != "dev"
+                    && dep["features"]
+                        .as_array()
+                        .is_some_and(|features| features.iter().any(|name| name == "test-support")))
         {
             return Err(format!("{target} test-support requires a dev-dependency").into());
         }

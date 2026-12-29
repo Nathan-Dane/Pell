@@ -414,6 +414,8 @@ pub mod file {
     pub const CLOSE_CHANGED: &str =
         "This note changed while you were closing. Close again to check it.";
     pub const CHECK_SAVE: &str = "Check before closing";
+    pub const CLOSE_FILE_CHANGED: &str = "The original file changed or was replaced.";
+    pub const CLOSE_UNCHECKED: &str = "Pell couldn't check the original file.";
     pub const ORIGINAL_UNAVAILABLE: &str = "The original file is unavailable.";
     pub const UNCLEAR_DOCUMENT: &str = "Pell couldn't confirm whether your changes were saved.";
     pub const UNSETTLED_WRITE: &str =

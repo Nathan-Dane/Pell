@@ -1,0 +1,310 @@
+//! A close reads one file at a time under a single deadline. Results remain
+//! private until the entire attempt can be captured in one window update.
+use super::next_generation;
+use crate::{
+    operations::{OpenId, worker_step},
+    presentation::files::{CloseBinding, DiskVersion, Files, Standing},
+    window::{Screen, WindowSessions},
+};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
+
+const READER_LIMIT: usize = 4;
+const CHECK_BUDGET: Duration = Duration::from_secs(2);
+static READERS: AtomicUsize = AtomicUsize::new(0);
+
+struct Slot;
+
+impl Slot {
+    fn take() -> Option<Self> {
+        READERS
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < READER_LIMIT).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        READERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CloseScope {
+    Tab,
+    Window,
+}
+
+/// Schedule a timer for this deadline even if the worker never replies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CloseCheck {
+    id: u64,
+    deadline: Instant,
+}
+
+impl CloseCheck {
+    pub fn deadline(self) -> Instant {
+        self.deadline
+    }
+}
+
+#[must_use]
+pub enum ClosePoll {
+    Work(CloseWork),
+    Wait,
+    /// The questions and final validation are already captured.
+    Ready,
+    Stale,
+}
+
+#[must_use]
+pub struct CloseWork {
+    check: CloseCheck,
+    owner: OpenId,
+    path: PathBuf,
+    held: DiskVersion,
+    // The worker alone owns this slot, including after Cancel or timeout.
+    _slot: Slot,
+}
+
+#[must_use]
+pub struct CloseReply {
+    check: CloseCheck,
+    owner: OpenId,
+    standing: Standing,
+}
+
+impl CloseWork {
+    pub fn execute(self, files: Files) -> CloseReply {
+        CloseReply {
+            check: self.check,
+            owner: self.owner,
+            standing: worker_step(|| files.checked.recheck(&self.path, &self.held))
+                .unwrap_or(Standing::Unknown),
+        }
+    }
+}
+
+struct Tab {
+    owner: OpenId,
+    binding: Option<CloseBinding>,
+    // Unfinished reads, including those still in the queue, fail closed.
+    result: Option<Standing>,
+}
+
+pub(crate) struct Checking {
+    check: CloseCheck,
+    scope: CloseScope,
+    origin: Option<OpenId>,
+    tabs: Vec<Tab>,
+    next: usize,
+    running: bool,
+}
+
+impl Checking {
+    fn matches(&self, window: &WindowSessions) -> bool {
+        self.origin == window.active_id()
+            && window.can_check(self.scope)
+            && self.tabs.len() == window.count()
+            && self
+                .tabs
+                .iter()
+                .zip(window.items())
+                .all(|(tab, (id, screen))| {
+                    id == tab.owner
+                        && match (&tab.binding, screen) {
+                            (Some(binding), Screen::Example(p)) => binding.matches(p, id),
+                            (None, _) => true,
+                            _ => false,
+                        }
+                })
+    }
+}
+
+impl WindowSessions {
+    fn can_check(&self, scope: CloseScope) -> bool {
+        !self.workspace.is_closing()
+            && self.writer().is_none()
+            && self.pending_review().is_none()
+            && (scope == CloseScope::Window || (!self.opening() && self.active_id().is_some()))
+    }
+
+    /// Call after the host's close gates. Cancel on host-only activity,
+    /// such as opening a picker before a job reaches the window.
+    /// Schedule the deadline timer immediately, then poll for work.
+    pub fn begin_close_check(&mut self, scope: CloseScope, now: Instant) -> Option<CloseCheck> {
+        if self.checking.is_some() || !self.can_check(scope) {
+            return None;
+        }
+        self.cancel_table_move();
+        let origin = self.active_id();
+        let check = CloseCheck {
+            id: next_generation(),
+            deadline: now + CHECK_BUDGET,
+        };
+        let mut tabs = Vec::with_capacity(self.count());
+        for (owner, screen) in self.workspace.items() {
+            let mut binding = None;
+            let mut result = None;
+            if (scope == CloseScope::Window || Some(owner) == origin)
+                && let Screen::Example(p) = screen
+                && p.is_editable()
+            {
+                binding = Some(p.close_binding(owner)?);
+                if !p.needs_confirmation() && p.destination().is_some() {
+                    result = Some(Standing::Unknown);
+                }
+            }
+            tabs.push(Tab {
+                owner,
+                binding,
+                result,
+            });
+        }
+        for tab in &tabs {
+            if tab.result.is_some() {
+                self.rechecks.retire(tab.owner);
+            }
+        }
+        self.checking = Some(Checking {
+            check,
+            scope,
+            origin,
+            tabs,
+            next: 0,
+            running: false,
+        });
+        Some(check)
+    }
+
+    // An old timer or foreign reply must not retire a newer attempt.
+    fn live_check(&mut self, check: CloseCheck) -> bool {
+        let Some(attempt) = &self.checking else {
+            return false;
+        };
+        if attempt.check != check {
+            return false;
+        }
+        if !attempt.matches(self) {
+            self.checking = None;
+            return false;
+        }
+        true
+    }
+
+    /// Poll after delivery and on the independent deadline timer.
+    pub fn poll_close_check(&mut self, check: CloseCheck, now: Instant) -> ClosePoll {
+        if !self.live_check(check) {
+            return ClosePoll::Stale;
+        }
+        let attempt = self.checking.as_mut().expect("live check");
+        if now < check.deadline {
+            if attempt.running {
+                return ClosePoll::Wait;
+            }
+            while let Some(tab) = attempt.tabs.get(attempt.next) {
+                if tab.result.is_some()
+                    && let Some((path, held)) = tab.binding.as_ref().and_then(CloseBinding::held)
+                {
+                    let Some(slot) = Slot::take() else { break };
+                    attempt.running = true;
+                    return ClosePoll::Work(CloseWork {
+                        check,
+                        owner: tab.owner,
+                        path: path.to_owned(),
+                        held: held.clone(),
+                        _slot: slot,
+                    });
+                }
+                attempt.next += 1;
+            }
+        }
+        let attempt = self.checking.take().expect("validated attempt");
+        for (tab, (_, screen)) in attempt.tabs.into_iter().zip(self.workspace.iter_mut()) {
+            if let (Some(result), Screen::Example(p)) = (tab.result, screen) {
+                p.apply_close_check(result);
+            }
+        }
+        match attempt.scope {
+            CloseScope::Window => self.begin_window_close(),
+            CloseScope::Tab => self.begin_tab_close(),
+        }
+        ClosePoll::Ready
+    }
+
+    /// A reply only fills its own slot. Poll again to advance or time out.
+    pub fn deliver_close_check(&mut self, reply: CloseReply, now: Instant) -> bool {
+        if !self.live_check(reply.check) || now >= reply.check.deadline {
+            return false;
+        }
+        let attempt = self.checking.as_mut().expect("live attempt");
+        if !attempt.running || attempt.tabs[attempt.next].owner != reply.owner {
+            return false;
+        }
+        attempt.tabs[attempt.next].result = Some(reply.standing);
+        attempt.next += 1;
+        attempt.running = false;
+        true
+    }
+}
+
+#[test]
+fn pending_table_input_retires_close_before_any_bytes_change() {
+    use crate::{
+        presentation::{Inspection, TableEdit, files::CheckedFiles},
+        surface::Builtin,
+    };
+    use pell_actions::files::{Fixture, Script};
+    use pell_format_core::Format;
+    use pell_format_tabular::Delimited;
+    const CSV: &str = "name,size\na,1\nb,2\n";
+    let mut files = Files {
+        formats: &[Builtin::Delimited(&Delimited {
+            format: Format {
+                id: "csv",
+                extensions: &["csv"],
+            },
+            delimiter: b',',
+            quote: Some(b'"'),
+            alternates: b";",
+        })],
+        inspect: |_| {
+            Inspection::scripted(Script::new(CSV.len() as u64, |_, _| {
+                Ok(CSV.as_bytes().to_vec())
+            }))
+        },
+        checked: CheckedFiles::Fixture(Fixture {
+            probe: |_| Ok(DiskVersion::fixture(CSV, 1)),
+            same_destination: |_, _| unreachable!(),
+            same_object: |_, _| unreachable!(),
+            create: |_, _| unreachable!(),
+            replace: |_, _, _| unreachable!(),
+        }),
+    };
+    let mut w = WindowSessions::new(files.open("note.csv".into()).expect("table").into());
+    let mut grid = w.active_table_mut().expect("grid");
+    grid.set_selected(Some((1, 0)));
+    let key = grid.surface_key();
+    let now = Instant::now();
+    let check = w.begin_close_check(CloseScope::Window, now).expect("close");
+    let ClosePoll::Work(read) = w.poll_close_check(check, now) else {
+        panic!("read")
+    };
+    let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
+        unreachable!()
+    };
+    fixture.probe = |_| Err(std::io::ErrorKind::NotFound.into());
+    let late = read.execute(files);
+    let _edit = w
+        .start_table_edit(key, TableEdit::Replace("edited".into()))
+        .expect("edit");
+    assert!(!w.deliver_close_check(late, now));
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Stale));
+    assert!(!w.active().expect("unchanged").needs_confirmation());
+}

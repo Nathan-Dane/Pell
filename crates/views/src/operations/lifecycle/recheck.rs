@@ -28,7 +28,7 @@ struct Running {
 }
 
 impl Rechecks {
-    /// A save supersedes a comparison only for the note it writes.
+    /// A save or close check supersedes only its own note’s comparison.
     pub(super) fn retire(&mut self, owner: OpenId) {
         if let Some(running) = &mut self.running
             && running.owner == owner
@@ -81,7 +81,11 @@ impl WindowSessions {
             self.rechecks.front = front;
             self.rechecks.due = true;
         }
-        if !self.rechecks.due || self.rechecks.running.is_some() || self.writer().is_some() {
+        if self.checking.is_some()
+            || !self.rechecks.due
+            || self.rechecks.running.is_some()
+            || self.writer().is_some()
+        {
             return None;
         }
         self.rechecks.due = false;

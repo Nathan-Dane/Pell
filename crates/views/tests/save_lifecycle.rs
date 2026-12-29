@@ -1,8 +1,9 @@
 use pell_views::{
     operations::{
-        Continuation, Decision, FileCommand, FileCompletion, FileError, FileJob, FileKind,
-        FileLifecycle, FilePhase, FileSource, FileSource::Document, OpenId, OpenResult, OpenWork,
-        PickerCompletion, SaveCause, Transition,
+        CloseCheck, ClosePoll, CloseScope, CloseWork, Continuation, Decision, FileCommand,
+        FileCompletion, FileError, FileJob, FileKind, FileLifecycle, FilePhase, FileSource,
+        FileSource::Document, OpenId, OpenResult, OpenWork, PickerCompletion, SaveCause,
+        Transition,
     },
     presentation::{
         CloseAnswer, Inspection, Presenter, ReadError, SourceCommand, SourcePage, SourceSpan,
@@ -15,6 +16,7 @@ use std::{
     collections::HashMap,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 const BOM: &str = "\u{feff}";
@@ -1488,15 +1490,38 @@ fn put_file(path: &str, file: (u64, String)) {
     DISK.with_borrow_mut(|disk| disk.files.insert(path.into(), file));
 }
 
+// These tests deliberately occupy the same process-wide close slots.
+static CLOSE_READERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn close_work(w: &mut WindowSessions, check: CloseCheck, now: Instant) -> CloseWork {
+    let ClosePoll::Work(work) = w.poll_close_check(check, now) else {
+        panic!("one close read expected")
+    };
+    work
+}
+
+fn checked_close(w: &mut WindowSessions, scope: CloseScope, reads: usize) {
+    let now = Instant::now();
+    let check = w.begin_close_check(scope, now).expect("close admitted");
+    for _ in 0..reads {
+        let work = close_work(w, check, now);
+        assert!(matches!(w.poll_close_check(check, now), ClosePoll::Wait));
+        assert!(w.deliver_close_check(work.execute(FILES), now));
+    }
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Stale));
+}
+
 #[test]
 fn window_close_checks_a_missing_parked_note_without_a_prior_comparison() {
+    let _guard = CLOSE_READERS.lock().expect("close readers");
     let mut w = WindowSessions::new(Screen::Example(opened()));
     install("parked", INITIAL);
     let parked = w.add_background(FILES.open("parked".into()).expect("second note").into());
     take_file("parked");
     assert_eq!(tab_warning(&w, parked), None);
 
-    w.begin_window_close();
+    checked_close(&mut w, CloseScope::Window, 2);
     assert_eq!(w.finish_close(), pell_views::CloseStep::Review(parked));
     assert!(w.activate(parked));
     let p = editor(w.active_mut());
@@ -4487,4 +4512,438 @@ fn a_pending_note_that_becomes_clean_during_another_question_reports_changed() {
     assert_eq!(w.finish_close(), CloseStep::Changed(first));
     assert_eq!(w.count(), 2);
     assert!(w.at(1).expect("second").1.dirty());
+}
+
+#[test]
+fn close_check_respects_scope_and_retires_an_older_same_in_either_order() {
+    use pell_views::CloseStep;
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    for before in [true, false] {
+        let mut w = WindowSessions::new(Screen::Example(opened()));
+        let front = w.active_id().expect("front");
+        install("other", INITIAL);
+        let parked = w.add_background(FILES.open("other".into()).expect("other").into());
+        let ordinary = w.start_recheck().expect("front comparison").execute(FILES);
+        take_file("bound");
+        take_file("other");
+        let now = Instant::now();
+        let check = w.begin_close_check(CloseScope::Tab, now).expect("tab");
+        let work = close_work(&mut w, check, now);
+        w.window_returned();
+        assert!(w.start_recheck().is_none());
+        let mut ordinary = Some(ordinary);
+        if before {
+            assert!(!w.finish_recheck(ordinary.take().expect("older reply")));
+        }
+        assert!(w.deliver_close_check(work.execute(FILES), now));
+        assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
+        if let Some(reply) = ordinary {
+            assert!(!w.finish_recheck(reply));
+        }
+        assert_eq!(tab_warning(&w, front), Some(labels::DISK_MISSING));
+        assert_eq!(tab_warning(&w, parked), None);
+        DISK.with_borrow_mut(|d| d.deny_probe = true);
+        discard(&mut w);
+        assert_eq!(w.finish_close(), CloseStep::Removed(front));
+        assert_eq!(w.active_id(), Some(parked));
+    }
+}
+
+#[test]
+fn close_check_asks_once_for_unsettled_and_once_for_missing() {
+    use pell_views::CloseStep;
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    let mut p = opened();
+    let mut flow = FileLifecycle::default();
+    DISK.with_borrow_mut(|d| d.unsettled = true);
+    let job = save(&mut flow, &p);
+    assert!(matches!(
+        finish(&mut flow, &mut p, job),
+        FileCompletion::Saved
+    ));
+    let mut w = WindowSessions::new(Screen::Example(p));
+    let unsettled = w.active_id().expect("unsettled note");
+    let _ = recheck(&mut w);
+    assert!(w.active().expect("same file").needs_confirmation());
+    install("front", INITIAL);
+    let front = w.add(FILES.open("front".into()).expect("front").into());
+    take_file("front");
+    checked_close(&mut w, CloseScope::Window, 1);
+    assert_eq!(tab_warning(&w, front), Some(labels::DISK_MISSING));
+    discard(&mut w);
+    assert_eq!(w.finish_close(), CloseStep::Review(unsettled));
+    assert!(w.activate(unsettled));
+    let p = editor(w.active_mut());
+    let decision = ask(p, Continuation::Close);
+    let request = decision.request();
+    assert_eq!(
+        p.close_files(request),
+        [("bound".into(), labels::UNSETTLED_CHECK)]
+    );
+    assert!(matches!(
+        w.answer_decision(decision, request, CloseAnswer::Discard),
+        Transition::Proceed(Continuation::Close)
+    ));
+    assert_eq!(w.finish_close(), CloseStep::Window);
+    assert!(w.active().expect("still unsettled").needs_confirmation());
+}
+
+#[test]
+fn close_check_changed_and_unknown_allow_only_a_new_copy_or_discard() {
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    for changed in [true, false] {
+        let mut w = WindowSessions::new(Screen::Example(opened()));
+        if changed {
+            install("bound", INITIAL);
+        } else {
+            DISK.with_borrow_mut(|d| d.deny_probe = true);
+        }
+        checked_close(&mut w, CloseScope::Window, 1);
+        let p = editor(w.active_mut());
+        let decision = ask(p, Continuation::Close);
+        let request = decision.request();
+        let reason = if changed {
+            labels::CLOSE_FILE_CHANGED
+        } else {
+            labels::CLOSE_UNCHECKED
+        };
+        assert_eq!(p.close_files(request), [("bound".into(), reason)]);
+        assert_eq!(Document(p).leave_save(request), Some(FileCommand::SaveAs));
+        assert!(FileLifecycle::default().start_save(Document(p)).is_err());
+        assert!(matches!(
+            w.answer_decision(decision, request, CloseAnswer::Cancel),
+            Transition::Stay
+        ));
+        w.cancel_close();
+        let p = editor(w.active_mut());
+        assert!(p.can_save() && !p.needs_confirmation());
+        assert_eq!(p.disk_warning(), None);
+
+        checked_close(&mut w, CloseScope::Window, 1);
+        DISK.with_borrow_mut(|d| d.deny_probe = false);
+        install("taken", "other");
+        let mut flow = FileLifecycle::default();
+        let p = editor(w.active_mut());
+        flow.set_decision(ask(p, Continuation::Close));
+        flow.open_menu();
+        let job = select(&mut flow, p, "taken");
+        assert!(matches!(finish(&mut flow, p, job), FileCompletion::Failed));
+        assert!(flow.review().is_none());
+        assert_eq!(on_disk("taken").as_deref(), Some("other"));
+        let job = select(&mut flow, p, "copy");
+        let reply = w.start_write(&mut flow, job).expect("copy").execute(FILES);
+        assert!(matches!(
+            w.deliver_write(&mut flow, reply),
+            Some((_, FileCompletion::Proceed(Continuation::Close)))
+        ));
+        assert_eq!(on_disk("copy").as_deref(), Some(INITIAL));
+        assert_eq!(w.finish_close(), pell_views::CloseStep::Window);
+    }
+}
+
+#[test]
+fn close_check_deadline_includes_queue_time_and_never_waits_for_a_reply() {
+    use pell_views::CloseStep;
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let mut ids = Vec::new();
+    for i in 0..12 {
+        let path = format!("note-{i}");
+        install(&path, INITIAL);
+        ids.push(w.add_background(FILES.open(path.into()).expect("note").into()));
+    }
+    let start = Instant::now();
+    let check = w
+        .begin_close_check(CloseScope::Window, start)
+        .expect("window");
+    let deadline = start + Duration::from_secs(2);
+    assert_eq!(check.deadline(), deadline);
+    let first = close_work(&mut w, check, start);
+    let later = deadline - Duration::from_millis(1);
+    assert!(w.deliver_close_check(first.execute(FILES), later));
+    let hung = close_work(&mut w, check, later);
+    assert!(matches!(w.poll_close_check(check, later), ClosePoll::Wait));
+    assert!(matches!(
+        w.poll_close_check(check, deadline),
+        ClosePoll::Ready
+    ));
+    take_file("note-0");
+    assert!(!w.deliver_close_check(hung.execute(FILES), deadline));
+    DISK.with_borrow_mut(|d| d.deny_probe = true);
+    for id in ids {
+        assert_eq!(w.finish_close(), CloseStep::Review(id));
+        assert!(w.activate(id));
+        let p = editor(w.active_mut());
+        assert_eq!(p.disk_warning(), None);
+        let d = ask(p, Continuation::Close);
+        let r = d.request();
+        assert_eq!(p.close_files(r)[0].1, labels::CLOSE_UNCHECKED);
+        assert!(matches!(
+            w.answer_decision(d, r, CloseAnswer::Discard),
+            Transition::Proceed(Continuation::Close)
+        ));
+    }
+    assert_eq!(w.finish_close(), CloseStep::Window);
+}
+
+#[test]
+fn close_check_cancel_does_not_replace_hung_readers_or_block_other_comparisons() {
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let now = Instant::now();
+    let mut hung = Vec::new();
+    for _ in 0..4 {
+        let check = w
+            .begin_close_check(CloseScope::Window, now)
+            .expect("window");
+        hung.push(close_work(&mut w, check, now));
+        w.cancel_close();
+    }
+    let mut other = WindowSessions::new(Screen::Example(opened()));
+    for window in [&mut w, &mut other] {
+        checked_close(window, CloseScope::Tab, 0);
+        let p = editor(window.active_mut());
+        let d = ask(p, Continuation::Close);
+        assert_eq!(p.close_files(d.request())[0].1, labels::CLOSE_UNCHECKED);
+        window.cancel_close();
+        assert!(!recheck(window));
+    }
+    drop(hung.pop());
+    let check = w
+        .begin_close_check(CloseScope::Window, now)
+        .expect("slot returned");
+    let work = close_work(&mut w, check, now);
+    let reply = work.execute(FILES);
+    checked_close(&mut other, CloseScope::Window, 1);
+    let old = hung.pop().expect("old read").execute(FILES);
+    assert!(!w.deliver_close_check(old, now));
+    assert!(w.deliver_close_check(reply, now));
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
+    assert_eq!(w.finish_close(), pell_views::CloseStep::Window);
+}
+
+#[test]
+fn close_check_ignores_late_missing_after_activity_without_explicit_cancel() {
+    use pell_views::presentation::{ClipboardCommand, ClipboardReply};
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    for action in [
+        "edit",
+        "undo",
+        "composition",
+        "paste",
+        "pending paste",
+        "switch",
+        "save",
+        "new",
+        "open",
+        "cancel",
+    ] {
+        let mut w = WindowSessions::new(Screen::Example(opened()));
+        let owner = w.active_id().expect("first");
+        let other = w.add_background(Screen::Example(Presenter::untitled()));
+        let now = Instant::now();
+        let check = w.begin_close_check(CloseScope::Window, now).expect("close");
+        let work = close_work(&mut w, check, now);
+        let original = take_file("bound");
+        let late = work.execute(FILES);
+        put_file("bound", original);
+        let mut flow = FileLifecycle::default();
+        match action {
+            "edit" | "undo" => {
+                let p = editor(w.active_mut());
+                insert(p, "new");
+                if action == "undo" {
+                    p.source_command(&p.source_input().expect("input"), SourceCommand::Undo)
+                        .expect("undo");
+                }
+            }
+            "composition" => {
+                let p = editor(w.active_mut());
+                p.mark_source(&p.source_input().expect("source"), None, "日", None)
+                    .expect("composition");
+                p.cancel_source(&p.source_input().expect("marked"))
+                    .expect("cancel mark");
+            }
+            "paste" | "pending paste" => {
+                let p = editor(w.active_mut());
+                let paste = p
+                    .begin_clipboard(&p.source_input().expect("source"), ClipboardCommand::Paste)
+                    .expect("paste")
+                    .expect("clipboard");
+                if action == "paste" {
+                    p.finish_clipboard(paste, ClipboardReply::Read("paste".into()))
+                        .expect("insert");
+                }
+            }
+            "switch" => {
+                assert!(w.activate(other));
+                assert!(w.activate(owner));
+            }
+            "save" => {
+                let job = flow.start_save(w.file_source()).expect("save");
+                let reply = w.start_write(&mut flow, job).expect("write").execute(FILES);
+                assert!(w.deliver_write(&mut flow, reply).is_some());
+            }
+            "new" => {
+                w.add(Screen::Example(Presenter::untitled()));
+            }
+            "open" => {
+                let open = request(&mut w, &mut flow, "other").expect("open");
+                let _ = w.finish_open(open.execute(FILES));
+            }
+            "cancel" => {
+                w.cancel_close();
+            }
+            _ => unreachable!(),
+        }
+        assert!(!w.deliver_close_check(late, now), "{action}");
+        assert!(
+            matches!(w.poll_close_check(check, now), ClosePoll::Stale),
+            "{action}"
+        );
+        assert_eq!(tab_warning(&w, owner), None, "{action}");
+        assert_eq!(w.finish_close(), pell_views::CloseStep::Stale);
+    }
+}
+
+#[test]
+fn close_check_revalidates_before_capture_and_when_a_skipped_question_ends() {
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let owner = w.active_id().expect("note");
+    let now = Instant::now();
+    let original = take_file("bound");
+    let check = w.begin_close_check(CloseScope::Window, now).expect("close");
+    let reply = close_work(&mut w, check, now).execute(FILES);
+    assert!(w.deliver_close_check(reply, now));
+    assert_eq!(tab_warning(&w, owner), None);
+    // The document port changes the session without borrowing active_mut.
+    {
+        use pell_actions::{Edit, command::DocumentPort};
+        let mut port = w.document_port(owner, pell_views::window::HostInput::Idle);
+        for edit in [
+            Edit::Replace {
+                range: 0..0,
+                value: "edit",
+            },
+            Edit::Undo,
+        ] {
+            let _ = port
+                .edit(port.snapshot().expect("current"), edit)
+                .expect("edit");
+        }
+    }
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Stale));
+    assert_eq!(tab_warning(&w, owner), None);
+
+    assert!(recheck(&mut w));
+    put_file("bound", original);
+    w.window_returned();
+    let same = w.start_recheck().expect("restored file").execute(FILES);
+    install("peer", INITIAL);
+    w.add_background(FILES.open("peer".into()).expect("note").into());
+    let check = w.begin_close_check(CloseScope::Window, now).expect("close");
+    let work = close_work(&mut w, check, now);
+    assert!(w.finish_recheck(same));
+    assert!(!w.deliver_close_check(work.execute(FILES), now));
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Stale));
+    assert_eq!(w.finish_close(), pell_views::CloseStep::Stale);
+}
+
+#[test]
+fn close_check_excludes_inspections_and_protects_files_without_a_checked_baseline() {
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    DISK.set(Disk::default());
+    let inspection = FILES.open("missing".into()).expect("inspection");
+    assert!(matches!(inspection, Opened::ReadOnly(_)));
+    let mut w = WindowSessions::new(inspection.into());
+    checked_close(&mut w, CloseScope::Window, 0);
+    assert_eq!(w.finish_close(), pell_views::CloseStep::Window);
+    let mut p = Presenter::untitled();
+    insert(&mut p, "text");
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let job = select(&mut flow, &p, "new");
+    let delivery = job.execute(Files {
+        checked: CheckedFiles::CreateOnly(|_, _| Ok(())),
+        ..FILES
+    });
+    assert!(matches!(
+        flow.deliver_document(delivery, &mut p),
+        Some(FileCompletion::Saved)
+    ));
+    assert!(!p.can_save());
+    w.add(Screen::Example(p));
+    checked_close(&mut w, CloseScope::Window, 0);
+    let p = editor(w.active_mut());
+    let d = ask(p, Continuation::Close);
+    assert_eq!(
+        p.close_files(d.request()),
+        [("new".into(), labels::CLOSE_UNCHECKED)]
+    );
+}
+
+#[test]
+fn close_check_respects_existing_gates_and_never_rereads_a_discard() {
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let mut flow = FileLifecycle::default();
+    let now = Instant::now();
+    let job = flow.start_save(w.file_source()).expect("save");
+    let write = w.start_write(&mut flow, job).expect("writer");
+    for scope in [CloseScope::Tab, CloseScope::Window] {
+        assert!(w.begin_close_check(scope, now).is_none());
+    }
+    assert!(w.deliver_write(&mut flow, write.execute(FILES)).is_some());
+    let open = request(&mut w, &mut flow, "other").expect("pending open");
+    assert!(w.begin_close_check(CloseScope::Tab, now).is_none());
+    insert(editor(w.active_mut()), "changed");
+    checked_close(&mut w, CloseScope::Window, 0);
+    assert!(matches!(
+        w.finish_open(open.execute(FILES)),
+        OpenResult::Ignore
+    ));
+    DISK.with_borrow_mut(|d| d.deny_probe = true);
+    discard(&mut w);
+    assert!(w.begin_close_check(CloseScope::Window, now).is_none());
+    assert_eq!(w.finish_close(), pell_views::CloseStep::Window);
+}
+
+#[test]
+fn close_check_reader_failure_releases_capacity_and_cancel_clears_parked_reasons() {
+    let _guard = CLOSE_READERS.lock().expect("close readers");
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    install("peer", INITIAL);
+    let peer = w.add_background(FILES.open("peer".into()).expect("peer").into());
+    let now = Instant::now();
+    for offline in [true, false] {
+        let mut files = FILES;
+        let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
+            unreachable!()
+        };
+        fixture.probe = if offline {
+            |_| Err(ErrorKind::NotConnected.into())
+        } else {
+            |_| panic!("reader stopped")
+        };
+        let check = w.begin_close_check(CloseScope::Window, now).expect("close");
+        for _ in 0..2 {
+            let reply = close_work(&mut w, check, now).execute(files);
+            assert!(w.deliver_close_check(reply, now));
+        }
+        assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
+        let p = editor(w.active_mut());
+        let d = ask(p, Continuation::Close);
+        let r = d.request();
+        assert_eq!(p.close_files(r)[0].1, labels::CLOSE_UNCHECKED);
+        assert!(matches!(
+            w.answer_decision(d, r, CloseAnswer::Cancel),
+            Transition::Stay
+        ));
+        w.cancel_close();
+        assert!(w.items().all(|(_, screen)| !screen.needs_confirmation()));
+        assert_eq!(tab_warning(&w, peer), None);
+    }
+    checked_close(&mut w, CloseScope::Window, 2);
+    assert_eq!(w.finish_close(), pell_views::CloseStep::Window);
 }

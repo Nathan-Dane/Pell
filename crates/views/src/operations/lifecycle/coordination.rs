@@ -150,6 +150,7 @@ impl WindowSessions {
         if self.holds_review(owner) || !self.workspace.reserve_write(job.id) {
             return Err(flow.refuse(FileError::Busy));
         }
+        self.checking = None;
         self.rechecks.retire(owner);
         Ok(WriteWork {
             job,
@@ -286,6 +287,7 @@ impl WindowSessions {
         if !self.workspace.reserve_read(request.id, foreground) {
             return Err(request);
         }
+        self.checking = None;
         Ok(OpenWork {
             request,
             targets: self.targets(),
@@ -504,6 +506,7 @@ impl WindowSessions {
         if self.system.waiting.len() >= 1024 {
             return false;
         }
+        self.checking = None;
         self.yield_focus();
         let origin = self.focus_origin();
         let id = super::next_generation();

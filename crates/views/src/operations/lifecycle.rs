@@ -1,3 +1,6 @@
+mod close_check;
+pub(crate) use close_check::Checking;
+pub use close_check::{CloseCheck, ClosePoll, CloseReply, CloseScope, CloseWork};
 mod coordination;
 pub(crate) use coordination::SystemOpens;
 mod recheck;

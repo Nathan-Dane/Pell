@@ -47,6 +47,12 @@ pub(super) fn escape_native_character(c: char) -> bool {
         )
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CheckReason {
+    Changed,
+    Unknown,
+}
+
 /// Keep the request from the displayed confirmation, including across redraws.
 /// A new request at the same snapshot has a different identity.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -57,6 +63,10 @@ pub struct CloseRequest {
     modified: bool,
     protected: bool,
     destination: Destination,
+    // Only the current close walk owns this reason. Parked questions are
+    // staged until the host requests the corresponding decision.
+    check_reason: Option<CheckReason>,
+    staged: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -78,6 +88,8 @@ impl CloseRequest {
             protected: editor.protected(),
             id,
             destination,
+            check_reason: None,
+            staged: false,
         }
     }
 
@@ -231,6 +243,31 @@ impl Presenter {
             || e.pane.composition.is_some())
     }
 
+    pub(crate) fn close_copy_only(&self) -> bool {
+        matches!(&self.0, Model::Editor(e) if e.close.is_some_and(|r| r.check_reason.is_some()))
+    }
+
+    pub(crate) fn apply_close_check(&mut self, result: super::files::Standing) {
+        use super::files::Standing;
+        let Model::Editor(editor) = &mut self.0 else {
+            return;
+        };
+        let reason = match result {
+            Standing::Same => return,
+            Standing::Missing => {
+                editor.record_missing();
+                return;
+            }
+            Standing::Changed => CheckReason::Changed,
+            Standing::Unknown => CheckReason::Unknown,
+        };
+        let mut request = CloseRequest::new(editor, Destination::Close);
+        request.check_reason = Some(reason);
+        request.protected = true;
+        request.staged = true;
+        editor.close = Some(request);
+    }
+
     pub(crate) fn retire_close(&mut self) {
         if let Model::Editor(editor) = &mut self.0 {
             editor.close = None;
@@ -239,7 +276,7 @@ impl Presenter {
 
     pub fn pending_close(&self) -> Option<CloseRequest> {
         match &self.0 {
-            Model::Editor(editor) => editor.close,
+            Model::Editor(editor) => editor.close.filter(|r| !r.staged),
             Model::Gallery(_) => None,
         }
     }
@@ -250,6 +287,15 @@ impl Presenter {
             return Vec::new();
         }
         let mut files = Vec::new();
+        if let Some(reason) = request.check_reason
+            && let Some(path) = self.destination()
+        {
+            let label = match reason {
+                CheckReason::Changed => en::file::CLOSE_FILE_CHANGED,
+                CheckReason::Unknown => en::file::CLOSE_UNCHECKED,
+            };
+            files.push((CloseRequest::native_label(path.as_os_str()), label));
+        }
         if self.original_unavailable()
             && let Some(path) = self.destination()
         {
@@ -329,10 +375,12 @@ impl Presenter {
             return None;
         };
         let snapshot = editor.session.actions.snapshot();
-        if let Some(request) = editor.close
+        if let Some(mut request) = editor.close
             && request.snapshot == snapshot
             && request.evidence == editor.evidence()
         {
+            request.staged = false;
+            editor.close = Some(request);
             return Some(request);
         }
         editor.close = editor
@@ -358,9 +406,13 @@ impl Presenter {
         if newer {
             editor.close = None;
         } else if editor.evidence() != request.evidence {
-            editor.close = editor
-                .needs_confirmation()
-                .then(|| CloseRequest::new(editor, request.destination));
+            editor.close =
+                (editor.needs_confirmation() || request.check_reason.is_some()).then(|| {
+                    let mut fresh = CloseRequest::new(editor, request.destination);
+                    fresh.check_reason = request.check_reason;
+                    fresh.protected |= fresh.check_reason.is_some();
+                    fresh
+                });
         }
         editor.close
     }

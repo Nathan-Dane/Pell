@@ -487,6 +487,14 @@ impl SaveRefusal {
 }
 
 impl super::Editor {
+    pub(super) fn record_missing(&mut self) -> bool {
+        self.session.disk_notice = Some(DiskConflict::Missing);
+        self.session
+            .save_refusal
+            .get_or_insert_with(Default::default)
+            .set_missing(true)
+    }
+
     pub(super) fn evidence(&self) -> u64 {
         self.session
             .save_refusal
@@ -506,9 +514,64 @@ impl super::Editor {
     }
 }
 
+pub(crate) struct CloseBinding {
+    target: DraftTarget,
+    saved: Option<Arc<Saved>>,
+    view: u64,
+    source: Option<Arc<crate::source::Target>>,
+    selection: Option<u64>,
+    question: bool,
+}
+
+impl CloseBinding {
+    pub(crate) fn held(&self) -> Option<(&Path, &DiskVersion)> {
+        let saved = self.saved.as_ref()?;
+        Some((&saved.path, saved.version()?))
+    }
+
+    pub(crate) fn matches(&self, p: &Presenter, id: OpenId) -> bool {
+        let Model::Editor(e) = &p.0 else { return false };
+        self.target.owns_baseline(e)
+            && self.target.snapshot == e.session.actions.snapshot()
+            && self.target.evidence == e.evidence()
+            && self.question == e.needs_confirmation()
+            && e.close.is_none()
+            && e.pane.composition.is_none()
+            && self.view == e.view_target().1
+            && self.selection == p.table(id).map(|g| g.selection_generation())
+            && match (&self.source, &e.pane.active) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+            && match (&self.saved, &e.session.saved) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 impl Presenter {
+    pub(crate) fn close_binding(&self, id: OpenId) -> Option<CloseBinding> {
+        let Model::Editor(e) = &self.0 else {
+            return None;
+        };
+        if e.close.is_some() || e.pane.composition.is_some() {
+            return None;
+        }
+        Some(CloseBinding {
+            target: DraftTarget::new(e),
+            saved: e.session.saved.clone(),
+            view: e.view_target().1,
+            source: e.pane.active.clone(),
+            selection: self.table(id).map(|g| g.selection_generation()),
+            question: e.needs_confirmation(),
+        })
+    }
+
     pub fn needs_confirmation(&self) -> bool {
-        matches!(&self.0, Model::Editor(e) if e.needs_confirmation())
+        self.close_copy_only() || matches!(&self.0, Model::Editor(e) if e.needs_confirmation())
     }
 
     pub(crate) fn close_state(&self) -> Option<(Snapshot, u64, bool)> {
@@ -518,7 +581,7 @@ impl Presenter {
         Some((
             e.session.actions.snapshot(),
             e.evidence(),
-            e.needs_confirmation(),
+            self.needs_confirmation(),
         ))
     }
 
@@ -877,7 +940,8 @@ impl Presenter {
     }
 
     pub fn can_save(&self) -> bool {
-        matches!(&self.0, Model::Editor(e)
+        !self.close_copy_only()
+            && matches!(&self.0, Model::Editor(e)
             if e.session.saved.as_ref().is_some_and(|saved| saved.version().is_some()))
     }
 
@@ -919,24 +983,25 @@ impl Presenter {
         if !current.same_capture(held) {
             return false;
         }
-        let notice = match standing {
-            Standing::Same => None,
-            Standing::Changed => Some(DiskConflict::Changed),
-            Standing::Missing => Some(DiskConflict::Missing),
-            Standing::Unknown => return false,
-        };
         let before = self.disk_warning();
-        let mut changed = false;
-        if let Model::Editor(e) = &mut self.0 {
-            e.session.disk_notice = notice;
-            if matches!(standing, Standing::Same | Standing::Missing) {
-                changed = e
-                    .session
+        let Model::Editor(e) = &mut self.0 else {
+            return false;
+        };
+        let changed = match standing {
+            Standing::Missing => e.record_missing(),
+            Standing::Same => {
+                e.session.disk_notice = None;
+                e.session
                     .save_refusal
                     .get_or_insert_with(Default::default)
-                    .set_missing(standing == Standing::Missing);
+                    .set_missing(false)
             }
-        }
+            Standing::Changed => {
+                e.session.disk_notice = Some(DiskConflict::Changed);
+                false
+            }
+            Standing::Unknown => return false,
+        };
         changed || self.disk_warning() != before
     }
 

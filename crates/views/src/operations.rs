@@ -16,9 +16,10 @@ use std::{
 
 pub use pell_actions::OpenId;
 mod lifecycle;
+pub(crate) use lifecycle::{Checking, Rechecks, SystemOpens};
+pub use lifecycle::{CloseCheck, ClosePoll, CloseReply, CloseScope, CloseWork};
 pub use lifecycle::{FileCompletion, FileKind, FileLifecycle, FilePhase, PickerCompletion};
 pub use lifecycle::{OpenReply, OpenResult, OpenWork, RecheckReply, RecheckWork, WriteWork};
-pub(crate) use lifecycle::{Rechecks, SystemOpens};
 
 #[derive(Clone, Copy)]
 pub enum FileSource<'a> {
@@ -230,7 +231,10 @@ impl<'a> FileSource<'a> {
     }
 
     fn create_only(self) -> bool {
-        self.retry().is_some() || self.document().is_some_and(Presenter::protected)
+        self.retry().is_some()
+            || self
+                .document()
+                .is_some_and(|p| p.protected() || p.close_copy_only())
     }
 
     fn evidence(self) -> Option<u64> {

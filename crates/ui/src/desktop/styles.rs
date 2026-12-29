@@ -8,8 +8,9 @@ use pell_views::{
     presentation::{
         field::Field,
         styles::{
-            self, Book, Error, Intent, Offer, Outcome, Panel, Part, Publication, Reference,
-            Revision, Step, StyleId, Target, TileAction, TileCommand, TileId, labels as l,
+            self, Book, Error, Failure, Intent, Offer, Outcome, Panel, Part, Publication,
+            Reference, Revision, Step, StyleId, Target, TileAction, TileCommand, TileId,
+            labels as l,
         },
     },
     table_style::{Font, Role, Style},
@@ -28,9 +29,9 @@ pub(super) struct State {
     owner: Option<(OpenId, Target)>,
     busy: bool,
     publication: Option<Publication>,
-    notice: Option<crate::frame::FileNotice>,
+    notice: Option<(Target, crate::frame::FileNotice)>,
     picks: Option<styles::PendingPicks>,
-    error: Option<&'static str>,
+    error: Option<Failure>,
     failures: styles::PendingFailures,
     open: bool,
     closing: bool,
@@ -146,7 +147,7 @@ impl Host {
     }
 
     pub(crate) fn style_notice(&self) -> Option<&crate::frame::FileNotice> {
-        self.tabs.styles.notice.as_ref()
+        self.tabs.styles.notice.as_ref().map(|(_, notice)| notice)
     }
 
     fn style_target(&self) -> Option<(OpenId, Target)> {
@@ -215,17 +216,13 @@ impl Host {
             return root;
         };
         let state = &mut self.tabs.styles;
-        if !state.busy {
-            let reload = state.open && !state.closing && state.failures.take_reload(&target);
-            if reload {
-                state.notice = None;
-            }
-            if reload || (state.book.is_none() && state.error.is_none()) {
-                self.load_styles(cx);
-            }
+        let recovering = state.open && !state.closing && state.failures.needs_reload(&target);
+        if !state.busy && state.error.is_none() && (recovering || state.book.is_none()) {
+            self.load_styles(cx);
         }
         let state = &mut self.tabs.styles;
-        if let Some(book) = &state.book
+        if !recovering
+            && let Some(book) = &state.book
             && state.panel.is_none()
         {
             if state.initial && state.part == Part::Styles {
@@ -233,7 +230,7 @@ impl Host {
             }
             match book.panel(target, state.page) {
                 Ok(panel) => state.panel = Some(Arc::new(panel)),
-                Err(_) => state.error = Some(l::FAIL),
+                Err(_) => state.error = Some(Failure::Unavailable),
             }
         }
         if let Some(Question::Options(id)) = &state.question
@@ -295,6 +292,7 @@ impl Host {
         state.error = None;
         state.epoch += 1;
         let session = state.session;
+        let file = state.owner.as_ref().map(|(_, target)| target.clone());
         let directory = self.styles_directory;
         let task = cx.background_spawn(async move {
             let root = directory
@@ -308,12 +306,21 @@ impl Host {
             let _ = host.update(cx, |host, cx| {
                 let state = &mut host.tabs.styles;
                 state.busy = false;
+                if let Some(file) = &file
+                    && state.failures.finish_reload(file, result.is_ok())
+                    && state
+                        .notice
+                        .as_ref()
+                        .is_some_and(|(owner, _)| owner == file)
+                {
+                    state.notice = None;
+                }
                 match result {
                     Ok(book) => {
                         state.book = Some(book);
                         state.panel = None;
                     }
-                    Err(_) if state.session == session => state.error = Some(l::FAIL),
+                    Err(_) if state.session == session => state.error = Some(Failure::Unavailable),
                     Err(_) => {}
                 }
                 state.epoch += 1;
@@ -461,17 +468,19 @@ impl Host {
                         }
                     }
                     Err(error) if outcome == Outcome::Panel => {
-                        state.error = Some(l::error(&error));
+                        state.error = Some(Failure::publication(&error));
                         state.run = None;
                     }
                     Err(_) if outcome == Outcome::Notice => {
-                        state.failures.announced(target);
-                        state.notice = Some(name.map_or_else(
-                            || l::REOPEN.into(),
-                            |name| crate::frame::FileNotice::named(name, l::REOPEN),
-                        ));
+                        state.failures.record(target.clone(), Failure::Reopen);
+                        let message = l::error(Failure::Reopen);
+                        let card = name.map_or_else(
+                            || message.into(),
+                            |name| crate::frame::FileNotice::named(name, message),
+                        );
+                        state.notice = Some((target, card));
                     }
-                    Err(error) => state.failures.record(target, &error),
+                    Err(error) => state.failures.record(target, Failure::publication(&error)),
                 }
                 // Retire controls painted against the previous definition,
                 // including a press begun while its write was pending.
@@ -537,12 +546,7 @@ impl Host {
                         if matches!(host.tabs.styles.question, Some(Question::Family(_))) {
                             host.tabs.styles.popup_scroll = ScrollHandle::default();
                         }
-                        if host
-                            .tabs
-                            .styles
-                            .error
-                            .is_some_and(|e| matches!(e, l::TAKEN | l::INVALID))
-                        {
+                        if host.tabs.styles.error.is_some_and(Failure::validation) {
                             host.tabs.styles.error = None;
                         }
                         // A queued native edit may arrive between submission
@@ -606,7 +610,7 @@ impl Host {
             state.panel = None;
             state.epoch += 1;
         } else {
-            state.error = Some(l::SPACING_FAILED);
+            state.error = Some(Failure::Spacing);
         }
     }
 
@@ -687,7 +691,7 @@ impl Host {
                 }
             }
             Action::Cancel => {
-                if matches!(state.error, Some(l::TAKEN | l::INVALID)) {
+                if state.error.is_some_and(Failure::validation) {
                     state.error = None;
                 }
                 state.restore = state.opener.take();

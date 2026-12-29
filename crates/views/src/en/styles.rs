@@ -133,13 +133,15 @@ pub fn choice(role: Option<crate::table_style::Role>, group: &str, value: &str) 
 pub fn duplicate(name: &str) -> String {
     format!("{} copy", name.chars().take(19).collect::<String>())
 }
-pub fn error(error: &pell_actions::styles::Error) -> &'static str {
-    use pell_actions::styles::Error;
-    match error {
-        Error::NameTaken => TAKEN,
-        Error::Stale => STALE,
-        Error::Invalid => INVALID,
-        _ => FAIL,
+pub fn error(failure: crate::presentation::styles::Failure) -> &'static str {
+    use crate::presentation::styles::Failure::*;
+    match failure {
+        NameTaken => TAKEN,
+        Invalid => INVALID,
+        Stale => STALE,
+        Unavailable => FAIL,
+        Spacing => SPACING_FAILED,
+        Reopen => REOPEN,
     }
 }
 pub const EDIT_SUFFIX: &str = ", edited";
@@ -151,9 +153,6 @@ pub const INSTALLED: &str = if cfg!(target_os = "macos") {
 } else {
     "Installed fonts"
 };
-pub fn reload_available(error: &str, question: bool) -> bool {
-    !question && !matches!(error, TAKEN | INVALID)
-}
 pub const SAVE_STYLE: &str = "Save style";
 pub const SHADE: &str = "Shade";
 pub const MIXED: &str = "Mixed";

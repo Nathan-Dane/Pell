@@ -248,12 +248,23 @@ fn delayed_style_picks_stop_on_first_or_final_conflict_and_rollback_before_close
 
 #[test]
 fn validation_never_offers_reload_or_adds_a_prompt_stop() {
-    for error in [labels::TAKEN, labels::INVALID] {
-        assert!(!labels::reload_available(error, true));
-        assert!(!labels::reload_available(error, false));
+    for error in [Error::NameTaken, Error::Invalid] {
+        let failure = Failure::publication(&error);
+        assert!(failure.validation());
+        assert!(!failure.reload_available(true));
+        assert!(!failure.reload_available(false));
     }
-    assert!(!labels::reload_available(labels::STALE, true));
-    assert!(labels::reload_available(labels::STALE, false));
+    for failure in [
+        Failure::publication(&Error::Stale),
+        Failure::publication(&Error::Busy),
+        Failure::Unavailable,
+        Failure::Spacing,
+    ] {
+        assert!(!failure.validation());
+        assert!(!failure.reload_available(true));
+        assert!(failure.reload_available(false));
+    }
+    assert!(!Failure::Reopen.reload_available(false));
 }
 
 #[test]
@@ -857,16 +868,31 @@ fn displayed_size_relinks_only_size_even_at_the_limits() {
 }
 
 #[test]
-fn announced_style_failure_reloads_only_its_owner_once_without_another_alert() {
+fn deferred_reload_survives_dismissal_failure_and_switch_without_repeating_the_alert() {
     let dir = Scratch::new();
     let mut failures = PendingFailures::default();
     let a = dir.file("a.csv", CSV);
-    failures.record(a.clone(), &Error::Stale);
-    failures.announced(a.clone());
-    assert!(!failures.take_reload(&dir.file("b.csv", CSV)));
-    assert!(failures.take_reload(&a));
+    let b = dir.file("b.csv", CSV);
+    failures.record(a.clone(), Failure::Stale);
+    failures.record(a.clone(), Failure::Reopen);
+    assert!(failures.needs_reload(&a));
     assert_eq!(failures.take(&a), None);
-    assert!(!failures.take_reload(&a));
+    // The panel closes before its worker reports failure.
+    assert!(!failures.needs_reload(&b));
+    assert!(!failures.finish_reload(&a, false));
+    assert!(!failures.finish_reload(&b, true));
+    for i in 0..PendingFailures::LIMIT {
+        failures.record(
+            dir.file(&format!("other-{i}.csv"), CSV),
+            Failure::Unavailable,
+        );
+    }
+    assert!(failures.needs_reload(&a));
+    assert_eq!(failures.take(&a), None);
+    assert!(failures.finish_reload(&a, true));
+    assert!(!failures.needs_reload(&a));
+    assert!(!failures.finish_reload(&a, true));
+    assert_eq!(failures.take(&a), None);
 }
 
 #[test]
@@ -874,18 +900,21 @@ fn late_failure_follows_only_its_file_and_is_consumed_once() {
     let dir = Scratch::new();
     let mut failures = PendingFailures::default();
     let a = dir.file("a.csv", CSV);
-    failures.record(a.clone(), &Error::NameTaken);
-    failures.record(a.clone(), &Error::Stale);
+    failures.record(a.clone(), Failure::NameTaken);
+    failures.record(a.clone(), Failure::Stale);
     assert_eq!(failures.take(&dir.file("b.csv", CSV)), None);
     assert_eq!(failures.take(&dir.file("a.csv", TSV)), None);
-    assert_eq!(failures.take(&dir.file("a.csv", CSV)), Some(labels::STALE));
+    assert_eq!(failures.take(&dir.file("a.csv", CSV)), Some(Failure::Stale));
     assert_eq!(failures.take(&a), None);
-    failures.record(a.clone(), &Error::Busy);
+    failures.record(a.clone(), Failure::Unavailable);
     for i in 0..PendingFailures::LIMIT {
-        failures.record(dir.file(&format!("{i}.csv"), CSV), &Error::Busy);
+        failures.record(dir.file(&format!("{i}.csv"), CSV), Failure::Unavailable);
     }
     assert_eq!(failures.take(&a), None);
-    assert_eq!(failures.take(&dir.file("0.csv", CSV)), Some(labels::FAIL));
+    assert_eq!(
+        failures.take(&dir.file("0.csv", CSV)),
+        Some(Failure::Unavailable)
+    );
 }
 
 #[test]

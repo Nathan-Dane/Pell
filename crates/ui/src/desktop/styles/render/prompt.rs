@@ -120,7 +120,7 @@ impl Builder<'_, '_> {
                     // Keep the correction next to its field and clear of
                     // the dimmed panel without shifting the action buttons.
                     .child(match state.error {
-                        Some(error) => style_error(error)
+                        Some(error) => style_error(l::error(error))
                             .text_color(rgb(p.ink))
                             .line_height(px(16.))
                             .into_any_element(),

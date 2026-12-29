@@ -141,8 +141,8 @@ impl Host {
         let failure = state.error.filter(|_| !bottom).map(|error| {
             kit::row()
                 .px(px(12.))
-                .child(style_error(error).text_color(rgb(p.danger)))
-                .when(l::reload_available(error, question.is_some()), |e| {
+                .child(style_error(l::error(error)).text_color(rgb(p.danger)))
+                .when(error.reload_available(question.is_some()), |e| {
                     e.child(b.button(Command::Retry, l::RETRY, Kind::Quiet, Action::Reload))
                 })
         });
@@ -289,7 +289,7 @@ impl Host {
             && state.question.is_none()
         {
             let previous = state.stops.iter().find(|old| old.focus == stop.focus);
-            let alert_added = state.error.is_some_and(|e| l::reload_available(e, false))
+            let alert_added = state.error.is_some_and(|e| e.reload_available(false))
                 && !state
                     .stops
                     .iter()

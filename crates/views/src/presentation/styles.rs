@@ -57,43 +57,90 @@ fn key(name: &str) -> Key {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Target(pell_actions::styles::Target);
 
-/// Publication may outlive the panel. Keep only the latest message per
-/// opaque file target, without retaining paths, names or submitted values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    NameTaken,
+    Invalid,
+    Stale,
+    Unavailable,
+    Spacing,
+    Reopen,
+}
+
+impl Failure {
+    pub fn publication(error: &Error) -> Self {
+        match error {
+            Error::NameTaken => Self::NameTaken,
+            Error::Invalid => Self::Invalid,
+            Error::Stale => Self::Stale,
+            _ => Self::Unavailable,
+        }
+    }
+
+    pub fn validation(self) -> bool {
+        matches!(self, Self::NameTaken | Self::Invalid)
+    }
+
+    pub fn reload_available(self, question: bool) -> bool {
+        !question && !self.validation() && self != Self::Reopen
+    }
+}
+
+/// Keep one failure per opaque file without retaining paths or submitted values.
 #[derive(Default)]
 pub struct PendingFailures {
-    messages: std::collections::VecDeque<(Target, &'static str)>,
-    reload: Option<Target>,
+    messages: std::collections::VecDeque<(Target, Failure)>,
 }
 
 impl PendingFailures {
     const LIMIT: usize = 16;
 
-    /// The window already announced this failure. Reopening its owner
-    /// should reload the library once, without a second panel alert.
-    pub fn announced(&mut self, target: Target) {
-        self.take(&target);
-        self.reload = Some(target);
+    pub fn record(&mut self, target: Target, failure: Failure) {
+        if self.needs_reload(&target) {
+            return;
+        }
+        self.messages.retain(|(file, _)| file != &target);
+        if self.messages.len() == Self::LIMIT {
+            // Ordinary late failures must not evict the window's recovery.
+            let oldest = self
+                .messages
+                .iter()
+                .position(|(_, f)| *f != Failure::Reopen);
+            match oldest {
+                Some(index) => {
+                    self.messages.remove(index);
+                }
+                None if failure == Failure::Reopen => {
+                    self.messages.pop_front();
+                }
+                None => return,
+            }
+        }
+        self.messages.push_back((target, failure));
     }
 
-    pub fn take_reload(&mut self, target: &Target) -> bool {
-        if self.reload.as_ref() != Some(target) {
+    /// The window announced this failure. Leave the recovery pending through
+    /// dismissal and failed reads, without replaying it as a panel alert.
+    pub fn needs_reload(&self, target: &Target) -> bool {
+        self.messages
+            .iter()
+            .any(|(file, failure)| file == target && *failure == Failure::Reopen)
+    }
+
+    pub fn finish_reload(&mut self, target: &Target, success: bool) -> bool {
+        if !success || !self.needs_reload(target) {
             return false;
         }
-        self.reload = None;
+        self.messages.retain(|(file, _)| file != target);
         true
     }
 
-    pub fn record(&mut self, target: Target, error: &Error) {
-        self.messages.retain(|(file, _)| file != &target);
-        if self.messages.len() == Self::LIMIT {
-            self.messages.pop_front();
-        }
-        self.messages.push_back((target, labels::error(error)));
-    }
-
-    pub fn take(&mut self, target: &Target) -> Option<&'static str> {
-        let index = self.messages.iter().position(|(file, _)| file == target)?;
-        self.messages.remove(index).map(|(_, message)| message)
+    pub fn take(&mut self, target: &Target) -> Option<Failure> {
+        let index = self
+            .messages
+            .iter()
+            .position(|(file, failure)| file == target && *failure != Failure::Reopen)?;
+        self.messages.remove(index).map(|(_, failure)| failure)
     }
 }
 

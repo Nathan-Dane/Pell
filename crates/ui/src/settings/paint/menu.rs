@@ -53,7 +53,9 @@ impl OptionFace {
                     .flex_1()
                     .child(gpui::Text::new_inaccessible(self.name.into())),
             )
-            .when(self.check, |b| b.child(controls::check(p)))
+            .when(self.check, |b| {
+                b.child(icon::icon(Icon::Check, icon::IconSize::Medium, p.accent))
+            })
     }
 }
 

@@ -242,11 +242,7 @@ impl Menu {
             .h(px(28.))
             .p(px(2.))
             .rounded(px(8.))
-            .bg(gpui::rgba(if p.theme.scheme == ColorScheme::Dark {
-                0xa8caff21
-            } else {
-                0x35578e14
-            }))
+            .bg(rgb(p.hover))
             .when(p.theme.borders == BorderPolicy::HighContrast, |d| {
                 d.border_1().border_color(rgb(p.line)).p(px(1.))
             });

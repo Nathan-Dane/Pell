@@ -843,7 +843,8 @@ pub(super) fn row_tint(p: Palette, selected: bool) -> gpui::Rgba {
         (true, false, false) => 0x12,
         (true, false, true) => 0x14,
     };
-    gpui::rgba(if dark { 0xd5deed00 } else { 0x35578e00 } | alpha)
+    let ink = if selected { p.accent } else { p.ink };
+    gpui::rgba((ink << 8) | alpha)
 }
 
 #[test]

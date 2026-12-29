@@ -47,11 +47,7 @@ pub(super) fn overlays(
 }
 
 fn wash(p: Palette, light: u32, night: u32) -> Rgba {
-    rgba(if dark(p) {
-        0x76a4ff00 | night
-    } else {
-        0x2f6bea00 | light
-    })
+    rgba((p.accent << 8) | if dark(p) { night } else { light })
 }
 
 fn fill(p: Palette, many: bool, focused: bool) -> Rgba {
@@ -378,6 +374,21 @@ mod tests {
                     .paths
                     .is_empty()
             );
+        }
+    }
+
+    #[test]
+    fn selection_and_hover_keep_the_live_accent_over_cell_paint() {
+        for p in crate::controls::panel::test_palettes() {
+            for wash in [
+                fill(p, true, true),
+                fill(p, false, false),
+                hover(p, true, false),
+                row_tint(p, true),
+            ] {
+                assert_eq!(u32::from(wash) >> 8, p.accent);
+                assert!(wash.a > 0. && wash.a < 1.);
+            }
         }
     }
 

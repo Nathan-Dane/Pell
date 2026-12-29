@@ -118,13 +118,20 @@ pub(crate) fn ground(p: Palette) -> u32 {
     p.card
 }
 pub(crate) fn secondary(p: Palette) -> u32 {
-    if dark(p) { 0x536179 } else { 0xd4dbe8 }
+    p.card
+}
+pub(crate) fn switch_colors(p: Palette, on: bool) -> (u32, u32) {
+    if on {
+        (p.accent_solid, p.on_accent_solid)
+    } else {
+        (p.disabled, p.paper)
+    }
 }
 pub(crate) fn blue(p: Palette) -> u32 {
     p.accent
 }
 pub(crate) fn preview_ground(p: Palette) -> u32 {
-    if dark(p) { 0x232a35 } else { 0xe6ebf3 }
+    p.paper
 }
 pub(crate) fn well(p: Palette) -> u32 {
     p.hover
@@ -534,6 +541,8 @@ fn panel_text_and_choice_artwork_keep_contrast() {
             (p.ink, well(p), 4.5),
             (p.ink, ground(p), 4.5),
             (p.ink, secondary(p), 4.5),
+            (p.accent, secondary(p), 4.5),
+            (p.on_accent_solid, p.accent_solid, 4.5),
             (picture_ink(p), well(p), 3.),
             (blue(p), ground(p), 4.5),
             (blue(p), well(p), 4.5),

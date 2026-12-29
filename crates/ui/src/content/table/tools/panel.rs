@@ -1,13 +1,5 @@
 use super::*;
-use pell_design::appearance::{BorderPolicy, ColorScheme, SurfaceRole};
-
-fn track(p: Palette) -> gpui::Rgba {
-    gpui::rgba(if p.theme.scheme == ColorScheme::Dark {
-        0xa8caff21
-    } else {
-        0x35578e14
-    })
-}
+use pell_design::appearance::{BorderPolicy, SurfaceRole};
 
 impl<F: Dispatch> Toolbar<'_, F> {
     fn radio(
@@ -42,7 +34,7 @@ impl<F: Dispatch> Toolbar<'_, F> {
                 .min_h(px(28.))
                 .h(px(28.))
                 .rounded(px(8.))
-                .bg(track(self.p))
+                .bg(rgb(self.p.hover))
                 .w_full()
                 .justify_between()
                 .px(px(8.))
@@ -79,13 +71,7 @@ impl<F: Dispatch> Toolbar<'_, F> {
 
     fn numbers(&self, cx: &Context<Host>) -> Stateful<Div> {
         let on = self.grid.row_numbers();
-        let dark = self.p.theme.scheme == ColorScheme::Dark;
-        let (background, knob) = match (dark, on) {
-            (false, false) => (0x7f8da5, 0xffffff),
-            (false, true) => (0x315cbc, 0xffffff),
-            (true, false) => (0x6d7a90, 0xf2f5fc),
-            (true, true) => (0xabcaff, 0x142444),
-        };
+        let (background, knob) = crate::controls::panel::switch_colors(self.p, on);
         let label = copy::structure::ROW_NUMBERS;
         self.control(Target::RowNumbers, label.into(), ButtonKind::Quiet, cx)
             .role(Role::Switch)
@@ -136,7 +122,7 @@ impl<F: Dispatch> Toolbar<'_, F> {
             .track_scroll(self.scroll)
             .rounded(px(8.))
             .p(px(2.))
-            .bg(track(self.p))
+            .bg(rgb(self.p.hover))
             .when(self.p.theme.borders == BorderPolicy::HighContrast, |d| {
                 d.border_1().border_color(rgb(self.p.line)).p(px(1.))
             })
@@ -174,7 +160,7 @@ impl<F: Dispatch> Toolbar<'_, F> {
         TextField::element(self.input, "table-filter", copy::CONTAINS, self.p, true, cx)
             .h(px(28.))
             .rounded(px(8.))
-            .bg(track(self.p))
+            .bg(rgb(self.p.hover))
             .shadow(Vec::new())
             .when(self.input.read(cx).blank(), |d| {
                 d.child(

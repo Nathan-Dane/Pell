@@ -502,6 +502,7 @@ impl Builder<'_, '_> {
         }
         if part == Part::Pinned && facts.pins == 0 && facts.columns > 1 {
             let on = self.host.tabs.styles.preview;
+            let (background, knob) = kit::switch_colors(p, on);
             let switch = self
                 .keyed(Key::Preview, l::CHOICE, Kind::Quiet, Action::Preview(!on))
                 .aria_label(l::PREVIEW)
@@ -520,9 +521,9 @@ impl Builder<'_, '_> {
                         .h(px(20.))
                         .rounded(px(10.))
                         .p(px(2.))
-                        .bg(rgb(if on { p.accent } else { p.disabled }))
+                        .bg(rgb(background))
                         .when(on, |e| e.justify_end())
-                        .child(div().size(px(16.)).rounded(px(8.)).bg(rgb(0xffffff))),
+                        .child(div().size(px(16.)).rounded(px(8.)).bg(rgb(knob))),
                 );
             // Four points from the top of the scroll area and twelve
             // before Fill, within the standard eight and sixteen insets.

@@ -21,7 +21,7 @@ use pell_views::operations::{
 use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels, shell::OpenState};
 use pell_views::{file_type::FileType, tool::Tool};
 use std::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -202,9 +202,28 @@ fn shown_alone(path: Option<&str>, files: &[(String, &'static str)]) -> bool {
     matches!((path, files), (Some(path), [(file, _)]) if file == path)
 }
 
-fn announce_question(node: &mut Node, opening: String) {
+struct CloseQuestion {
+    dialog_id: gpui::ElementId,
+    footer_id: gpui::ElementId,
+    announcement: String,
+}
+
+fn close_question(
+    opening_id: u64,
+    request: CloseRequest,
+    name: &str,
+    save: Option<FileCommand>,
+) -> CloseQuestion {
+    CloseQuestion {
+        dialog_id: ("close-dialog", opening_id).into(),
+        footer_id: ("close-footer", request.id()).into(),
+        announcement: request.opening_announcement(name, save),
+    }
+}
+
+fn announce_question(node: &mut Node, announcement: String) {
     node.set_modal();
-    node.set_value(opening);
+    node.set_value(announcement);
     node.set_live(Live::Polite);
 }
 
@@ -254,7 +273,7 @@ fn affected_card(
 
 pub(super) struct Dialog {
     // Rechecks can replace the request while the same question remains open.
-    opening: OnceCell<String>,
+    opening_id: u64,
     pub cancel: FocusHandle,
     pub(super) note_backdrop_offset: Rc<Cell<Option<Pixels>>>,
     save: FocusHandle,
@@ -367,9 +386,10 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         self.tab_navigation = window.last_input_was_keyboard();
+        let opening_id = decision.request().id();
         self.file_lifecycle.set_decision(decision);
         let dialog = self.dialog.insert(Dialog {
-            opening: OnceCell::new(),
+            opening_id,
             cancel: cx.focus_handle().tab_stop(true),
             note_backdrop_offset: Rc::default(),
             save: cx.focus_handle().tab_stop(true),
@@ -530,10 +550,7 @@ impl Host {
             unreachable!("leave confirmation needs an editor");
         };
         let item = presenter.close_item(&request).expect("active leave item");
-        let opening = dialog
-            .opening
-            .get_or_init(|| request.opening_announcement(&item.0, save_command))
-            .clone();
+        let question = close_question(dialog.opening_id, request, &item.0, save_command);
         let shown = item.2;
         let files = presenter.close_files(request);
         let (here, elsewhere) = self.close_places(dialog, shown);
@@ -630,15 +647,16 @@ impl Host {
             && (request.has_protection() || self.sessions.file_source().retry().is_some()))
         .then(|| save(FileCommand::SaveAs, &dialog.save_as));
         let actions = leave_actions(primary, copy, discard);
+        // GPUI derives AccessKit node IDs from the full element path. A delayed
+        // click on any retired button must never resolve to the next listener.
         let footer = decision::footer(
             answer_button("cancel", CloseRequest::CANCEL, CloseAnswer::Cancel),
             actions.into_iter().flatten(),
-        );
+        )
+        .id(question.footer_id);
 
-        // GPUI derives AccessKit node IDs from the full element path. A delayed
-        // click on a retired Discard must never resolve to the next listener.
         div()
-            .id(("close-dialog", request.id()))
+            .id(question.dialog_id)
             .absolute()
             .inset_0()
             .text_color(rgb(p.ink))
@@ -655,7 +673,7 @@ impl Host {
                 el.aria_keyshortcuts("PageUp PageDown Home End")
             })
             .a11y_synthetic_children(move |builder| {
-                announce_question(builder.parent_node(), opening);
+                announce_question(builder.parent_node(), question.announcement);
             })
             .on_key_down(
                 cx.listener(move |host, event: &gpui::KeyDownEvent, window, cx| {
@@ -1147,6 +1165,127 @@ fn retry_and_save_as_keep_spoken_names_and_search_terms() {
     ] {
         assert!(message.contains("Save\u{a0}As"));
     }
+}
+
+#[test]
+fn renewed_questions_follow_the_file_and_retire_only_the_footer() {
+    use pell_views::{
+        operations::FileLifecycle, presentation::files::Files, window::WindowSessions,
+    };
+    use std::{fs, time::SystemTime};
+
+    let unique = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("pell-question-{}-{unique}", std::process::id()));
+    fs::create_dir(&dir).expect("fixture directory");
+    let path = dir.canonicalize().expect("folder").join("M.md");
+    let away = path.with_extension("away");
+    fs::write(&path, "original").expect("note");
+    let files = Files::native(&[]);
+    let mut sessions = WindowSessions::new(files.open(path.clone()).expect("open").into());
+    let recheck = |sessions: &mut WindowSessions| {
+        sessions.window_returned();
+        let reply = sessions.start_recheck().expect("comparison").execute(files);
+        assert!(sessions.finish_recheck(reply));
+    };
+    fs::rename(&path, &away).expect("move aside");
+    recheck(&mut sessions);
+    let Some(Screen::Example(p)) = sessions.active_mut() else {
+        panic!("editor");
+    };
+    let first = p.request_close().expect("missing original");
+    let opening_id = first.id();
+    let current = |sessions: &WindowSessions, request: CloseRequest| {
+        let Some(Screen::Example(p)) = sessions.active() else {
+            panic!("editor");
+        };
+        let (name, _, _) = p.close_item(&request).expect("current item");
+        let command = sessions.file_source().leave_save(request);
+        close_question(opening_id, request, &name, command)
+    };
+    let clean = current(&sessions, first);
+    assert_eq!(
+        clean.announcement,
+        "Close this document? M.md. Choose Save As to keep a copy, or Discard to continue without one."
+    );
+    let Some(Screen::Example(p)) = sessions.active_mut() else {
+        panic!("editor");
+    };
+    p.insert_source(&p.source_capture().expect("source"), None, "edit")
+        .expect("insert");
+    let request = p.request_close().expect("edited note");
+    let decision = Decision::at_launch(p).expect("pending close");
+    let edited = current(&sessions, request);
+    assert_eq!(edited.dialog_id, clean.dialog_id);
+    assert_ne!(edited.footer_id, clean.footer_id);
+    assert_eq!(
+        edited.announcement,
+        "Save before closing? M.md. Choose Save As to keep your edits, or Discard to lose them."
+    );
+
+    let mut flow = FileLifecycle::default();
+    flow.set_decision(decision);
+    fs::rename(&away, &path).expect("restore original");
+    recheck(&mut sessions);
+    sessions.refresh_file_decision(&mut flow);
+    let restored = flow.decision().expect("edits remain").request();
+    let save = current(&sessions, restored);
+    assert_eq!(save.dialog_id, edited.dialog_id);
+    assert_ne!(save.footer_id, edited.footer_id);
+    assert_eq!(
+        save.announcement,
+        "Save before closing? M.md. Choose Save to keep your edits, or Discard to lose them."
+    );
+    let renamed = close_question(opening_id, restored, "Other.md", Some(FileCommand::Save));
+    assert_eq!(
+        renamed.announcement,
+        save.announcement.replace("M.md", "Other.md")
+    );
+
+    // The evidence changed twice before the answer arrived. The choices did not.
+    fs::rename(&path, &away).expect("move aside");
+    recheck(&mut sessions);
+    fs::rename(&away, &path).expect("restore original");
+    recheck(&mut sessions);
+    let Some(Transition::Confirm(renewed)) =
+        flow.answer_leave(&mut sessions, restored, CloseAnswer::Discard)
+    else {
+        panic!("stale discard must renew the question");
+    };
+    let again = current(&sessions, renewed.request());
+    assert_eq!(again.dialog_id, save.dialog_id);
+    assert_ne!(again.footer_id, save.footer_id);
+    assert_eq!(again.announcement, save.announcement);
+
+    flow.set_decision(renewed);
+    fs::rename(&path, &away).expect("move aside");
+    recheck(&mut sessions);
+    sessions.refresh_file_decision(&mut flow);
+    let missing = current(&sessions, flow.decision().expect("missing again").request());
+    assert_eq!(missing.dialog_id, again.dialog_id);
+    assert_ne!(missing.footer_id, again.footer_id);
+    assert_eq!(missing.announcement, edited.announcement);
+    drop(sessions);
+    fs::remove_dir_all(dir).expect("remove fixture");
+}
+
+#[test]
+fn identical_untitled_questions_have_separate_openings() {
+    let open = || {
+        let mut p = pell_views::presentation::Presenter::untitled();
+        p.insert_source(&p.source_capture().expect("source"), None, "edit")
+            .expect("insert");
+        let request = p.request_close().expect("edited note");
+        let (name, _, _) = p.close_item(&request).expect("item");
+        close_question(request.id(), request, &name, Some(FileCommand::SaveAs))
+    };
+    let first = open();
+    let second = open();
+    assert_eq!(first.announcement, second.announcement);
+    assert_ne!(first.dialog_id, second.dialog_id);
+    assert_ne!(first.footer_id, second.footer_id);
 }
 
 #[test]

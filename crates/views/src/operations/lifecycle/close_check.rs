@@ -1,4 +1,4 @@
-//! A close reads one file at a time under a single deadline. Results remain
+//! Close reads share a process limit and one deadline per attempt. Results remain
 //! private until the entire attempt can be captured in one window update.
 use super::next_generation;
 use crate::{
@@ -104,7 +104,7 @@ pub(crate) struct Checking {
     origin: Option<OpenId>,
     tabs: Vec<Tab>,
     next: usize,
-    running: bool,
+    running: Vec<usize>,
 }
 
 impl Checking {
@@ -131,8 +131,12 @@ impl WindowSessions {
     fn can_check(&self, scope: CloseScope) -> bool {
         !self.workspace.is_closing()
             && self.writer().is_none()
-            && self.pending_review().is_none()
-            && (scope == CloseScope::Window || (!self.opening() && self.active_id().is_some()))
+            && match scope {
+                CloseScope::Window => self.pending_review().is_none(),
+                CloseScope::Tab => {
+                    !self.opening() && self.active_id().is_some_and(|id| !self.holds_review(id))
+                }
+            }
     }
 
     /// Call after the host's close gates. Cancel on host-only activity,
@@ -167,6 +171,12 @@ impl WindowSessions {
                 result,
             });
         }
+        // Admission is complete. Cancellation cannot revive an earlier Open.
+        if scope == CloseScope::Window {
+            self.workspace.abandon_opens_for_window_close();
+            self.retire_system_reads();
+        }
+        self.window_returned();
         for tab in &tabs {
             if tab.result.is_some() {
                 self.rechecks.retire(tab.owner);
@@ -178,7 +188,7 @@ impl WindowSessions {
             origin,
             tabs,
             next: 0,
-            running: false,
+            running: Vec::new(),
         });
         Some(check)
     }
@@ -198,22 +208,21 @@ impl WindowSessions {
         true
     }
 
-    /// Poll after delivery and on the independent deadline timer.
+    /// Keep polling while work is available. On Wait, resume after a reply
+    /// or on the independent deadline timer. Ready and Stale end polling.
     pub fn poll_close_check(&mut self, check: CloseCheck, now: Instant) -> ClosePoll {
         if !self.live_check(check) {
             return ClosePoll::Stale;
         }
         let attempt = self.checking.as_mut().expect("live check");
         if now < check.deadline {
-            if attempt.running {
-                return ClosePoll::Wait;
-            }
             while let Some(tab) = attempt.tabs.get(attempt.next) {
                 if tab.result.is_some()
                     && let Some((path, held)) = tab.binding.as_ref().and_then(CloseBinding::held)
                 {
                     let Some(slot) = Slot::take() else { break };
-                    attempt.running = true;
+                    attempt.running.push(attempt.next);
+                    attempt.next += 1;
                     return ClosePoll::Work(CloseWork {
                         check,
                         owner: tab.owner,
@@ -223,6 +232,9 @@ impl WindowSessions {
                     });
                 }
                 attempt.next += 1;
+            }
+            if !attempt.running.is_empty() {
+                return ClosePoll::Wait;
             }
         }
         let attempt = self.checking.take().expect("validated attempt");
@@ -244,27 +256,30 @@ impl WindowSessions {
             return false;
         }
         let attempt = self.checking.as_mut().expect("live attempt");
-        if !attempt.running || attempt.tabs[attempt.next].owner != reply.owner {
+        let Some(slot) = attempt
+            .running
+            .iter()
+            .position(|&i| attempt.tabs[i].owner == reply.owner)
+        else {
             return false;
-        }
-        attempt.tabs[attempt.next].result = Some(reply.standing);
-        attempt.next += 1;
-        attempt.running = false;
+        };
+        let index = attempt.running.swap_remove(slot);
+        attempt.tabs[index].result = Some(reply.standing);
         true
     }
 }
 
-#[test]
-fn pending_table_input_retires_close_before_any_bytes_change() {
+#[cfg(test)]
+fn table_files() -> Files {
     use crate::{
-        presentation::{Inspection, TableEdit, files::CheckedFiles},
+        presentation::{Inspection, files::CheckedFiles},
         surface::Builtin,
     };
     use pell_actions::files::{Fixture, Script};
     use pell_format_core::Format;
     use pell_format_tabular::Delimited;
     const CSV: &str = "name,size\na,1\nb,2\n";
-    let mut files = Files {
+    Files {
         formats: &[Builtin::Delimited(&Delimited {
             format: Format {
                 id: "csv",
@@ -286,7 +301,34 @@ fn pending_table_input_retires_close_before_any_bytes_change() {
             create: |_, _| unreachable!(),
             replace: |_, _, _| unreachable!(),
         }),
+    }
+}
+
+#[test]
+fn duplicate_close_reply_cannot_replace_the_first_result() {
+    let files = table_files();
+    let mut w = WindowSessions::new(files.open("note.csv".into()).expect("table").into());
+    let now = Instant::now();
+    let check = w.begin_close_check(CloseScope::Window, now).expect("close");
+    let ClosePoll::Work(read) = w.poll_close_check(check, now) else {
+        panic!("read")
     };
+    let reply = read.execute(files);
+    let duplicate = CloseReply {
+        check,
+        owner: reply.owner,
+        standing: Standing::Missing,
+    };
+    assert!(w.deliver_close_check(reply, now));
+    assert!(!w.deliver_close_check(duplicate, now));
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
+    assert_eq!(w.finish_close(), crate::CloseStep::Window);
+}
+
+#[test]
+fn pending_table_input_retires_close_before_any_bytes_change() {
+    use crate::presentation::{TableEdit, files::CheckedFiles};
+    let mut files = table_files();
     let mut w = WindowSessions::new(files.open("note.csv".into()).expect("table").into());
     let mut grid = w.active_table_mut().expect("grid");
     grid.set_selected(Some((1, 0)));

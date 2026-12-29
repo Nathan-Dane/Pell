@@ -167,11 +167,16 @@ fn cancelled_quit_keeps_abandoned_slots_until_reply() {
     for id in 1..=8 {
         assert!(w.reserve_open(id));
     }
+    w.abandon_opens_for_window_close();
+    assert!(!w.opening());
+    assert!(!w.reserve_open(9));
     w.begin_window_close(|_| true);
     assert_eq!(w.cancel_close(), w.active_id());
     assert!(!w.reserve_open(9));
     assert_eq!(w.resolve_open(1, false), None);
     assert!(w.reserve_open(9));
+    assert_eq!(w.resolve_open(1, false), None);
+    assert!(!w.reserve_open(10));
     assert_eq!(w.resolve_open(9, true), Some(true));
     assert!(!w.reserve_write(10));
     assert_eq!(w.resolve_open(9, false), Some(true));

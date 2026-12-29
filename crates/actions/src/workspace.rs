@@ -194,6 +194,14 @@ impl<T> Workspace<T> {
         }
     }
 
+    /// Retire pending Opens after admitting a window close, before file
+    /// checks. Slots stay charged until the corresponding workers answer.
+    pub fn abandon_opens_for_window_close(&mut self) {
+        if !self.is_closing() && self.writer().is_none() {
+            self.abandon_opens();
+        }
+    }
+
     /// The active item is reviewed first. Never remove previously reviewed
     /// items during quit: cancellation must restore the entire working set.
     pub fn begin_window_close(&mut self, mut dirty: impl FnMut(&T) -> bool) {

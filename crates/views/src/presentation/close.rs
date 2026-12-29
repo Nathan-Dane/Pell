@@ -371,6 +371,13 @@ impl Presenter {
     }
 
     fn request_exit(&mut self, destination: Destination) -> Option<CloseRequest> {
+        // An ordinary comparison may add evidence before the first question.
+        // Refresh the staged reason just as for an already displayed request.
+        if let Model::Editor(editor) = &self.0
+            && let Some(request) = editor.close.filter(|r| r.staged)
+        {
+            let _ = self.refresh_close(request);
+        }
         let Model::Editor(editor) = &mut self.0 else {
             return None;
         };

@@ -63,6 +63,30 @@ impl Host {
         };
         self.patterns
             .get_or_insert_with(|| Box::new(patterns::Gallery::new(cx)));
+        if self.showing_gallery_panel() {
+            // Keep the gallery heading without mounting background tab stops.
+            let (top, padding) = controls_scroll_insets(self.caption, self.chrome(window));
+            return div()
+                .id("passive-gallery")
+                .size_full()
+                .p_6()
+                .pt(top + padding)
+                .text_color(rgb(p.ink))
+                .flex()
+                .flex_col()
+                .gap_5()
+                .child(
+                    div()
+                        .text_size(px(28.))
+                        .child(gpui::Text::new_inaccessible(title.into())),
+                )
+                .child(
+                    div()
+                        .text_size(px(pell_design::LABEL_SIZE))
+                        .text_color(rgb(p.quiet))
+                        .child(gpui::Text::new_inaccessible(help.into())),
+                );
+        }
         if self.showing_pattern() {
             return self.gallery_pattern(p, window, cx);
         }
@@ -126,6 +150,7 @@ impl Host {
                     }),
             )
             .child(self.pattern_launchers(p, reveal, cx))
+            .child(self.gallery_panel_launcher(p, reveal, cx))
             .child(markdown::icons(p));
         application("surface", p)
             .relative()

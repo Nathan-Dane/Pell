@@ -1,12 +1,20 @@
 use super::*;
 use gpui::accesskit::{Live, Node};
 
-/// Compact navigation copy leaves the full spoken offer and search title intact.
+/// Compact navigation copy leaves the full spoken offer intact.
 pub(super) fn compact(destination: Destination, name: &'static str) -> &'static str {
-    if destination == Destination::Changed && name == labels::CHANGED {
-        labels::CHANGED_SHORT
+    match destination {
+        Destination::Changed => labels::CHANGED_SHORT,
+        Destination::Category(_) => name,
+    }
+}
+
+/// Search replaces the title while its page stays selected.
+pub(super) fn title(view: &Presentation<'_>) -> &'static str {
+    if view.query.trim().is_empty() {
+        compact(view.selected, view.title)
     } else {
-        name
+        view.title
     }
 }
 
@@ -23,37 +31,72 @@ pub(super) fn passive(
     view: &Presentation<'_>,
     target: Target,
 ) -> Stateful<Div> {
-    if view.popup.is_some() {
-        return base;
-    }
-    let Some(row) = view
-        .sections
-        .iter()
-        .flat_map(|s| &s.groups)
-        .flat_map(|g| &g.rows)
-        .find(|r| item(r, target))
-    else {
+    // An open list covers every other control, but keeps its own options.
+    let covered = view.popup.is_some_and(|popup| {
+        !matches!((popup, target), (Target::Control(open), Target::Choice(id, _)) if open == id)
+    });
+    let row = row_of(target).and_then(|id| visible_rows(view).find(|row| row.id == id));
+    let (false, Some(row)) = (covered, row) else {
         return base;
     };
     let label = match (&row.control, target) {
         (Control::Switch { .. }, Target::Control(_)) => row.name.to_owned(),
         (Control::Choice(opts) | Control::Menu(opts), Target::Control(_)) => {
-            let Some(current) = opts.iter().find(|c| c.selected) else {
-                return base;
-            };
-            labels::select(row.name, current.label)
+            match opts.iter().find(|c| c.selected) {
+                Some(current) => labels::select(row.name, current.label),
+                None => row.name.to_owned(),
+            }
         }
-        (Control::Choice(opts), Target::Choice(_, id)) => {
+        (Control::Choice(opts) | Control::Menu(opts), Target::Choice(_, id)) => {
             let Some(option) = opts.iter().find(|c| c.id == id) else {
                 return base;
             };
             labels::select(row.name, option.label)
         }
+        (Control::Description { text, .. }, Target::Control(_)) => labels::select(row.name, text),
+        // The stepper's group states its name and value. An end that cannot
+        // move further has nothing to announce.
         _ => return base,
     };
     base.role(Role::Button)
         .aria_label(label)
         .a11y_synthetic_children(|b| disable(b.parent_node()))
+}
+
+/// Text that belongs to no control. It is read in place, without a keyboard
+/// stop. An open list covers it like every control.
+pub(super) fn text(
+    base: Stateful<Div>,
+    view: &Presentation<'_>,
+    text: &'static str,
+) -> Stateful<Div> {
+    base.when(view.popup.is_none(), |b| {
+        b.role(Role::Label).aria_label(text).aria_value(text)
+    })
+    .child(gpui::Text::new_inaccessible(text.into()))
+}
+
+pub(super) fn heading(
+    base: Stateful<Div>,
+    view: &Presentation<'_>,
+    name: &'static str,
+) -> Stateful<Div> {
+    base.when(view.popup.is_none(), |b| {
+        b.role(Role::Heading).aria_label(name)
+    })
+    .child(gpui::Text::new_inaccessible(name.into()))
+}
+
+/// The named group around a stepper's two buttons. An unavailable row keeps its
+/// name and value but reports that neither can change.
+pub(super) fn stepper(group: Stateful<Div>, row: &Row, value: &str) -> Stateful<Div> {
+    group
+        .role(Role::Group)
+        .aria_label(labels::select(row.name, value))
+        .when_some(row.unavailable.or(row.help), |g, h| g.aria_description(h))
+        .when(row.unavailable.is_some(), |g| {
+            g.a11y_synthetic_children(|b| disable(b.parent_node()))
+        })
 }
 
 pub(super) fn toggled(
@@ -81,7 +124,7 @@ pub(super) fn status(message: &'static str) -> Stateful<Div> {
 mod tests {
     use super::*;
     use gpui::accesskit::Action;
-    use pell_views::preferences::{StatusCounts, ThemeChoice};
+    use pell_views::preferences::{ProfileIssue, StatusCounts, ThemeChoice};
 
     fn node(face: Stateful<Div>) -> Node {
         let mut node = Node::new(face.a11y_role().expect("accessible face"));
@@ -217,10 +260,6 @@ mod tests {
             v.label(Target::Page(changed.destination)),
             Some(labels::CHANGED)
         );
-        assert_eq!(
-            compact(changed.destination, labels::RESULTS),
-            labels::RESULTS
-        );
         let row = v.sections[0].groups[0].rows[0];
         let Control::Choice(opts) = &row.control else {
             panic!("theme")
@@ -240,14 +279,35 @@ mod tests {
     }
 
     #[test]
+    fn search_results_keep_their_title_over_a_selected_changed_page() {
+        let mut panel = Panel::new(Catalog::new(Settings::default(), Access::Editable));
+        for (target, input) in [
+            (Target::Page(Destination::Changed), Input::Activate),
+            (Target::Search, Input::Search("  ".into())),
+        ] {
+            let offer = panel.present().offer(target).expect("offered");
+            panel.dispatch(&offer, input);
+            assert_eq!(title(&panel.present()), labels::CHANGED_SHORT);
+        }
+        let search = panel.present().offer(Target::Search).expect("search");
+        panel.dispatch(&search, Input::Search("theme".into()));
+        let v = panel.present();
+        assert_eq!(v.selected, Destination::Changed);
+        assert_eq!(title(&v), labels::RESULTS);
+    }
+
+    #[test]
     fn visible_status_is_named_for_protection_and_failures() {
         for message in [
-            labels::READ_ONLY,
-            labels::READ_FAILED,
-            labels::STALE,
-            labels::BUSY,
-            labels::SAVE_FAILED,
-        ] {
+            ProfileIssue::Startup,
+            ProfileIssue::Retained,
+            ProfileIssue::Protected,
+            ProfileIssue::Stale,
+            ProfileIssue::Busy,
+            ProfileIssue::Save,
+        ]
+        .map(ProfileIssue::message)
+        {
             let n = node(status(message));
             assert_eq!(n.role(), Role::Status);
             assert_eq!(n.label(), Some(message));

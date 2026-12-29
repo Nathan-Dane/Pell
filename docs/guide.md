@@ -8,11 +8,22 @@ Choose **More** (… at the top right) → **Settings**, even with no tabs.
 You can also press `⌘,` on macOS or `Ctrl+,` on Windows and Linux. Search for
 a setting, choose a value or confirm **Reset all** to reset the settings
 available on this system. Escape steps back through open choices and closes
-Settings. You can also click outside the panel to close it.
+Settings. In a narrow window, use the page menu above the settings. On
+small touch screens, choices open in a sheet at the bottom. Use the close
+button to dismiss Settings. With a mouse, you can also press and release
+on the dimmed area outside the panel. If a list is open, the first click
+outside it closes just the list.
 
 Each change takes effect after Pell saves it. If another writer has changed
 the file or is still saving, choose **Reload** and make the change again.
-Pell shows known values from a protected file and leaves it untouched.
+If a reload fails, Pell keeps your last working settings. Pell shows known
+values from a protected file and leaves it untouched. After repairing the
+file, choose **Reload** to read it again.
+
+If you dismiss Settings while a change is saving, closing the window waits
+for that save. Reopening Settings cancels the pending close. If the save
+fails, the window stays open. Open Settings to review the error and reload.
+
 Transparency is available only on macOS. Resetting on other systems preserves
 that choice.
 

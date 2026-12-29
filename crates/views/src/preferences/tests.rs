@@ -51,7 +51,9 @@ fn check_catalog<T>(catalog: &Catalog<T>) {
                             assert!(ids.insert(option.id) && !option.label.is_empty());
                             assert_eq!(
                                 option.select.is_some(),
-                                !option.selected && row.unavailable.is_none()
+                                !option.selected
+                                    && row.unavailable.is_none()
+                                    && option.unavailable.is_none()
                             );
                             check(&option.select);
                         }
@@ -166,9 +168,13 @@ fn sample(id: &'static str, name: &'static str, control: Control) -> Row {
 
 fn page(id: &'static str, name: &'static str, rows: Vec<Row>) -> Page {
     Page {
+        icon: PageIcon::Settings,
+        preview: None,
         id: PageId(id),
         name,
         groups: vec![Group {
+            heading: None,
+            description: None,
             id: GroupId(id),
             name,
             rows,
@@ -186,6 +192,7 @@ fn fixture(state: Fixture) -> Catalog<Outcome> {
     base.bindings
         .retain(|(intent, _)| intent.row() == RowId("contrast"));
     let mut catalog = Catalog {
+        reload: false,
         reset_all: None,
         pages: base.pages,
         bindings: base
@@ -295,12 +302,14 @@ fn populated() -> Catalog<Outcome> {
         "Language",
         Control::Menu(vec![
             Choice {
+                unavailable: None,
                 id: OptionId("en"),
                 label: "English",
                 selected: true,
                 select: None,
             },
             Choice {
+                unavailable: None,
                 id: OptionId("da"),
                 label: "Danish",
                 selected: false,
@@ -1009,6 +1018,7 @@ fn pending_focus_depends_on_publication_status_even_with_unrelated_available_row
         catalog
     };
     let empty = || Catalog {
+        reload: false,
         reset_all: None,
         pages: Vec::new(),
         bindings: Vec::new(),
@@ -1082,6 +1092,7 @@ fn changed_menu_focus_follows_original_neighbors_across_removal_and_withdrawal()
 
     fn menus(states: [State; 4]) -> Catalog<RowId> {
         let mut catalog = Catalog {
+            reload: false,
             reset_all: None,
             pages: vec![],
             bindings: vec![],
@@ -1097,6 +1108,7 @@ fn changed_menu_focus_follows_original_neighbors_across_removal_and_withdrawal()
                 name,
                 Control::Menu(vec![
                     Choice {
+                        unavailable: None,
                         id: DEFAULT,
                         label: "Default",
                         selected: false,
@@ -1104,6 +1116,7 @@ fn changed_menu_focus_follows_original_neighbors_across_removal_and_withdrawal()
                             .then(|| catalog.bind(id, en::select(name, "Default"), id)),
                     },
                     Choice {
+                        unavailable: None,
                         id: OptionId("custom"),
                         label: "Custom",
                         selected: true,
@@ -1180,6 +1193,7 @@ fn reset_returns_to_appearance_after_empty_pending_catalogs() {
     activate(&mut panel, Target::Reset(RowId("contrast")));
     for _ in 0..2 {
         panel.replace_pending(Catalog {
+            reload: false,
             reset_all: None,
             pages: vec![],
             bindings: vec![],
@@ -1243,6 +1257,7 @@ fn pending_page_restoration_ends_on_navigation_or_terminal_deletion() {
             activate(&mut panel, CHANGED);
         }
         panel.replace_pending(Catalog {
+            reload: false,
             reset_all: None,
             pages: vec![],
             bindings: vec![],
@@ -1482,3 +1497,5 @@ fn publication_conflicts_request_a_reread_and_preview_matches_sample() {
     assert_eq!(en::PREVIEW_TEXT.split_whitespace().count(), 6);
     assert_eq!(en::PREVIEW_TEXT.chars().count(), 28);
 }
+
+mod contract;

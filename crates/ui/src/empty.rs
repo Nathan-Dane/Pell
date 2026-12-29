@@ -83,6 +83,7 @@ impl Host {
             self.modal_press = None;
             self.file_notice.replace(None);
             self.file_failure = None;
+            self.clear_settings_notice();
             self.file_hold = false;
             cx.notify();
         }

@@ -65,7 +65,7 @@ impl SettingsPanel {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pointer.clear();
+        self.cancel_press();
         if std::mem::take(&mut self.cue) {
             self.hint = None;
             cx.notify()
@@ -89,14 +89,7 @@ impl SettingsPanel {
         for (t, h) in &handles[self.watched..] {
             cx.on_focus(h, w, Self::native_focus).detach();
             if *t == Target::ResetAll {
-                cx.on_blur(h, w, |ui, _, cx| {
-                    if std::mem::take(&mut ui.armed) {
-                        ui.panel.resized();
-                        ui.pointer.clear();
-                        cx.notify()
-                    }
-                })
-                .detach();
+                cx.on_blur(h, w, |ui, _, cx| ui.disarm(cx)).detach();
             }
         }
         self.watched = handles.len();
@@ -110,17 +103,13 @@ impl SettingsPanel {
     }
 
     pub(super) fn focus_matches(&self, w: &Window, cx: &Context<Self>) -> bool {
-        if self.on_reload {
-            return self.reload.is_focused(w);
-        }
         self.handle(self.panel.present().focus, cx).is_focused(w)
     }
 
     pub(super) fn native_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.closing.is_some() || self.focus_matches(w, cx) {
+        if self.closing || self.focus_matches(w, cx) {
             return;
         }
-        let reload = self.reload.is_focused(w) && self.state.failure.is_some();
         let native = if self.search.read(cx).focus().is_focused(w) {
             Some(Target::Search)
         } else {
@@ -130,11 +119,10 @@ impl SettingsPanel {
                 .find(|(_, h)| h.is_focused(w))
                 .map(|(t, _)| *t)
         };
-        self.on_reload = reload;
-        self.pointer.clear();
+        self.cancel_press();
         self.hint = None;
         let accepted = sync(&mut self.panel, &mut self.armed, native);
-        self.focus_due = accepted || reload;
+        self.focus_due = accepted;
         cx.notify();
     }
 }
@@ -171,7 +159,11 @@ pub(super) fn key_action(
             "right" if !typing => Input::Travel(Travel::Right),
             "enter" | "space" if !typing => Input::Activate,
             _ if v.popup.is_some() => {
-                dest = paint::jump(v, key)?;
+                // An open list owns the keyboard, even without a match.
+                let Some(target) = paint::jump(v, key) else {
+                    return Some(KeyAction::Consume);
+                };
+                dest = target;
                 Input::Focus
             }
             _ => return None,
@@ -191,25 +183,14 @@ fn navigation(v: &Presentation<'_>, key: &str) -> Option<(Offer, Input)> {
     if v.popup.is_some() {
         return None;
     }
-    let rows = || {
-        v.sections
-            .iter()
-            .flat_map(|s| &s.groups)
-            .flat_map(|g| &g.rows)
-    };
     if matches!(
         (v.focus, key),
         (Target::Search, "down") | (Target::Page(_), "right")
     ) {
-        return rows().find_map(|r| {
-            let t = match &r.control {
-                Control::Choice(opts) if !v.is_menu(r) => {
-                    Target::Choice(r.id, opts.iter().find(|o| o.selected)?.id)
-                }
-                _ => Target::Control(r.id),
-            };
-            v.offer(t).map(|o| (o, Input::Focus))
-        });
+        return v
+            .first_primary()
+            .and_then(|t| v.offer(t))
+            .map(|o| (o, Input::Focus));
     }
     let target = match v.focus {
         Target::Page(dest) => {
@@ -224,19 +205,22 @@ fn navigation(v: &Presentation<'_>, key: &str) -> Option<(Offer, Input)> {
             Target::Page(v.navigation[next].destination)
         }
         Target::Choice(id, option) => {
-            let row = rows().find(|r| r.id == id)?;
-            let Control::Choice(opts) = &row.control else {
+            let row = paint::visible_rows(v).find(|r| r.id == id)?;
+            let (Control::Choice(opts) | Control::Menu(opts)) = &row.control else {
                 return None;
             };
             let i = opts.iter().position(|o| o.id == option)?;
-            let next = match key {
-                "home" => 0,
-                "end" => opts.len() - 1,
-                "up" | "left" => (i + opts.len() - 1) % opts.len(),
-                "down" | "right" => (i + 1) % opts.len(),
+            let len = opts.len();
+            // Skip options that cannot be chosen. A full turn stays in place.
+            let offered = |i: usize| v.offer(Target::Choice(id, opts[i % len].id));
+            let choice = match key {
+                "home" => (0..len).find_map(offered),
+                "end" => (0..len).rev().find_map(offered),
+                "up" | "left" => (1..=len).find_map(|step| offered(i + len - step)),
+                "down" | "right" => (1..=len).find_map(|step| offered(i + step)),
                 _ => return None,
             };
-            Target::Choice(id, opts[next].id)
+            return choice.map(|o| (o, Input::Activate));
         }
         _ => return None,
     };
@@ -332,7 +316,7 @@ mod tests {
         panel.dispatch(&button, Input::Activate);
         let option = panel.present().offer(target).expect("words and characters");
         let fit = Layout::fit(320., 450.);
-        let (_, top, _, _) = fit.menu(None, 3, true);
+        let (_, top, _, _) = layout::menu(fit, None, 3, true);
         let start = gpui::point(px(220.), px(top + 28.));
         for release in [start, gpui::point(px(220.), px(top + 74.))] {
             let mut p = Pointer::opening(start, fit, true);
@@ -410,6 +394,96 @@ mod tests {
         assert!(
             matches!(key(&mut p,"left",false),Some(Effect::Propose(s)) if s.contrast==ContrastChoice::FollowSystem)
         );
+    }
+
+    #[test]
+    fn choice_keys_skip_unavailable_options_inline_and_in_menus() {
+        use pell_views::preferences::{ThemeChoice, fixture};
+        let mut p = Panel::new(fixture::catalog());
+        let rows: Vec<_> = paint::visible_rows(&p.present()).cloned().collect();
+        let blocked = |menu: bool| {
+            rows.iter()
+                .find_map(|row| match &row.control {
+                    Control::Choice(opts) if !menu => Some((row.id, opts.clone())),
+                    Control::Menu(opts) if menu => Some((row.id, opts.clone())),
+                    _ => None,
+                })
+                .expect("fixture options")
+        };
+
+        let (tone, opts) = blocked(false);
+        assert!(opts[0].selected && opts[1].unavailable.is_some());
+        for (name, proposes) in [
+            ("right", true),
+            ("down", true),
+            ("left", true),
+            ("up", true),
+            ("end", true),
+            ("home", false),
+        ] {
+            let mut p = Panel::new(fixture::catalog());
+            let current = p
+                .present()
+                .offer(Target::Choice(tone, opts[0].id))
+                .expect("selected");
+            p.dispatch(&current, Input::Focus);
+            match key(&mut p, name, false) {
+                Some(Effect::Propose(s)) => {
+                    assert!(proposes && s.theme == ThemeChoice::Dark, "{name}")
+                }
+                effect => assert!(!proposes && effect == Some(Effect::Refresh), "{name}"),
+            }
+        }
+
+        let (palette, opts) = blocked(true);
+        let open = p.present().offer(Target::Control(palette)).expect("menu");
+        p.dispatch(&open, Input::Activate);
+        let last = Target::Choice(palette, opts[2].id);
+        for (name, focus) in [("end", last), ("home", Target::Choice(palette, opts[0].id))] {
+            key(&mut p, name, false);
+            assert_eq!(p.present().focus, focus);
+        }
+        // The unavailable name is not a jump target and the key goes no further.
+        let letter = opts[1].label[..1].to_lowercase();
+        assert_eq!(key(&mut p, &letter, false), None);
+        assert_eq!(p.present().focus, Target::Choice(palette, opts[0].id));
+        key(&mut p, "down", false);
+        assert_eq!(p.present().focus, last);
+    }
+
+    #[test]
+    fn search_enters_a_first_row_stepper_and_held_keys_never_repeat_a_step() {
+        use pell_views::preferences::{LineSpacing, fixture};
+        for (spacing, first, moves) in [
+            (LineSpacing::Compact, false, false),
+            (LineSpacing::Standard, true, true),
+            (LineSpacing::Relaxed, true, false),
+        ] {
+            let mut p = Panel::new(fixture::catalog_for(Settings {
+                line_spacing: spacing,
+                ..Settings::default()
+            }));
+            let row = paint::visible_rows(&p.present())
+                .next()
+                .expect("stepper")
+                .id;
+            assert_eq!(key(&mut p, "down", false), Some(Effect::Refresh));
+            let target = if first {
+                Target::Decrease(row)
+            } else {
+                Target::Increase(row)
+            };
+            assert_eq!(p.present().focus, target);
+            assert_eq!(key(&mut p, "enter", true), None);
+            assert_eq!(p.present().focus, target);
+            key(&mut p, "right", false);
+            let expected = if moves { Target::Increase(row) } else { target };
+            assert_eq!(p.present().focus, expected);
+            assert!(matches!(
+                key(&mut p, "enter", false),
+                Some(Effect::Propose(_))
+            ));
+        }
     }
 
     #[test]

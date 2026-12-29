@@ -389,6 +389,9 @@ impl Host {
     }
 
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(g) = self.patterns.as_mut() {
+            g.backdrop.cancel()
+        }
         if !window.is_window_active() {
             self.cancel_table_move(cx);
             self.launch_keys.deactivate();
@@ -715,6 +718,8 @@ impl Render for Host {
         } else if let Some(decision) = workspace_decision {
             // Keep the passive workspace below the native caption masks.
             (decision, Some(body))
+        } else if self.showing_gallery_panel() {
+            (self.gallery_panel(p, window, cx), Some(body))
         } else if self.showing_pattern() {
             (
                 body.absolute().inset_0(),

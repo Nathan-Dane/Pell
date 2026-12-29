@@ -1,15 +1,4 @@
-/// The person's saved increased contrast choice.
-///
-/// There is deliberately no "always off" choice, so a saved value can never
-/// weaken a system request for more contrast.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ContrastChoice {
-    /// Use increased contrast exactly when the system asks for it.
-    #[default]
-    FollowSystem,
-    /// Use increased contrast regardless of the system reading.
-    AlwaysOn,
-}
+use super::ContrastChoice;
 
 /// What the platform reports for its own increased contrast setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

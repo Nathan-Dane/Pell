@@ -1,196 +1,288 @@
 use super::*;
-impl Frame<'_> {
-    fn control(&self, row: &Row, w: &Window, cx: &Context<SettingsPanel>) -> Stateful<Div> {
-        let p = self.p;
+use pell_views::preferences::{Action, Choice};
+
+const WELL_INSET: f32 = 2.;
+const OPTION_BORDER: f32 = 2.;
+
+/// Everything a person should know about a row that they cannot change, or
+/// about options in it that are not available here.
+pub(super) fn explanations(row: &Row) -> Vec<&'static str> {
+    if let Some(reason) = row.unavailable {
+        return vec![reason];
+    }
+    let mut lines: Vec<_> = row.help.into_iter().collect();
+    if let Control::Choice(options) | Control::Menu(options) = &row.control {
+        for reason in options.iter().filter_map(|o| o.unavailable) {
+            if !lines.contains(&reason) {
+                lines.push(reason)
+            }
+        }
+    }
+    lines
+}
+
+/// An unavailable row may still declare its actions. None of them applies.
+pub(super) fn can_step(row: &Row, action: &Option<Action>) -> bool {
+    row.unavailable.is_none() && action.is_some()
+}
+
+impl Scene<'_> {
+    /// The rounded well shared by inline options and steppers.
+    fn well(&self, id: &'static str) -> Stateful<Div> {
+        let p = self.palette();
+        line()
+            .id(id)
+            .relative()
+            .gap_0()
+            .bg(rgb(p.hover))
+            .rounded(px(9.))
+            .when(self.high_contrast(), |b| {
+                b.border_1().border_color(rgb(p.ink))
+            })
+            .p(px(WELL_INSET))
+    }
+
+    fn switch(&self, row: &Row, on: bool) -> Stateful<Div> {
+        let p = self.palette();
         let target = Target::Control(row.id);
+        let settled = if on { 1. } else { 0. };
+        let position = self.motion.switch(row.id).unwrap_or(settled);
+        let track = div()
+            .relative()
+            .w(px(36.))
+            .h(px(21.))
+            .rounded_full()
+            .bg(rgb(if on { p.accent } else { p.quiet }))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(3. + 15. * position))
+                    .top(px(3.))
+                    .size(px(15.))
+                    .rounded_full()
+                    .bg(rgb(if on { p.on_accent } else { p.card })),
+            );
+        self.ports.mount(
+            target,
+            accessibility::toggled(self.face(target), self.view, Role::Switch, on)
+                .when_some(row.unavailable.or(row.help), |b, h| b.aria_description(h))
+                .child(track),
+        )
+    }
+
+    fn menu_button(&self, row: &Row, options: &[Choice]) -> Div {
         let help = row.unavailable.or(row.help);
-        let wrap = div()
-            .id("settings-control")
-            .flex_none()
-            .when(row.unavailable.is_some(), |d| d.text_color(rgb(p.disabled)));
-        match &row.control {
-            Control::Switch { on, .. } => {
-                let t = self
-                    .ui
-                    .previous
-                    .filter(|(_, s)| s.folders_first != *on && !self.ui.style.reduced_motion)
-                    .map_or(1., |(s, _)| progress(s, 190., w));
-                let position = if *on { t } else { 1. - t };
-                wrap.child(
-                    accessibility::toggled(self.button(target, cx), &self.view, Role::Switch, *on)
-                        .when_some(help, |b, h| b.aria_description(h))
-                        .child(
-                            div()
-                                .relative()
-                                .w(px(36.))
-                                .h(px(21.))
-                                .rounded_full()
-                                .bg(rgb(if *on { p.accent } else { p.quiet }))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(3. + 15. * position))
-                                        .top(px(3.))
-                                        .size(px(15.))
-                                        .rounded_full()
-                                        .bg(rgb(if *on { p.on_accent } else { p.card })),
-                                ),
-                        ),
+        let width = options
+            .iter()
+            .map(|c| self.widths.of(c.label))
+            .fold(0., f32::max)
+            + 46.;
+        let room = self.fit.room()
+            - 88.
+            - if row.reset.is_some() { 36. } else { 0. }
+            - if explanations(row).is_empty() {
+                0.
+            } else {
+                24.
+            };
+        self.dropdown(
+            Target::Control(row.id),
+            options.iter().find(|c| c.selected).map_or("", |c| c.label),
+            width.min(room.max(85.)),
+            help,
+        )
+    }
+
+    fn segments(&self, row: &Row, options: &[Choice]) -> Stateful<Div> {
+        let p = self.palette();
+        let covered = self.view.popup.is_some();
+        // One fill below every option, so labels stay readable as it passes.
+        let fill = self.motion.segment(row.id).map(|[left, width]| {
+            let edge = px(WELL_INSET + OPTION_BORDER);
+            div()
+                .absolute()
+                .left(px(left) + edge)
+                .w(px(width - 2. * OPTION_BORDER))
+                .top(edge)
+                .bottom(edge)
+                .rounded(px(7.))
+                .bg(rgb(if self.high_contrast() {
+                    p.selected
+                } else {
+                    p.card
+                }))
+                .shadow_sm()
+        });
+        self.well("settings-options")
+            .when(!covered, |g| g.role(Role::RadioGroup).aria_label(row.name))
+            .children(fill)
+            .children(options.iter().map(|c| {
+                let target = Target::Choice(row.id, c.id);
+                let help = c.unavailable.or(row.unavailable).or(row.help);
+                let face = accessibility::toggled(
+                    self.face(target),
+                    self.view,
+                    Role::RadioButton,
+                    c.selected,
                 )
-            }
-            Control::Choice(opts) | Control::Menu(opts) if self.view.is_menu(row) => {
-                let width = opts
-                    .iter()
-                    .map(|c| layout::measure(w, c.label))
-                    .fold(0., f32::max)
-                    + 46.;
-                let label = opts.iter().find(|c| c.selected).map_or("", |c| c.label);
-                wrap.child(
-                    self.dropdown(
-                        target,
-                        label,
-                        width.min(
-                            (self.fit.room()
-                                - 88.
-                                - if row.reset.is_some() { 36. } else { 0. }
-                                - if help.is_some() { 24. } else { 0. })
-                            .max(85.),
-                        ),
-                        cx,
-                    ),
-                )
-            }
-            Control::Choice(opts) => {
-                let mut group = line()
-                    .id("settings-options")
-                    .gap_0()
-                    .when(self.view.popup.is_none(), |g| {
-                        g.role(Role::RadioGroup).aria_label(row.name)
-                    })
-                    .bg(rgb(p.hover))
-                    .rounded(px(9.))
-                    .when(self.high_contrast(), |b| {
-                        b.border_1().border_color(rgb(p.ink))
-                    })
-                    .p(px(2.));
-                let travel = self
-                    .ui
-                    .previous
-                    .filter(|_| !self.ui.style.reduced_motion)
-                    .and_then(|(start, old)| {
-                        let t = progress(start, 190., w);
-                        if t >= 1. {
-                            return None;
-                        }
-                        let catalog = Catalog::with_contrast(
-                            old,
-                            Access::ReadOnly,
-                            self.ui.style.increased_contrast,
-                        );
-                        let old_row = catalog
-                            .pages()
-                            .iter()
-                            .flat_map(|p| &p.groups)
-                            .flat_map(|g| &g.rows)
-                            .find(|r| r.id == row.id)?;
-                        let Control::Choice(old_opts) = &old_row.control else {
-                            return None;
-                        };
-                        let old_id = old_opts.iter().find(|c| c.selected)?.id;
-                        let mut x = 0.;
-                        let mut from = 0.;
-                        let mut to = 0.;
-                        for option in opts {
-                            if option.id == old_id {
-                                from = x
-                            }
-                            if option.selected {
-                                to = x
-                            }
-                            x += layout::measure(w, option.label) + 24.;
-                        }
-                        Some((from - to) * (1. - t))
-                    })
-                    .unwrap_or(0.);
-                for c in opts {
-                    group = group.child(
-                        accessibility::toggled(
-                            self.button(Target::Choice(row.id, c.id), cx),
-                            &self.view,
-                            Role::RadioButton,
-                            c.selected,
-                        )
-                        .when_some(help, |b, h| b.aria_description(h))
-                        .min_h(px(if self.ui.style.touch { 40. } else { 26. }))
-                        .px(px(10.))
-                        .when(c.selected, |b| {
-                            b.relative()
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(travel))
-                                        .top_0()
-                                        .bottom_0()
-                                        .w_full()
-                                        .rounded(px(7.))
-                                        .bg(rgb(if self.high_contrast() {
-                                            p.selected
-                                        } else {
-                                            p.card
-                                        }))
-                                        .shadow_sm(),
-                                )
-                                .text_color(rgb(p.accent))
-                        })
-                        .when(
-                            !c.selected && c.select.is_some() && self.view.popup.is_none(),
-                            |b| b.hover(|b| b.bg(rgb(p.pressed))),
-                        )
-                        .child(c.label),
-                    );
-                }
-                wrap.child(group)
-            }
-            _ => wrap,
+                .when_some(help, |b, h| b.aria_description(h))
+                .min_h(px(if self.style.touch { 40. } else { 26. }))
+                .px(px(10.))
+                .when(c.unavailable.is_some(), |b| b.text_color(rgb(p.disabled)))
+                .when(c.selected, |b| b.text_color(rgb(p.accent)))
+                .when(!c.selected && c.select.is_some() && !covered, |b| {
+                    b.hover(|b| b.bg(rgb(p.pressed)))
+                })
+                .child(c.label);
+                self.ports.mount(target, face)
+            }))
+    }
+
+    fn step(&self, target: Target, icon: Icon, enabled: bool) -> Stateful<Div> {
+        let p = self.palette();
+        let ink = if enabled { p.quiet } else { p.disabled };
+        self.ports.mount(
+            target,
+            self.face(target)
+                .w(px(if self.style.touch { 40. } else { 30. }))
+                .min_h(px(if self.style.touch { 40. } else { 26. }))
+                .flex_none()
+                .when(enabled && self.view.popup.is_none(), |b| {
+                    b.hover(|b| b.bg(rgb(p.pressed)))
+                })
+                .child(icon::lead(icon, ink)),
+        )
+    }
+
+    fn stepper(
+        &self,
+        row: &Row,
+        value: String,
+        decrease: &Option<Action>,
+        increase: &Option<Action>,
+    ) -> Stateful<Div> {
+        self.well("settings-stepper")
+            .when(self.view.popup.is_none(), |g| {
+                accessibility::stepper(g, row, &value)
+            })
+            .child(self.step(
+                Target::Decrease(row.id),
+                Icon::Minus,
+                can_step(row, decrease),
+            ))
+            .child(
+                line()
+                    .justify_center()
+                    .min_w(px(44.))
+                    .px(px(4.))
+                    .child(gpui::Text::new_inaccessible(value.into())),
+            )
+            .child(self.step(
+                Target::Increase(row.id),
+                Icon::Plus,
+                can_step(row, increase),
+            ))
+    }
+
+    /// The visible name. Controls repeat it in their own names, so only plain
+    /// text needs it read on its own.
+    fn name(&self, row: &Row) -> Stateful<Div> {
+        let base = div().id("settings-name").min_w_0();
+        if matches!(row.control, Control::Description { action: None, .. }) {
+            self.ports
+                .text(accessibility::text(base, self.view, row.name))
+        } else {
+            base.child(row.name)
         }
     }
 
-    pub(super) fn row(&self, row: &Row, w: &Window, cx: &Context<SettingsPanel>) -> Stateful<Div> {
-        let mut name = line().flex_1().child(div().min_w_0().child(row.name));
-        let reduced = self.ui.style.reduced_motion;
-        let turn = self
-            .ui
-            .resetting
-            .filter(|(_, id)| *id == row.id)
-            .map(|(start, _)| progress(start, if reduced { 60. } else { 240. }, w));
-        if let Some(t) = turn
-            && t < 1.
-        {
-            name = name.child(reset_turn(t, reduced, self.p.quiet));
-        } else if row.reset.is_some() {
-            name = name.child(self.icon(Target::Reset(row.id), Icon::Reset, cx))
+    /// An action shows its text as a button. Plain text is only read.
+    fn description(
+        &self,
+        row: &Row,
+        text: &'static str,
+        action: &Option<Action>,
+    ) -> gpui::AnyElement {
+        let p = self.palette();
+        let width = px(self.fit.room() * 0.62);
+        if action.is_none() {
+            let base = div()
+                .id("settings-text")
+                .max_w(width)
+                .text_color(rgb(p.quiet))
+                .when_some(row.unavailable.or(row.help), |b, h| b.aria_description(h));
+            return self
+                .ports
+                .text(accessibility::text(base, self.view, text))
+                .into_any_element();
         }
-        if let Some(help) = row.unavailable.or(row.help) {
-            let id = row.id;
-            name = name.child(
-                icon::lead(Icon::Info, self.p.quiet)
-                    .id("settings-info")
-                    .relative()
-                    .when(self.ui.hint == Some(id) && self.view.popup.is_none(), |i| {
-                        i.child(hint(self.p, help, self.fit.width))
-                    })
-                    .when(!self.ui.style.touch && !item(row, self.view.focus), |i| {
-                        i.opacity(0.).group_hover("settings-row", |i| i.opacity(1.))
-                    })
-                    .on_hover(cx.listener(move |ui, over: &bool, _, cx| {
-                        if *over {
-                            ui.hint = Some(id)
-                        } else if ui.hint == Some(id) {
-                            ui.hint = None
-                        }
-                        cx.notify()
-                    })),
-            );
+        let target = Target::Control(row.id);
+        let face = self
+            .face(target)
+            .when_some(row.unavailable.or(row.help), |b, h| b.aria_description(h))
+            .max_w(width)
+            .px(px(8.))
+            .bg(rgb(p.hover))
+            .when(self.view.popup.is_none(), |b| {
+                b.hover(|b| b.bg(rgb(p.pressed)))
+            })
+            .child(div().min_w_0().child(text.to_owned()));
+        self.ports.mount(target, face).into_any_element()
+    }
+
+    fn control(&self, row: &Row) -> Stateful<Div> {
+        let wrap = div()
+            .id("settings-control")
+            .flex_none()
+            .when(row.unavailable.is_some(), |d| {
+                d.text_color(rgb(self.palette().disabled))
+            });
+        match &row.control {
+            Control::Switch { on, .. } => wrap.child(self.switch(row, *on)),
+            Control::Choice(options) | Control::Menu(options) => {
+                if self.view.is_menu(row) {
+                    wrap.child(self.menu_button(row, options))
+                } else {
+                    wrap.child(self.segments(row, options))
+                }
+            }
+            Control::Stepper {
+                value,
+                unit,
+                decrease,
+                increase,
+            } => wrap.child(self.stepper(
+                row,
+                labels::stepper_value(*value, unit),
+                decrease,
+                increase,
+            )),
+            Control::Description { text, action } => {
+                wrap.child(self.description(row, text, action))
+            }
+        }
+    }
+
+    pub(super) fn row(&self, row: &Row) -> Stateful<Div> {
+        let p = self.palette();
+        let touch = self.style.touch;
+        let mut name = line().flex_1().child(self.name(row));
+        if let Some(t) = self.motion.departing(row.id) {
+            name = name.child(reset_turn(t, self.style.reduced_motion, p.quiet));
+        } else if row.reset.is_some() {
+            name = name.child(self.icon(Target::Reset(row.id), Icon::Reset))
+        }
+        let help = explanations(row);
+        if !help.is_empty() {
+            let shown = self.hint == Some(row.id) && self.view.popup.is_none();
+            let icon = icon::lead(Icon::Info, p.quiet)
+                .id("settings-info")
+                .relative()
+                .when(shown, |i| i.child(hint(p, help, self.fit)))
+                .when(!touch && row_of(self.view.focus) != Some(row.id), |i| {
+                    i.opacity(0.).group_hover("settings-row", |i| i.opacity(1.))
+                });
+            name = name.child(self.ports.explain(row.id, icon));
         }
         line()
             .id(gpui::SharedString::from(format!(
@@ -199,32 +291,40 @@ impl Frame<'_> {
             )))
             .group("settings-row")
             .flex_none()
-            .min_h(px(if self.ui.style.touch { 56. } else { 44. }))
+            .min_h(px(if touch { 56. } else { 44. }))
             .py(px(3.))
             .justify_between()
             .child(name)
-            .child(self.control(row, w, cx))
+            .child(self.control(row))
     }
 }
 
 // Defer outside the scroller's clip, but keep the anchor local to the icon
 // so it follows reflow and GPUI can flip the gap above a low row.
-fn hint(p: Palette, help: &'static str, width: f32) -> Div {
+fn hint(p: Palette, help: Vec<&'static str>, fit: Layout) -> Div {
     let side = px(icon::LEAD);
     let bounds = gpui::Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(side, side));
     let face = surfaces::paint(div(), surfaces::recipe(p, SurfaceRole::Menu))
-        .w(px(width.min(270.)))
+        .w(px(fit.width.min(270.)))
         .p(px(10.))
         .text_size(px(13.))
         .line_height(px(18.))
         .text_color(rgb(p.ink))
-        .child(gpui::Text::new_inaccessible(help.into()));
+        .children(
+            help.into_iter()
+                .map(|line| div().child(gpui::Text::new_inaccessible(line.into()))),
+        );
     div().absolute().inset_0().child(gpui::deferred(
         gpui::anchored()
             .position_mode(gpui::AnchoredPositionMode::Local)
             .attach(bounds, gpui::Anchor::BottomLeft)
             .offset(gpui::point(px(0.), px(6.)))
-            .snap_to_window_with_margin(px(8.))
+            .snap_to_window_with_margin(gpui::Edges {
+                top: px(fit.clearance),
+                left: px(8.),
+                right: px(8.),
+                bottom: px(8.),
+            })
             .child(face),
     ))
 }

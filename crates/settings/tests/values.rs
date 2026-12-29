@@ -1,6 +1,6 @@
 use pell_settings::{
-    LineSpacing, RewriteRefusal, Settings, SettingsDocument, StatusCounts, ThemeChoice,
-    TransparencyChoice,
+    ContrastChoice, LineSpacing, RewriteRefusal, Settings, SettingsDocument, StatusCounts,
+    ThemeChoice, TransparencyChoice,
 };
 
 #[test]
@@ -65,4 +65,50 @@ fn system_requests_can_only_increase_opacity() {
     assert!(FollowSystem.solid(true, false));
     assert!(FollowSystem.solid(false, true));
     assert!(AlwaysSolid.solid(false, false));
+}
+
+#[test]
+fn version_one_keys_defaults_order_and_tags_are_pinned_independently() {
+    let defaults = Settings {
+        theme: ThemeChoice::FollowSystem,
+        contrast: ContrastChoice::FollowSystem,
+        transparency: TransparencyChoice::FollowSystem,
+        line_spacing: LineSpacing::Standard,
+        status_counts: StatusCounts::WordsAndCharacters,
+        folders_first: false,
+    };
+    assert_eq!(Settings::default(), defaults);
+    let explicit = b"version = 1\ntheme = \"follow-system\"\ncontrast = \"follow-system\"\ntransparency = \"follow-system\"\nline_spacing = \"standard\"\nstatus_counts = \"words-and-characters\"\nfolders_first = false\n";
+    let document = SettingsDocument::parse(explicit).expect("v1 defaults");
+    assert_eq!(document.settings(), defaults);
+    assert_eq!(document.refusal(), None);
+    assert_eq!(document.rewrite(defaults).as_deref(), Ok("version = 1\n"));
+
+    for (expected, bytes) in [
+        (
+            Settings {
+                theme: ThemeChoice::Dark,
+                contrast: ContrastChoice::AlwaysOn,
+                transparency: TransparencyChoice::AlwaysSolid,
+                line_spacing: LineSpacing::Compact,
+                status_counts: StatusCounts::Words,
+                folders_first: true,
+            },
+            "version = 1\ntheme = \"dark\"\ncontrast = \"always-on\"\ntransparency = \"always-solid\"\nline_spacing = \"compact\"\nstatus_counts = \"words\"\nfolders_first = true\n",
+        ),
+        (
+            Settings {
+                theme: ThemeChoice::Light,
+                line_spacing: LineSpacing::Relaxed,
+                status_counts: StatusCounts::Hidden,
+                ..defaults
+            },
+            "version = 1\ntheme = \"light\"\nline_spacing = \"relaxed\"\nstatus_counts = \"hidden\"\n",
+        ),
+    ] {
+        let read = SettingsDocument::parse(bytes.as_bytes()).expect("v1 choices");
+        assert_eq!(read.settings(), expected);
+        assert_eq!(read.refusal(), None);
+        assert_eq!(document.rewrite(expected).as_deref(), Ok(bytes));
+    }
 }

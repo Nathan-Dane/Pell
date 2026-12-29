@@ -635,8 +635,27 @@ Use disposable paths and compare exact bytes on success and refusal.
 Start at the [desktop profile](../apps/desktop/src/profile.rs) for location
 and first-save directory creation. The [window host](../crates/ui/src/desktop/settings.rs)
 mounts the [Settings panel](../crates/ui/src/settings.rs), checks the sender
-and revision, and applies successful results. Check [chrome](../crates/ui/src/chrome.rs)
-for the cog and caption drag regions.
+and revision, and applies successful results. Trace a held close back into
+[window close checks](../crates/ui/src/close.rs). Compare failure delivery
+while Settings is open, fading or gone. Check [More](../crates/ui/src/desktop.rs)
+for the Settings command and [chrome](../crates/ui/src/chrome.rs) for drag regions.
+
+For a new control, follow the [catalog](../crates/views/src/preferences/catalog.rs)
+through [focus and offers](../crates/views/src/preferences/panel/focus.rs)
+to [rows](../crates/ui/src/settings/paint/rows.rs) and
+[popup choices](../crates/ui/src/settings/paint/menu.rs). Test the portable
+projection and its native control mapping independently. Run
+`cargo test --locked -p pell-views --lib preferences::` and
+`cargo test --locked -p xtask test_support_is_dev_only`.
+
+For panel size and clearance follow `ModalPanel` in
+[placement](../crates/design/src/placement.rs) into the
+[shared shell](../crates/ui/src/modal/panel.rs). Compare the
+[Settings layout](../crates/ui/src/settings/layout.rs) and
+[Controls example](../crates/ui/src/gallery/patterns/panel.rs).
+Run `cargo test --locked -p pell-design --lib modal_sizes`,
+`cargo test --locked -p pell-ui --lib modal` and
+`cargo test --locked -p pell-ui --lib settings::`.
 
 1. Run [settings operations](../crates/actions/src/settings.rs) off the input
    thread. Use the same absolute path in every process. Reserve the file

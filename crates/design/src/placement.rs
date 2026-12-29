@@ -9,6 +9,91 @@ pub mod ruler;
 pub mod shell;
 pub mod workspace;
 
+/// Shared dialog placement in logical client pixels. Only touch lists become sheets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModalPanel {
+    pub clearance: f32,
+    pub viewport: (f32, f32),
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub rail: f32,
+    pub pad: f32,
+}
+
+impl ModalPanel {
+    pub const MIN_CLEARANCE: f32 = 44.;
+    pub fn sheet(self, touch: bool) -> bool {
+        touch && self.viewport.0 < 520.
+    }
+
+    pub fn fit(width: f32, height: f32) -> Self {
+        Self::below_caption(width, height, 0.)
+    }
+
+    pub fn below_caption(width: f32, height: f32, caption: f32) -> Self {
+        let clearance = caption.max(Self::MIN_CLEARANCE);
+        let (margin, rail, cap, pad) = if width < 600. {
+            (8., 0., 404., 18.)
+        } else if width < 820. {
+            (16., 172., 470., 22.)
+        } else {
+            (28., 210., 470., 34.)
+        };
+        let w = (width - 2. * margin).clamp(0., 780.);
+        let h = (height - clearance - margin).clamp(0., cap);
+        Self {
+            clearance,
+            viewport: (width, height),
+            left: (width - w) * 0.5,
+            top: ((height - h) * 0.5).max(clearance),
+            width: w,
+            height: h,
+            rail,
+            pad,
+        }
+    }
+    pub fn inset(self) -> f32 {
+        if self.narrow() {
+            0.
+        } else if self.viewport.0 < 820. {
+            8.
+        } else {
+            10.
+        }
+    }
+    pub fn room(self) -> f32 {
+        (self.width - self.inset() - self.rail - 2. * self.pad).max(0.)
+    }
+    pub fn narrow(self) -> bool {
+        self.rail == 0.
+    }
+}
+
+#[test]
+fn modal_sizes_preserve_the_rail_and_touch_thresholds() {
+    for (width, card, rail, pad, height) in [
+        (430., 414., 0., 18., 404.),
+        (599., 583., 0., 18., 404.),
+        (600., 568., 172., 22., 470.),
+        (819., 780., 172., 22., 470.),
+        (820., 764., 210., 34., 470.),
+        (1200., 780., 210., 34., 470.),
+    ] {
+        let panel = ModalPanel::fit(width, 900.);
+        assert_eq!(
+            (panel.width, panel.rail, panel.pad, panel.height),
+            (card, rail, pad, height)
+        );
+        assert_eq!(panel.left, (width - card) / 2.);
+        assert_eq!(panel.top, (900. - height) / 2.);
+    }
+    assert!(ModalPanel::fit(519.5, 390.).sheet(true));
+    assert!(!ModalPanel::fit(520., 390.).sheet(true));
+    assert!(!ModalPanel::fit(430., 390.).sheet(false));
+}
+
 pub const EDGE: f32 = 14.;
 pub const TOP: f32 = 11.;
 pub const GROUP: f32 = CONTROL_HEIGHT + 2. * ISLAND_INSET;

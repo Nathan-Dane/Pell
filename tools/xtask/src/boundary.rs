@@ -252,13 +252,44 @@ fn public_storage_types_are_rejected() {
 
 #[test]
 fn test_support_is_dev_only() {
-    for kind in ["normal", "build", "dev"] {
-        let package = serde_json::json!({"dependencies":[{"name":"pell-actions","kind":kind,"features":["test-support"]}]});
-        assert_eq!(
-            super::check_dependencies("views", &package, "=0.3.0", &super::sample_adapters())
-                .is_ok(),
-            kind == "dev"
-        );
+    for (owner, target) in [("views", "pell-actions"), ("ui", "pell-views")] {
+        for kind in ["normal", "build", "dev"] {
+            let package = serde_json::json!({"dependencies":[{
+                "name": target, "kind": kind, "features": ["test-support"]
+            }]});
+            assert_eq!(
+                super::check_dependencies(owner, &package, "=0.3.0", &super::sample_adapters())
+                    .is_ok(),
+                kind == "dev",
+                "{owner} -> {target} ({kind})"
+            );
+        }
+    }
+}
+
+#[test]
+fn feature_chains_cannot_enable_fixtures() {
+    let check = |owner, package: &serde_json::Value| {
+        super::check_dependencies(owner, package, "=0.3.0", &super::sample_adapters())
+    };
+    for owner in ["actions", "views"] {
+        let provider = serde_json::json!({"dependencies": [], "features": {
+            "default": ["examples"], "examples": ["test-support"], "test-support": []
+        }});
+        assert!(check(owner, &provider).is_err());
+    }
+    for (alias, edge) in [
+        (None, "pell-views/test-support"),
+        (Some("v"), "v/test-support"),
+        (Some("v"), "v?/test-support"),
+    ] {
+        let mut package = serde_json::json!({"dependencies": [
+            {"name": "pell-views", "rename": alias, "kind": null, "features": []},
+            {"name": "pell-views", "rename": alias, "kind": "dev", "features": ["test-support"]}
+        ]});
+        assert!(check("ui", &package).is_ok());
+        package["features"] = serde_json::json!({"default": ["examples"], "examples": [edge]});
+        assert!(check("ui", &package).is_err());
     }
 }
 

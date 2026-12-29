@@ -10,6 +10,9 @@ pub use pell_actions::settings::{
     TransparencyChoice,
 };
 pub mod storage;
+pub use storage::ProfileIssue;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -25,8 +28,24 @@ pub struct RowId(&'static str);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct OptionId(&'static str);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PageIcon {
+    Appearance,
+    Reading,
+    Files,
+    Settings,
+    Changed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreviewKind {
+    Workspace,
+}
+
 #[derive(Clone, Debug)]
 pub struct Page {
+    pub icon: PageIcon,
+    pub preview: Option<PreviewKind>,
     pub id: PageId,
     pub name: &'static str,
     pub groups: Vec<Group>,
@@ -34,6 +53,8 @@ pub struct Page {
 
 #[derive(Clone, Debug)]
 pub struct Group {
+    pub heading: Option<&'static str>,
+    pub description: Option<&'static str>,
     pub id: GroupId,
     pub name: &'static str,
     pub rows: Vec<Row>,
@@ -88,6 +109,7 @@ pub enum Control {
 
 #[derive(Clone, Debug)]
 pub struct Choice {
+    pub unavailable: Option<&'static str>,
     pub id: OptionId,
     pub label: &'static str,
     pub selected: bool,
@@ -126,9 +148,15 @@ pub struct Catalog<T = Settings> {
     pages: Vec<Page>,
     bindings: Vec<(Intent, T)>,
     reset_all: Option<T>,
+    reload: bool,
 }
 
 impl<T> Catalog<T> {
+    pub fn with_reload(mut self, enabled: bool) -> Self {
+        self.reload = enabled;
+        self
+    }
+
     pub fn pages(&self) -> &[Page] {
         &self.pages
     }

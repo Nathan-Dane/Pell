@@ -8,6 +8,14 @@ pub const ALWAYS: &str = "Always on";
 pub const READ_ONLY: &str = "These settings can’t be safely changed.";
 pub const UNSUPPORTED: &str = "This setting isn’t supported here.";
 
+pub fn stepper_value(value: i32, unit: &str) -> String {
+    if unit.is_empty() {
+        value.to_string()
+    } else {
+        format!("{value} {unit}")
+    }
+}
+
 pub fn select(name: &str, value: &str) -> String {
     format!("{name}, {value}")
 }
@@ -72,6 +80,18 @@ pub fn preview_counts(text: &str, characters: bool) -> String {
     }
 }
 pub const READ_FAILED: &str = "Couldn’t read settings. Using defaults.";
+pub const READ_RETAINED: &str = "Couldn’t reload settings. Keeping your previous settings.";
+pub const STARTUP_NOTICE: &str =
+    "Couldn’t read settings. Using defaults. Open Settings and choose Reload.";
+pub const RETAINED_NOTICE: &str =
+    "Couldn’t reload settings. Keeping your previous settings. Open Settings and choose Reload.";
+pub const PROTECTED_NOTICE: &str = "These settings can’t be safely changed. After repairing the file, open Settings and choose Reload.";
+pub const STALE_NOTICE: &str =
+    "Settings changed elsewhere. Open Settings and choose Reload before trying again.";
+pub const BUSY_NOTICE: &str =
+    "Settings are being saved elsewhere. Open Settings and choose Reload before trying again.";
+pub const SAVE_NOTICE: &str =
+    "Couldn’t save settings. Open Settings and choose Reload before trying again.";
 pub const SAVE_FAILED: &str = "Couldn’t save settings. Your changes weren’t applied.";
 pub const STALE: &str = "Settings changed elsewhere. Reload before trying again.";
 pub const BUSY: &str = "Settings are being saved elsewhere. Reload before trying again.";

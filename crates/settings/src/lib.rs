@@ -6,15 +6,15 @@
 
 mod choices;
 mod contrast;
-use choices::{CONTRASTS, COUNTS, SPACINGS, THEMES, TRANSPARENCIES, decode, encode};
-pub use choices::{LineSpacing, StatusCounts, ThemeChoice, TransparencyChoice};
+use choices::Wire;
+pub use choices::{ContrastChoice, LineSpacing, StatusCounts, ThemeChoice, TransparencyChoice};
 
 use std::fmt;
 use std::ops::Range;
 
 use toml::de::{DeTable, DeValue};
 
-pub use contrast::{ContrastChoice, SystemContrast};
+pub use contrast::SystemContrast;
 
 /// The schema version this build reads and writes.
 pub const VERSION: u64 = 1;
@@ -24,22 +24,50 @@ pub const VERSION: u64 = 1;
 pub const MAX_BYTES: usize = 64 * 1024;
 
 const VERSION_KEY: &str = "version";
-const THEME_KEY: &str = "theme";
-const CONTRAST_KEY: &str = "contrast";
-const TRANSPARENCY_KEY: &str = "transparency";
-const SPACING_KEY: &str = "line_spacing";
-const COUNTS_KEY: &str = "status_counts";
-const FOLDERS_KEY: &str = "folders_first";
 
-/// Every preference this build understands. Defaults are not written.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Settings {
-    pub theme: ThemeChoice,
-    pub contrast: ContrastChoice,
-    pub transparency: TransparencyChoice,
-    pub line_spacing: LineSpacing,
-    pub status_counts: StatusCounts,
-    pub folders_first: bool,
+// Keep the wire order and key names independent of presentation and copy.
+// The public keys mirror the fields so consumers need no second string table.
+macro_rules! schema {
+    ($($field:ident: $ty:ty => $key:literal),+ $(,)?) => {
+        /// Every preference this build understands. Defaults are not written.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct Settings {
+            $(pub $field: $ty),+
+        }
+
+        pub struct Keys {
+            $(pub $field: &'static str),+
+        }
+
+        impl Settings {
+            pub const KEYS: Keys = Keys { $($field: $key),+ };
+
+            fn decode(&mut self, key: &str, value: &DeValue<'_>) -> Result<(), RewriteRefusal> {
+                match key {
+                    $($key => self.$field = <$ty>::read(value)
+                        .ok_or(RewriteRefusal::UnknownValue($key))?,)+
+                    other => return Err(RewriteRefusal::UnknownKey(other.to_owned())),
+                }
+                Ok(())
+            }
+
+            fn encode(self, text: &mut String) {
+                let defaults = Self::default();
+                $(if self.$field != defaults.$field {
+                    self.$field.write(text, $key);
+                })+
+            }
+        }
+    };
+}
+
+schema! {
+    theme: ThemeChoice => "theme",
+    contrast: ContrastChoice => "contrast",
+    transparency: TransparencyChoice => "transparency",
+    line_spacing: LineSpacing => "line_spacing",
+    status_counts: StatusCounts => "status_counts",
+    folders_first: bool => "folders_first",
 }
 
 /// A settings document that was read successfully, with what this build may
@@ -96,30 +124,10 @@ impl SettingsDocument {
             document.refuse(RewriteRefusal::NewerVersion(version));
         }
         for (key, value) in &table {
-            let settings = &mut document.settings;
-            let value = value.get_ref();
-            let invalid = match &**key.get_ref() {
-                VERSION_KEY => continue,
-                THEME_KEY => decode(value, &mut settings.theme, THEMES, THEME_KEY),
-                CONTRAST_KEY => decode(value, &mut settings.contrast, CONTRASTS, CONTRAST_KEY),
-                TRANSPARENCY_KEY => decode(
-                    value,
-                    &mut settings.transparency,
-                    TRANSPARENCIES,
-                    TRANSPARENCY_KEY,
-                ),
-                SPACING_KEY => decode(value, &mut settings.line_spacing, SPACINGS, SPACING_KEY),
-                COUNTS_KEY => decode(value, &mut settings.status_counts, COUNTS, COUNTS_KEY),
-                FOLDERS_KEY => match value {
-                    DeValue::Boolean(on) => {
-                        settings.folders_first = *on;
-                        None
-                    }
-                    _ => Some(RewriteRefusal::UnknownValue(FOLDERS_KEY)),
-                },
-                other => Some(RewriteRefusal::UnknownKey(other.to_owned())),
-            };
-            if let Some(reason) = invalid {
+            let key = &**key.get_ref();
+            if key != VERSION_KEY
+                && let Err(reason) = document.settings.decode(key, value.get_ref())
+            {
                 document.refuse(reason);
             }
         }
@@ -149,19 +157,7 @@ impl SettingsDocument {
             return Err(refusal.clone());
         }
         let mut text = format!("{VERSION_KEY} = {VERSION}\n");
-        encode(&mut text, THEME_KEY, settings.theme, THEMES);
-        encode(&mut text, CONTRAST_KEY, settings.contrast, CONTRASTS);
-        encode(
-            &mut text,
-            TRANSPARENCY_KEY,
-            settings.transparency,
-            TRANSPARENCIES,
-        );
-        encode(&mut text, SPACING_KEY, settings.line_spacing, SPACINGS);
-        encode(&mut text, COUNTS_KEY, settings.status_counts, COUNTS);
-        if settings.folders_first {
-            text.push_str(&format!("{FOLDERS_KEY} = true\n"));
-        }
+        settings.encode(&mut text);
         Ok(text)
     }
 

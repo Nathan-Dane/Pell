@@ -148,13 +148,11 @@ icons! {
 impl Icon {
     /// Drawn and tested, but for features Pell does not have. No control may
     /// show one until its feature exists.
-    pub const UNUSED: [Self; 7] = [
+    pub const UNUSED: [Self; 5] = [
         Self::Home,
         Self::FolderNew,
         Self::Permission,
         Self::Image,
-        Self::Reset,
-        Self::Minus,
         Self::Attention,
     ];
 }

@@ -832,7 +832,7 @@ fn version_highlight(recipe: HighlightRecipe) -> HighlightStyle {
     }
 }
 
-fn scroll_body(scroll: &ScrollHandle, key: &gpui::Keystroke) -> bool {
+pub(super) fn scroll_body(scroll: &ScrollHandle, key: &gpui::Keystroke) -> bool {
     if scroll.max_offset().y <= px(1.) {
         return false;
     }

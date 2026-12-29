@@ -69,6 +69,8 @@ pub(super) struct Messages {
     pub disk_warning: Option<&'static str>,
     pub failure: Option<&'static str>,
     pub other: Option<gpui::SharedString>,
+    /// Settings closed before it could show this failure.
+    pub settings: Option<&'static str>,
     pub hold: Option<&'static str>,
     /// A folder that could not be chosen, then one that could not be listed.
     pub folder: [Option<&'static str>; 2],
@@ -83,6 +85,7 @@ pub(super) fn messages(from: Messages) -> impl Iterator<Item = Message> {
         ("disk-warning", Icon::FileChanged, plain(from.disk_warning)),
         ("file-failure", Icon::Warning, plain(from.failure)),
         ("other-file", Icon::Warning, from.other),
+        ("settings-issue", Icon::Warning, plain(from.settings)),
         ("file-hold", Icon::Info, plain(from.hold)),
         ("folder-choice", Icon::FolderWarning, plain(choice)),
         ("folder-listing", Icon::FolderWarning, plain(listing)),
@@ -119,6 +122,7 @@ impl Host {
                 disk_warning: self.disk_warning(),
                 failure: self.file_failure,
                 other: self.file_notice.as_ref().map(FileNotice::full),
+                settings: self.settings_notice(),
                 hold: self.hold_feedback(),
                 folder: self.folder_notices(),
                 progress: progress.map(|text| (self.background_icon(), text)),

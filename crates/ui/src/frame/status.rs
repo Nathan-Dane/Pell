@@ -830,6 +830,11 @@ fn polite_notice(node: &mut gpui::accesskit::Node) {
     node.set_live(gpui::accesskit::Live::Polite);
 }
 
+/// A background save can fail without any other sign that it ended.
+fn announces(id: &str) -> bool {
+    matches!(id, "style-save" | "settings-issue")
+}
+
 /// Screen readers get the whole message, whatever fits on screen.
 fn notice_face(p: Palette, message: Message, shown: SharedString) -> Stateful<Div> {
     status_shell(p)
@@ -841,7 +846,7 @@ fn notice_face(p: Palette, message: Message, shown: SharedString) -> Stateful<Di
         .whitespace_normal()
         .role(Role::Status)
         // The macOS adapter announces changes to the live value.
-        .when(message.id == "style-save", |face| {
+        .when(announces(message.id), |face| {
             face.aria_value(message.text.clone())
         })
         .aria_label(message.text)
@@ -898,7 +903,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_style_save_announces_the_full_unclipped_notice_value() {
+    fn only_failed_background_saves_announce_the_full_unclipped_notice_value() {
         use gpui::{
             Element,
             accesskit::{Live, Node},
@@ -909,7 +914,7 @@ mod tests {
         let full = card.full();
         let shown = card.fit(260., |s| s.chars().count() as f32 * 7.);
         assert_ne!(shown, full);
-        for id in ["style-save", "other-file"] {
+        for id in ["style-save", "settings-issue", "other-file"] {
             let face = notice_face(
                 Palette::new(Default::default()),
                 Message {
@@ -926,7 +931,7 @@ mod tests {
             polite_notice(&mut node);
             assert_eq!(node.live(), Some(Live::Polite));
             assert_eq!(node.label(), Some(&*full));
-            assert_eq!(node.value(), (id == "style-save").then_some(&*full));
+            assert_eq!(node.value(), (id != "other-file").then_some(&*full));
             assert!(node.children().is_empty());
         }
     }

@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 pub(super) mod decision;
 pub(super) mod filename;
+pub(super) mod panel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Escape {
@@ -87,7 +88,7 @@ impl Press {
 }
 
 impl Target {
-    fn current(self, host: &Host) -> bool {
+    pub(super) fn current(self, host: &Host) -> bool {
         if host.settings_open() {
             return false;
         }

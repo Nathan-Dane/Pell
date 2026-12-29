@@ -329,3 +329,29 @@ fn table_capture_and_paused_restored_copy_keep_label_bom_and_record_endings() {
     );
     assert_eq!(fs::read(path).expect("original"), original.as_bytes());
 }
+
+#[test]
+fn undo_to_empty_retires_the_durable_draft_on_the_next_pass() {
+    let folder = Folder::new("undo");
+    let (keeper, events) = folder.keeper(|| Setting::On);
+    let mut window = WindowSessions::new_with_keeper(note(), keeper);
+    let open = window.active_id().expect("note");
+    type_text(&mut window, "temporary");
+    durable(&mut window, open, &events);
+    let Some(Screen::Example(p)) = window.active_mut() else {
+        panic!("editor")
+    };
+    p.source_command(
+        &p.source_input().expect("source"),
+        pell_views::presentation::SourceCommand::Undo,
+    )
+    .expect("undo");
+    assert!(!p.needs_confirmation());
+    for _ in 0..3 {
+        let s = status(&mut window, open);
+        let protection = attached(s);
+        assert_eq!(protection.draft, None);
+        assert!(!protection.pending && !protection.owed);
+        assert_eq!(s.wake, None);
+    }
+}

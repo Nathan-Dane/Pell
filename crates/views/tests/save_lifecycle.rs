@@ -4319,3 +4319,147 @@ fn cancel_without_files_allows_discard_after_another_edit() {
         }
     }
 }
+
+#[test]
+fn closing_save_keeps_a_missing_recheck_for_the_other_tab() {
+    use pell_views::CloseStep;
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let first = w.active_id().expect("first");
+    install("second", INITIAL);
+    let Some(Opened::Editable(mut note)) = FILES.open("second".into()) else {
+        panic!("editable second note");
+    };
+    insert(&mut note, "edit ");
+    let second = w.add_background(Screen::Example(note));
+    take_file("bound");
+    let check = w.start_recheck().expect("checking the clean first note");
+    w.begin_window_close();
+    assert_eq!(w.finish_close(), CloseStep::Review(second));
+    assert!(w.activate(second));
+    assert!(
+        w.start_recheck().is_none(),
+        "the first check still owns the slot"
+    );
+
+    let mut flow = FileLifecycle::default();
+    flow.set_decision(ask(editor(w.active_mut()), Continuation::Close));
+    let job = flow.start_save(w.file_source()).expect("save second");
+    let write = w.start_write(&mut flow, job).expect("writer");
+    let changed = w.finish_recheck(check.execute(FILES));
+    if changed {
+        w.refresh_file_decision(&mut flow);
+    }
+    assert_eq!(w.writer(), Some(second));
+    assert!(w.start_recheck().is_none(), "the writer is still running");
+    assert!(matches!(
+        w.deliver_write(&mut flow, write.execute(FILES)),
+        Some((owner, FileCompletion::Proceed(Continuation::Close))) if owner == second
+    ));
+    assert_eq!(w.finish_close(), CloseStep::Changed(first));
+    assert!(changed);
+    assert_eq!(w.count(), 2);
+    assert_eq!(tab_warning(&w, first), Some(labels::DISK_MISSING));
+    assert_eq!(on_disk("second"), Some(format!("{BOM}edit original\r\n")));
+    assert!(w.activate(first));
+    let p = editor(w.active_mut());
+    assert!(p.original_unavailable() && p.needs_confirmation());
+    assert_eq!(p.draft().expect("last copy").text(), INITIAL);
+}
+
+#[test]
+fn a_write_retires_its_own_missing_recheck_even_before_delivery() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let check = w.start_recheck().expect("comparison");
+    let original = take_file("bound");
+    let missing = check.execute(FILES);
+    put_file("bound", original);
+    let mut flow = FileLifecycle::default();
+    let job = save(&mut flow, editor(w.active_mut()));
+    let write = w.start_write(&mut flow, job).expect("writer");
+    w.window_returned();
+    assert!(!w.finish_recheck(missing));
+    assert!(!w.active().expect("note").needs_confirmation());
+    assert!(w.start_recheck().is_none());
+    assert!(matches!(
+        w.deliver_write(&mut flow, write.execute(FILES)),
+        Some((_, FileCompletion::Saved))
+    ));
+    let next = w.start_recheck().expect("one queued return");
+    assert!(w.start_recheck().is_none());
+    assert!(!w.finish_recheck(next.execute(FILES)));
+    assert!(w.start_recheck().is_none());
+}
+
+#[test]
+fn canceling_save_as_from_a_missing_original_keeps_the_same_close_create_only() {
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    insert(editor(w.active_mut()), "edit ");
+    let original = take_file("bound");
+    assert!(recheck(&mut w));
+    w.begin_window_close();
+    let mut flow = FileLifecycle::default();
+    flow.set_decision(ask(editor(w.active_mut()), Continuation::Close));
+    flow.open_menu();
+    let picker = flow
+        .start_picker(FileKind::SaveAs, w.file_source())
+        .expect("save as");
+    assert!(
+        flow.picked(picker, w.file_source(), Ok::<_, ()>(None))
+            .is_none()
+    );
+    put_file("bound", original);
+    assert!(recheck(&mut w));
+    w.refresh_file_decision(&mut flow);
+    assert!(
+        !flow
+            .decision()
+            .expect("edits remain")
+            .request()
+            .has_protection()
+    );
+    install("taken", "theirs");
+    flow.open_menu();
+    let p = editor(w.active_mut());
+    let job = select(&mut flow, p, "taken");
+    assert!(matches!(finish(&mut flow, p, job), FileCompletion::Failed));
+    assert_eq!(failure(&flow), Some(FileError::Exists));
+    assert!(flow.review().is_none());
+    assert!(flow.confirm_replace(Document(p)).is_none());
+    assert_eq!(on_disk("taken").as_deref(), Some("theirs"));
+    assert_eq!(DISK.with_borrow(|disk| disk.writes), 0);
+}
+
+#[test]
+fn a_pending_note_that_becomes_clean_during_another_question_reports_changed() {
+    use pell_views::CloseStep;
+    let mut w = WindowSessions::new(Screen::Example(opened()));
+    let first = w.active_id().expect("first");
+    let original = take_file("bound");
+    assert!(recheck(&mut w));
+    put_file("bound", original);
+    w.window_returned();
+    let check = w.start_recheck().expect("checking the first note again");
+    let mut other = Presenter::untitled();
+    insert(&mut other, "second");
+    w.add(Screen::Example(other));
+    w.begin_window_close();
+    let mut flow = FileLifecycle::default();
+    let d = ask(editor(w.active_mut()), Continuation::Close);
+    let request = d.request();
+    flow.set_decision(d);
+    assert!(w.finish_recheck(check.execute(FILES)));
+    w.refresh_file_decision(&mut flow);
+    assert!(matches!(
+        flow.answer_leave(&mut w, request, CloseAnswer::Discard),
+        Some(Transition::Proceed(Continuation::Close))
+    ));
+    assert_eq!(w.finish_close(), CloseStep::Review(first));
+    assert!(w.activate(first));
+    assert!(matches!(
+        Decision::start(editor(w.active_mut()), Continuation::Close),
+        Transition::Proceed(Continuation::Close)
+    ));
+    assert_eq!(w.finish_close(), CloseStep::Changed(first));
+    assert_eq!(w.count(), 2);
+    assert!(w.at(1).expect("second").1.dirty());
+}

@@ -224,16 +224,27 @@ pixels wide at 100% scale. In a narrower window it opens as a sheet over the
 note. Files starts closed in each new window. Choose it again to close it.
 
 Choose **Browse folders…** and pick a folder to see what it contains. Cancel
-leaves things as they were. Files only shows names. It cannot open, create,
-rename, move or delete anything, so use **Open…** in **+** to open a file. The
-folder is not remembered after the window closes.
+leaves things as they were. The folder is forgotten when the window closes.
+Files cannot create, rename, move or delete files.
+
+Press a file to open it in a tab. If you already have it open, Pell returns to
+that tab with your edits and Undo history intact. While the file loads, focus
+stays in the list. If you move to another row or start searching, a new tab
+opens in the background. Otherwise the document takes focus and a sheet or
+full sidebar gives way.
+
+A row shows a name. If another file takes that name before Pell opens it,
+Pell reads the file there now. If the name disappears, Pell reports the
+problem and refreshes the list. **An earlier version is open** means a
+read-only tab still holds the previous file. Close that tab and try again.
 
 Press a folder to open or close it. Entries are sorted by name, with folders and
 files together by default. With **Folders first**, folders come before other
 entries and each group stays in name order. A link is shown but never followed.
 Other entries, such as devices, are marked as unavailable. Point at a row for
-its full name. The list does not follow changes on disk by itself. Close and
-reopen Files to read the open folders again.
+its full name. Pell refreshes open folders after **Save As** and when you
+return to a window with Files visible and no folder read in progress. To
+refresh the list yourself, close and reopen Files.
 
 - **Sort and browse**, beside the search, has **Browse folders…**. It lists the
   folder you picked and, when you are inside it, the one you are browsing, which
@@ -269,7 +280,8 @@ Your search, place and open folders stay while Files is closed. A thin bar at th
 right edge shows your place while the pointer is over a long list. It cannot be
 dragged.
 
-From the keyboard, Down moves from the search into the list.
+From the keyboard, Down moves from the search into the list. Enter in the
+search field does not open a result.
 
 | Key in the list | What it does |
 | --- | --- |
@@ -277,7 +289,7 @@ From the keyboard, Down moves from the search into the list.
 | Home / End | Go to the first or last row |
 | Right | Open a folder, then move into it |
 | Left | Close a folder, or move to the one around it |
-| Enter or Space | Open or close a folder |
+| Enter or Space | Open a file on key release, or open or close a folder |
 | Shift+F10 | Show the folder's options |
 
 An open menu in Files keeps the keyboard. The arrow keys and Tab move through

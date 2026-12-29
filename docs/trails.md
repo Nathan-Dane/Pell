@@ -330,8 +330,11 @@ record parsing and folder identity.
 
 ## Read a listed file
 
-A listed file is opened from its checked folder and then read from that handle.
-The desktop does not call this code, and nothing here can write.
+Start at `activate_file` in the [sidebar tree](../crates/ui/src/sidebar/tree.rs)
+for a press, keyboard release or accessibility click. The
+[window](../crates/views/src/operations/lifecycle/coordination.rs) resolves the
+displayed target in `start_listed_open` and reserves a read. A worker opens
+the file and keeps the same pin across ownership retries.
 
 1. [Actions](../crates/actions/src/browse.rs) issues a `ListedFile` only from an
    entry reported as a file. If a row has no file, start at `ListedEntry::file`.
@@ -342,13 +345,22 @@ The desktop does not call this code, and nothing here can write.
    parent. Check these if a link is followed or a pipe blocks the open. On Windows
    an `Unsupported` error can also mean that the volume has no
    [full identifier](../crates/storage/metadata/src/windows/identity.rs).
-3. The [open file](../crates/storage/src/listing/file.rs) keeps the handle and
-   identity. [PinnedFile](../crates/actions/src/browse/pinned.rs) passes it on
+3. The [open file](../crates/storage/src/listing/file.rs) holds the file and
+   its parent. [PinnedFile](../crates/actions/src/browse/pinned.rs) passes it on
    without exposing storage. If a file stays open, look for a remaining pin or
    reader.
 4. [PageReader](../crates/actions/src/files/pages.rs) starts a
    [reader](../crates/storage/src/inspection/reader.rs) on that handle for its
    first page. After `Changed`, retry with a new reader from the pin.
+5. [Files::load](../crates/views/src/presentation/files.rs) checks the format
+   and exact opening bytes for both paths and pins. For an unexpected read-only
+   tab, follow `ListedFile::bind` to [Version::from_listed](../crates/storage/src/save/listed.rs).
+   It checks the parent reached from the picked root and asks Storage to verify
+   the held file before reading any bytes for editing.
+6. If focus moves unexpectedly, follow the request generation from
+   [apply_open](../crates/ui/src/files.rs) to
+   [listed_delivery](../crates/ui/src/sidebar.rs). A background request must
+   leave the earlier foreground claim alone in [jobs](../crates/actions/src/workspace/jobs.rs).
 
 Run `cargo test --locked -p pell-storage --test listing activation` for swaps,
 links, special files, independent pages and release. The release check runs on Linux
@@ -361,36 +373,29 @@ run `cargo test --locked -p pell-file-metadata identity` for full identifiers.
 
 ## Match a listed file to an open item
 
-This compares files that are already open. It never opens a tab or permits a write,
-and the desktop does not call it. The outcomes are in
-[architecture](architecture.md#finding-who-holds-a-listed-file).
+1. [OpenTarget::listed_owner](../crates/actions/src/files/resolve.rs) checks
+   held versions and inspection readers. An editable tab can also claim its
+   destination. An earlier read-only file at that destination can block a new
+   open. For an alias, follow `same_entry` and `same_destination` in the
+   [pinned file](../crates/storage/src/listing/file.rs).
+2. For a late picker or system open, follow [read](../crates/views/src/operations.rs)
+   through `loaded_owner`. A path and a loaded object can identify different
+   tabs after a rename. [finish_open](../crates/views/src/operations/lifecycle/coordination.rs)
+   must retain the loaded object on every retry, even after an activation.
+3. [HeldOwner::find](../crates/actions/src/files/owners.rs) compares only the
+   handles supplied to it. Its [outcomes](architecture.md#finding-who-holds-a-listed-file)
+   alone cannot decide which tab to activate.
 
-1. [Owners](../crates/actions/src/files/owners.rs) holds `HeldOwner::find`. If the
-   wrong item wins, check which `OpenId` the caller paired with each file. If the
-   outcome is `Unknown`, a comparison failed, even if another matched.
-   `Competing` needs two different items.
-2. `DiskVersion::same_listed` in [files](../crates/actions/src/files.rs) passes on a
-   held version. A scripted one has no file and always gives an error.
-3. `Version::same_listed` in [save](../crates/storage/src/save.rs) asks
-   `matches_handle` in the [open file](../crates/storage/src/listing/file.rs) to
-   query the version's handle. Start there if a renamed file stops matching or a
-   replacement with the same name does.
-4. If the outcome is `Unmatched` while the file is on screen, look for an
-   inspection opened by path. It holds no file, so the caller must account for it.
-
-`find` and `same_listed` query open handles and can block. If the window stalls, check
-that they run on a worker.
-
-Run `cargo test --locked -p pell-actions --test browse held` for renames, identical
-copies, order and competing items. Add `--features test-support` and use the filter
-`evidence` for comparisons that fail. Without the feature that test is left out. Run
-`cargo test --locked -p pell-storage --test listing activation::a_held_version` for
-a held version after both names were replaced.
+Run `cargo test --locked -p pell-desktop --test listed_open -- --nocapture`
+for both reply orders, competing claims, replacement and Undo. Check the
+reported case sensitivity before counting capitalization coverage.
+Run `cargo test --locked -p pell-storage --lib save::listed` for parent and
+leaf substitutions and `cargo test --locked -p pell-views --test sidebar`
+for background focus and refresh.
 
 ## Browse a folder tree
 
-Each window browses one picked folder in its Files sidebar. The sidebar lists
-folders and does not open files. `Tree` in
+Each window browses one picked folder in its Files sidebar. `Tree` in
 [shell](../crates/views/src/presentation/shell.rs) is a different model that only
 its own tests fill.
 

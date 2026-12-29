@@ -95,6 +95,16 @@ impl WindowSessions {
         }
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn has_draft_capture(&mut self, open: OpenId) -> bool {
+        let Some((_, Screen::Example(note))) =
+            self.workspace.iter_mut().find(|(id, _)| *id == open)
+        else {
+            return false;
+        };
+        note.has_draft_capture()
+    }
+
     pub fn new_with_keeper(screen: Screen, keeper: Keeper) -> Self {
         let mut window = Self::new(screen);
         window.recovery = Some(Recovery::new(keeper));

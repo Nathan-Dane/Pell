@@ -83,6 +83,14 @@ impl Presenter {
         editor.session.actions.refresh_protection().map(Ok)
     }
 
+    // Unlike refresh_draft, this cannot attach a missing capture.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn has_draft_capture(&mut self) -> bool {
+        self.draft_session()
+            .and_then(pell_actions::Session::refresh_protection)
+            .is_some()
+    }
+
     fn draft_session(&mut self) -> Option<&mut pell_actions::Session> {
         let Model::Editor(e) = &mut self.0 else {
             return None;

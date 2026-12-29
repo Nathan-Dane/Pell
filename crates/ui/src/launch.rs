@@ -163,6 +163,8 @@ mod tests {
         let (_, mut untitled, pending) = crate::desktop_start(None);
         assert!(pending.is_none());
         assert_eq!(untitled.count(), 1);
+        let first = untitled.active_id().expect("untitled");
+        assert!(!untitled.has_draft_capture(first));
         let mut pass = untitled.draft_pass();
         assert!(untitled.refresh_draft(&mut pass).is_none());
 
@@ -174,7 +176,8 @@ mod tests {
             sessions.fail_open(pending.flow.generation(), pending.path),
             OpenResult::Failed(..)
         ));
-        sessions.add(Screen::Example(Presenter::untitled()));
+        let new = sessions.add(Screen::Example(Presenter::untitled()));
+        assert!(!sessions.has_draft_capture(new));
         let mut pass = sessions.draft_pass();
         assert!(sessions.refresh_draft(&mut pass).is_none());
     }
@@ -253,9 +256,20 @@ mod tests {
                         break error == mpsc::RecvTimeoutError::Disconnected;
                     }
                 };
+                if !stopped {
+                    let path = self.root.display();
+                    if std::thread::panicking() {
+                        use std::io::Write;
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "keeper shutdown timeout, retained {path}"
+                        );
+                        return;
+                    }
+                    panic!("keeper shutdown timeout, retained {path}");
+                }
                 let cleanup = fs::remove_dir_all(&self.root);
                 if !std::thread::panicking() {
-                    assert!(stopped, "keeper shutdown timeout");
                     cleanup.expect("remove test directory");
                 }
             }
@@ -287,6 +301,8 @@ mod tests {
             let (_, mut sessions, pending) =
                 crate::desktop_start_with(None, |screen| prepare(Some(screen)));
             assert!(pending.is_none());
+            let untitled = sessions.active_id().expect("untitled");
+            assert!(sessions.has_draft_capture(untitled));
             edit(&mut sessions);
             folder.wait_for_drafts(&mut sessions);
         }
@@ -307,6 +323,7 @@ mod tests {
                 panic!("first open")
             };
             let first = sessions.add(opened.into());
+            assert!(sessions.has_draft_capture(first));
             assert!(sessions.queue_system_open(later));
             let work = sessions.start_system_open().expect("later read");
             edit(&mut sessions);
@@ -320,6 +337,7 @@ mod tests {
                 panic!("background open")
             };
             let later = sessions.add_background(opened.into());
+            assert!(sessions.has_draft_capture(later));
             assert_eq!(sessions.active_id(), Some(first));
             assert!(sessions.activate(later));
             edit(&mut sessions);
@@ -350,7 +368,8 @@ mod tests {
                     assert!(matches!(result, OpenResult::Failed(..)));
                 }
                 assert!(sessions.active().is_none());
-                sessions.add(Screen::Example(Presenter::untitled()));
+                let new = sessions.add(Screen::Example(Presenter::untitled()));
+                assert!(sessions.has_draft_capture(new));
                 edit(&mut sessions);
                 folder.wait_for_drafts(&mut sessions);
             }

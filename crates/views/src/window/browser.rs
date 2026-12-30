@@ -7,6 +7,7 @@
 mod listing;
 pub mod organize;
 mod place;
+mod show;
 mod tree;
 mod work;
 
@@ -30,6 +31,7 @@ use pell_actions::{
 };
 use place::PlaceFolder;
 pub use place::{Place, PlaceTarget};
+pub use show::{ShowState, ShowToken};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::OsStr,
@@ -89,6 +91,7 @@ pub struct Browser {
     opening: Option<u32>,
     choice_error: Option<BrowseError>,
     filter: NameFilter,
+    show: show::Show,
     folders_first: bool,
     opened: HashMap<RowKey, OpenId>,
     queue: VecDeque<Queued>,
@@ -243,6 +246,7 @@ impl Browser {
             opening: None,
             choice_error: None,
             filter: NameFilter::default(),
+            show: show::Show::default(),
             folders_first: false,
             opened: HashMap::new(),
             queue: VecDeque::new(),
@@ -261,6 +265,7 @@ impl Browser {
 
     /// Retire the previous picker or root open as soon as the new picker starts.
     pub fn begin_choice(&mut self) -> FolderPicker {
+        self.cancel_show();
         let serial = mint();
         self.retire_choice();
         self.picker = Some(serial);
@@ -282,6 +287,7 @@ impl Browser {
         let Some(picked) = picked else {
             return false;
         };
+        self.cancel_show();
         self.choice_error = None;
         self.opening = Some(picker.0);
         self.queue.push_back(Queued {
@@ -385,6 +391,7 @@ impl Browser {
         let Some(mut tree) = self.history.pop() else {
             return false;
         };
+        self.cancel_show();
         self.retire_choice();
         self.clear_filter();
         tree.set_folders_first(self.folders_first);
@@ -404,6 +411,7 @@ impl Browser {
     }
 
     fn visit(&mut self, tree: Tree) {
+        self.cancel_show();
         self.gesture_listings.clear();
         self.visit_id = Some(mint());
         self.clear_filter();
@@ -498,6 +506,7 @@ impl Browser {
     /// Cancel every listing here. Rows that were read stay. Use `refresh` to
     /// start again.
     pub fn stop(&mut self) {
+        self.cancel_show();
         self.retire_moves();
         self.opening = None;
         if let Some(tree) = &mut self.tree {
@@ -547,6 +556,9 @@ impl Browser {
             return false;
         }
         if let Some(tree) = &mut self.tree {
+            if self.show.below(tree, spot.key) {
+                self.show = show::Show::default();
+            }
             tree.collapse(spot.key);
             self.retire_listing(spot.key);
         }
@@ -556,6 +568,7 @@ impl Browser {
     /// Collapse the saved expansion, including branches hidden by search.
     /// Search still shows the ancestors of its matches until cleared.
     pub fn collapse_all(&mut self) -> bool {
+        self.cancel_show();
         self.retire_moves();
         let filtered = self.filter.shown.is_some();
         self.tree
@@ -719,8 +732,12 @@ impl Browser {
                     }
                     Delivered::Settled(garbage) => self.garbage.extend(garbage),
                 }
+                let settled = !tree.pending(folder);
                 self.retire_listing(folder);
                 self.filter.invalidate();
+                if settled {
+                    self.advance_show(Some(folder));
+                }
                 true
             }
             Done::Filtered(projection) => {
@@ -757,6 +774,9 @@ impl Browser {
                 if let Some(unused) = unused {
                     self.garbage.push(Box::new(unused));
                 }
+                if current {
+                    self.advance_show(None);
+                }
                 current
             }
         }
@@ -772,6 +792,9 @@ impl Browser {
     /// The earlier rows stay until the matches are ready. Clearing the text
     /// restores the expansion at once.
     pub fn set_filter(&mut self, text: &str) {
+        if self.filter.text != text {
+            self.cancel_show();
+        }
         let query = text.trim().to_lowercase();
         self.filter.text = text.to_owned();
         if query == self.filter.query {

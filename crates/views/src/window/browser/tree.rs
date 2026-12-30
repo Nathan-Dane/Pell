@@ -229,6 +229,13 @@ impl Tree {
             .map_or(FolderState::Unlisted, |f| f.state)
     }
 
+    /// A refresh can retain a Ready listing until its replacement arrives.
+    pub fn pending(&self, folder: RowKey) -> bool {
+        self.folders
+            .get(&folder)
+            .is_some_and(|f| f.request.is_some())
+    }
+
     pub fn is_expanded(&self, folder: RowKey) -> bool {
         self.folders.get(&folder).is_some_and(|f| f.expanded)
     }

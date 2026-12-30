@@ -2,7 +2,7 @@
 use crate::handle::Handle;
 use crate::inspection::{EDITABLE_LIMIT, is_raw_control};
 use pell_document::TextSnapshot;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
@@ -99,8 +99,8 @@ pub struct Version {
     file: Arc<Handle>,
     #[cfg(windows)]
     security: Arc<[u8]>,
-    #[cfg(target_os = "macos")]
-    attributes: Arc<MacAttributes>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    attributes: Arc<Attributes>,
     access: Access,
 }
 
@@ -205,7 +205,7 @@ pub fn probe_within(path: &Path, max_bytes: usize) -> io::Result<Version> {
         parent,
         #[cfg(windows)]
         security: pell_file_metadata::metadata(captured.file.as_file())?.into(),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         attributes: Arc::new(captured.attributes),
         file: Arc::new(captured.file),
         access: access(&captured.metadata),
@@ -217,8 +217,7 @@ pub fn probe_within(path: &Path, max_bytes: usize) -> io::Result<Version> {
 /// it by rename. The last check and rename are separate OS operations, so an
 /// external writer can still race between them. See [Version::is_settled]
 /// for sync confirmation. A replacement that cannot keep the original's
-/// access rules and supported metadata is refused. On macOS, it must retain
-/// the exact extended attributes visible on the original.
+/// access rules and supported metadata is refused.
 pub fn replace(path: &Path, expected: &Version, text: &str) -> io::Result<Version> {
     replace_checked(path, expected, SaveText::Flat(text), |_| Ok(()))
 }
@@ -748,15 +747,20 @@ fn open_regular(path: &Path, write: bool) -> io::Result<File> {
 }
 
 pub(crate) fn check_file(file: &File) -> io::Result<Metadata> {
-    let metadata = file.metadata()?;
-    regular(&metadata)?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pell_file_metadata::check_unix(file)?;
-    // Linux xattrs can include extended ACLs. Require a plain file.
+    let metadata = check_document(file)?;
     #[cfg(target_os = "linux")]
     if rustix::fs::flistxattr_query(file)? != 0 {
         return Err(ErrorKind::Unsupported.into());
     }
+    Ok(metadata)
+}
+
+// Document callers must also capture and verify the extended attributes.
+fn check_document(file: &File) -> io::Result<Metadata> {
+    let metadata = file.metadata()?;
+    regular(&metadata)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pell_file_metadata::check_unix(file)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -853,19 +857,45 @@ fn stamp(metadata: &Metadata) -> io::Result<Stamp> {
     })
 }
 
-#[cfg(target_os = "macos")]
-type MacAttributes = Vec<(CString, Vec<u8>)>;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type Attributes = Vec<(CString, Vec<u8>)>;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const ATTRIBUTE_LIMIT: usize = 1024 * 1024;
 
 #[cfg(target_os = "macos")]
-fn mac_attributes(file: &File) -> io::Result<MacAttributes> {
+use extended_attributes as mac_attributes;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn attribute_name(bytes: &[u8], count: usize) -> io::Result<&std::ffi::CStr> {
+    if count >= 256 {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    let name = std::ffi::CStr::from_bytes_with_nul(bytes).map_err(|_| ErrorKind::InvalidData)?;
+    if name.is_empty() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    #[cfg(target_os = "linux")]
+    if !name.to_bytes().starts_with(b"user.") {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    Ok(name)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn attribute_budget(left: usize, size: usize) -> io::Result<usize> {
+    left.checked_sub(size)
+        .ok_or_else(|| ErrorKind::Unsupported.into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn extended_attributes(file: &File) -> io::Result<Attributes> {
     use rustix::fs::{fgetxattr, fgetxattr_query, flistxattr, flistxattr_query};
 
     // Inspection and save are bounded even when a small note has a large
     // resource fork or other metadata.
-    const LIMIT: usize = 1024 * 1024;
-    const MAX_ATTRIBUTES: usize = 256;
     let names_len = flistxattr_query(file)?;
-    let mut left = LIMIT.checked_sub(names_len).ok_or(ErrorKind::Unsupported)?;
+    let mut left = attribute_budget(ATTRIBUTE_LIMIT, names_len)?;
     // A nonempty buffer even for an empty list/value distinguishes a read
     // from a size query if an attribute grows between the two calls.
     let mut names = vec![0; names_len.max(1)];
@@ -874,15 +904,9 @@ fn mac_attributes(file: &File) -> io::Result<MacAttributes> {
     }
     let mut attributes = Vec::new();
     for name in names[..names_len].split_inclusive(|&byte| byte == 0) {
-        if attributes.len() == MAX_ATTRIBUTES {
-            return Err(ErrorKind::Unsupported.into());
-        }
-        let name = std::ffi::CStr::from_bytes_with_nul(name).map_err(|_| ErrorKind::InvalidData)?;
-        if name.is_empty() {
-            return Err(ErrorKind::InvalidData.into());
-        }
+        let name = attribute_name(name, attributes.len())?;
         let len = fgetxattr_query(file, name)?;
-        left = left.checked_sub(len).ok_or(ErrorKind::Unsupported)?;
+        left = attribute_budget(left, len)?;
         let mut value = vec![0; len.max(1)];
         if fgetxattr(file, name, value.as_mut_slice())? != len {
             return Err(ErrorKind::AlreadyExists.into());
@@ -897,11 +921,11 @@ fn mac_attributes(file: &File) -> io::Result<MacAttributes> {
     Ok(attributes)
 }
 
-#[cfg(target_os = "macos")]
-fn preserve_mac_attributes(
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn preserve_attributes(
     file: &File,
-    original: &MacAttributes,
-    expected: &mut MacAttributes,
+    original: &Attributes,
+    expected: &mut Attributes,
 ) -> io::Result<()> {
     use rustix::fs::{XattrFlags, fsetxattr};
 
@@ -913,6 +937,8 @@ fn preserve_mac_attributes(
             Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
             Err(index) => index,
         };
+        #[cfg(all(test, target_os = "linux"))]
+        tests::inject("write mark", file)?;
         fsetxattr(file, name.as_c_str(), value, XattrFlags::CREATE)?;
         expected.insert(index, (name.clone(), value.clone()));
         #[cfg(test)]
@@ -925,8 +951,8 @@ struct Captured {
     bytes: Vec<u8>,
     file: Handle,
     metadata: Metadata,
-    #[cfg(target_os = "macos")]
-    attributes: MacAttributes,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    attributes: Attributes,
 }
 
 // A stage has identity and metadata before the hook, but its text is only
@@ -936,8 +962,8 @@ struct Expected<'a> {
     access: Access,
     #[cfg(windows)]
     security: &'a [u8],
-    #[cfg(target_os = "macos")]
-    attributes: &'a MacAttributes,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    attributes: &'a Attributes,
     text: SaveText<'a>,
 }
 
@@ -948,7 +974,7 @@ impl<'a> Expected<'a> {
             access: version.access,
             #[cfg(windows)]
             security: &version.security,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             attributes: &version.attributes,
             text: SaveText::Flat(version.text()),
         }
@@ -998,7 +1024,9 @@ fn capture(
         }
         None => None,
     };
-    let metadata = check_file(source.as_file())?;
+    let metadata = check_document(source.as_file())?;
+    #[cfg(target_os = "linux")]
+    let initial = extended_attributes(source.as_file())?;
     let before = stamp(&metadata)?;
     if let Some(expected) = expected
         && before.access != expected.access
@@ -1020,9 +1048,16 @@ fn capture(
     let current = Handle::from_file(open(false)?)?;
     check_reopened(&source, &current, expected)?;
     #[cfg(target_os = "macos")]
-    let attributes = mac_attributes(source.as_file())?;
+    let attributes = extended_attributes(source.as_file())?;
     check_parent(dir, parent)?;
-    if stamp(&check_file(current.as_file())?)? != before || bytes.len() as u64 != before.len {
+    let reopened = check_document(current.as_file())?;
+    #[cfg(target_os = "linux")]
+    let attributes = extended_attributes(current.as_file())?;
+    #[cfg(target_os = "linux")]
+    if initial != attributes {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    if stamp(&reopened)? != before || bytes.len() as u64 != before.len {
         return Err(ErrorKind::AlreadyExists.into());
     }
     if let Some(expected) = expected
@@ -1030,7 +1065,7 @@ fn capture(
     {
         return Err(ErrorKind::AlreadyExists.into());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if expected.is_some_and(|expected| attributes != *expected.attributes) {
         return Err(ErrorKind::AlreadyExists.into());
     }
@@ -1043,7 +1078,7 @@ fn capture(
             current
         },
         metadata,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         attributes,
     })
 }
@@ -1072,8 +1107,8 @@ struct StageMetadata {
     access: Access,
     #[cfg(windows)]
     security: Arc<[u8]>,
-    #[cfg(target_os = "macos")]
-    attributes: Arc<MacAttributes>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    attributes: Arc<Attributes>,
 }
 
 impl StageMetadata {
@@ -1086,8 +1121,8 @@ impl StageMetadata {
         original: &Version,
         metadata: &Metadata,
     ) -> io::Result<Self> {
-        #[cfg(target_os = "macos")]
-        preserve_mac_attributes(
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        preserve_attributes(
             writer,
             &original.attributes,
             Arc::make_mut(&mut self.attributes),
@@ -1103,7 +1138,7 @@ impl StageMetadata {
         if finished.security != original.security {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if finished.attributes != original.attributes {
             return Err(ErrorKind::Unsupported.into());
         }
@@ -1113,20 +1148,20 @@ impl StageMetadata {
     fn read(file: &File) -> io::Result<Self> {
         Self::from_file(
             file,
-            #[cfg(target_os = "macos")]
-            Arc::new(mac_attributes(file)?),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Arc::new(extended_attributes(file)?),
         )
     }
 
     fn from_file(
         file: &File,
-        #[cfg(target_os = "macos")] attributes: Arc<MacAttributes>,
+        #[cfg(any(target_os = "linux", target_os = "macos"))] attributes: Arc<Attributes>,
     ) -> io::Result<Self> {
         Ok(Self {
-            access: access(&check_file(file)?),
+            access: access(&check_document(file)?),
             #[cfg(windows)]
             security: pell_file_metadata::metadata(file)?.into(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             attributes,
         })
     }
@@ -1264,8 +1299,12 @@ fn identify_stage<'a>(
     let initial = || {
         #[cfg(test)]
         tests::inject("initial", stage.as_file())?;
+        #[cfg(target_os = "linux")]
+        check_file(stage.as_file())?;
         StageMetadata::from_file(
             stage.as_file(),
+            #[cfg(target_os = "linux")]
+            Arc::default(),
             #[cfg(target_os = "macos")]
             Arc::clone(&attributes),
         )
@@ -1305,7 +1344,7 @@ fn identify_stage<'a>(
 }
 
 #[cfg(target_os = "macos")]
-fn only_creation_provenance(created: &MacAttributes, current: &MacAttributes) -> bool {
+fn only_creation_provenance(created: &Attributes, current: &Attributes) -> bool {
     created == current
         && created
             .iter()
@@ -1318,7 +1357,7 @@ fn discard_empty(
     stage: &tempfile::NamedTempFile,
     parent: &Handle,
     baseline: Option<&StageMetadata>,
-    #[cfg(target_os = "macos")] attributes: &MacAttributes,
+    #[cfg(target_os = "macos")] attributes: &Attributes,
 ) -> io::Result<()> {
     let dir = parent_path(stage.path())?;
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1404,7 +1443,7 @@ fn staged_version(
         access: baseline.access,
         #[cfg(windows)]
         security: &baseline.security,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         attributes: &baseline.attributes,
         text,
     };
@@ -1431,7 +1470,7 @@ fn staged_version(
         access: baseline.access,
         #[cfg(windows)]
         security: Arc::clone(&baseline.security),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         attributes: Arc::clone(&baseline.attributes),
         file: Arc::new(file),
     })
@@ -1443,6 +1482,184 @@ mod tests {
     use crate::inspection::Reader;
     use pell_document::Document;
     use std::cell::Cell;
+
+    #[cfg(target_os = "linux")]
+    mod download_marks {
+        use super::*;
+
+        #[cfg(target_os = "linux")]
+        fn add(file: &File, bytes: &[u8]) -> io::Result<()> {
+            rustix::fs::fsetxattr(
+                file,
+                "user.xdg.origin.url",
+                bytes,
+                rustix::fs::XattrFlags::CREATE,
+            )?;
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        fn mark(version: &Version) -> Option<&[u8]> {
+            version
+                .attributes
+                .iter()
+                .find(|(name, _)| name.as_bytes() == b"user.xdg.origin.url")
+                .map(|(_, bytes)| bytes.as_slice())
+        }
+
+        #[test]
+        fn save_keeps_marks_and_new_files_start_without_them() -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path().canonicalize()?;
+            for bytes in [&b"\x00\xff\r\n"[..], b"", &[7; 512]] {
+                let path = dir.join(format!("{}.csv", bytes.len()));
+                fs::write(&path, "old")?;
+                let file = open_regular(&path, true)?;
+                add(&file, bytes)?;
+                #[cfg(target_os = "linux")]
+                rustix::fs::fsetxattr(&file, "user.empty", b"", rustix::fs::XattrFlags::CREATE)?;
+                let original = probe(&path)?;
+                assert_eq!(mark(&original), Some(bytes));
+                assert_eq!(recheck(&path, &original), Standing::Same);
+                let listed = Version::from_listed(
+                    &path,
+                    directory(&dir)?,
+                    &original.parent,
+                    &original.file,
+                )?;
+                assert_eq!(mark(&listed), Some(bytes));
+                STAGE_PATH.take();
+                assert!(replace(&path, &original, "old")?.same_held(&original)?);
+                assert!(STAGE_PATH.take().as_os_str().is_empty());
+                let saved = replace(&path, &listed, "new\r\n")?;
+                let reopened = probe(&path)?;
+                assert_eq!(fs::read(&path)?, b"new\r\n");
+                assert_eq!(reopened.text(), saved.text());
+                assert_eq!(mark(&saved), Some(bytes));
+                assert_eq!(mark(&reopened), Some(bytes));
+                #[cfg(target_os = "linux")]
+                assert_eq!(original.attributes, reopened.attributes);
+                let copy = path.with_extension("copy");
+                create(&copy, saved.text())?;
+                assert_eq!(mark(&probe(&copy)?), None);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn changed_marks_refuse_even_unchanged_text() -> io::Result<()> {
+            for change in ["added", "changed", "removed"] {
+                let temp = tempfile::tempdir()?;
+                let dir = temp.path().canonicalize()?;
+                let path = dir.join("note");
+                fs::write(&path, "old")?;
+                let file = open_regular(&path, true)?;
+                if change != "added" {
+                    add(&file, b"one")?;
+                }
+                let original = probe(&path)?;
+                if change != "added" {
+                    rustix::fs::fremovexattr(&file, "user.xdg.origin.url")?;
+                }
+                let after = (change != "removed").then_some(&b"two"[..]);
+                if let Some(bytes) = after {
+                    add(&file, bytes)?;
+                }
+                assert_eq!(recheck(&path, &original), Standing::Unknown);
+                for text in ["old", "new"] {
+                    assert_eq!(
+                        replace(&path, &original, text)
+                            .expect_err("mark conflict")
+                            .kind(),
+                        ErrorKind::AlreadyExists
+                    );
+                    assert_eq!(fs::read(&path)?, b"old");
+                    assert_eq!(mark(&probe(&path)?), after);
+                    assert_eq!(dir.read_dir()?.count(), 1);
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn failed_mark_write_removes_only_an_owned_stage() -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().canonicalize()?.join("note");
+            fs::write(&path, "old")?;
+            add(&open_regular(&path, true)?, b"source")?;
+            let original = probe(&path)?;
+            for change in ["", "bytes"] {
+                FAULT.set(("write mark", change));
+                let error =
+                    SaveError::from(replace(&path, &original, "ours").expect_err("write failed"));
+                assert!(!error.may_have_published());
+                assert_eq!(error.kind(), ErrorKind::TimedOut);
+                assert_eq!(fs::read(&path)?, b"old");
+                assert_eq!(mark(&probe(&path)?), Some(&b"source"[..]));
+                let stage = STAGE_PATH.take();
+                if change.is_empty() {
+                    assert!(!stage.try_exists()?);
+                } else {
+                    assert_eq!(fs::read(stage)?, b"oursx");
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn foreign_stage_mark_prevents_publication_and_cleanup() -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().canonicalize()?.join("note");
+            fs::write(&path, "old")?;
+            let original = probe(&path)?;
+            let result = replace_checked(&path, &original, SaveText::Flat("ours"), |stage| {
+                add(stage.written.as_file(), b"foreign")
+            });
+            assert_eq!(
+                result.expect_err("foreign mark").kind(),
+                ErrorKind::AlreadyExists
+            );
+            assert_eq!(fs::read(&path)?, b"old");
+            let stage = STAGE_PATH.take();
+            assert_eq!(fs::read(&stage)?, b"ours");
+            assert_eq!(mark(&probe(&stage)?), Some(&b"foreign"[..]));
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn linux_refuses_other_names_and_excess_attributes() -> io::Result<()> {
+            for name in [
+                c"system.posix_acl_access",
+                c"security.selinux",
+                c"security.capability",
+                c"trusted.test",
+                c"user",
+            ] {
+                assert_eq!(
+                    attribute_name(name.to_bytes_with_nul(), 0)
+                        .expect_err("namespace")
+                        .kind(),
+                    ErrorKind::Unsupported
+                );
+            }
+            let name = c"user.test".to_bytes_with_nul();
+            attribute_name(name, 255)?;
+            assert!(attribute_name(name, 256).is_err());
+            let left = attribute_budget(ATTRIBUTE_LIMIT, name.len())?;
+            assert_eq!(attribute_budget(left, 1024 * 1024 - name.len())?, 0);
+            assert!(attribute_budget(left, 1024 * 1024 + 1 - name.len()).is_err());
+            let temp = tempfile::tempdir()?;
+            let file = File::create_new(temp.path().join("lock"))?;
+            check_file(&file)?;
+            add(&file, b"mark")?;
+            assert_eq!(
+                check_file(&file).expect_err("strict").kind(),
+                ErrorKind::Unsupported
+            );
+            Ok(())
+        }
+    }
 
     type SyncFile = fn(&File) -> io::Result<()>;
     thread_local! {

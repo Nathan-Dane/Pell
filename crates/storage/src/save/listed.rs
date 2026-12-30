@@ -43,7 +43,7 @@ impl Version {
             parent: Arc::new(reached),
             #[cfg(windows)]
             security: pell_file_metadata::metadata(captured.file.as_file())?.into(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             attributes: Arc::new(captured.attributes),
             file: Arc::new(captured.file),
             access: access(&captured.metadata),

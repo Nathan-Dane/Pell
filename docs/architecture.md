@@ -527,8 +527,10 @@ the staged bytes and destination before rename. A writer that ignores the
 lock can still change the file between that check and rename. This does
 not guarantee directory durability on power loss.
 
-Storage rejects extended attributes on Linux. On macOS, bounded extended
-attributes must match the captured snapshot and survive staging exactly.
+Storage keeps extended attributes exactly on macOS and Linux. It refuses
+more than 256 names or more than 1 MiB including names. Linux accepts only
+names starting with `user.` and refuses all others, including access lists,
+SELinux labels and capabilities. macOS still refuses extended access lists.
 Storage alone calls the file-metadata bridge. On Windows it rejects extra
 streams and unsupported attributes and compares the owner, group and DACL
 with the empty sibling before writing any document data. The bridge also opens

@@ -11,18 +11,21 @@ pub use quit::mac::send_test_quit;
 pub use quit::{CloseOrigin, CloseProgress, QuitHost};
 mod urls;
 pub use materials::{MaterialCapabilities, WindowMaterials, increased_contrast, reduced_motion};
+#[cfg(windows)]
+pub use pell_windows_caption::show_startup_error;
 pub use urls::OpenEvents;
 
 use gpui::{
     App, AppContext, Bounds, Context, Render, TitlebarOptions, Window, WindowBounds, WindowOptions,
     px, size,
 };
+use std::{cell::Cell, rc::Rc};
 
 pub fn run<V: Render + 'static>(
     title: &'static str,
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
 ) {
-    run_window(title, false, move |_| build);
+    let _ = run_window(title, false, move |_| build);
 }
 
 fn launch_size(accept_files: bool) -> gpui::Size<gpui::Pixels> {
@@ -33,11 +36,15 @@ fn launch_size(accept_files: bool) -> gpui::Size<gpui::Pixels> {
     }
 }
 
+#[derive(Debug)]
+pub struct WindowOpenFailed;
+
 pub fn run_window<V: Render + 'static, B>(
     title: &'static str,
     accept_files: bool,
     prepare: impl FnOnce(OpenEvents) -> B + 'static,
-) where
+) -> Result<(), WindowOpenFailed>
+where
     B: FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
 {
     let platform = gpui_platform::current_platform(false);
@@ -51,6 +58,9 @@ pub fn run_window<V: Render + 'static, B>(
     accessibility::install();
     #[cfg(target_os = "macos")]
     quit::mac::install();
+    // Only the Windows desktop reports after the event loop returns.
+    let failed = (cfg!(windows) && accept_files).then(|| Rc::new(Cell::new(false)));
+    let opening_failed = failed.clone();
     application.run(move |cx: &mut App| {
         let build = prepare(events);
         #[cfg(target_os = "macos")]
@@ -83,13 +93,22 @@ pub fn run_window<V: Render + 'static, B>(
         let opening = cx.open_window(options, move |window, cx| cx.new(|cx| build(window, cx)));
         cx.spawn(async move |cx| {
             if let Err(error) = opening.await {
-                eprintln!("Could not open {title}: {error:#}");
+                if let Some(failed) = opening_failed {
+                    failed.set(true);
+                } else {
+                    eprintln!("Could not open {title}: {error:#}");
+                }
                 cx.update(|cx| cx.quit());
             }
         })
         .detach();
         cx.activate(true);
     });
+    if failed.is_some_and(|failed| failed.get()) {
+        Err(WindowOpenFailed)
+    } else {
+        Ok(())
+    }
 }
 
 /// Veto native close synchronously. Run the decision outside the platform

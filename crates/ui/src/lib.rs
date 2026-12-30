@@ -24,6 +24,9 @@ mod desktop;
 #[path = "desktop/settings.rs"]
 mod desktop_settings;
 pub use desktop_settings::DesktopProfile;
+pub use pell_platform::WindowOpenFailed;
+#[cfg(windows)]
+pub use pell_platform::show_startup_error;
 mod editor;
 mod empty;
 mod field;
@@ -199,7 +202,7 @@ pub fn desktop(
     profile: DesktopProfile,
     styles_directory: fn() -> Option<std::path::PathBuf>,
     mut paths: impl Iterator<Item = std::path::PathBuf> + 'static,
-) {
+) -> Result<(), WindowOpenFailed> {
     let start = move |path| FileLaunch::start(path, files);
     let initial = paths.next().map(start);
     let title = pell_views::presentation::files::labels::EMPTY_WINDOW;
@@ -216,7 +219,7 @@ pub fn desktop(
             host.accept_files(paths, events, window, cx);
             host
         }
-    });
+    })
 }
 
 fn desktop_start(

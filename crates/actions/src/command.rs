@@ -107,6 +107,7 @@ pub struct ListedRow<T, S> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenFailure {
+    Cancelled,
     Unavailable,
     Busy,
     Stale,

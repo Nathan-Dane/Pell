@@ -4,7 +4,7 @@ use pell_actions::{
 };
 use pell_mcp::files::{Client, Grant, Refusal, Request};
 use pell_views::{
-    operations::{ClosePoll, CloseScope, OpenResult, OpenWork},
+    operations::{ClosePoll, CloseRefusal, CloseScope, OpenResult, OpenWork, Transition},
     presentation::{Presenter, files::Files, sidebar::Target},
     surface::{Builtin, PLAIN_TEXT},
     window::{HostInput, Screen, WindowSessions, browser::Browser},
@@ -89,6 +89,15 @@ fn deliver(w: &mut WindowSessions, request: &Request) {
     settle(w);
 }
 
+fn installed(w: &mut WindowSessions, grant: &Grant, request: &Request) -> ListedOpen {
+    let opened = Client::new(grant, w.files_port())
+        .outcome(request)
+        .expect("authorized")
+        .expect("installed");
+    assert!(!opened.already_open);
+    opened
+}
+
 fn execute(work: OpenWork) -> pell_views::operations::OpenReply {
     std::thread::spawn(move || work.execute(files()))
         .join()
@@ -108,11 +117,7 @@ fn listed_open_reuses_dirty_owner_without_focus_history_or_text_authority() -> i
     let note = target(&mut w, &grant, "note.txt");
     let request = start(&mut w, &grant, note);
     deliver(&mut w, &request);
-    let opened = Client::new(&grant, w.files_port())
-        .outcome(&request)
-        .expect("authorized")
-        .expect("installed");
-    assert!(!opened.already_open);
+    let opened = installed(&mut w, &grant, &request);
     assert_eq!(w.active_id(), Some(initial));
     assert_eq!(
         pell_mcp::Client::new(
@@ -235,36 +240,350 @@ fn only_the_initiating_live_grant_can_observe_a_request() -> io::Result<()> {
 }
 
 #[test]
-fn empty_and_closing_windows_cannot_install_a_late_result() -> io::Result<()> {
+fn first_delivery_in_an_empty_window_stays_active_across_an_ownership_retry() -> io::Result<()> {
+    let folder = Folder::new("empty")?;
+    fs::write(folder.0.join("other.txt"), "other")?;
+    let mut w = WindowSessions::empty();
+    let grant = folder.browse(&mut w);
+    let note = target(&mut w, &grant, "note.txt");
+    let other = target(&mut w, &grant, "other.txt");
+    assert!(w.browser_mut().focus(&note));
+    let focus = w.browser().focused_row();
+    let first = start(&mut w, &grant, note);
+    let second = start(&mut w, &grant, other);
+    let pending = w.take_listed_work().expect("first read");
+    assert_eq!(pending.generation(), first.id());
+    let reply = execute(pending);
+    assert_eq!(w.count(), 0);
+    assert_eq!(w.active_id(), None);
+
+    deliver(&mut w, &second);
+    let active = installed(&mut w, &grant, &second);
+    assert_eq!(w.count(), 1);
+    assert_eq!(w.active_id(), Some(active.open));
+    assert_eq!(w.browser().focused_row(), focus);
+    let OpenResult::Retry(retry) = w.finish_open(reply) else {
+        panic!("the newly installed owner needs checking")
+    };
+    settle(&mut w);
+    assert_eq!(retry.generation(), first.id());
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&first),
+        Ok(None)
+    );
+    assert!(matches!(w.finish_open(execute(retry)), OpenResult::Ignore));
+    settle(&mut w);
+    let background = installed(&mut w, &grant, &first);
+    assert_ne!(background.open, active.open);
+    assert_eq!(w.active_id(), Some(active.open));
+    assert_eq!(w.count(), 2);
+    assert_eq!(w.browser().focused_row(), focus);
+    assert!(!w.opening());
+    Ok(())
+}
+
+#[test]
+fn window_close_abandons_a_listed_read_even_after_cancel() -> io::Result<()> {
     let folder = Folder::new("closing")?;
     let mut w = window();
+    let initial = w.active_id();
     let grant = folder.browse(&mut w);
     let note = target(&mut w, &grant, "note.txt");
     let request = start(&mut w, &grant, note);
+    let work = w.take_listed_work().expect("queued read");
+    assert_eq!(work.generation(), request.id());
+    let reply = execute(work);
+    assert!(reply.succeeded());
+    let queued = start(&mut w, &grant, note);
+    let paths = [folder.0.join("note.txt"), folder.0.join("other.txt")];
+    fs::write(&paths[1], "other")?;
+    for path in &paths {
+        assert!(w.queue_system_open(path.clone()));
+    }
     let now = std::time::Instant::now();
     assert!(w.begin_close_check(CloseScope::Tab, now).is_err());
     assert!(matches!(w.finish_close(), CloseStep::Stale));
     let check = w
         .begin_close_check(CloseScope::Window, now)
         .expect("close window");
-    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
-    deliver(&mut w, &request);
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&queued),
+        Err(Refusal::Rejected(OpenFailure::Cancelled))
+    );
     assert_eq!(
         Client::new(&grant, w.files_port()).outcome(&request),
-        Err(Refusal::Rejected(OpenFailure::Stale))
+        Ok(None)
     );
+    assert!(w.take_listed_work().is_none());
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
     assert_eq!(w.count(), 1);
     w.cancel_close();
+    assert!(!w.opening());
+    for path in paths {
+        let restored = execute(w.start_system_open().expect("restored path"));
+        assert_eq!(restored.path(), path);
+        assert!(w.stage_system_reply(restored).is_none());
+        assert!(matches!(
+            w.next_system_result(),
+            Some((_, OpenResult::Opened(_, false)))
+        ));
+        settle(&mut w);
+    }
+    assert!(w.start_system_open().is_none());
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&request),
+        Ok(None)
+    );
+    assert!(matches!(w.finish_open(reply), OpenResult::Ignore));
+    settle(&mut w);
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&request),
+        Err(Refusal::Rejected(OpenFailure::Cancelled))
+    );
+    assert_eq!(w.count(), 1);
+    assert_eq!(w.active_id(), initial);
+    assert!(w.take_listed_work().is_none());
+    assert!(w.start_system_open().is_none());
+    let fresh = start(&mut w, &grant, note);
+    deliver(&mut w, &fresh);
+    installed(&mut w, &grant, &fresh);
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&queued),
+        Err(Refusal::Rejected(OpenFailure::Cancelled))
+    );
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&request),
+        Err(Refusal::Rejected(OpenFailure::Cancelled))
+    );
+    Ok(())
+}
+
+#[test]
+fn queued_reads_free_slots_at_close_but_a_retry_waits_for_delivery() -> io::Result<()> {
+    let folder = Folder::new("slots")?;
+    let mut w = WindowSessions::empty();
+    let grant = folder.browse(&mut w);
+    let note = target(&mut w, &grant, "note.txt");
+    let pending = start(&mut w, &grant, note);
+    let reply = execute(w.take_listed_work().expect("first read"));
+    let owner = start(&mut w, &grant, note);
+    deliver(&mut w, &owner);
+    let OpenResult::Retry(retry) = w.finish_open(reply) else {
+        panic!("new owner")
+    };
+    settle(&mut w);
+    assert_eq!(retry.generation(), pending.id());
+    let now = std::time::Instant::now();
+    let fill_and_cancel = |w: &mut WindowSessions, slots| {
+        let queued: Vec<_> = (0..slots).map(|_| start(w, &grant, note)).collect();
+        assert!(matches!(
+            Client::new(&grant, w.files_port()).open_listed(note),
+            Err(Refusal::Rejected(OpenFailure::Busy))
+        ));
+        w.begin_close_check(CloseScope::Window, now)
+            .expect("preflight");
+        w.cancel_close();
+        assert!(w.take_listed_work().is_none());
+        let client = Client::new(&grant, w.files_port());
+        for request in queued {
+            assert_eq!(
+                client.outcome(&request),
+                Err(Refusal::Rejected(OpenFailure::Cancelled))
+            );
+        }
+    };
+    // A second close reuses all seven queued slots while the retry is still out.
+    fill_and_cancel(&mut w, 7);
+    fill_and_cancel(&mut w, 7);
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&pending),
+        Ok(None)
+    );
+    assert!(matches!(w.finish_open(execute(retry)), OpenResult::Ignore));
+    settle(&mut w);
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&pending),
+        Err(Refusal::Rejected(OpenFailure::Cancelled))
+    );
+    fill_and_cancel(&mut w, 8);
+    assert_eq!(w.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn refused_window_close_leaves_the_listed_read_available() -> io::Result<()> {
+    let folder = Folder::new("composition")?;
+    let mut w = window();
+    let active = w.active_id().expect("editor");
+    let grant = folder.browse(&mut w);
+    let note = target(&mut w, &grant, "note.txt");
+    let queued = start(&mut w, &grant, note);
+    let Some(Screen::Example(p)) = w.active_mut() else {
+        panic!("editor")
+    };
+    p.mark_source(&p.source_capture().expect("source"), None, "日", None)
+        .expect("composition");
+    assert!(matches!(
+        w.begin_close_check(CloseScope::Window, std::time::Instant::now()),
+        Err(CloseRefusal::Composing(id)) if id == active
+    ));
+    assert!(w.opening());
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&queued),
+        Ok(None)
+    );
+    deliver(&mut w, &queued);
+    installed(&mut w, &grant, &queued);
+    assert_eq!(w.active_id(), Some(active));
+    Ok(())
+}
+
+#[test]
+fn opening_after_last_tab_removal_does_not_transfer_document_access() -> io::Result<()> {
+    let folder = Folder::new("removed")?;
+    let mut w = window();
+    let initial = w.active_id().expect("initial");
+    let document = pell_mcp::Grant::new(&w.document_port(initial, HostInput::Idle), Access::Read)
+        .expect("initial document only");
+    let grant = folder.browse(&mut w);
+    let note = target(&mut w, &grant, "note.txt");
+    let now = std::time::Instant::now();
     let check = w
         .begin_close_check(CloseScope::Tab, now)
         .expect("close tab");
     assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
-    assert!(matches!(w.finish_close(), CloseStep::Removed(_)));
+    assert_eq!(w.finish_close(), CloseStep::Removed(initial));
+    assert_eq!(w.count(), 0);
+    let request = start(&mut w, &grant, note);
+    deliver(&mut w, &request);
+    let opened = installed(&mut w, &grant, &request);
+    assert_eq!(w.count(), 1);
+    assert_eq!(w.active_id(), Some(opened.open));
+    assert_eq!(
+        pell_mcp::Client::new(
+            &document,
+            &mut w.document_port(opened.open, HostInput::Idle)
+        )
+        .read(),
+        Err(pell_mcp::Refusal::Denied)
+    );
+    Ok(())
+}
+
+fn assert_busy(w: &mut WindowSessions, grant: &Grant, note: Target) {
+    let active = w.active_id();
+    let focus = w.browser().focused_row();
+    assert!(matches!(
+        Client::new(grant, w.files_port()).open_listed(note),
+        Err(Refusal::Rejected(OpenFailure::Busy))
+    ));
+    assert!(!w.opening());
+    assert!(w.take_listed_work().is_none());
+    assert_eq!(w.active_id(), active);
+    assert_eq!(w.browser().focused_row(), focus);
+    assert_eq!(w.take_close_notice(), None);
+}
+
+#[test]
+fn listed_open_preserves_close_preflight_and_the_live_question() -> io::Result<()> {
+    let folder = Folder::new("busy")?;
+    fs::write(folder.0.join("hidden.txt"), "hidden")?;
+    for scope in [CloseScope::Tab, CloseScope::Window] {
+        let mut w = window();
+        let Some(Screen::Example(p)) = w.active_mut() else {
+            panic!("editor")
+        };
+        p.insert_source(&p.source_capture().expect("source"), None, "draft")
+            .expect("edit");
+        let grant = folder.browse(&mut w);
+        let mut revoked = Grant::new(&w.files_port()).expect("same visit");
+        revoked.revoke();
+        let hidden = target(&mut w, &grant, "hidden.txt");
+        w.browser_mut().set_filter("note");
+        settle(&mut w);
+        let note = target(&mut w, &grant, "note.txt");
+        assert!(w.browser_mut().focus(&note));
+        let now = std::time::Instant::now();
+        let check = w.begin_close_check(scope, now).expect("preflight");
+        assert!(matches!(
+            Client::new(&revoked, w.files_port()).open_listed(hidden),
+            Err(Refusal::Denied)
+        ));
+        assert!(matches!(
+            Client::new(&grant, w.files_port()).open_listed(hidden),
+            Err(Refusal::Rejected(OpenFailure::Stale))
+        ));
+        assert_busy(&mut w, &grant, note);
+        assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
+        let Transition::Confirm(decision) = w.close_decision() else {
+            panic!("dirty tab")
+        };
+        assert_busy(&mut w, &grant, note);
+        let Some(Screen::Example(p)) = w.active() else {
+            panic!("editor")
+        };
+        assert!(p.pending_close() == Some(decision.request()));
+        assert!(matches!(w.finish_close(), CloseStep::Stale));
+        w.cancel_close();
+        let fresh = start(&mut w, &grant, note);
+        deliver(&mut w, &fresh);
+        installed(&mut w, &grant, &fresh);
+        assert_eq!(w.count(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_window_rejects_listed_open_after_close_commit() -> io::Result<()> {
+    use pell_actions::draft::{Keeper, Setting};
+
+    let folder = Folder::new("terminal")?;
+    let keeper = Keeper::start(folder.0.join("drafts"), || Ok(Setting::Off), || {})?;
+    let mut w = WindowSessions::empty_with_keeper(keeper);
+    let grant = folder.browse(&mut w);
+    let note = target(&mut w, &grant, "note.txt");
+    let taken = start(&mut w, &grant, note);
+    let late = execute(w.take_listed_work().expect("dispatched read"));
+    assert!(late.succeeded());
+    let queued = start(&mut w, &grant, note);
+    let now = std::time::Instant::now();
+    let check = w
+        .begin_close_check(CloseScope::Window, now)
+        .expect("preflight");
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&queued),
+        Err(Refusal::Rejected(OpenFailure::Cancelled))
+    );
+    assert_busy(&mut w, &grant, note);
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
+    assert_busy(&mut w, &grant, note);
+    let arrivals = [folder.0.join("one.txt"), folder.0.join("two.txt")];
+    for path in &arrivals {
+        assert!(w.queue_system_open(path.clone()));
+    }
+    assert_eq!(w.finish_close(), CloseStep::Window);
+    assert!(w.is_terminal());
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&taken),
+        Ok(None)
+    );
+    assert!(matches!(w.finish_open(late), OpenResult::Ignore));
+    settle(&mut w);
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&taken),
+        Err(Refusal::Rejected(OpenFailure::Cancelled))
+    );
+    assert_eq!(w.take_terminal_paths(), arrivals);
+    assert!(w.take_terminal_paths().is_empty());
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&queued),
+        Err(Refusal::Rejected(OpenFailure::Cancelled))
+    );
     assert!(matches!(
         Client::new(&grant, w.files_port()).open_listed(note),
-        Err(Refusal::Rejected(OpenFailure::Unavailable))
+        Err(Refusal::Rejected(OpenFailure::Stale))
     ));
-    assert!(w.take_listed_work().is_none());
+    assert!(!w.opening());
     assert_eq!(w.count(), 0);
     Ok(())
 }

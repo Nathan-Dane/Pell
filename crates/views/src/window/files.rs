@@ -31,6 +31,16 @@ impl WindowSessions {
         self.listed.iter_mut().find_map(|job| job.work.take())
     }
 
+    /// After window close abandons the reads, only dispatched work (including
+    /// ownership retries) still has a worker to release its slot.
+    pub(crate) fn retire_queued_listed_reads(&mut self) {
+        for job in self.listed.extract_if(.., |job| job.work.is_some()) {
+            let retired = self.workspace.resolve_open(job.request.id, false);
+            debug_assert!(retired.is_none());
+            job.request.finish(Err(OpenFailure::Cancelled));
+        }
+    }
+
     /// Keep native replies and retries on their usual host path. A terminal
     /// port result is installed here, so there is no second host action.
     pub(crate) fn route_listed(&mut self, id: u64, result: OpenResult) -> OpenResult {
@@ -39,7 +49,7 @@ impl WindowSessions {
         };
         let outcome = match result {
             OpenResult::Retry(_) => return result,
-            OpenResult::Ignore => Err(OpenFailure::Stale),
+            OpenResult::Ignore => Err(OpenFailure::Cancelled),
             OpenResult::Failed(_, error) => Err(failure(error)),
             OpenResult::Opened(item, _) => Ok(ListedOpen {
                 open: self.add_background(item.into()),
@@ -84,8 +94,12 @@ impl FilesPort for Port<'_> {
     }
 
     fn start(&mut self, target: Target) -> Result<OpenRequest, OpenFailure> {
-        if self.0.active_id().is_none() {
-            return Err(OpenFailure::Unavailable);
+        if self.0.browser().resolve_file(&target).is_none() || self.0.is_terminal() {
+            return Err(OpenFailure::Stale);
+        }
+        // Native read reservation can retire a close check or a recovery wait.
+        if self.0.checking_close() || self.0.workspace.is_closing() {
+            return Err(OpenFailure::Busy);
         }
         let work = self.0.start_listed_open(&target, false).map_err(failure)?;
         let request = OpenRequest::new(work.generation());

@@ -373,6 +373,91 @@ fn failed_save_from_question_waits_for_a_new_checkpoint_or_its_own_timeout() {
     }
 }
 
+#[test]
+fn listed_open_preserves_copy_renewal_and_verification() {
+    use pell_actions::{
+        browse::{BrowseFiles, FixtureEntry, FixtureFolder},
+        command::{FilesPort, OpenFailure},
+    };
+    use pell_views::{presentation::sidebar::EntryKind, window::browser::Browser};
+
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    for cancel in [false, true] {
+        let (store, mut w) = Store::new(|| Ok(Setting::On));
+        edit(&mut w);
+        let mut browser = Browser::new(BrowseFiles::fixture(|_| {
+            Ok(FixtureFolder::new(std::iter::once(Ok(FixtureEntry {
+                name: "listed.txt".into(),
+                kind: EntryKind::File,
+            }))))
+        }));
+        let picker = browser.begin_choice();
+        assert!(browser.finish_choice(picker, Some("/folder".into())));
+        while let Some(work) = browser.next_work() {
+            let reply = std::thread::spawn(move || work.run())
+                .join()
+                .expect("browser worker");
+            browser.deliver(reply);
+        }
+        *w.browser_mut() = browser;
+        let target = w.files_port().list(0..1).rows[0].target;
+        let active = w.active_id();
+        let check = store.check(&mut w, CloseScope::Window);
+        let busy = |w: &mut WindowSessions| {
+            assert!(matches!(
+                w.files_port().start(target),
+                Err(OpenFailure::Busy)
+            ));
+            assert_eq!(w.files_port().list(0..1).rows[0].target, target);
+            assert!(w.draft_close_check() == Some(check));
+            assert_eq!(w.active_id(), active);
+            assert_eq!(w.count(), 1);
+            assert!(!w.opening());
+            assert!(w.take_listed_work().is_none());
+            assert_eq!(w.take_close_notice(), None);
+        };
+        let (mut flow, old) = question(&mut w);
+        assert!(!old.offers_close_anyway());
+        assert!(matches!(
+            write(&mut w, &mut flow, FILES),
+            FileCompletion::Saved
+        ));
+        let deadline = flow.renewal_deadline().expect("renewal");
+        busy(&mut w);
+        assert_eq!(flow.renewal_deadline(), Some(deadline));
+        assert_eq!(
+            flow.decision().expect("same question").request().id(),
+            old.id()
+        );
+        let now = deadline - Duration::from_secs(1);
+        store.wait(|| w.poll_renewal(&mut flow, now).is_none().then_some(()));
+        let fresh = flow.decision().expect("renewed question").request();
+        assert_ne!(fresh.id(), old.id());
+        assert!(fresh.offers_close_anyway());
+        assert!(w.answer_close_anyway(&mut flow, fresh));
+        assert_eq!(w.poll_finish_close(check, now), None);
+        let verification = w.verification_deadline().expect("verification");
+        busy(&mut w);
+        assert_eq!(w.verification_deadline(), Some(verification));
+        if cancel {
+            w.cancel_close();
+            let request = w.files_port().start(target).expect("retry after cancel");
+            let work = w.take_listed_work().expect("queued read");
+            assert_eq!(work.generation(), request.id);
+            assert!(matches!(
+                w.fail_open(work.generation(), "listed.txt".into()),
+                OpenResult::Ignore
+            ));
+            assert_eq!(request.outcome(), Err(OpenFailure::Read));
+        } else {
+            assert_eq!(
+                store.wait(|| w.poll_finish_close(check, now)),
+                CloseStep::Window
+            );
+        }
+    }
+}
+
 fn comparison(kind: &str) -> Files {
     let mut files = FILES;
     let CheckedFiles::Fixture(ref mut f) = files.checked else {

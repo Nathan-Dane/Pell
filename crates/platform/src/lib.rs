@@ -25,7 +25,7 @@ pub fn run<V: Render + 'static>(
     title: &'static str,
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
 ) {
-    let _ = run_window(title, false, move |_| build);
+    let _ = run_window(title, false, None, move |_| build);
 }
 
 fn launch_size(accept_files: bool) -> gpui::Size<gpui::Pixels> {
@@ -42,6 +42,7 @@ pub struct WindowOpenFailed;
 pub fn run_window<V: Render + 'static, B>(
     title: &'static str,
     accept_files: bool,
+    app_id: Option<&'static str>,
     prepare: impl FnOnce(OpenEvents) -> B + 'static,
 ) -> Result<(), WindowOpenFailed>
 where
@@ -77,19 +78,7 @@ where
         })
         .detach();
         let bounds = Bounds::centered(None, launch_size(accept_files), cx);
-        let options = WindowOptions {
-            // The macOS close bridge distinguishes this class from GPUIPanel.
-            kind: gpui::WindowKind::Normal,
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(430.), px(390.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.into()),
-                appears_transparent: cfg!(target_os = "macos"),
-                traffic_light_position: None,
-            }),
-            app_owns_titlebar_drag: cfg!(target_os = "macos"),
-            ..Default::default()
-        };
+        let options = window_options(title, bounds, app_id);
         let opening = cx.open_window(options, move |window, cx| cx.new(|cx| build(window, cx)));
         cx.spawn(async move |cx| {
             if let Err(error) = opening.await {
@@ -108,6 +97,42 @@ where
         Err(WindowOpenFailed)
     } else {
         Ok(())
+    }
+}
+
+fn window_options(
+    title: &'static str,
+    bounds: Bounds<gpui::Pixels>,
+    app_id: Option<&'static str>,
+) -> WindowOptions {
+    WindowOptions {
+        app_id: if cfg!(target_os = "linux") {
+            app_id.map(str::to_owned)
+        } else {
+            None
+        },
+        // The macOS close bridge distinguishes this class from GPUIPanel.
+        kind: gpui::WindowKind::Normal,
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(430.), px(390.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.into()),
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: None,
+        }),
+        app_owns_titlebar_drag: cfg!(target_os = "macos"),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn window_options_forward_the_supplied_app_id_only_on_linux() {
+    for app_id in [None, Some("example.app")] {
+        let options = window_options("Pell", Bounds::default(), app_id);
+        #[cfg(target_os = "linux")]
+        assert_eq!(options.app_id.as_deref(), app_id);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(options.app_id, None);
     }
 }
 

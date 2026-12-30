@@ -3,6 +3,8 @@
 
 mod profile;
 
+use std::path::PathBuf;
+
 #[cfg(not(windows))]
 fn main() {
     let resources = pell_actions::DocumentResources::start().expect("start document disposal");
@@ -29,7 +31,36 @@ fn open_desktop() -> Result<(), pell_ui::WindowOpenFailed> {
         },
         profile::styles_directory,
         launch_paths(std::env::args_os().skip(1)),
+        desktop_app_id(std::env::current_exe),
     )
+}
+
+fn desktop_app_id(current_exe: fn() -> std::io::Result<PathBuf>) -> Option<&'static str> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let executable = current_exe().ok()?;
+    (executable.file_name()? == "pell").then_some("io.github.nathan_dane.Pell")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn desktop_app_id_requires_the_exact_public_executable_name() {
+    assert_eq!(
+        desktop_app_id(|| Ok("/usr/bin/pell".into())),
+        Some("io.github.nathan_dane.Pell")
+    );
+    assert_eq!(desktop_app_id(|| Ok("pell-local".into())), None);
+    assert_eq!(desktop_app_id(|| Ok("pell-desktop".into())), None);
+    assert_eq!(desktop_app_id(|| Ok("/pell/Pell".into())), None);
+    let unavailable = || Err(std::io::Error::other("missing"));
+    assert_eq!(desktop_app_id(unavailable), None);
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn desktop_app_id_skips_executable_lookup_outside_linux() {
+    assert_eq!(desktop_app_id(|| panic!("unexpected lookup")), None);
 }
 
 #[cfg(any(windows, test))]

@@ -202,11 +202,12 @@ pub fn desktop(
     profile: DesktopProfile,
     styles_directory: fn() -> Option<std::path::PathBuf>,
     mut paths: impl Iterator<Item = std::path::PathBuf> + 'static,
+    app_id: Option<&'static str>,
 ) -> Result<(), WindowOpenFailed> {
     let start = move |path| FileLaunch::start(path, files);
     let initial = paths.next().map(start);
     let title = pell_views::presentation::files::labels::EMPTY_WINDOW;
-    pell_platform::run_window(title, true, move |mut events| {
+    pell_platform::run_window(title, true, app_id, move |mut events| {
         // Finder normally delivers before the launch callback. Check again
         // at construction for callbacks during asynchronous window creation.
         let initial = initial.or_else(|| events.first().map(start));

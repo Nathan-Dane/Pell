@@ -25,13 +25,146 @@ use pell_views::operations::{
     PickerCompletion,
 };
 use pell_views::presentation::{
-    CloseRequest, FileFact, FileFacts, Intent, NoteIdentity,
+    ClipboardReply, CloseRequest, FileFact, FileFacts, Intent, NoteIdentity,
     files::{Comparison, FileDetails, Opened, SaveRefusal, labels as text},
+    sidebar::{BrowseError, EntryKind},
 };
 use pell_views::tool::Tool;
+use pell_views::window::browser::PathTarget;
 use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PathAction {
+    Copy,
+    CopyRelative,
+    Reveal,
+}
+
+impl PathAction {
+    pub(super) fn available(self, kind: EntryKind, clipboard: bool) -> bool {
+        match (self, kind) {
+            (_, EntryKind::Unavailable) => false,
+            (Self::Reveal, EntryKind::Link) => cfg!(target_os = "macos"),
+            (Self::Reveal, _) => cfg!(any(target_os = "macos", windows)),
+            _ => clipboard,
+        }
+    }
+
+    pub(super) fn shortcut(key: &gpui::Keystroke) -> Option<Self> {
+        let m = key.modifiers;
+        if m.function {
+            return None;
+        }
+        if cfg!(target_os = "macos") && m.alt && m.platform && !m.control && !m.shift {
+            // GPUI derives the key from the Command layout, without Option.
+            return match key.key.as_str() {
+                "c" => Some(Self::Copy),
+                "r" => Some(Self::Reveal),
+                _ => None,
+            };
+        }
+        (cfg!(any(windows, target_os = "linux"))
+            && m.control
+            && m.shift
+            && !m.alt
+            && !m.platform
+            && key.key == "c")
+            .then_some(Self::Copy)
+    }
+}
+
+#[cfg(windows)]
+fn ordinary_windows_path(path: &Path) -> Option<std::path::PathBuf> {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return None;
+    };
+    let mut ordinary = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => {
+            std::path::PathBuf::from(format!("{}:\\", char::from(drive)))
+        }
+        Prefix::VerbatimUNC(server, share) => {
+            let (server, share) = (server.to_str()?, share.to_str()?);
+            pell_views::presentation::sidebar::validate_name(server).ok()?;
+            pell_views::presentation::sidebar::validate_name(share).ok()?;
+            std::path::PathBuf::from(format!(r"\\{server}\{share}"))
+        }
+        _ => return None,
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return None;
+    }
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return None;
+        };
+        pell_views::presentation::sidebar::validate_name(name.to_str()?).ok()?;
+        ordinary.push(name);
+    }
+    // Keep an extended spelling when ordinary Win32 path length would
+    // make it unusable or the native name would be interpreted differently.
+    use std::os::windows::ffi::OsStrExt;
+    (ordinary.as_os_str().encode_wide().count() < 260).then_some(ordinary)
+}
+
+fn copy_path_text(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    if let Some(ordinary) = ordinary_windows_path(path) {
+        return ordinary.to_str().map(str::to_owned);
+    }
+    path.to_str().map(str::to_owned)
+}
+
+#[test]
+fn path_shortcuts_use_the_exact_platform_modifiers() {
+    let action = |key| PathAction::shortcut(&gpui::Keystroke::parse(key).expect("key"));
+    assert_eq!(
+        action("alt-cmd-c"),
+        cfg!(target_os = "macos").then_some(PathAction::Copy)
+    );
+    assert_eq!(
+        action("alt-cmd-r"),
+        cfg!(target_os = "macos").then_some(PathAction::Reveal)
+    );
+    assert_eq!(
+        action("ctrl-shift-c"),
+        cfg!(any(windows, target_os = "linux")).then_some(PathAction::Copy)
+    );
+    for key in [
+        "cmd-c",
+        "ctrl-c",
+        "ctrl-shift-r",
+        "ctrl-alt-shift-c",
+        "alt-cmd-shift-c",
+    ] {
+        assert_eq!(action(key), None, "{key}");
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn path_copy_keeps_the_windows_prefix_when_it_changes_meaning() {
+    let copied = |path| copy_path_text(Path::new(path)).expect("path text");
+    assert_eq!(
+        copied(r"\\?\C:\Field notes\Blå.md"),
+        r"C:\Field notes\Blå.md"
+    );
+    assert_eq!(
+        copied(r"\\?\UNC\server\share\Lake.md"),
+        r"\\server\share\Lake.md"
+    );
+    for path in [
+        r"\\?\C:\Note.md ",
+        r"\\?\C:\con.md",
+        r"\\?\C:\alpha\..\Note.md",
+    ] {
+        assert_eq!(copied(path), path);
+    }
+}
 
 pub(super) struct Panel {
     pub focus: FocusHandle,
@@ -1133,6 +1266,134 @@ impl Host {
                 self.run_open(work, files, window, cx);
             }
         }
+    }
+
+    fn path_warning(&mut self, warning: frame::FileNotice) {
+        self.clear_path_warning();
+        let message = warning.full();
+        if self.file_notice.as_ref().is_some() {
+            self.sidebar.path_news = Some(message);
+        } else {
+            self.sidebar.path_warning = Some(message);
+            self.file_notice.replace(Some(warning));
+        }
+    }
+
+    fn clear_path_warning(&mut self) {
+        if let Some(message) = self.sidebar.path_warning.take()
+            && self
+                .file_notice
+                .as_ref()
+                .is_some_and(|warning| warning.full() == message)
+        {
+            self.file_notice.replace(None);
+        }
+    }
+
+    pub(super) fn run_path_action(
+        &mut self,
+        target: PathTarget,
+        action: PathAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let browser = self.sessions.browser();
+        let Some(listed) = browser.listed_path(target) else {
+            return;
+        };
+        let clipboard = pell_platform::Clipboard::for_window(window);
+        if !action.available(listed.kind(), clipboard.is_some()) {
+            return;
+        }
+        let location = (action == PathAction::Reveal)
+            .then(|| browser.location())
+            .flatten();
+        self.clear_path_warning();
+        self.sidebar.path_news = None;
+        if action == PathAction::Reveal {
+            let path = listed.absolute();
+            #[cfg(windows)]
+            let path = ordinary_windows_path(&path).unwrap_or(path);
+            let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
+            if self.sidebar.path_reveal || path.to_str().is_none() || path.parent().is_none() {
+                self.path_warning(frame::FileNotice::message(text::reveal_failed(&name)));
+                cx.notify();
+                return;
+            }
+            let location = location.map(|location| location.label);
+            let epoch = self.sidebar.epoch();
+            self.sidebar.path_reveal = true;
+            let job = cx.background_spawn(async move { listed.check_reveal() });
+            cx.spawn_in(window, async move |host, cx| {
+                let result = job.await;
+                let _ = host.update_in(cx, |host, window, cx| {
+                    host.sidebar.path_reveal = false;
+                    if !host.can_deliver_reveal(epoch, target, window, cx) {
+                        return;
+                    }
+                    match (result, location.as_deref()) {
+                        (Ok(()), _) => cx.reveal_path(&path),
+                        (Err(BrowseError::Missing), Some(location)) => {
+                            host.path_warning(frame::FileNotice::message(text::reveal_missing(
+                                &name, location,
+                            )));
+                        }
+                        (Err(_), _) => host
+                            .path_warning(frame::FileNotice::message(text::reveal_failed(&name))),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let Some(clipboard) = clipboard else {
+            return;
+        };
+        let relative = action == PathAction::CopyRelative;
+        let path = if relative {
+            copy_path_text(listed.relative())
+        } else {
+            copy_path_text(&listed.absolute())
+        };
+        let Some(path) = path else {
+            self.path_warning(text::PATH_NOT_TEXT.into());
+            cx.notify();
+            return;
+        };
+        if self.sidebar.path_copy.is_some() {
+            self.path_warning(text::PATH_COPY_FAILED.into());
+            cx.notify();
+            return;
+        }
+        let pending = Arc::new(());
+        let ticket = Arc::downgrade(&pending);
+        self.sidebar.path_copy = Some(pending);
+        let job = cx.background_spawn(async move {
+            crate::editor::transfer(&ticket, clipboard, Some(&path), path.len())
+        });
+        cx.spawn_in(window, async move |host, cx| {
+            let reply = job.await;
+            let _ = host.update_in(cx, |host, _, cx| {
+                host.sidebar.path_copy = None;
+                if matches!(reply, Some(ClipboardReply::Written(_))) {
+                    host.sidebar.path_news = Some(
+                        if relative {
+                            text::RELATIVE_PATH_COPIED
+                        } else {
+                            text::PATH_COPIED
+                        }
+                        .into(),
+                    );
+                } else {
+                    host.path_warning(text::PATH_COPY_FAILED.into());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn open_tree_file(

@@ -2,6 +2,7 @@
 use crate::modal::filename::fit_middle;
 use gpui::SharedString;
 use pell_views::icon::Icon;
+use std::borrow::Cow;
 
 /// A line about the document or its file. The icon repeats what the text says.
 pub(crate) struct Message {
@@ -12,12 +13,15 @@ pub(crate) struct Message {
 
 pub(crate) struct FileNotice {
     name: Option<String>,
-    reason: &'static str,
+    reason: Cow<'static, str>,
 }
 
 impl From<&'static str> for FileNotice {
     fn from(reason: &'static str) -> Self {
-        Self { name: None, reason }
+        Self {
+            name: None,
+            reason: reason.into(),
+        }
     }
 }
 
@@ -25,18 +29,28 @@ impl FileNotice {
     pub(crate) fn named(name: String, reason: &'static str) -> Self {
         Self {
             name: Some(name),
-            reason,
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn message(reason: String) -> Self {
+        Self {
+            name: None,
+            reason: reason.into(),
         }
     }
 
     /// The complete message, for assistive technology and Document details.
-    pub(super) fn full(&self) -> SharedString {
+    pub(crate) fn full(&self) -> SharedString {
         self.join(self.name.as_deref())
     }
 
     /// Shorten the middle of the name to share one line with the reason. Beside
     /// a long reason it still gets half a line. The reason is never shortened.
     pub(super) fn fit(&self, room: f32, measure: impl Fn(&str) -> f32) -> SharedString {
+        if let Cow::Owned(message) = &self.reason {
+            return fit_middle(message, "", room, measure).into();
+        }
         let name = self.name.as_deref().map(|name| {
             let reason = measure(&format!(" · {}", self.reason));
             fit_middle(name, "", (room - reason).max(room / 2.), measure)
@@ -47,7 +61,10 @@ impl FileNotice {
     fn join(&self, name: Option<&str>) -> SharedString {
         match name {
             Some(name) => format!("{name} · {}", self.reason).into(),
-            None => self.reason.into(),
+            None => match &self.reason {
+                Cow::Borrowed(reason) => (*reason).into(),
+                Cow::Owned(reason) => reason.clone().into(),
+            },
         }
     }
 }
@@ -66,6 +83,15 @@ mod tests {
 
     fn measure(text: &str) -> f32 {
         text.chars().count() as f32 * CHARACTER
+    }
+
+    #[test]
+    fn an_owned_path_warning_keeps_the_full_accessible_message() {
+        let message =
+            text::reveal_missing(&format!("{}.md", "long name ".repeat(20)), "Field notes");
+        let notice = FileNotice::message(message.clone());
+        assert_eq!(&*notice.full(), message.as_str());
+        assert!(measure(&notice.fit(180., measure)) <= 180.);
     }
 
     #[test]

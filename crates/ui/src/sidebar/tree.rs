@@ -10,6 +10,7 @@ use crate::{
     Host, Palette, button,
     controls::ButtonKind,
     field::{Event, TextField, search},
+    files::PathAction,
     icon::{Hint, Icon, IconSize, icon, lead},
     modal, surfaces, viewport,
 };
@@ -30,7 +31,8 @@ use pell_views::{
         field::Field,
         files::labels as text,
         sidebar::{
-            ActiveState, BrowseError, EntryKind, FolderState, Location, Move, Row, Target as Entry,
+            ActiveState, BrowseError, Destination, EntryKind, FolderState, Location, Move, Row,
+            Target as Entry,
         },
     },
     tool::Tool,
@@ -72,6 +74,13 @@ pub(super) struct View {
 impl View {
     fn scrolled(&self) -> f32 {
         -f32::from(self.scroll.0.borrow().base_handle.offset().y)
+    }
+
+    pub(super) fn stand_moved(&self, stand: Stand) -> bool {
+        self.placed
+            .get()
+            .drawn
+            .is_some_and(|list| stand.moved(list, self.scrolled()))
     }
 }
 
@@ -296,6 +305,7 @@ struct Drawing {
     /// The row that stands for the document in front.
     current: Option<Entry>,
     live: bool,
+    clipboard: bool,
     p: Palette,
 }
 
@@ -450,6 +460,12 @@ fn folder_note(row: &Row<'_>) -> Option<&'static str> {
 
 fn folder_target(row: &Row<'_>) -> Option<Entry> {
     (row.kind == EntryKind::Folder).then_some(row.target)
+}
+
+fn row_options(kind: EntryKind, clipboard: bool) -> bool {
+    kind == EntryKind::Folder
+        || PathAction::Copy.available(kind, clipboard)
+        || PathAction::Reveal.available(kind, clipboard)
 }
 
 fn context_key(event: &KeyDownEvent) -> bool {
@@ -854,7 +870,7 @@ impl Host {
     }
 
     /// Down enters the tree from the search. In the tree, arrows, Home and End
-    /// move, Enter and Space open or close a folder, and Shift+F10 shows its
+    /// move, Enter and Space open a file or toggle a folder, and Shift+F10 shows row
     /// options. Other keys stay with the focused control.
     pub(super) fn tree_key(
         &mut self,
@@ -867,6 +883,8 @@ impl Host {
         };
         let key = &event.keystroke;
         let inside = view.tree.is_focused(window);
+        let browser = self.sessions.browser();
+        let focused = || browser.row(browser.focused_row()?).map(|row| row.target);
         let m = key.modifiers;
         if context_key(event) {
             let sort = self.sidebar_control_focused(super::SORT, window);
@@ -881,10 +899,20 @@ impl Host {
                 self.show_sort(window, cx);
             } else if location {
                 self.show_location_options(LocationOrigin::Button, window, cx);
-            } else if let Some(entry) = self.focused_folder() {
-                self.show_folder_options(&entry, window, cx);
-            } else if self.sessions.browser().count() == 0 {
+            } else if let Some(entry) = focused() {
+                self.show_row_options(&entry, window, cx);
+            } else if browser.count() == 0 {
                 self.show_location_options(LocationOrigin::List, window, cx);
+            }
+            return true;
+        }
+        if inside && let Some(action) = PathAction::shortcut(key) {
+            if !event.is_held
+                && self.sidebar_current(self.sidebar.epoch())
+                && let Some(entry) = focused()
+                && let Some(target) = browser.path_target(Destination::Entry(entry))
+            {
+                self.run_path_action(target, action, window, cx);
             }
             return true;
         }
@@ -926,11 +954,14 @@ impl Host {
         true
     }
 
-    /// Open a folder's options beside its row. A keyboard request can come
+    /// Open the options beside their row. A keyboard request can come
     /// while the row is out of view, so the menu opens where the row comes to
     /// rest.
-    fn show_folder_options(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_row_options(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         let browser = self.sessions.browser_mut();
+        let Some(target) = browser.path_target(Destination::Entry(*entry)) else {
+            return;
+        };
         if !browser.focus(entry) {
             return;
         }
@@ -940,6 +971,11 @@ impl Host {
         let Some(row) = browser.row(index) else {
             return;
         };
+        let kind = row.kind;
+        let clipboard = pell_platform::Clipboard::for_window(window).is_some();
+        if !row_options(kind, clipboard) {
+            return;
+        }
         let (name, depth) = (row.label.to_owned(), usize::from(row.depth));
         let count = browser.count();
         let area = self.sidebar_contents(window, cx).list;
@@ -961,15 +997,25 @@ impl Host {
         };
         let stand = Stand::new(list, index, list.reveal(index, view.scrolled()));
         let top = area.top + stand.top.clamp(0., (list.viewport - list.pitch).max(0.));
-        let context = browser::row(area.width, depth, RowKind::Folder).context;
+        let row_kind = if kind == EntryKind::Folder {
+            RowKind::Folder
+        } else {
+            RowKind::File
+        };
+        let context = browser::row(area.width, depth, row_kind).context;
         let anchor = Area {
             left: area.left + context.left,
             top: top + context.top,
             ..context
         };
         self.scroll_tree(index);
-        self.open_popup(Kind::Folder(*entry, name), anchor, window, cx);
-        self.sidebar.stand_beside(stand);
+        self.open_popup(
+            Kind::Row { target, kind, name },
+            anchor,
+            Some(stand),
+            window,
+            cx,
+        );
     }
 
     // Drawing
@@ -1026,6 +1072,7 @@ impl Host {
             rows: count,
             focused,
             stand: self.sidebar.popup.as_ref().and_then(|popup| popup.stand),
+            epoch: self.sidebar.epoch(),
             frame,
             p,
         };
@@ -1038,6 +1085,7 @@ impl Host {
             frame,
             current: current_row(&self.sessions),
             live,
+            clipboard: live && pell_platform::Clipboard::for_window(window).is_some(),
             p,
         };
         let rows = uniform_list(
@@ -1164,6 +1212,23 @@ impl Host {
                         }),
                 )
             })
+            .when_some(
+                self.sidebar.path_news.clone().filter(|_| live),
+                |el, news| {
+                    el.child(
+                        div()
+                            .id("files-path-news")
+                            .absolute()
+                            .size_0()
+                            .role(Role::Status)
+                            .when(!cfg!(target_os = "macos"), |el| el.aria_label(news.clone()))
+                            .aria_value(news)
+                            .a11y_synthetic_children(|b| {
+                                b.parent_node().set_live(accesskit::Live::Polite)
+                            }),
+                    )
+                },
+            )
             .into_any_element()
     }
 
@@ -1219,6 +1284,7 @@ impl Host {
             current,
             live,
             p,
+            clipboard,
         } = drawing;
         let Some(view) = &self.sidebar.view else {
             return Vec::new();
@@ -1250,7 +1316,7 @@ impl Host {
                     look = look.faded(list, frame.end);
                 }
                 let epoch = self.sidebar.epoch();
-                let folder = folder_target(&row);
+                let entry = row_options(row.kind, clipboard).then_some(row.target);
                 div()
                     .relative()
                     .w_full()
@@ -1258,13 +1324,13 @@ impl Host {
                     .when(live, |el| {
                         el.capture_any_mouse_down(cx.listener(move |host, event, window, cx| {
                             if host.context_press(epoch, event, window, cx)
-                                && let Some(entry) = folder
+                                && let Some(entry) = entry
                             {
-                                host.show_folder_options(&entry, window, cx);
+                                host.show_row_options(&entry, window, cx);
                             }
                         }))
                     })
-                    .child(self.tree_row(&row, look, live, focused, p, cx))
+                    .child(self.tree_row(&row, look, drawing, focused, cx))
                     .into_any_element()
             })
             // The empty row that keeps the last one clear of the edge.
@@ -1275,17 +1341,21 @@ impl Host {
             .collect()
     }
 
-    /// A folder has a separate options button. Only files and folders act on a click.
+    /// Rows with options have a separate button. A row click itself only opens
+    /// a file or toggles a folder.
     fn tree_row(
         &self,
         row: &Row<'_>,
         look: RowLook,
-        live: bool,
+        drawing: Drawing,
         focused: bool,
-        p: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let Drawing {
+            live, clipboard, p, ..
+        } = drawing;
         let folder = row.kind == EntryKind::Folder;
+        let has_options = row_options(row.kind, clipboard);
         let RowLook {
             place,
             opacity,
@@ -1370,7 +1440,12 @@ impl Host {
         } else {
             target
         };
-        let options = (live && folder).then(|| {
+        let options = (live && has_options).then(|| {
+            let label = match row.kind {
+                EntryKind::Folder => text::FOLDER_OPTIONS,
+                EntryKind::Link => text::LINK_OPTIONS,
+                _ => text::FILE_OPTIONS,
+            };
             let shown = focused && self.tab_navigation || self.sidebar.shows_options(&entry);
             let button = within(div().id("folder-options"), place.context, origin)
                 .flex()
@@ -1381,14 +1456,11 @@ impl Host {
                 .opacity(if shown { 1. } else { 0. })
                 .group_hover(ROW, |style| style.opacity(1.))
                 .hover(move |style| style.opacity(1.).bg(surfaces::color(options_hover)))
-                .tooltip(move |_, cx| {
-                    cx.new(|_| Hint(p, Tool::FolderOptions.label().into()))
-                        .into()
-                })
+                .tooltip(move |_, cx| cx.new(|_| Hint(p, label.into())).into())
                 .child(lead(Tool::FolderOptions.icon(), secondary));
             let press = modal::Target::FolderOptions(epoch, entry.key());
             self.guarded_row(button, press, cx, move |host, window, cx| {
-                host.show_folder_options(&entry, window, cx);
+                host.show_row_options(&entry, window, cx);
             })
         });
 
@@ -1400,9 +1472,9 @@ impl Host {
         let face = surfaces::paint(face, recipe)
             .opacity(opacity)
             .text_size(px(pell_design::LABEL_SIZE))
+            .when(reacts || (live && has_options), |el| el.group(ROW))
             .when(reacts, |el| {
-                el.group(ROW)
-                    .hover(move |style| style.bg(surfaces::color(hover)))
+                el.hover(move |style| style.bg(surfaces::color(hover)))
             })
             .child(target)
             .children(disclosure)
@@ -1444,6 +1516,16 @@ impl Host {
                 }
             },
         );
+        let face = face.when(has_options, |face| {
+            self.row_action(
+                face,
+                accesskit::Action::ShowContextMenu,
+                cx,
+                move |host, window, cx| {
+                    host.show_row_options(&entry, window, cx);
+                },
+            )
+        });
         if row.kind == EntryKind::File {
             return self.row_action(
                 face,
@@ -1466,13 +1548,7 @@ impl Host {
             host.toggle_folder(&entry, window, cx);
         };
         let face = self.row_action(face, accesskit::Action::Click, cx, toggle);
-        let face = self.row_action(face, disclose, cx, toggle);
-        self.row_action(
-            face,
-            accesskit::Action::ShowContextMenu,
-            cx,
-            move |host, window, cx| host.show_folder_options(&entry, window, cx),
-        )
+        self.row_action(face, disclose, cx, toggle)
     }
 
     /// Offer an action to assistive technology while the row's sidebar lasts.
@@ -1508,8 +1584,9 @@ struct Ground<'a> {
     rows: usize,
     /// The row with focus, if this frame has looked for it already.
     focused: Option<Option<usize>>,
-    /// The row that an open folder menu stands beside.
+    /// The row that an open menu stands beside.
     stand: Option<Stand>,
+    epoch: u64,
     frame: Frame,
     p: Palette,
 }
@@ -1522,6 +1599,7 @@ impl Ground<'_> {
             rows,
             focused,
             stand,
+            epoch,
             frame,
             p,
         } = self;
@@ -1546,9 +1624,11 @@ impl Ground<'_> {
                 }
                 // The menu was placed before this was known. End it once this
                 // frame is drawn.
-                if stand.is_some_and(|stand| stand.moved(list, settled)) {
+                if let Some(stand) = stand.filter(|stand| stand.moved(list, settled)) {
                     window.defer(cx, move |window, cx| {
-                        host.update(cx, |host, cx| host.leave_folder_options(stand, window, cx));
+                        host.update(cx, |host, cx| {
+                            host.leave_row_options(stand, epoch, window, cx)
+                        });
                     });
                 }
             },
@@ -1774,22 +1854,19 @@ mod tests {
     }
 
     #[test]
-    fn only_a_folder_offers_row_options() {
-        let folder = Folder::new("context", &["outer/file.md", "other.md"]);
-        let mut browser = browse(&folder.0);
-        let outer = target(&browser, "outer");
-        let file = target(&browser, "other.md");
-        assert!(browser.focus(&outer) && browser.select(&file));
-        let before = (browser.focused_row(), browser.selected_row());
-        let row = browser.row(before.0.expect("focus")).expect("folder");
-        assert_eq!(folder_target(&row), Some(outer));
-        let mut row = browser.row(before.1.expect("selection")).expect("file");
-        for kind in [EntryKind::File, EntryKind::Link, EntryKind::Unavailable] {
-            row.kind = kind;
-            assert_eq!(folder_target(&row), None);
-        }
-        assert_eq!((browser.focused_row(), browser.selected_row()), before);
-        assert!(browser.next_work().is_none());
+    fn path_options_require_an_eligible_row_and_an_available_action() {
+        assert!(row_options(EntryKind::Folder, false));
+        assert!(row_options(EntryKind::File, true));
+        assert!(row_options(EntryKind::Link, true));
+        assert!(!row_options(EntryKind::Unavailable, true));
+        assert_eq!(
+            row_options(EntryKind::File, false),
+            cfg!(any(target_os = "macos", windows))
+        );
+        assert_eq!(
+            row_options(EntryKind::Link, false),
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]
@@ -2064,7 +2141,13 @@ mod tests {
         let mut browser = browse(&folder.0);
         let entry = browser.row(0).expect("folder").target;
         assert!(browser.focus(&entry));
-        let menu = Kind::Folder(entry, "first".into());
+        let menu = Kind::Row {
+            target: browser
+                .path_target(Destination::Entry(entry))
+                .expect("folder path target"),
+            kind: EntryKind::Folder,
+            name: "first".into(),
+        };
         assert!(!menu.is_gone(&browser));
         // Listing the same entries again keeps it.
         browser.refresh();
@@ -2072,19 +2155,19 @@ mod tests {
         assert!(!menu.is_gone(&browser));
 
         // An entry above it moves its row, though it is the same folder.
-        assert_eq!(menu.folder_row(&browser), Some(0));
+        assert_eq!(menu.menu_row(&browser), Some(0));
         fs::create_dir(folder.0.join("a new one")).expect("folder");
         browser.refresh();
         finish(&mut browser);
         assert!(!menu.is_gone(&browser));
-        assert_eq!(menu.folder_row(&browser), Some(1));
+        assert_eq!(menu.menu_row(&browser), Some(1));
 
         fs::remove_dir_all(folder.0.join("first")).expect("remove");
         browser.refresh();
         assert!(!menu.is_gone(&browser), "nothing has arrived yet");
         finish(&mut browser);
         assert!(menu.is_gone(&browser));
-        assert_eq!(menu.folder_row(&browser), None);
+        assert_eq!(menu.menu_row(&browser), None);
         assert!(!Kind::sort(crate::sidebar::Mode::Dock, &browser).is_gone(&browser));
     }
 

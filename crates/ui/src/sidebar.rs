@@ -167,7 +167,13 @@ pub(super) struct Sidebar {
     /// Why the last folder choice failed. The next attempt clears it. A folder
     /// that could not be read reports through the browser's own state.
     choice_failure: Option<&'static str>,
-    /// Changes with the mode, so a press cannot outlive the surface it began on.
+    /// One clipboard exchange per window. It survives the row menu closing.
+    pub(super) path_copy: Option<std::sync::Arc<()>>,
+    pub(super) path_reveal: bool,
+    pub(super) path_news: Option<SharedString>,
+    /// The path warning in the shared card, if another operation has not taken it over.
+    pub(super) path_warning: Option<SharedString>,
+    /// Changes with the mode or a newly opened menu, so old input cannot act.
     epoch: u64,
 }
 
@@ -189,6 +195,10 @@ impl Default for Sidebar {
             popup: None,
             picking: false,
             choice_failure: None,
+            path_copy: None,
+            path_reveal: false,
+            path_news: None,
+            path_warning: None,
             epoch: 0,
         }
     }
@@ -277,7 +287,7 @@ impl Sidebar {
         self.mode() != Mode::Hidden
     }
 
-    fn epoch(&self) -> u64 {
+    pub(super) fn epoch(&self) -> u64 {
         self.epoch
     }
 
@@ -489,6 +499,32 @@ impl Host {
 
     pub(super) fn sidebar_current(&self, epoch: u64) -> bool {
         self.sidebar.admits(epoch, None) && self.sidebar_ready()
+    }
+
+    pub(super) fn can_deliver_reveal(
+        &self,
+        epoch: u64,
+        target: pell_views::window::browser::PathTarget,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> bool {
+        let browser = self.sessions.browser();
+        let still_focused = match target.entry() {
+            Some(entry) => {
+                self.tree_focus()
+                    .is_some_and(|tree| tree.is_focused(window))
+                    && browser
+                        .focused_row()
+                        .and_then(|row| browser.row(row))
+                        .is_some_and(|row| row.target == entry)
+            }
+            None => self.sidebar_focused(window, cx),
+        };
+        still_focused
+            && browser.is_path_target(target)
+            && self.sidebar_current(epoch)
+            && self.sidebar.visible()
+            && window.is_window_active()
     }
 
     /// Like `sidebar_current`, for a control that can be an item of a menu.
@@ -1435,6 +1471,19 @@ mod tests {
         for slot in behind.into_iter().chain(items) {
             assert!(!sidebar.admits(epoch, slot));
         }
+    }
+
+    #[test]
+    fn a_reopened_menu_refuses_input_from_the_previous_menu() {
+        let mut sidebar = wide();
+        sidebar.show();
+        sidebar.show_popup(popup::Popup::at_origin());
+        let epoch = sidebar.epoch();
+        assert!(sidebar.admits(epoch, Some(FIRST_ITEM)));
+        sidebar.retire_popup();
+        sidebar.show_popup(popup::Popup::at_origin());
+        assert!(!sidebar.admits(epoch, Some(FIRST_ITEM)));
+        assert!(sidebar.admits(sidebar.epoch(), Some(FIRST_ITEM)));
     }
 
     #[test]

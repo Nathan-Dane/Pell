@@ -75,7 +75,7 @@ impl NativeState {
 pub(super) struct Tabs {
     pub(super) checking: Option<super::close::Checking>,
     /// From admission through the first poll, including synchronous Ready.
-    pub(super) starting_close: bool,
+    pub(super) starting_close: Option<super::close::StartingClose>,
     styles: styles::State,
     pub(super) byte_metrics: crate::content::ByteMetrics,
     pub(super) attention: frame::status::Attention,

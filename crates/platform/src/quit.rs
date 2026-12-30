@@ -18,7 +18,7 @@ pub trait QuitHost: Render + Sized + 'static {
     type Check: Copy + 'static;
     fn poll_quit(&mut self, check: Self::Check, cx: &mut Context<Self>) -> bool;
     fn stop_quit(&mut self, check: Self::Check, cx: &mut Context<Self>);
-    fn abort_quit(&mut self);
+    fn abort_quit(&mut self, cx: &mut Context<Self>);
 }
 
 pub(super) type Request<V> =
@@ -31,47 +31,55 @@ mod state {
 
     // GPUI takes both the window and its entity out of their stores during
     // update. Return normally to GPUI even if the host or cleanup panics.
-    pub fn with_host<H, T>(
+    pub fn with_host<H, C, T>(
         host: &mut H,
-        run: impl FnOnce(&mut H) -> T,
-        abort: fn(&mut H),
+        cx: &mut C,
+        run: impl FnOnce(&mut H, &mut C) -> T,
+        abort: fn(&mut H, &mut C),
     ) -> Option<T> {
         use std::panic::{AssertUnwindSafe, catch_unwind};
-        match catch_unwind(AssertUnwindSafe(|| run(host))) {
+        match catch_unwind(AssertUnwindSafe(|| run(host, cx))) {
             Ok(result) => Some(result),
             Err(_) => {
-                let _ = catch_unwind(AssertUnwindSafe(|| abort(host)));
+                let _ = catch_unwind(AssertUnwindSafe(|| abort(host, cx)));
                 None
             }
         }
     }
 
-    // A retired ticket cannot become current again after a new quit, a
-    // replacement guard or window removal. Coalesce nested native requests.
+    // The task owns its ticket. Cancelling it releases the queue even
+    // when it is waiting for GPUI to return the window.
     #[derive(Default)]
-    pub struct CloseQueue(std::cell::RefCell<Option<std::rc::Rc<()>>>);
+    pub struct CloseQueue(std::cell::RefCell<std::rc::Weak<Instant>>);
 
     impl CloseQueue {
-        pub fn enqueue(&self) -> Option<std::rc::Rc<()>> {
+        pub fn enqueue(&self) -> Option<std::rc::Rc<Instant>> {
             let mut slot = self.0.borrow_mut();
-            if slot.is_some() {
+            let now = Instant::now();
+            if slot.upgrade().is_some_and(|deadline| now < *deadline) {
                 return None;
             }
-            let ticket = std::rc::Rc::new(());
-            *slot = Some(ticket.clone());
+            let ticket = std::rc::Rc::new(now + limit());
+            *slot = std::rc::Rc::downgrade(&ticket);
             Some(ticket)
         }
 
-        pub fn current(&self, ticket: &std::rc::Rc<()>) -> bool {
-            self.0
-                .borrow()
-                .as_ref()
-                .is_some_and(|active| std::rc::Rc::ptr_eq(active, ticket))
+        pub fn current(&self, ticket: &std::rc::Rc<Instant>, now: Instant) -> bool {
+            now < **ticket
+                && self
+                    .0
+                    .borrow()
+                    .upgrade()
+                    .is_some_and(|active| std::rc::Rc::ptr_eq(&active, ticket))
         }
 
         pub fn clear(&self) {
             self.0.take();
         }
+    }
+
+    pub fn borrowed(error: &str) -> bool {
+        error.starts_with("RefCell already borrowed:")
     }
 
     pub fn limit() -> Duration {
@@ -176,7 +184,7 @@ pub(super) mod mac {
     struct Guard {
         start: Box<dyn Fn()>,
         tick: Box<dyn Fn() -> Reply>,
-        close: Box<dyn Fn(Rc<()>)>,
+        close: Box<dyn Fn(Rc<Instant>)>,
         queue: CloseQueue,
         last_window: Cell<Option<LastWindowQuit>>,
         app: AsyncApp,
@@ -225,23 +233,32 @@ pub(super) mod mac {
             close: Box::new(move |ticket| {
                 fallback
                     .spawn(async move |cx| {
-                        let Some(guard) = guard() else { return };
-                        if !guard.queue.current(&ticket) {
-                            return;
-                        }
-                        if !PENDING.get() && !GONE.get() {
-                            let _ = update_or_abort(|| {
+                        loop {
+                            let Some(guard) = guard() else { return };
+                            if PENDING.get()
+                                || GONE.get()
+                                || !guard.queue.current(&ticket, Instant::now())
+                            {
+                                return;
+                            }
+                            let result = update_or_abort(|| {
                                 handle.update(cx, |host, window, cx| {
                                     with_host(
                                         host,
-                                        |host| request(host, window, cx, CloseOrigin::Window),
+                                        cx,
+                                        |host, cx| request(host, window, cx, CloseOrigin::Window),
                                         V::abort_quit,
                                     )
                                 })
                             });
-                        }
-                        if guard.queue.current(&ticket) {
-                            guard.queue.clear();
+                            let Err(error) = result else { return };
+                            if !borrowed(&error.to_string()) {
+                                return;
+                            }
+                            drop(guard);
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(20))
+                                .await;
                         }
                     })
                     .detach();
@@ -258,7 +275,8 @@ pub(super) mod mac {
                             handle.update(&mut ui.clone(), |host, window, cx| {
                                 with_host(
                                     host,
-                                    |host| match action {
+                                    cx,
+                                    |host, cx| match action {
                                         Action::Begin => {
                                             request(host, window, cx, CloseOrigin::Quit)
                                         }
@@ -284,11 +302,7 @@ pub(super) mod mac {
                             Err(error) if error.to_string() == "window not found" => {
                                 Update::Removed
                             }
-                            Err(error)
-                                if error.to_string().starts_with("RefCell already borrowed:") =>
-                            {
-                                Update::Busy
-                            }
+                            Err(error) if borrowed(&error.to_string()) => Update::Busy,
                             Err(_) => Update::Failed,
                         }
                     },
@@ -524,6 +538,7 @@ mod tests {
         // Like GPUI, take the entity before calling the host and only put it
         // back on normal return. Catching at the tick boundary is too late.
         let mut entity = Some(None::<u32>);
+        let mut repainted = false;
         let reply = Attempt::tick(
             &attempt.slot,
             attempt.now,
@@ -532,11 +547,15 @@ mod tests {
                 let mut checking = entity.take().expect("host");
                 let result = with_host(
                     &mut checking,
-                    |check| {
+                    &mut repainted,
+                    |check, _| {
                         *check = Some(7);
                         panic!("after starting a read");
                     },
-                    |check| *check = None,
+                    |check, repaint| {
+                        *check = None;
+                        *repaint = true;
+                    },
                 );
                 entity = Some(checking);
                 result.map_or(Failed, Live)
@@ -544,6 +563,7 @@ mod tests {
         );
         assert_eq!(reply, No);
         assert_eq!(entity, Some(None));
+        assert!(repainted);
         assert_eq!(attempt.tick(Removed), Wait);
     }
 
@@ -574,9 +594,27 @@ mod tests {
         assert!(queue.enqueue().is_none());
         queue.clear();
         let current = queue.enqueue().expect("new request");
-        assert!(!queue.current(&stale));
-        assert!(queue.current(&current));
-        assert!(!CloseQueue::default().current(&current));
+        assert!(!queue.current(&stale, Instant::now()));
+        assert!(queue.current(&current, Instant::now()));
+        assert!(!CloseQueue::default().current(&current, Instant::now()));
+    }
+
+    #[test]
+    fn borrowed_close_retries_only_with_a_live_ticket() {
+        let queue = CloseQueue::default();
+        let ticket = queue.enqueue().expect("queued");
+        assert!(borrowed(
+            "RefCell already borrowed: attempted mutable App borrow"
+        ));
+        assert!(!borrowed("window not found"));
+        assert!(queue.current(&ticket, Instant::now()));
+        assert!(queue.enqueue().is_none());
+        assert!(!queue.current(&ticket, *ticket));
+        drop(ticket);
+        assert!(
+            queue.enqueue().is_some(),
+            "cancelled task released its ticket"
+        );
     }
 
     #[test]

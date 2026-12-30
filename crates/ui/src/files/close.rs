@@ -180,6 +180,44 @@ fn abort_after_ready_releases_only_the_new_walk_and_allows_retry() {
 }
 
 #[test]
+fn abort_after_dialog_insertion_allows_retry_and_cancel() {
+    use crate::close::StartingClose;
+    let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    edit(editor(&mut sessions));
+    let mut flow = FileLifecycle::default();
+    checked_close(&mut sessions, CloseScope::Window);
+    let mut start = StartingClose::default();
+    let mut dialog = None;
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dialog = Some(start.install(&mut flow, prompt(&mut sessions)));
+        panic!("focus after insertion");
+    }));
+    assert!(failure.is_err() && dialog.is_some() && flow.decision().is_some());
+    start.retire(&mut flow, &mut dialog, |id| *id);
+    crate::close::abort_quit_check(&mut sessions, &mut None, true);
+    assert!(dialog.is_none() && flow.decision().is_none());
+
+    checked_close(&mut sessions, CloseScope::Window);
+    let retry = prompt(&mut sessions);
+    let request = retry.request();
+    assert!(request.has_edits());
+    flow.set_decision(retry);
+    dialog = Some(request.id());
+    // An unrelated abort cannot remove a question it did not install.
+    start.retire(&mut flow, &mut dialog, |id| *id);
+    assert_eq!(dialog, Some(request.id()));
+    assert!(matches!(
+        flow.answer_leave(&mut sessions, request, CloseAnswer::Cancel),
+        Some(Transition::Stay)
+    ));
+    assert!(flow.decision().is_none() && sessions.close_origin().is_none());
+    assert_eq!(
+        editor(&mut sessions).source_input().expect("text").text,
+        "x"
+    );
+}
+
+#[test]
 fn aborted_quit_rejects_late_reads_even_before_the_host_installs_its_check() {
     let _guard = READS.lock().expect("readers");
     let (dir, front, _) = notes();

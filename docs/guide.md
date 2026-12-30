@@ -98,7 +98,8 @@ tab below it. It counts the hidden tabs if there is space
 beside the title.
 Each tab keeps its own place, selection and edit history. When two files share
 a name, their tabs include the parent folder where available. Hover over a tab
-for its full name and path. An unsaved draft shows **No saved destination**.
+with a shortened file name to see its full name and path. For an unsaved
+draft, the hint says **No saved destination**.
 Opening the same recognized file again activates its tab.
 
 Closing the last tab leaves the window open with **New note** and **Open…**.
@@ -118,7 +119,7 @@ Tabs with the same file name also show the folder. If the folders have the same
 name too, the ones around them appear until the tabs differ. When there is too little room,
 the folder is cut after the first letters that differ. If that is not enough, the
 middle of the file name is left out, so its ending stays readable. Folders that
-start alike can lose their middle instead. Point at a tab for the full name and path.
+start alike can lose their middle instead.
 
 Drag a tab onto another to put it in that place. The tabs between them move
 along. Press Escape before letting go to leave the order alone. Switching to
@@ -250,10 +251,19 @@ read-only tab still holds the previous file. Close that tab and try again.
 Press a folder to open or close it. Entries are sorted by name, with folders and
 files together by default. With **Folders first**, folders come before other
 entries and each group stays in name order. A link is shown but never followed.
-Other entries, such as devices, are marked as unavailable. Point at a row for
-its full name. Pell refreshes open folders after **Save As** and when you
-return to a window with Files visible and no folder read in progress. To
-refresh the list yourself, close and reopen Files.
+Other entries, such as devices, are marked as unavailable. Point at a shortened
+name to read it in full. Pell refreshes open folders after **Save As** and when
+you return to a window with Files visible and no folder read in progress.
+
+Right-click a file or folder to open its menu beside the pointer. On macOS,
+you can also Control-click. From the keyboard, focus a row and press Shift+F10.
+**Copy path** copies the full path. **Copy relative path** starts inside the
+folder you picked. **Reveal in Finder** on macOS and **Reveal in File Explorer**
+on Windows select the item in the file manager. Reveal is unavailable on
+Linux and for links on Windows.
+
+Right-click the folder name above the search box for **Refresh** and
+**Collapse all**.
 
 - **Sort and browse**, beside the search, has **Browse folders…**. It lists the
   folder you picked and, when you are inside it, the one you are browsing, which

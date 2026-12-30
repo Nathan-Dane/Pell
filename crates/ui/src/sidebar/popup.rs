@@ -62,6 +62,7 @@ impl Origin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LocationOrigin {
     Button,
+    ButtonAt(gpui::Point<Pixels>),
     List,
     Pointer(gpui::Point<Pixels>),
 }
@@ -69,14 +70,18 @@ pub(super) enum LocationOrigin {
 impl LocationOrigin {
     fn anchor(self, button: impl FnOnce() -> Option<Area>) -> Option<Area> {
         match self {
-            Self::Pointer(at) => Some(Area {
-                left: at.x.into(),
-                top: at.y.into(),
-                width: 0.,
-                height: 0.,
-            }),
+            Self::ButtonAt(at) | Self::Pointer(at) => Some(pointer_anchor(at)),
             Self::Button | Self::List => button(),
         }
+    }
+}
+
+pub(super) fn pointer_anchor(at: gpui::Point<Pixels>) -> Area {
+    Area {
+        left: at.x.into(),
+        top: at.y.into(),
+        width: 0.,
+        height: 0.,
     }
 }
 
@@ -308,7 +313,7 @@ impl Kind {
             Self::Sort { .. } => Some(SORT),
             Self::Browse { from, .. } => Some(from.slot()),
             Self::Location {
-                from: LocationOrigin::Button,
+                from: LocationOrigin::Button | LocationOrigin::ButtonAt(_),
                 ..
             } => Some(BROWSE),
             Self::Location { .. } | Self::Row { .. } => None,
@@ -317,6 +322,10 @@ impl Kind {
 
     fn anchor_slot(&self) -> Option<usize> {
         match self {
+            Self::Location {
+                from: LocationOrigin::ButtonAt(_),
+                ..
+            } => None,
             Self::Location {
                 from: LocationOrigin::List,
                 ..
@@ -1332,16 +1341,23 @@ mod tests {
         for from in [LocationOrigin::Button, LocationOrigin::List] {
             assert_eq!(from.anchor(|| Some(button)), Some(button));
         }
-        for left in [0., 429.] {
-            for top in [0., 389.] {
-                let from = LocationOrigin::Pointer(point(px(left), px(top)));
-                let anchor = from.anchor(|| panic!("used button")).expect("pointer");
+        for left in [0., 110., 429.] {
+            for top in [0., 120., 389.] {
+                let at = point(px(left), px(top));
+                let anchor = pointer_anchor(at);
+                for from in [LocationOrigin::Pointer(at), LocationOrigin::ButtonAt(at)] {
+                    assert_eq!(from.anchor(|| panic!("used button")), Some(anchor));
+                }
                 assert_eq!(
                     (anchor.left, anchor.top, anchor.width, anchor.height),
                     (left, top, 0., 0.)
                 );
                 let rows = [COARSE_MENU_ROW_HEIGHT; 2];
                 let limit = browser::popup((430., 390.), anchor, 0.).max_height;
+                if (left, top) == (110., 120.) {
+                    let place = browser::popup((430., 390.), anchor, 80.);
+                    assert_eq!((place.left, place.top), (110., 126.));
+                }
                 for painted in painted_lines() {
                     let caption = fit_caption(LOCATION, &rows, 900., painted, limit);
                     near(caption / painted, (caption / painted).round());
@@ -1446,6 +1462,11 @@ mod tests {
         let mut sidebar = Sidebar::default();
         for (from, anchor, focus) in [
             (LocationOrigin::Button, Some(BROWSE), Some(BROWSE)),
+            (
+                LocationOrigin::ButtonAt(point(px(110.), px(120.))),
+                None,
+                Some(BROWSE),
+            ),
             (LocationOrigin::List, Some(BROWSE), None),
             (
                 LocationOrigin::Pointer(point(px(429.), px(389.))),

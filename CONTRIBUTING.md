@@ -192,8 +192,9 @@ Reopen Settings and reload.
 
 Select text in a narrow window and try all three **Status bar counts** choices.
 Check both rows, the persistent notice and the full counts in **Document
-details**. Set a theme opposite to the system and hover over a tab and its
-entry in the open tabs list. Both hints should follow the saved theme.
+details**. Set a theme opposite to the system and hover over a tab with a
+shortened file name and its entry in the open tabs list. Both hints
+should follow the saved theme.
 With Table Styles open, try the Settings shortcut. Repeat during the closing
 animation. Settings should open only after Table Styles has finished closing.
 

@@ -2,8 +2,8 @@
 //! browser owns every row, its focus and its filter. This draws them, passes on
 //! keys and presses, and runs the browser's work away from the input thread.
 use super::{
-    BACK, BUTTON_BORDER, CHOOSE,
-    popup::{Kind, LocationOrigin},
+    BACK, BUTTON_BORDER, CHOOSE, name_clipped,
+    popup::{Kind, LocationOrigin, pointer_anchor},
     within,
 };
 use crate::{
@@ -145,6 +145,25 @@ impl Stand {
             row,
             top: list.row_top(row, scrolled),
             list,
+        }
+    }
+
+    fn options_anchor(
+        self,
+        area: Area,
+        button: Area,
+        pointer: Option<gpui::Point<Pixels>>,
+    ) -> Area {
+        if let Some(at) = pointer {
+            return pointer_anchor(at);
+        }
+        let top = self
+            .top
+            .clamp(0., (self.list.viewport - self.list.pitch).max(0.));
+        Area {
+            left: area.left + button.left,
+            top: area.top + top + button.top,
+            ..button
         }
     }
 
@@ -438,11 +457,12 @@ fn row_detail(row: &Row<'_>) -> Option<&'static str> {
     }
 }
 
-fn row_hint(label: &SharedString, detail: Option<&str>) -> SharedString {
-    detail.map_or_else(
-        || label.clone(),
-        |detail| format!("{label}\n{detail}").into(),
-    )
+fn row_hint(label: &SharedString, detail: Option<&str>, clipped: bool) -> Option<SharedString> {
+    match (clipped, detail) {
+        (true, Some(detail)) => Some(format!("{label}\n{detail}").into()),
+        (true, None) => Some(label.clone()),
+        (false, detail) => detail.map(SharedString::from),
+    }
 }
 
 /// What an open folder says below its name, where its missing rows cannot. An
@@ -901,7 +921,7 @@ impl Host {
             } else if location {
                 self.show_location_options(LocationOrigin::Button, window, cx);
             } else if let Some(entry) = focused() {
-                self.show_row_options(&entry, window, cx);
+                self.show_row_options(&entry, None, window, cx);
             } else if browser.count() == 0 {
                 self.show_location_options(LocationOrigin::List, window, cx);
             }
@@ -955,10 +975,15 @@ impl Host {
         true
     }
 
-    /// Open the options beside their row. A keyboard request can come
-    /// while the row is out of view, so the menu opens where the row comes to
-    /// rest.
-    fn show_row_options(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+    /// Keep the row in view for focus and dismissal. Button, keyboard and
+    /// accessibility requests place the menu where the row comes to rest.
+    fn show_row_options(
+        &mut self,
+        entry: &Entry,
+        pointer: Option<gpui::Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let browser = self.sessions.browser_mut();
         let Some(target) = browser.path_target(Destination::Entry(*entry)) else {
             return;
@@ -997,18 +1022,13 @@ impl Host {
                 .unwrap_or_else(|| frame.list(area.height, count, window))
         };
         let stand = Stand::new(list, index, list.reveal(index, view.scrolled()));
-        let top = area.top + stand.top.clamp(0., (list.viewport - list.pitch).max(0.));
         let row_kind = if kind == EntryKind::Folder {
             RowKind::Folder
         } else {
             RowKind::File
         };
         let context = browser::row(area.width, depth, row_kind).context;
-        let anchor = Area {
-            left: area.left + context.left,
-            top: top + context.top,
-            ..context
-        };
+        let anchor = stand.options_anchor(area, context, pointer);
         self.scroll_tree(index);
         self.open_popup(
             Kind::Row { target, kind, name },
@@ -1327,11 +1347,11 @@ impl Host {
                             if host.context_press(epoch, event, window, cx)
                                 && let Some(entry) = entry
                             {
-                                host.show_row_options(&entry, window, cx);
+                                host.show_row_options(&entry, Some(event.position), window, cx);
                             }
                         }))
                     })
-                    .child(self.tree_row(&row, look, drawing, focused, cx))
+                    .child(self.tree_row(&row, look, drawing, focused, window, cx))
                     .into_any_element()
             })
             // The empty row that keeps the last one clear of the edge.
@@ -1350,6 +1370,7 @@ impl Host {
         look: RowLook,
         drawing: Drawing,
         focused: bool,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let Drawing {
@@ -1379,6 +1400,20 @@ impl Host {
         let id = row.target.key().id();
         let detail = row_detail(row);
         let description = text::row_description(detail, current_label);
+        let weight = if folder {
+            FOLDER_WEIGHT
+        } else {
+            FontWeight::NORMAL
+        };
+        let hints = self.sidebar.show_hints(live);
+        let clipped = hints
+            && name_clipped(
+                window,
+                &label,
+                label_area.width,
+                pell_design::LABEL_SIZE,
+                weight,
+            );
         let secondary = p.theme.files_secondary().rgb;
         let reacts = live && (folder || row.kind == EntryKind::File);
         let epoch = self.sidebar.epoch;
@@ -1399,7 +1434,7 @@ impl Host {
             .truncate()
             .line_height(px(LABEL_LINE))
             .text_color(rgb(ink))
-            .when(folder, |el| el.font_weight(FOLDER_WEIGHT))
+            .font_weight(weight)
             .child(gpui::Text::new_inaccessible(label.clone()));
         // The row's description already reads this to a screen reader.
         let note = note.map(|(note, area)| {
@@ -1412,9 +1447,14 @@ impl Host {
         });
         let target = within(div().id("folder-target"), place.target, origin)
             .rounded(px(ROW_RADIUS))
-            .when(live, |el| {
-                let hint = row_hint(&label, detail);
-                el.tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone())).into())
+            .when(hints, |el| {
+                el.children(row_hint(&label, detail, clipped).map(|hint| {
+                    div()
+                        .id(("folder-hint", usize::from(clipped)))
+                        .absolute()
+                        .inset_0()
+                        .tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone())).into())
+                }))
             })
             .when_some(
                 self.sidebar
@@ -1457,11 +1497,13 @@ impl Host {
                 .opacity(if shown { 1. } else { 0. })
                 .group_hover(ROW, |style| style.opacity(1.))
                 .hover(move |style| style.opacity(1.).bg(surfaces::color(options_hover)))
-                .tooltip(move |_, cx| cx.new(|_| Hint(p, label.into())).into())
+                .when(hints, |el| {
+                    el.tooltip(move |_, cx| cx.new(|_| Hint(p, label.into())).into())
+                })
                 .child(lead(Tool::FolderOptions.icon(), secondary));
             let press = modal::Target::FolderOptions(epoch, entry.key());
             self.guarded_row(button, press, cx, move |host, window, cx| {
-                host.show_row_options(&entry, window, cx);
+                host.show_row_options(&entry, None, window, cx);
             })
         });
 
@@ -1523,7 +1565,7 @@ impl Host {
                 accesskit::Action::ShowContextMenu,
                 cx,
                 move |host, window, cx| {
-                    host.show_row_options(&entry, window, cx);
+                    host.show_row_options(&entry, None, window, cx);
                 },
             )
         });
@@ -2261,7 +2303,6 @@ mod tests {
                     "Contains the current file"
                 };
                 assert_eq!(description.as_deref(), Some(expected), "{}", row.label);
-                assert_eq!(row_hint(&look.label, detail).as_ref(), row.label);
                 labels.push(row.label.to_owned());
             } else {
                 assert_eq!(description.as_deref(), detail, "{}", row.label);
@@ -2471,7 +2512,7 @@ mod tests {
     }
 
     #[test]
-    fn current_rows_speak_the_problem_first_and_keep_the_original_tooltip() {
+    fn current_rows_speak_the_problem_first_and_keep_the_problem_hint() {
         let folder = Folder::new("current-problem", &["a.md", "outer/deep.md"]);
         let mut browser = browse(&folder.0);
         let path = folder.0.join("outer/deep.md");
@@ -2506,12 +2547,56 @@ mod tests {
                 Some(format!("{problem}. {label}"))
             );
             assert_eq!(
-                row_hint(&look.label, detail).as_ref(),
-                format!("{}\n{problem}", row.label)
+                row_hint(&look.label, detail, true),
+                Some(format!("{}\n{problem}", row.label).into())
             );
+            assert_eq!(row_hint(&look.label, detail, false).as_deref(), detail);
             assert_eq!(look.note, None);
             assert_eq!(look.selected, None);
         }
+    }
+
+    #[test]
+    fn a_files_name_hint_retires_when_the_name_fits() {
+        let label: SharedString = "Survey notes.txt".into();
+        assert_eq!(row_hint(&label, None, true), Some(label.clone()));
+        assert_eq!(row_hint(&label, None, false), None);
+    }
+
+    #[test]
+    fn pointer_options_use_the_press_and_other_requests_use_the_revealed_row() {
+        let list = List {
+            viewport: 150.,
+            start: 0.,
+            pitch: ROW_PITCH,
+            face: ROW_HEIGHT,
+            bottom: PANEL_PADDING,
+            rows: 20,
+        };
+        let area = Area {
+            left: 10.,
+            top: 120.,
+            width: 210.,
+            height: list.viewport,
+        };
+        let button = browser::row(area.width, 2, RowKind::File).context;
+        let row = 10;
+        let stand = Stand::new(list, row, list.reveal(row, 0.));
+        let row_anchor = stand.options_anchor(area, button, None);
+        assert_eq!(row_anchor.left, area.left + button.left);
+        assert_eq!(row_anchor.top, area.top + stand.top + button.top);
+        assert_eq!(
+            (row_anchor.width, row_anchor.height),
+            (button.width, button.height)
+        );
+
+        let pointer = point(px(95.), px(210.));
+        let anchor = stand.options_anchor(area, button, Some(pointer));
+        assert_eq!(
+            (anchor.left, anchor.top, anchor.width, anchor.height),
+            (95., 210., 0., 0.)
+        );
+        assert_ne!(anchor, row_anchor);
     }
 
     #[test]

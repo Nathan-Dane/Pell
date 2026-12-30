@@ -117,18 +117,18 @@ impl Browser {
     }
 
     pub(super) fn advance_show(&mut self, settled: Option<RowKey>) {
-        if self.show.state != ShowState::Waiting {
-            return;
-        }
-        // A child refresh can finish before its parent. Count that read
-        // even while the walk is still waiting at the parent.
-        if let (Some(folder), Some(tree)) = (settled, &self.tree)
+        // Count a child refresh even while waiting for its parent or for
+        // permission to clear search. Only consent can resume a prompt.
+        if matches!(self.show.state, ShowState::Waiting | ShowState::Filtered(_))
+            && let (Some(folder), Some(tree)) = (settled, &self.tree)
             && self.show.below(tree, folder)
             && let Some(request) = &mut self.show.request
         {
             request.fresh.insert(folder);
         }
-        if let Some(request) = self.show.request.take() {
+        if self.show.state == ShowState::Waiting
+            && let Some(request) = self.show.request.take()
+        {
             self.run_show(request);
         }
     }

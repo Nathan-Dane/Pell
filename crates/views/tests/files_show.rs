@@ -257,3 +257,32 @@ fn a_child_refresh_that_finishes_first_is_still_fresh() {
     assert_eq!(browser.show_state(), &ShowState::Missing("a".into()));
     assert_eq!(reads.load(Ordering::Relaxed), 4);
 }
+
+#[test]
+fn a_child_refresh_during_search_consent_counts_without_resuming_show() {
+    let (mut browser, reads) = browse();
+    let a = target(&browser, "a");
+    assert!(browser.toggle(&a));
+    settle(&mut browser);
+    browser.set_filter("top");
+    settle(&mut browser);
+    browser.refresh();
+    assert_eq!(browser.show(Path::new("/root/a/gone")), ShowState::Waiting);
+
+    let parent = browser.next_work().expect("root");
+    let child = browser.next_work().expect("a");
+    browser.deliver(parent.run());
+    // Let the new search projection arrive while the child is in flight.
+    settle(&mut browser);
+    let ShowState::Filtered(token) = *browser.show_state() else {
+        panic!("expected consent to clear search")
+    };
+    browser.deliver(child.run());
+    assert_eq!(browser.show_state(), &ShowState::Filtered(token));
+    assert_eq!(browser.filter(), "top");
+    assert!(browser.continue_show(token));
+    assert!(!browser.continue_show(token));
+    settle(&mut browser);
+    assert_eq!(browser.show_state(), &ShowState::Missing("a".into()));
+    assert_eq!(reads.load(Ordering::Relaxed), 4);
+}

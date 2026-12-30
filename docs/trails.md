@@ -661,6 +661,10 @@ A successful write can update the baseline even when a pending close is stale.
    `cargo test --locked -p pell-views --test save_lifecycle recheck`,
    `cargo test --locked -p pell-storage --lib standing` and
    `cargo test --locked -p pell-desktop recheck`.
+6. [WindowSessions::session_end_blocker](../crates/views/src/window.rs)
+   checks documents only. The interface owns composition, pending paste,
+   unfinished table cell input and unsaved panel settings. Nothing calls this
+   check yet. Run `cargo test -p pell-views --test session_end`.
 
 Check [busy retry](../crates/views/tests/save_busy.rs) and
 [close](../crates/views/tests/close.rs).

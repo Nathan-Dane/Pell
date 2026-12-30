@@ -91,6 +91,15 @@ pub enum Shift {
     Later,
 }
 
+/// The first document-related reason to keep the session open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionEndBlocker {
+    Writing,
+    Closing,
+    SaveReview,
+    NeedsConfirmation,
+}
+
 pub struct WindowSessions {
     pub(crate) workspace: Workspace<Screen>,
     pub(crate) parked: HashMap<OpenId, FileLifecycle>,
@@ -168,6 +177,33 @@ impl WindowSessions {
 
     pub fn checking_close(&self) -> bool {
         self.checking.is_some()
+    }
+
+    /// Checks this window's documents without starting a close. This may compare
+    /// text once per changed tab. The interface owns composition, pending paste,
+    /// unfinished table cell input and unsaved panel settings, so `None` alone
+    /// does not grant permission to end the session.
+    pub fn session_end_blocker(&self) -> Option<SessionEndBlocker> {
+        if self.is_terminal() {
+            return None;
+        }
+        if self.writer().is_some() {
+            return Some(SessionEndBlocker::Writing);
+        }
+        if self.checking_close()
+            || self.workspace.is_closing()
+            || self.items().any(
+                |(_, screen)| matches!(screen, Screen::Example(p) if p.pending_close().is_some()),
+            )
+        {
+            return Some(SessionEndBlocker::Closing);
+        }
+        if self.pending_review().is_some() {
+            return Some(SessionEndBlocker::SaveReview);
+        }
+        self.items()
+            .any(|(_, screen)| screen.needs_confirmation())
+            .then_some(SessionEndBlocker::NeedsConfirmation)
     }
 
     /// Retire only preflight reads, never a captured close or a live question.

@@ -85,7 +85,7 @@ pub(super) fn trace(
                 left(a).cmp(&left(b))
             })
     });
-    for pair in ends.chunks_exact(2) {
+    for pair in ends.as_chunks::<2>().0 {
         let (y, _, a) = pair[0];
         let (v, _, b) = pair[1];
         debug_assert_eq!(y, v);

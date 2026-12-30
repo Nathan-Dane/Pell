@@ -33,7 +33,7 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 | design, ui | Portable tokens and placement rules in design, GPUI composition, controls and icon shapes in the kit |
 | platform | Activation, window geometry and native capabilities |
 | appkit | macOS accessibility focus forwarding and application termination |
-| windows-caption, clipboard | Isolated native caption and plain-text clipboard bridges |
+| windows-caption, clipboard | Native caption, Windows startup dialog and plain-text clipboard bridges |
 | apps/desktop, apps/gallery | Product composition and isolated production control examples |
 | formats/core, families, adapters | Format identity, shared semantics and dialect defaults |
 
@@ -1045,9 +1045,18 @@ To enable extended captions on Windows x64 MSVC, run `./crates/platform/windows/
 in PowerShell before building. It verifies a pinned Microsoft Windows App SDK
 InteractiveExperiences package and caches build metadata under LocalAppData.
 Cargo invokes C++/WinRT from the Windows 11 SDK offline. The platform alone
-calls the caption bridge. Its separate crate denies unsafe Rust with one
-exception for declaring the C++ symbol. Arguments and results are values.
-The native side validates window thread ownership and catches exceptions. No runtime is installed by the build or the app.
+calls the caption bridge. Its C++ interface takes and returns values.
+The native side validates window thread ownership and catches exceptions.
+
+The Windows desktop reports a resource or window startup failure with a
+message from Views and exits unsuccessfully. After a window failure it
+drains document resources before reporting. The Windows bridge can call
+`MessageBoxW` even without extended captions. It rejects embedded NULs and
+keeps both terminated UTF-16 buffers alive through the synchronous call.
+The crate denies unsafe Rust except at the two foreign declarations and
+the dialog call.
+
+No runtime is installed by the build or the app.
 Windows 11 uses the installed 1.8 runtime when available. Builds without the
 metadata, machines without the runtime and unsupported backends retain system
 decorations. Verify caption hit regions, drag, Snap, resize, DPI changes,

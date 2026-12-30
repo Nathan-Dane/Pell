@@ -1,5 +1,5 @@
-//! Narrow Windows App SDK boundary. All arguments cross by value.
-//! Zero means the native frame remains in charge of the entire caption.
+//! Windows caption and startup dialog boundaries.
+//! Caption arguments cross by value. Zero leaves the native frame in charge.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct Metrics {
@@ -40,5 +40,68 @@ pub fn extend(hwnd: isize, band: Band) -> Metrics {
     {
         let _ = (hwnd, band);
         Metrics::default()
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+#[expect(
+    unsafe_code,
+    reason = "MessageBoxW uses the Win32 system ABI with HWND, two LPCWSTRs and UINT"
+)]
+unsafe extern "system" {
+    fn MessageBoxW(
+        owner: *mut std::ffi::c_void,
+        text: *const u16,
+        caption: *const u16,
+        flags: u32,
+    ) -> i32;
+}
+
+/// Show localized startup text when there is no application window.
+/// Returns false for invalid strings or if Windows cannot show the dialog.
+#[cfg(windows)]
+#[must_use]
+pub fn show_startup_error(title: &str, message: &str) -> bool {
+    const MB_OK: u32 = 0;
+    const MB_ICONERROR: u32 = 0x10;
+
+    show_with(title, message, |text, caption| {
+        #[expect(
+            unsafe_code,
+            reason = "Null owner is allowed and both terminated buffers live through the synchronous call"
+        )]
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            )
+        }
+    })
+}
+
+#[cfg(any(windows, test))]
+fn show_with(title: &str, message: &str, show: impl FnOnce(&[u16], &[u16]) -> i32) -> bool {
+    if title.contains('\0') || message.contains('\0') {
+        return false;
+    }
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let caption = wide(title);
+    let text = wide(message);
+    show(&text, &caption) != 0
+}
+
+#[test]
+fn startup_dialog_passes_complete_utf16_once_and_checks_display() {
+    assert!(show_with("Å", "📄", |text, caption| {
+        assert_eq!(text, &[0xd83d, 0xdcc4, 0]);
+        assert_eq!(caption, &[0xc5, 0]);
+        1
+    }));
+    assert!(!show_with("Title", "Message", |_, _| 0));
+    for (title, message) in [("A\0B", "C"), ("A", "B\0C")] {
+        assert!(!show_with(title, message, |_, _| panic!("invalid text")));
     }
 }

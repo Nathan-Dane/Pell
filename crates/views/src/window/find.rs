@@ -129,6 +129,9 @@ impl WindowSessions {
         episode: &Find,
         reply: FindReply,
     ) -> Result<FindReply, Rejection> {
+        if self.is_terminal() {
+            return Err(Rejection::Stale);
+        }
         let open = surface.open;
         let screen = self.find_screen(open)?;
         if screen.find_surface(open, surface.content)? != surface {

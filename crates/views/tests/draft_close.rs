@@ -1159,6 +1159,79 @@ fn system_arrivals_during_review_return_once_on_commit_or_open_here_after_cancel
 }
 
 #[test]
+fn find_replies_survive_close_review_and_cancel_but_not_window_commit() {
+    use pell_actions::{Rejection, command::DocumentPort};
+    use pell_views::{
+        presentation::find::{Case, Find, Hits, Mode},
+        surface::ContentKey,
+        window::HostInput,
+    };
+
+    let _guard = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let (store, mut w) = Store::new(|| Ok(Setting::On));
+    edit(&mut w);
+    let id = w.active_id().expect("editor");
+    let snapshot = w
+        .document_port(id, HostInput::Idle)
+        .snapshot()
+        .expect("snapshot");
+    let key = ContentKey::Session(snapshot);
+    let [during_review, after_cancel, after_commit, after_timeout] = [(); 4].map(|()| {
+        let independent = w
+            .find_search(id, key, "note", Case::Exact)
+            .expect("independent search")
+            .run(|| false)
+            .expect("independent scan")
+            .expect("completed reply");
+        let mut episode = Find::open("note").expect("native Find");
+        let native = w
+            .find_scan(id, key, &mut episode, Mode::Query)
+            .expect("native search")
+            .run(|| false)
+            .expect("native scan")
+            .expect("completed reply");
+        (independent, native, episode)
+    });
+    let deliver = |w: &WindowSessions, (independent, native, episode): (_, _, Find)| {
+        [
+            w.deliver_find(independent),
+            w.deliver_find_scan(native, &episode),
+        ]
+    };
+
+    store.check(&mut w, CloseScope::Window);
+    let (mut flow, request) = question(&mut w);
+    for reply in deliver(&w, during_review) {
+        let reply = reply.expect("Find delivery while the close question is open");
+        assert_eq!(reply.content(), key);
+        assert!(matches!(reply.hits(), Hits::Text(hits) if hits.len() == 1));
+    }
+    assert!(matches!(
+        flow.answer_leave(&mut w, request, CloseAnswer::Cancel),
+        Some(Transition::Stay)
+    ));
+    for reply in deliver(&w, after_cancel) {
+        let reply = reply.expect("Find delivery after Cancel");
+        assert_eq!(reply.content(), key);
+        assert!(matches!(reply.hits(), Hits::Text(hits) if hits.len() == 1));
+    }
+
+    store.check(&mut w, CloseScope::Window);
+    discard(&mut w);
+    assert_eq!(w.finish_close(), CloseStep::Window);
+    assert!(w.is_terminal());
+    assert_eq!(w.active_id(), Some(id));
+    for reply in deliver(&w, after_commit) {
+        assert!(matches!(reply, Err(Rejection::Stale)));
+    }
+    let deadline = w.removal_deadline().expect("deadline");
+    assert!(w.poll_removals(deadline));
+    for reply in deliver(&w, after_timeout) {
+        assert!(matches!(reply, Err(Rejection::Stale)));
+    }
+}
+
+#[test]
 fn terminal_window_refuses_input_work_and_late_results_even_after_timeout() {
     use pell_actions::{Edit, command::DocumentPort};
     use pell_views::{

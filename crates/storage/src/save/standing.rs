@@ -81,8 +81,13 @@ impl Version {
     fn keeps_metadata(&self, file: &File) -> io::Result<bool> {
         let metadata = check_document(file)?;
         #[cfg(windows)]
-        if pell_file_metadata::metadata(file)? != self.security.as_ref() {
-            return Ok(false);
+        {
+            let current = pell_file_metadata::document_metadata(file)?;
+            if current.security != self.security.as_ref()
+                || current.zone.as_deref() != self.zone.as_deref()
+            {
+                return Ok(false);
+            }
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if extended_attributes(file)? != *self.attributes {

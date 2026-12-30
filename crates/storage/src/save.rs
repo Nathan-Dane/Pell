@@ -99,6 +99,8 @@ pub struct Version {
     file: Arc<Handle>,
     #[cfg(windows)]
     security: Arc<[u8]>,
+    #[cfg(windows)]
+    zone: Option<Arc<[u8]>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     attributes: Arc<Attributes>,
     access: Access,
@@ -204,7 +206,9 @@ pub fn probe_within(path: &Path, max_bytes: usize) -> io::Result<Version> {
         settled: false,
         parent,
         #[cfg(windows)]
-        security: pell_file_metadata::metadata(captured.file.as_file())?.into(),
+        security: captured.windows.security.into(),
+        #[cfg(windows)]
+        zone: captured.windows.zone.map(Into::into),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         attributes: Arc::new(captured.attributes),
         file: Arc::new(captured.file),
@@ -951,6 +955,8 @@ struct Captured {
     bytes: Vec<u8>,
     file: Handle,
     metadata: Metadata,
+    #[cfg(windows)]
+    windows: pell_file_metadata::DocumentMetadata,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     attributes: Attributes,
 }
@@ -962,6 +968,8 @@ struct Expected<'a> {
     access: Access,
     #[cfg(windows)]
     security: &'a [u8],
+    #[cfg(windows)]
+    zone: Option<&'a [u8]>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     attributes: &'a Attributes,
     text: SaveText<'a>,
@@ -974,6 +982,8 @@ impl<'a> Expected<'a> {
             access: version.access,
             #[cfg(windows)]
             security: &version.security,
+            #[cfg(windows)]
+            zone: version.zone.as_deref(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             attributes: &version.attributes,
             text: SaveText::Flat(version.text()),
@@ -1046,7 +1056,12 @@ fn capture(
     let mut bytes = Vec::with_capacity(limit as usize);
     source.as_file().take(limit).read_to_end(&mut bytes)?;
     let current = Handle::from_file(open(false)?)?;
-    check_reopened(&source, &current, expected)?;
+    #[cfg(windows)]
+    let windows = check_reopened(&source, &current, expected)?;
+    #[cfg(not(windows))]
+    if !source.same(&current)? {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
     #[cfg(target_os = "macos")]
     let attributes = extended_attributes(source.as_file())?;
     check_parent(dir, parent)?;
@@ -1078,28 +1093,29 @@ fn capture(
             current
         },
         metadata,
+        #[cfg(windows)]
+        windows,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         attributes,
     })
 }
 
+#[cfg(windows)]
 fn check_reopened(
     source: &Handle,
     current: &Handle,
     expected: Option<&Expected<'_>>,
-) -> io::Result<()> {
+) -> io::Result<pell_file_metadata::DocumentMetadata> {
     if !source.same(current)? {
         return Err(ErrorKind::AlreadyExists.into());
     }
-    #[cfg(not(windows))]
-    let _ = expected;
-    #[cfg(windows)]
+    let metadata = pell_file_metadata::document_metadata(current.as_file())?;
     if let Some(expected) = expected
-        && pell_file_metadata::metadata(current.as_file())? != expected.security
+        && (metadata.security != expected.security || metadata.zone.as_deref() != expected.zone)
     {
         return Err(ErrorKind::AlreadyExists.into());
     }
-    Ok(())
+    Ok(metadata)
 }
 
 #[derive(PartialEq, Eq)]
@@ -1107,6 +1123,8 @@ struct StageMetadata {
     access: Access,
     #[cfg(windows)]
     security: Arc<[u8]>,
+    #[cfg(windows)]
+    zone: Option<Arc<[u8]>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     attributes: Arc<Attributes>,
 }
@@ -1127,12 +1145,25 @@ impl StageMetadata {
             &original.attributes,
             Arc::make_mut(&mut self.attributes),
         )?;
+        #[cfg(windows)]
+        if let Some(zone) = &original.zone {
+            #[cfg(test)]
+            tests::inject("write mark", writer)?;
+            let mut stream = pell_file_metadata::create_zone(writer)?;
+            stream.write_all(zone)?;
+            stream.sync_all()?;
+            self.zone = Some(Arc::clone(zone));
+        }
         preserve_permissions(writer, metadata, &mut self.access)?;
         #[cfg(test)]
         tests::inject("permissions", writer)?;
         let finished = Self::read(reader)?;
         if finished.access != original.access {
             return Err(ErrorKind::PermissionDenied.into());
+        }
+        #[cfg(windows)]
+        if finished.zone != original.zone {
+            return Err(ErrorKind::AlreadyExists.into());
         }
         #[cfg(windows)]
         if finished.security != original.security {
@@ -1157,10 +1188,14 @@ impl StageMetadata {
         file: &File,
         #[cfg(any(target_os = "linux", target_os = "macos"))] attributes: Arc<Attributes>,
     ) -> io::Result<Self> {
+        #[cfg(windows)]
+        let windows = pell_file_metadata::document_metadata(file)?;
         Ok(Self {
             access: access(&check_document(file)?),
             #[cfg(windows)]
-            security: pell_file_metadata::metadata(file)?.into(),
+            security: windows.security.into(),
+            #[cfg(windows)]
+            zone: windows.zone.map(Into::into),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             attributes,
         })
@@ -1296,18 +1331,23 @@ fn identify_stage<'a>(
     // admission. If this first read fails, we cannot prove the stage empty.
     #[cfg(target_os = "macos")]
     let attributes = Arc::new(mac_attributes(stage.as_file())?);
-    let initial = || {
+    let initial = || -> io::Result<StageMetadata> {
         #[cfg(test)]
         tests::inject("initial", stage.as_file())?;
         #[cfg(target_os = "linux")]
         check_file(stage.as_file())?;
-        StageMetadata::from_file(
+        let baseline = StageMetadata::from_file(
             stage.as_file(),
             #[cfg(target_os = "linux")]
             Arc::default(),
             #[cfg(target_os = "macos")]
             Arc::clone(&attributes),
-        )
+        )?;
+        #[cfg(windows)]
+        if baseline.zone.is_some() {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        Ok(baseline)
     };
     let discard = |baseline: Option<&StageMetadata>| {
         let _ = discard_empty(
@@ -1443,6 +1483,8 @@ fn staged_version(
         access: baseline.access,
         #[cfg(windows)]
         security: &baseline.security,
+        #[cfg(windows)]
+        zone: baseline.zone.as_deref(),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         attributes: &baseline.attributes,
         text,
@@ -1470,6 +1512,8 @@ fn staged_version(
         access: baseline.access,
         #[cfg(windows)]
         security: Arc::clone(&baseline.security),
+        #[cfg(windows)]
+        zone: baseline.zone.clone(),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         attributes: Arc::clone(&baseline.attributes),
         file: Arc::new(file),
@@ -1483,7 +1527,7 @@ mod tests {
     use pell_document::Document;
     use std::cell::Cell;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     mod download_marks {
         use super::*;
 
@@ -1507,11 +1551,29 @@ mod tests {
                 .map(|(_, bytes)| bytes.as_slice())
         }
 
+        #[cfg(windows)]
+        fn add(file: &File, bytes: &[u8]) -> io::Result<()> {
+            let mut stream = pell_file_metadata::create_zone(file)?;
+            stream.write_all(bytes)?;
+            stream.sync_all()
+        }
+
+        #[cfg(windows)]
+        fn mark(version: &Version) -> Option<&[u8]> {
+            version.zone.as_deref()
+        }
+
         #[test]
         fn save_keeps_marks_and_new_files_start_without_them() -> io::Result<()> {
             let temp = tempfile::tempdir()?;
             let dir = temp.path().canonicalize()?;
-            for bytes in [&b"\x00\xff\r\n"[..], b"", &[7; 512]] {
+            for bytes in [
+                &b"\x00\xff\r\n"[..],
+                b"",
+                &[7; 512],
+                #[cfg(windows)]
+                &[9; 16384],
+            ] {
                 let path = dir.join(format!("{}.csv", bytes.len()));
                 fs::write(&path, "old")?;
                 let file = open_regular(&path, true)?;
@@ -1554,17 +1616,42 @@ mod tests {
                 let path = dir.join("note");
                 fs::write(&path, "old")?;
                 let file = open_regular(&path, true)?;
-                if change != "added" {
-                    add(&file, b"one")?;
-                }
-                let original = probe(&path)?;
-                if change != "added" {
-                    rustix::fs::fremovexattr(&file, "user.xdg.origin.url")?;
-                }
                 let after = (change != "removed").then_some(&b"two"[..]);
-                if let Some(bytes) = after {
-                    add(&file, bytes)?;
-                }
+                #[cfg(target_os = "linux")]
+                let original = {
+                    if change != "added" {
+                        add(&file, b"one")?;
+                    }
+                    let original = probe(&path)?;
+                    if change != "added" {
+                        rustix::fs::fremovexattr(&file, "user.xdg.origin.url")?;
+                    }
+                    if let Some(bytes) = after {
+                        add(&file, bytes)?;
+                    }
+                    original
+                };
+                #[cfg(windows)]
+                let original = if change == "added" {
+                    let original = probe(&path)?;
+                    add(&file, b"two")?;
+                    original
+                } else {
+                    use std::io::Seek;
+                    let mut stream = pell_file_metadata::create_zone(&file)?;
+                    stream.write_all(b"one")?;
+                    let original = probe(&path)?;
+                    assert_eq!(mark(&original), Some(&b"one"[..]));
+                    if change == "changed" {
+                        stream.rewind()?;
+                        stream.write_all(b"two")?;
+                    } else {
+                        // Only the synthetic stream is marked for deletion.
+                        pell_file_metadata::delete_stage(&stream)?;
+                    }
+                    drop(stream);
+                    original
+                };
                 assert_eq!(recheck(&path, &original), Standing::Unknown);
                 for text in ["old", "new"] {
                     assert_eq!(
@@ -1623,6 +1710,37 @@ mod tests {
             let stage = STAGE_PATH.take();
             assert_eq!(fs::read(&stage)?, b"ours");
             assert_eq!(mark(&probe(&stage)?), Some(&b"foreign"[..]));
+            Ok(())
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_refuses_excess_streams_and_marked_locks() -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path().canonicalize()?;
+            let note = dir.join("note");
+            let original = create(&note, "old")?;
+            let lock = File::create_new(dir.join("note.lock"))?;
+            add(&lock, b"lock")?;
+            drop(lock);
+            assert!(replace_settings(&note, &original, "new").is_err());
+            assert_eq!(fs::read(&note)?, b"old");
+            for (name, size) in [("large", 16385), ("second", 1)] {
+                let path = dir.join(name);
+                fs::write(&path, "old")?;
+                let before = probe(&path)?;
+                let file = open_regular(&path, true)?;
+                add(&file, &vec![7; size])?;
+                if name == "second" {
+                    fs::write(dir.join("second:extra"), "foreign")?;
+                }
+                assert_eq!(
+                    probe(&path).expect_err("unsupported stream").kind(),
+                    ErrorKind::Unsupported
+                );
+                assert!(replace(&path, &before, "new").is_err());
+                assert_eq!(fs::read(&path)?, b"old");
+            }
             Ok(())
         }
 

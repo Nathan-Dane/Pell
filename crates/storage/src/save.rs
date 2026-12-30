@@ -1795,11 +1795,7 @@ mod tests {
     #[test]
     fn save_stage_initial_refusal_keeps_attribute_data() -> io::Result<()> {
         use rustix::fs::{XattrFlags, fgetxattr, fsetxattr};
-        for key in [
-            "user.pell.synthetic",
-            #[cfg(target_os = "macos")]
-            "com.apple.ResourceFork",
-        ] {
+        fn check_attribute(key: &str) -> io::Result<()> {
             let temp = tempfile::tempdir()?;
             let dir = temp.path().canonicalize()?;
             let stage = tempfile::Builder::new()
@@ -1821,7 +1817,12 @@ mod tests {
                 value.len()
             );
             assert_eq!(&value, b"foreign");
+            Ok(())
         }
+
+        check_attribute("user.pell.synthetic")?;
+        #[cfg(target_os = "macos")]
+        check_attribute("com.apple.ResourceFork")?;
         Ok(())
     }
 

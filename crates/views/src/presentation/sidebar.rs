@@ -1,4 +1,4 @@
-//! Drawable rows of the folder tree. They carry no path and no disk authority.
+//! Portable presentation for the Files sidebar, without disk authority.
 //! [`Browser`](crate::window::browser::Browser) owns the state behind them.
 use crate::{file_type::FileType, icon::Icon};
 use pell_actions::OpenId;
@@ -10,6 +10,8 @@ pub use pell_actions::browse::{
     BrowseError, EntryKind, FolderPage, FolderRow, FolderToken, FolderWalk, FolderWalkError,
     ListedFile,
 };
+
+pub mod naming;
 
 /// One entry in this window's tree. It survives sorting, collapsing and a
 /// refresh that still finds the same native name and kind. Never reused, not even

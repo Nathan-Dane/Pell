@@ -585,7 +585,7 @@ mod macos {
             Ok(prepared) => prepared,
             Err(refusal) => return refusal,
         };
-        let (_, _, plan, bindings) = &prepared;
+        let (_documents, _save, plan, bindings) = &prepared;
         let effect = once(|| plan.dispatch(), || plan.observe());
         finish(
             effect,

@@ -89,7 +89,7 @@ so it is never saved, counted or selected, and it disappears
 with the first character, including one still being composed.
 The note's name appears in a tab at the top of the window, even when it is the
 only one. A dot marks unsaved edits, a save Pell could not confirm or an
-[unavailable original](#save-without-losing-either-version). It can stay after
+[unavailable original](#save-and-check-for-changes). It can stay after
 Undo and while you work in another tab. Use **+** after the tabs to create
 another note or open a file. Choose **Files** at the left to
 [browse a folder](#browse-a-folder) beside the note.
@@ -140,7 +140,7 @@ followed by Save, Save As, **File details** and Close tab. Details shows the ful
 path and [what Pell knows about the file](#check-file-details). A dot on the
 icon matches the tab's dot unless an exclamation mark takes its place. That means
 Pell [found the file changed or missing on
-disk](#save-without-losing-either-version). On Windows, File is hidden in full
+disk](#save-and-check-for-changes). On Windows, File is hidden in full
 screen and when the system draws the title bar. Use **More** or **+** for Save,
 Save As and File details there. Back from the details opens the rest of the File
 menu.
@@ -160,7 +160,10 @@ Escape closes the menu and returns to More. Undo and Redo return to the text.
 You can open another file while the first loads. Keep typing or switch
 tabs and the incoming files will open in the background. Up to eight
 files can load at once. Wait for them to finish before saving or closing a tab.
-Closing the window cancels pending Opens, even if you then cancel the close.
+If you cancel a window close, Pell retries any pending requests to open the
+file you launched Pell with or files sent by the system. They open in the
+background in the order they arrived. If a file you chose in the file picker
+or the **Files** sidebar was still loading, open it again.
 You can also switch tabs during a regular save. The save stays with the
 original tab.
 
@@ -462,7 +465,7 @@ as you drag, unless row numbers are hidden. On supported Macs, the floating row
 softens the text behind it. Reduce Transparency keeps the row opaque, and
 Reduce Motion skips the lift, tilt and landing animations.
 A move changes the document. Both views share Undo, Redo and
-[Save](#save-without-losing-either-version).
+[Save](#save-and-check-for-changes).
 
 ### Style a table
 
@@ -586,7 +589,7 @@ Copy and paste use plain text where the platform supports it. Cut removes
 the selection only after Pell verifies the clipboard contents. If an
 operation is refused, check the selection and size limit before retrying.
 
-## Save without losing either version
+## Save and check for changes
 
 Use **Save** for the current destination. An untitled note needs a file name.
 Use **Save As** to choose a different destination. Picking an existing file
@@ -599,8 +602,8 @@ changed, replaced or removed the file, a message says **Changed on disk** or
 **Missing on disk**. This check only reads. Your text, Undo and unsaved edits stay
 as they were, and nothing opens or asks for an answer.
 
-There is no check while you stay in the same tab and window, and none for tabs
-in the background. A check that cannot read the file, or finds only its
+Pell does not keep checking while you work. It also checks files when you
+close a tab or window. A check that cannot read the file, or finds only its
 permissions or other metadata changed, leaves the message as it was. The message
 goes away when a later check finds the same file with the same content again. If a
 save found a change on disk, that warning stays until a save succeeds.
@@ -613,7 +616,26 @@ system picker offers **Replace**. If the name is taken, choose another one.
 Cancel keeps the draft open. Canceling a close request does not stop a write
 that has already started.
 
+If a save is interrupted, a file whose name starts with .pell-save- can stay
+beside the note. It may be hidden on macOS and Linux. It can contain note
+text. Pell never removes it later. Check it before you delete it.
+
 ### Check before closing
+
+When you close a tab, Pell checks its original file even if you made no edits.
+Closing a window includes the tabs in the background. Pell skips read-only
+inspections and notes that already need a close question. The check takes up
+to two seconds. If **Checking open files…** appears, choose **Cancel** or
+press Escape to keep everything open. Typing also stops the close.
+If you're still composing text with an input method when Pell receives Close,
+Pell keeps that text and asks you to finish entering it. A click can end the
+composition first. The text then counts as an ordinary edit.
+
+If the original changed, was replaced, went missing or could not be checked,
+Pell asks before closing. Choose **Save As** to keep a new copy, **Discard**
+to close without saving, or **Cancel** to keep all the tabs open. Pell cannot
+notice a file disappearing between its check and the close. Quitting the app
+does not run this check.
 
 If the tab still has a dot after saving or undoing your edits, check the files
 listed in the close question. Scroll long names and lists with Page Up and Page
@@ -678,9 +700,12 @@ Choosing Open for a file that is already open returns to its tab with your edits
 and Undo intact. This works after a rename and through a link to the file. It
 does not cover files that opened read-only, which are matched by their path.
 
-Save checks the destination again before replacement. Avoid simultaneous
-writes from other programs. A change between the last check and the rename
-can still race the save.
+On supported local Mac disks, if another copy of Pell is already saving
+changes to the same note, Pell says the file is in use and keeps your edits.
+
+Pell checks the file again just before it replaces it. If another program
+saves in the instant after that check, its version can be lost. Avoid saving
+the same note from two programs at the same time.
 
 ### See what differs
 

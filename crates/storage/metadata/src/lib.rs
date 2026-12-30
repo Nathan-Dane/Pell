@@ -17,4 +17,4 @@ pub use windows::identity::{
     FileIdentity, FileIdentity as FolderIdentity, identity, legacy_identity, optional_identity,
 };
 #[cfg(windows)]
-pub use windows::{create_stage, delete_stage, metadata, stage_name};
+pub use windows::{check_default_stream, create_stage, delete_stage, metadata, stage_name};

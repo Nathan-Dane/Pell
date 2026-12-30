@@ -60,6 +60,7 @@ pub(super) struct PaneState {
     // Leaving Source retires the handle even if nothing else changed.
     pub(super) active: Option<Arc<Target>>,
     pub(super) message: Option<&'static str>,
+    pub(super) refusal_serial: u64,
 }
 
 // The prefix is shared by every revision and any saved baseline. It never enters
@@ -339,6 +340,11 @@ impl EditorSession {
 }
 
 impl PaneState {
+    pub(super) fn refuse(&mut self, message: &'static str) {
+        self.refusal_serial = self.refusal_serial.wrapping_add(1);
+        self.message = Some(message);
+    }
+
     fn new(session: &EditorSession) -> Self {
         let mut pane = Self {
             opened: None,
@@ -353,6 +359,7 @@ impl PaneState {
             active: None,
             composition: None,
             message: None,
+            refusal_serial: 0,
         };
         if pane.view == PaneView::SOURCE {
             pane.refresh_target();
@@ -478,13 +485,19 @@ impl Editor {
     }
 
     pub(super) fn report_edit_failure(&mut self, error: Rejection) {
-        self.pane.message = Some(match error {
+        if let Some(message) = self.edit_failure_message(error) {
+            self.pane.refuse(message);
+        }
+    }
+
+    pub(super) fn edit_failure_message(&self, error: Rejection) -> Option<&'static str> {
+        Some(match error {
             Rejection::Busy => en::EDIT_BUSY,
             Rejection::Unavailable => en::EDIT_UNAVAILABLE,
             Rejection::TooLarge => self.session.limit_message(),
             Rejection::RawControl => en::UNSUPPORTED_CONTROL,
-            _ => return,
-        });
+            _ => return None,
+        })
     }
 
     pub fn edit(&mut self, target: EditTarget, edit: EditIntent) -> Result<EditOutcome, Rejection> {

@@ -329,3 +329,256 @@ fn table_capture_and_paused_restored_copy_keep_label_bom_and_record_endings() {
     );
     assert_eq!(fs::read(path).expect("original"), original.as_bytes());
 }
+
+#[test]
+fn undo_to_empty_retires_the_durable_draft_on_the_next_pass() {
+    let folder = Folder::new("undo");
+    let (keeper, events) = folder.keeper(|| Setting::On);
+    let mut window = WindowSessions::new_with_keeper(note(), keeper);
+    let open = window.active_id().expect("note");
+    type_text(&mut window, "temporary");
+    durable(&mut window, open, &events);
+    let Some(Screen::Example(p)) = window.active_mut() else {
+        panic!("editor")
+    };
+    p.source_command(
+        &p.source_input().expect("source"),
+        pell_views::presentation::SourceCommand::Undo,
+    )
+    .expect("undo");
+    assert!(!p.needs_confirmation());
+    for _ in 0..3 {
+        let s = status(&mut window, open);
+        let protection = attached(s);
+        assert_eq!(protection.draft, None);
+        assert!(!protection.pending && !protection.owed);
+        assert_eq!(s.wake, None);
+    }
+}
+
+fn ids(keeper: &Keeper) -> Vec<DraftIdentity> {
+    keeper
+        .list()
+        .expect("list")
+        .recv_timeout(WAIT)
+        .expect("reply")
+        .expect("listing")
+        .ids
+}
+
+fn save_as(window: &mut WindowSessions) {
+    use pell_views::{
+        operations::{FileCompletion, FileKind, FileLifecycle, PickerCompletion},
+        presentation::files::{CheckedFiles, DiskVersion},
+    };
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let source = window.file_source();
+    let picker = flow.start_picker(FileKind::SaveAs, source).expect("picker");
+    let Some(PickerCompletion::Job(job)) =
+        flow.picked(picker, source, Ok::<_, ()>(Some("renamed.txt".into())))
+    else {
+        panic!("save as")
+    };
+    let work = window.start_write(&mut flow, job).expect("admitted");
+    let mut files = Files::native(&[]);
+    files.checked = CheckedFiles::Fixture(pell_actions::files::Fixture {
+        same_destination: |a, b| Ok(a == b),
+        same_object: |_, _| Ok(false),
+        probe: |_| Err(std::io::ErrorKind::NotFound.into()),
+        replace: |_, _, _| unreachable!(),
+        create: |_, (prefix, body)| {
+            let mut text = prefix.to_owned();
+            text.extend(body.chunks(0..body.len_bytes()).expect("chunks"));
+            Ok(DiskVersion::settled_fixture(text, 1))
+        },
+    });
+    assert!(matches!(
+        window.deliver_write(&mut flow, work.execute(files)),
+        Some((_, FileCompletion::Saved))
+    ));
+    assert!(!window.active().expect("saved").needs_confirmation());
+}
+
+#[test]
+fn settled_save_as_rotates_idle_and_durable_captures_before_the_next_edit() {
+    for old in [false, true] {
+        let folder = Folder::new("rename");
+        let (keeper, events) = folder.keeper(|| Setting::On);
+        let mut window = WindowSessions::new_with_keeper(note(), keeper.clone());
+        let open = window.active_id().expect("note");
+        let previous = old.then(|| {
+            type_text(&mut window, "before");
+            durable(&mut window, open, &events)
+        });
+        save_as(&mut window);
+        // No intervening pass. This edit must reach a different capture.
+        type_text(&mut window, "after");
+        let fresh = durable(&mut window, open, &events);
+        assert_ne!(previous, Some(fresh));
+        drop(window);
+        let (reader, _) = folder.keeper(|| Setting::On);
+        wait_for(&events, || (ids(&reader) == [fresh]).then_some(()));
+        let copy = restore(&reader, fresh);
+        assert_eq!(copy.label, "renamed.txt");
+        assert_eq!(
+            Presenter::restored(copy.session)
+                .draft()
+                .expect("text")
+                .text(),
+            if old { "beforeafter" } else { "after" }
+        );
+    }
+}
+
+#[test]
+fn settled_rename_forgets_a_restored_label_still_waiting_for_admission() {
+    let folder = Folder::new("label");
+    let (writer, events) = folder.keeper(|| Setting::On);
+    let mut source = WindowSessions::new_with_keeper(note(), writer.clone());
+    let owner = source.active_id().expect("note");
+    type_text(&mut source, "old");
+    let original = durable(&mut source, owner, &events);
+    drop(source);
+    let restored = restore(&writer, original);
+    let (release, gate) = mpsc::channel();
+    let (entered, blocked) = mpsc::channel();
+    let mut first = true;
+    let (keeper, events) = folder.keeper(move || {
+        if std::mem::take(&mut first) {
+            entered.send(()).expect("entered");
+            gate.recv_timeout(WAIT).expect("release");
+        }
+        Setting::On
+    });
+    keeper.check_setting();
+    blocked.recv_timeout(WAIT).expect("stalled");
+    let mut queued = Vec::new();
+    while let Ok(reply) = keeper.list() {
+        queued.push(reply);
+    }
+    let mut window = WindowSessions::empty_with_keeper(keeper.clone());
+    let open = window.add_restored(restored);
+    assert_eq!(
+        status(&mut window, open).protection,
+        Some(Err(Unprotected::Busy))
+    );
+    save_as(&mut window);
+    type_text(&mut window, "new");
+    release.send(()).expect("release");
+    queued
+        .last()
+        .expect("queued")
+        .recv_timeout(WAIT)
+        .expect("drained")
+        .expect("listing");
+    let fresh = durable(&mut window, open, &events);
+    drop(window);
+    let (reader, _) = folder.keeper(|| Setting::On);
+    assert_eq!(restore(&reader, fresh).label, "renamed.txt");
+    assert!(ids(&reader).contains(&original));
+}
+
+#[test]
+fn replacement_retires_only_the_emptied_note() {
+    let folder = Folder::new("replace");
+    let (keeper, events) = folder.keeper(|| Setting::On);
+    let mut w = WindowSessions::new_with_keeper(note(), keeper.clone());
+    let open = w.active_id().expect("note");
+    type_text(&mut w, "keep");
+    let keep = durable(&mut w, open, &events);
+    let empty = w.replace_active(note());
+    type_text(&mut w, "temporary");
+    durable(&mut w, empty, &events);
+    let Some(Screen::Example(p)) = w.active_mut() else {
+        panic!("editor")
+    };
+    p.source_command(
+        &p.source_input().expect("input"),
+        pell_views::presentation::SourceCommand::Undo,
+    )
+    .expect("undo");
+    let path = folder.0.join("opened.txt");
+    fs::write(&path, "opened").expect("fixture");
+    w.replace_active(Files::native(&[]).open(path).expect("open").into());
+    let (reader, _) = folder.keeper(|| Setting::On);
+    wait_for(&events, || (ids(&reader) == [keep]).then_some(()));
+    assert_eq!(
+        Presenter::restored(restore(&reader, keep).session)
+            .draft()
+            .expect("bytes")
+            .text(),
+        "keep"
+    );
+}
+
+#[test]
+fn discarding_a_restored_tab_preserves_its_source_and_the_other_tab() {
+    use pell_views::{
+        CloseStep,
+        operations::{ClosePoll, CloseScope, FileLifecycle, Transition},
+        presentation::CloseAnswer,
+        window::recovery::DiscardResult,
+    };
+    let folder = Folder::new("discard-copy");
+    let (keeper, events) = folder.keeper(|| Setting::On);
+    let mut source = WindowSessions::new_with_keeper(note(), keeper.clone());
+    let owner = source.active_id().expect("owner");
+    type_text(&mut source, "original");
+    let original = durable(&mut source, owner, &events);
+    drop(source);
+    let mut w = WindowSessions::new_with_keeper(note(), keeper.clone());
+    let parked = w.active_id().expect("parked");
+    type_text(&mut w, "parked");
+    let keep = durable(&mut w, parked, &events);
+    let copy = w.add_restored(restore(&keeper, original));
+    let discarded = durable(&mut w, copy, &events);
+    let now = Instant::now();
+    let check = w.begin_close_check(CloseScope::Tab, now).expect("tab");
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
+    let Transition::Confirm(d) = w.close_decision() else {
+        panic!("question")
+    };
+    let request = d.request();
+    let mut flow = FileLifecycle::default();
+    flow.set_decision(d);
+    assert!(matches!(
+        flow.answer_leave(&mut w, request, CloseAnswer::Discard),
+        Some(Transition::Proceed(_))
+    ));
+    assert_eq!(w.finish_close(), CloseStep::Removed(copy));
+    assert_eq!(
+        wait_for(&events, || w.take_discard_result()),
+        DiscardResult::Removed
+    );
+    assert_eq!(w.take_discard_result(), None);
+    assert_eq!(durable(&mut w, parked, &events), keep);
+    drop(w);
+    let (reader, _) = folder.keeper(|| Setting::On);
+    let remaining = ids(&reader);
+    assert_eq!(remaining.len(), 2);
+    assert!(!remaining.contains(&discarded));
+    for (id, text) in [(original, "original"), (keep, "parked")] {
+        assert!(remaining.contains(&id));
+        assert_eq!(
+            Presenter::restored(restore(&reader, id).session)
+                .draft()
+                .expect("bytes")
+                .text(),
+            text
+        );
+    }
+    let mut terminal = WindowSessions::empty_with_keeper(keeper);
+    let check = terminal
+        .begin_close_check(CloseScope::Window, now)
+        .expect("window");
+    assert!(matches!(
+        terminal.poll_close_check(check, now),
+        ClosePoll::Ready
+    ));
+    assert_eq!(terminal.finish_close(), CloseStep::Window);
+    assert!(terminal.poll_removals(now));
+    terminal.add_restored(restore(&reader, original));
+    assert!(terminal.is_terminal());
+    assert!(pass(&mut terminal).is_empty());
+}

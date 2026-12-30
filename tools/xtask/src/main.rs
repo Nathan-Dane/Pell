@@ -41,8 +41,8 @@ fn run(args: &[&str]) -> Result<()> {
 fn allowed(name: &str, adapters: &HashSet<String>) -> Option<&'static str> {
     Some(match name {
         "document" | "settings" | "design" | "format-core" | "windows-caption" | "clipboard"
-        | "file-metadata" | "xtask" => "",
-        "platform" => "windows-caption clipboard",
+        | "appkit" | "file-metadata" | "xtask" => "",
+        "platform" => "windows-caption clipboard appkit",
         "navigation" => "document",
         "storage" => "document file-metadata",
         "actions" => "document storage settings",
@@ -134,7 +134,7 @@ fn check_lints(name: &str, manifest: &toml::Table, bridge_lints: &toml::Table) -
     let lints = manifest.get("lints").and_then(toml::Value::as_table);
     if !matches!(
         name,
-        "pell-clipboard" | "pell-windows-caption" | "pell-file-metadata"
+        "pell-appkit" | "pell-clipboard" | "pell-windows-caption" | "pell-file-metadata"
     ) {
         if !lints.is_some_and(|lints| {
             lints.len() == 1 && lints.get("workspace").and_then(toml::Value::as_bool) == Some(true)
@@ -585,6 +585,7 @@ fn native_bridge_lints_match_workspace() -> Result<()> {
         dbg_macro = { level = 'deny', priority = 1 }
     ";
     for name in [
+        "pell-appkit",
         "pell-clipboard",
         "pell-windows-caption",
         "pell-file-metadata",

@@ -3,6 +3,7 @@
 use crate::{CONTROL_HEIGHT, ISLAND_INSET};
 
 pub mod browser;
+pub mod find;
 pub mod menu;
 pub mod panels;
 pub mod ruler;

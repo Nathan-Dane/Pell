@@ -67,6 +67,7 @@ pub struct CloseRequest {
     // staged until the host requests the corresponding decision.
     check_reason: Option<CheckReason>,
     staged: bool,
+    offered: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +91,7 @@ impl CloseRequest {
             destination,
             check_reason: None,
             staged: false,
+            offered: false,
         }
     }
 
@@ -136,6 +138,7 @@ impl CloseRequest {
     /// Use the displayed name from `close_item`. Paths and reasons stay on the file card.
     pub fn opening_announcement(&self, name: &str, save: Option<FileCommand>) -> String {
         let choice = match save {
+            _ if self.offered => en::CHOOSE_RECOVERY,
             None => en::CHOOSE_DISCARD,
             Some(_) if !self.modified => en::CHOOSE_COPY,
             Some(FileCommand::Save) if !self.protected => en::CHOOSE_SAVE,
@@ -150,7 +153,9 @@ impl CloseRequest {
     }
 
     pub fn summary(&self, can_save: bool) -> &'static str {
-        if !self.modified {
+        if self.offered {
+            en::KEEP_RECOVERY
+        } else if !self.modified {
             en::DISCARD_DOCUMENT
         } else if can_save {
             en::LEAVE_SAVE_WARNING
@@ -227,6 +232,16 @@ impl CloseRequest {
             .collect()
     }
 
+    pub const CLOSE_ANYWAY: &str = en::CLOSE_ANYWAY;
+
+    pub(crate) fn matches_evidence(self, p: &Presenter) -> bool {
+        p.save_evidence() == Some(self.evidence)
+    }
+
+    pub fn offers_close_anyway(self) -> bool {
+        self.offered
+    }
+
     pub const CANCEL: &str = en::CANCEL;
     pub const DISCARD: &str = en::DISCARD;
     pub const FINAL_DISCARD_WARNING: &str = en::FINAL_DISCARD_WARNING;
@@ -268,6 +283,16 @@ impl Presenter {
         editor.close = Some(request);
     }
 
+    pub(crate) fn set_close_offer(&mut self, request: &mut CloseRequest, offered: bool) {
+        if let Model::Editor(e) = &mut self.0
+            && request.destination == Destination::Close
+            && e.close == Some(*request)
+        {
+            request.offered = offered;
+            e.close = Some(*request);
+        }
+    }
+
     pub(crate) fn retire_close(&mut self) {
         if let Model::Editor(editor) = &mut self.0 {
             editor.close = None;
@@ -295,6 +320,13 @@ impl Presenter {
                 CheckReason::Unknown => en::file::CLOSE_UNCHECKED,
             };
             files.push((CloseRequest::native_label(path.as_os_str()), label));
+        }
+        if request.offered
+            && !self.original_unavailable()
+            && let Some(reason) = self.disk_warning()
+            && let Some(path) = self.destination()
+        {
+            files.push((CloseRequest::native_label(path.as_os_str()), reason));
         }
         if self.original_unavailable()
             && let Some(path) = self.destination()
@@ -417,6 +449,7 @@ impl Presenter {
                 (editor.needs_confirmation() || request.check_reason.is_some()).then(|| {
                     let mut fresh = CloseRequest::new(editor, request.destination);
                     fresh.check_reason = request.check_reason;
+                    fresh.offered = request.offered;
                     fresh.protected |= fresh.check_reason.is_some();
                     fresh
                 });

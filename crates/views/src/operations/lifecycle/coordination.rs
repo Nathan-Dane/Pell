@@ -36,7 +36,6 @@ struct ListedRequest {
     target: Target,
     file: ListedFile,
     pin: Option<PinnedFile>,
-    foreground: bool,
 }
 
 impl ListedRequest {
@@ -76,6 +75,19 @@ struct Request {
     id: u64,
     path: std::path::PathBuf,
     source: ReadSource,
+    foreground: bool,
+}
+
+impl Request {
+    fn system(path: PathBuf, foreground: bool) -> Self {
+        Self {
+            listed: None,
+            id: super::next_generation(),
+            path,
+            source: ReadSource::System,
+            foreground,
+        }
+    }
 }
 
 #[must_use]
@@ -130,6 +142,9 @@ impl WindowSessions {
         flow: &mut FileLifecycle,
         job: FileJob,
     ) -> Result<WriteWork, FileError> {
+        if self.is_terminal() {
+            return Err(FileError::Stale);
+        }
         let JobOperation::Write(write) = &job.operation else {
             return Err(FileError::Stale);
         };
@@ -150,7 +165,8 @@ impl WindowSessions {
         if self.holds_review(owner) || !self.workspace.reserve_write(job.id) {
             return Err(flow.refuse(FileError::Busy));
         }
-        self.checking = None;
+        self.cancel_close_check();
+        self.abort_close_wait();
         self.rechecks.retire(owner);
         Ok(WriteWork {
             job,
@@ -164,6 +180,9 @@ impl WindowSessions {
         flow: &mut FileLifecycle,
         delivery: FileDelivery,
     ) -> Option<(OpenId, FileCompletion)> {
+        if self.is_terminal() {
+            return None;
+        }
         if flow.generation != delivery.id || delivery.kind() == FileKind::Open {
             return None;
         }
@@ -177,17 +196,44 @@ impl WindowSessions {
             *flow = FileLifecycle::default();
             return None;
         };
-        let deciding = flow.decision().is_some();
+        let previous = flow.decision().map(Decision::request);
+        let copying_conflict = delivery.kind() == FileKind::SaveAs
+            && (presenter.original_conflict() || delivery.found_missing_original());
+        let previous_name = (delivery.kind() == FileKind::SaveAs).then(|| {
+            presenter
+                .destination()
+                .and_then(std::path::Path::file_name)
+                .map(ToOwned::to_owned)
+        });
         let result = flow.deliver_document(delivery, presenter)?;
+        let renamed = previous_name.is_some_and(|old| {
+            presenter.held_file().is_some_and(|(path, version)| {
+                version.is_settled() && old.as_deref() != path.file_name()
+            })
+        });
         if matches!(
             result,
             FileCompletion::Proceed(crate::operations::Continuation::Close)
         ) && let Some((snapshot, evidence, _)) = presenter.close_state()
         {
             self.workspace.accept_close(snapshot, evidence, false);
-        } else if deciding && flow.decision().is_none() && matches!(result, FileCompletion::Failed)
+        }
+        // Keep the walk's protection through the receipt, even when a
+        // failed save below ends the attempt.
+        self.refresh_written_draft(owner, renamed);
+        if previous.is_some()
+            && flow.decision().is_none()
+            && matches!(result, FileCompletion::Failed)
         {
             self.end_attempt(flow);
+        }
+        if let Some(previous) = previous
+            && Some(owner) == active
+        {
+            if copying_conflict && matches!(result, FileCompletion::Saved) {
+                self.withhold_copies(std::iter::once(owner));
+            }
+            self.renew_after_save(flow, previous, std::time::Instant::now());
         }
         if Some(owner) != active && matches!(result, FileCompletion::Failed) {
             self.parked.insert(owner, std::mem::take(flow));
@@ -203,7 +249,7 @@ impl WindowSessions {
         job: FileJob,
     ) -> Result<OpenWork, FileError> {
         let work = self.start_open(flow, job)?;
-        self.system.first = Some(work.request.id);
+        self.system.first = Some((work.request.id, work.request.path.clone()));
         Ok(work)
     }
 
@@ -212,6 +258,9 @@ impl WindowSessions {
         flow: &mut FileLifecycle,
         job: FileJob,
     ) -> Result<OpenWork, FileError> {
+        if self.is_terminal() {
+            return Err(FileError::Stale);
+        }
         if !flow.working_on(&job, FileKind::Open) || flow.decision.is_some() {
             return Err(FileError::Stale);
         }
@@ -225,6 +274,7 @@ impl WindowSessions {
         let request = Request {
             listed: None,
             id: job.id,
+            foreground: true,
             path: job.path,
             source,
         };
@@ -256,6 +306,9 @@ impl WindowSessions {
         target: &Target,
         focus: bool,
     ) -> Result<OpenWork, FileError> {
+        if self.is_terminal() {
+            return Err(FileError::Stale);
+        }
         let file = self
             .browser()
             .resolve_file(target)
@@ -273,8 +326,8 @@ impl WindowSessions {
                 target: *target,
                 file,
                 pin: None,
-                foreground: focus,
             })),
+            foreground: focus,
         };
         if focus {
             self.system.yield_focus();
@@ -283,11 +336,14 @@ impl WindowSessions {
     }
 
     fn reserve_read(&mut self, request: Request) -> Result<OpenWork, Request> {
-        let foreground = request.listed.as_ref().is_none_or(|r| r.foreground);
-        if !self.workspace.reserve_read(request.id, foreground) {
+        if self.is_terminal() {
             return Err(request);
         }
-        self.checking = None;
+        self.abort_close_wait();
+        if !self.workspace.reserve_read(request.id, request.foreground) {
+            return Err(request);
+        }
+        self.cancel_close_check();
         Ok(OpenWork {
             request,
             targets: self.targets(),
@@ -297,7 +353,7 @@ impl WindowSessions {
 
     /// The worker stopped without a reply, including a failed thread start.
     pub fn fail_open(&mut self, generation: u64, path: std::path::PathBuf) -> OpenResult {
-        self.system.settle_first(generation);
+        self.system.retire_open(generation);
         let result = match self.workspace.resolve_open(generation, false) {
             Some(_) => OpenResult::Failed(path, FileError::Read),
             None => OpenResult::Ignore,
@@ -327,9 +383,7 @@ impl WindowSessions {
             && let Some(listed) = request.listed.take()
         {
             let current = self.browser().current_location(listed.target);
-            eligible = listed.foreground
-                && current
-                && self.browser().resolve_file(&listed.target).is_some();
+            eligible = current && self.browser().resolve_file(&listed.target).is_some();
             if let Some(pin) = listed.pin {
                 self.browser_mut().release(pin);
             }
@@ -361,6 +415,7 @@ impl WindowSessions {
         let current = self.file_source();
         let focus =
             focus
+                && request.foreground
                 && eligible
                 && match request.source {
                     ReadSource::System => {
@@ -448,19 +503,52 @@ impl FileLifecycle {
     }
 }
 
+struct RunningOpen {
+    id: u64,
+    path: PathBuf,
+    reply: Option<OpenReply>,
+}
+
 /// Only admitted requests can hold a document. Keep their order through
 /// ownership retries even if the last worker finishes first.
 #[derive(Default)]
 pub(crate) struct SystemOpens {
-    first: Option<u64>,
+    // The launch worker or a queued file handed off to the opening screen.
+    first: Option<(u64, PathBuf)>,
+    retained: Vec<PathBuf>,
     waiting: VecDeque<Request>,
     focus: Option<(u64, ReadSource)>,
-    running: VecDeque<(u64, Option<OpenReply>)>,
+    running: VecDeque<RunningOpen>,
 }
 
 impl SystemOpens {
-    pub(crate) fn settle_first(&mut self, id: u64) {
-        if self.first == Some(id) {
+    pub(crate) fn restore_paths(&mut self) {
+        for path in self.retained.drain(..).rev() {
+            self.waiting.push_front(Request::system(path, false));
+        }
+    }
+
+    pub(crate) fn commit_window_close(&mut self) {
+        self.retained.clear();
+    }
+
+    /// Return whether the worker already delivered its reply. A cancelled
+    /// worker still in flight must release its own slot when it answers.
+    pub(crate) fn retire_open(&mut self, id: u64) -> bool {
+        self.settle_first(id);
+        if self.focus.as_ref().is_some_and(|(key, _)| *key == id) {
+            self.yield_focus();
+        }
+        let Some(index) = self.running.iter().position(|open| open.id == id) else {
+            return false;
+        };
+        self.running
+            .remove(index)
+            .is_some_and(|open| open.reply.is_some())
+    }
+
+    fn settle_first(&mut self, id: u64) {
+        if matches!(self.first, Some((generation, _)) if generation == id) {
             self.first = None;
         }
     }
@@ -479,7 +567,10 @@ impl WindowSessions {
         request: CloseRequest,
         answer: CloseAnswer,
     ) -> Transition {
-        let Some(Screen::Example(presenter)) = self.active_mut() else {
+        if self.is_terminal() || self.checking_close() || self.waiting_for_copy() {
+            return Transition::Confirm(decision);
+        }
+        let Some(Screen::Example(presenter)) = self.workspace.active_mut() else {
             return Transition::Confirm(decision);
         };
         let transition = decision.answer(presenter, request, answer);
@@ -499,32 +590,52 @@ impl WindowSessions {
         transition
     }
 
+    /// Check is_terminal before passing any paths by value. Route the entire
+    /// batch to another window if terminal, including paths after a refusal.
     /// Capture focus eligibility at intake, before waiting for a write,
     /// close decision or worker slot. No picker or save state is changed.
     #[must_use]
     pub fn queue_system_open(&mut self, path: PathBuf) -> bool {
-        if self.system.waiting.len() >= 1024 {
+        // Reserve room for cancellation. At most eight previously admitted
+        // reads can put the restored queue above the waiting limit.
+        if self.is_terminal() || self.system.waiting.len() + self.system.retained.len() >= 1024 {
             return false;
         }
-        self.checking = None;
+        self.abort_close_wait();
+        self.cancel_close_check();
         self.yield_focus();
         let origin = self.focus_origin();
-        let id = super::next_generation();
-        self.system.focus = origin.map(|origin| (id, origin));
-        self.system.waiting.push_back(Request {
-            id,
-            path,
-            listed: None,
-            source: ReadSource::System,
-        });
+        let request = Request::system(path, true);
+        self.system.focus = origin.map(|origin| (request.id, origin));
+        self.system.waiting.push_back(request);
         true
     }
 
+    /// Hand back arrivals during the walk once, in intake order. Earlier
+    /// reads and queued paths were abandoned when the close was admitted.
+    pub fn take_terminal_paths(&mut self) -> Vec<PathBuf> {
+        if !self.is_terminal() {
+            return Vec::new();
+        }
+        self.system
+            .waiting
+            .drain(..)
+            .map(|request| request.path)
+            .collect()
+    }
+
     pub fn start_system_open(&mut self) -> Option<OpenWork> {
+        if self.is_terminal() || !self.system.retained.is_empty() {
+            return None;
+        }
         let request = self.system.waiting.pop_front()?;
         match self.reserve_read(request) {
             Ok(work) => {
-                self.system.running.push_back((work.request.id, None));
+                self.system.running.push_back(RunningOpen {
+                    id: work.request.id,
+                    path: work.request.path.clone(),
+                    reply: None,
+                });
                 Some(work)
             }
             Err(request) => {
@@ -538,26 +649,32 @@ impl WindowSessions {
     /// here and let late ones release their own slots through finish_open.
     /// After Cancel they must not hold up the next ordered delivery.
     pub(crate) fn retire_system_reads(&mut self) {
-        self.system.waiting.clear();
-        self.system.first = None;
-        self.system.yield_focus();
-        for (generation, reply) in self.system.running.drain(..) {
-            if reply.is_some() {
-                let retired = self.workspace.resolve_open(generation, false);
+        let system = &mut self.system;
+        system.yield_focus();
+        if let Some((_, path)) = system.first.take() {
+            system.retained.push(path);
+        }
+        for running in system.running.drain(..) {
+            system.retained.push(running.path);
+            if running.reply.is_some() {
+                let retired = self.workspace.resolve_open(running.id, false);
                 debug_assert!(retired.is_none());
             }
         }
+        system
+            .retained
+            .extend(system.waiting.drain(..).map(|request| request.path));
     }
 
     /// Picker and first-launch replies stay on their original routes.
     pub fn stage_system_reply(&mut self, reply: OpenReply) -> Option<OpenReply> {
-        if let Some((_, slot)) = self
+        if let Some(running) = self
             .system
             .running
             .iter_mut()
-            .find(|(id, _)| *id == reply.generation())
+            .find(|running| running.id == reply.generation())
         {
-            *slot = Some(reply);
+            running.reply = Some(reply);
             None
         } else {
             Some(reply)
@@ -570,10 +687,10 @@ impl WindowSessions {
         if self.system.first.is_some() || self.active().is_some() {
             return None;
         }
-        let (id, slot) = self.system.running.front_mut()?;
-        let reply = slot.take_if(|reply| reply.succeeded())?;
-        self.system.first = Some(*id);
-        self.system.running.pop_front();
+        let running = self.system.running.front_mut()?;
+        let reply = running.reply.take_if(|reply| reply.succeeded())?;
+        let running = self.system.running.pop_front()?;
+        self.system.first = Some((running.id, running.path));
         self.system.yield_focus();
         Some(reply)
     }
@@ -582,19 +699,11 @@ impl WindowSessions {
         if self.system.first.is_some() {
             return None;
         }
-        let reply = self.system.running.front_mut()?.1.take()?;
+        let reply = self.system.running.front_mut()?.reply.take()?;
         let generation = reply.generation();
         let result = self.finish_open(reply);
         if !matches!(result, OpenResult::Retry(_)) {
-            self.system.running.pop_front();
-            if self
-                .system
-                .focus
-                .as_ref()
-                .is_some_and(|(id, _)| *id == generation)
-            {
-                self.system.yield_focus();
-            }
+            self.system.retire_open(generation);
         }
         Some((generation, result))
     }

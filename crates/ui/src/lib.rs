@@ -48,11 +48,13 @@ use controls::{
 };
 use gpui::{Context, Div, FocusHandle, Render, Role, Stateful, Window, div, prelude::*, px, rgb};
 use pell_design::appearance::{BorderPolicy, ColorScheme, Theme};
+use pell_views::window::recovery::{DraftPass, DraftStatus, DraftWake};
 use pell_views::{
     preferences::{Settings, SystemContrast, ThemeChoice},
     presentation::{Content, Control, Inspection, Intent, Presentation, Presenter},
     window::{Screen, WindowSessions},
 };
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
@@ -85,6 +87,49 @@ impl std::ops::Deref for Palette {
     fn deref(&self) -> &Self::Target {
         &self.colors
     }
+}
+
+// AppKit requires the process main thread. Run one window per invocation.
+#[cfg(feature = "native-checks")]
+#[doc(hidden)]
+pub fn native_check(name: &str) {
+    type Check = fn(&'static str);
+    let checks: [(&'static str, Check); 3] = [
+        (
+            "close_host_wakes_and_observes_occluded_controls",
+            desktop::close_host_wakes_and_observes_occluded_controls,
+        ),
+        (
+            "composing_source_survives_close_until_unmark_before_x",
+            editor::composing_source_survives_close_until_unmark_before_x,
+        ),
+        (
+            "composing_cell_survives_close_until_unmark_before_x",
+            field::composing_cell_survives_close_until_unmark_before_x,
+        ),
+    ];
+    let Some((name, run)) = checks.into_iter().find(|(candidate, _)| *candidate == name) else {
+        for (candidate, _) in checks {
+            eprintln!("{candidate}");
+        }
+        std::process::exit(2);
+    };
+    // Panics in callbacks and detached tasks must fail the whole check.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        std::process::exit(1);
+    }));
+    run(name);
+}
+
+#[cfg(feature = "native-checks")]
+fn native_pass(name: &str) {
+    use std::io::Write;
+    // AppKit can terminate the process inside quit without returning to main.
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "PASS {name}").expect("write native check result");
+    out.flush().expect("flush native check result");
 }
 
 pub fn run(presenter: Presenter) {
@@ -171,6 +216,13 @@ pub fn desktop(
 fn desktop_start(
     initial: Option<FileLaunch>,
 ) -> (&'static str, WindowSessions, Option<launch::Pending>) {
+    desktop_start_with(initial, WindowSessions::new)
+}
+
+fn desktop_start_with(
+    initial: Option<FileLaunch>,
+    untitled: impl FnOnce(Screen) -> WindowSessions,
+) -> (&'static str, WindowSessions, Option<launch::Pending>) {
     if let Some(initial) = initial {
         return (
             pell_views::presentation::files::labels::EMPTY_WINDOW,
@@ -181,7 +233,7 @@ fn desktop_start(
     let presenter = Presenter::untitled();
     (
         presenter.title(),
-        WindowSessions::new(Screen::Example(presenter)),
+        untitled(Screen::Example(presenter)),
         None,
     )
 }
@@ -201,6 +253,16 @@ fn build_host(
     sessions: WindowSessions,
     desktop: Option<(Files, Option<launch::Pending>)>,
     scene: Option<GalleryScene>,
+) -> impl FnOnce(&mut Window, &mut Context<Host>) -> Host {
+    build_host_with_drafts(title, sessions, desktop, scene, None)
+}
+
+fn build_host_with_drafts(
+    title: &'static str,
+    sessions: WindowSessions,
+    desktop: Option<(Files, Option<launch::Pending>)>,
+    scene: Option<GalleryScene>,
+    signals: Option<launch::DraftSignals>,
 ) -> impl FnOnce(&mut Window, &mut Context<Host>) -> Host {
     let (files, initial) = desktop.map_or((None, None), |(files, pending)| (Some(files), pending));
     move |window, cx| {
@@ -228,6 +290,14 @@ fn build_host(
         cx.observe_window_activation(window, |host, window, cx| {
             if !window.is_window_active() {
                 host.sidebar.deactivate_files();
+                #[cfg(target_os = "macos")]
+                host.tabs.record_move(None);
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(dialog) = &mut host.dialog
+                && dialog.speech.needs_active_paint(window.is_window_active())
+            {
+                cx.notify();
             }
             host.restore_focus(window, cx);
             if window.is_window_active() && !host.table_gallery {
@@ -237,6 +307,7 @@ fn build_host(
                 }
                 host.sessions.window_returned();
                 host.recheck_file(cx);
+                host.sessions.check_draft_setting();
             }
         })
         .detach();
@@ -292,6 +363,7 @@ fn build_host(
             focus,
             grid_focus,
             sessions,
+            drafts: None,
             opening: None,
             native_events: None,
             launch_delivery: None,
@@ -304,12 +376,23 @@ fn build_host(
         if host.table_gallery {
             return host;
         }
+        if let Some(signals) = signals {
+            host.listen_for_drafts(signals, window, cx);
+        }
         if let Some(Screen::Example(presenter)) = host.sessions.active_mut()
             && let Some(decision) = pell_views::operations::Decision::at_launch(presenter)
         {
-            // The supplied presenter may already be waiting to close.
-            host.sessions.begin_window_close();
-            host.show_confirmation(decision, window, cx);
+            if decision.is_replacement() {
+                host.show_confirmation(decision, window, cx);
+            } else {
+                // A supplied question has no owning window walk. Retire only
+                // that request before checking the newly mounted window.
+                let _ = presenter.answer_close(
+                    &decision.request(),
+                    pell_views::presentation::CloseAnswer::Cancel,
+                );
+                host.request_close(window, cx);
+            }
         } else if matches!(host.sessions.active(), Some(Screen::Example(presenter)) if presenter.source_capture().is_some())
         {
             host.focus_editor(window, cx);
@@ -333,6 +416,83 @@ type ControlId = (&'static str, usize);
 struct HeaderControls {
     plus: Option<gpui::AnyElement>,
     file: Option<gpui::AnyElement>,
+}
+
+// AccessKit posts live values before focus in the same update. Finish the
+// first frame before allowing time for the follow-up native focus update.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct Polite(std::rc::Rc<std::cell::Cell<Speech>>);
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Speech {
+    #[default]
+    New,
+    Waiting,
+    Ready,
+    Retired,
+}
+
+#[cfg(target_os = "macos")]
+impl Polite {
+    // Only the mounted question or latest move owns the state. A timer
+    // left behind by a replacement cannot publish into its successor.
+    fn begin(&self) -> Option<impl FnOnce() -> bool + use<>> {
+        if self.0.get() != Speech::New {
+            return None;
+        }
+        self.0.set(Speech::Waiting);
+        let pending = std::rc::Rc::downgrade(&self.0);
+        Some(move || {
+            let Some(state) = pending.upgrade() else {
+                return false;
+            };
+            if state.get() != Speech::Waiting {
+                return false;
+            }
+            state.set(Speech::Ready);
+            true
+        })
+    }
+
+    fn defer(&self, window: &Window, cx: &Context<Host>) {
+        let Some(pending) = self.begin() else { return };
+        let host = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    if pending() {
+                        let _ = host.update(cx, |_, cx| cx.notify());
+                    }
+                })
+                .detach();
+        });
+    }
+
+    // An inactive window may never paint. Drop the old cell on deactivation
+    // so even a timer firing after reactivation cannot shorten the new wait.
+    fn needs_active_paint(&mut self, active: bool) -> bool {
+        if !active && matches!(self.0.get(), Speech::Waiting | Speech::Ready) {
+            *self = Self::default();
+        }
+        active && self.0.get() == Speech::New
+    }
+
+    fn take(&self) -> bool {
+        if self.0.get() != Speech::Ready {
+            return false;
+        }
+        self.retire();
+        true
+    }
+
+    fn retire(&self) {
+        self.0.set(Speech::Retired);
+    }
 }
 
 struct Host {
@@ -383,8 +543,222 @@ struct Host {
     focus: FocusHandle,
     /// Owns the open documents, their file work and any pending close.
     sessions: WindowSessions,
+    drafts: Option<Box<Drafts>>,
     editor: editor::Editor,
     scroll: gpui::ScrollHandle,
+}
+
+struct Drafts {
+    _listener: gpui::Task<()>,
+    turn: Option<gpui::Task<()>>,
+    timer: Option<gpui::Task<()>>,
+    schedule: DraftSchedule,
+}
+
+#[derive(Default)]
+struct DraftSchedule {
+    attempt: Option<pell_views::operations::CloseCheck>,
+    pass: Option<DraftPass>,
+    requested: bool,
+    retry: Option<Instant>,
+    capacity: Option<Instant>,
+    needs_capacity: bool,
+    timer_id: u64,
+    due: Option<Instant>,
+}
+
+impl DraftSchedule {
+    fn request(&mut self, restart: bool) {
+        if restart {
+            self.pass = None;
+        }
+        self.requested = true;
+    }
+
+    fn observe_edit(&mut self, sessions: &mut WindowSessions) {
+        if sessions.take_draft_edit() {
+            self.request(false);
+        }
+    }
+
+    fn observe_close(&mut self, sessions: &WindowSessions) {
+        let current = sessions.draft_close_check();
+        if self.attempt.is_some() && self.attempt != current {
+            self.request(true);
+        }
+        self.attempt = current;
+    }
+
+    // Keep an outstanding capacity deadline across overlapping passes. A
+    // stream of unrelated notifications must not postpone it indefinitely.
+    fn record(&mut self, wake: Option<DraftWake>, now: Instant) {
+        let at = match wake {
+            Some(DraftWake::RetryAt(at)) => at,
+            Some(DraftWake::Capacity) => {
+                self.needs_capacity = true;
+                *self.capacity.get_or_insert(now + Duration::from_secs(1))
+            }
+            Some(DraftWake::Keeper) | None => return,
+        };
+        self.retry = Some(self.retry.map_or(at, |old| old.min(at)));
+    }
+
+    fn fire(&mut self, id: u64, now: Instant) -> bool {
+        if self.timer_id != id || self.due.is_none_or(|at| now < at) {
+            return false;
+        }
+        self.due = None;
+        if self.capacity.is_some_and(|at| at <= now) {
+            self.capacity = None;
+        }
+        self.request(false);
+        true
+    }
+
+    fn finish_pass(&mut self) {
+        self.pass = None;
+        if !self.needs_capacity {
+            self.capacity = None;
+        }
+        self.due = self.retry;
+        self.timer_id += 1;
+    }
+
+    fn advance(&mut self, sessions: &mut WindowSessions) -> Option<DraftStatus> {
+        let pass = self.pass.get_or_insert_with(|| {
+            self.requested = false;
+            self.retry = None;
+            self.needs_capacity = false;
+            sessions.draft_pass()
+        });
+        if let Some(status) = sessions.refresh_draft(pass) {
+            self.record(status.wake, Instant::now());
+            Some(status)
+        } else {
+            self.finish_pass();
+            None
+        }
+    }
+}
+
+impl Host {
+    fn listen_for_drafts(
+        &mut self,
+        mut signals: launch::DraftSignals,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let listener = cx.spawn_in(window, async move |host, cx| {
+            loop {
+                signals.receive().await;
+                if host
+                    .update_in(cx, |host, window, cx| {
+                        if host.sessions.is_terminal() {
+                            host.drafts = None;
+                            return;
+                        }
+                        if let Some(check) =
+                            host.tabs.checking.as_ref().map(|pending| pending.check)
+                            && host.checking_close(cx)
+                            && host.sessions.draft_close_check() == Some(check)
+                        {
+                            host.poll_close(check, window, cx);
+                        }
+                        host.request_drafts(cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.drafts = Some(Box::new(Drafts {
+            _listener: listener,
+            turn: None,
+            timer: None,
+            schedule: DraftSchedule::default(),
+        }));
+        cx.observe_self(Host::observe_draft_edit).detach();
+        self.restart_drafts(cx);
+    }
+
+    // A large edit can miss checkpoint admission without sending a message
+    // to the Keeper. Observe revisions independently of its notifications.
+    fn observe_draft_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(drafts) = &mut self.drafts {
+            drafts.schedule.observe_edit(&mut self.sessions);
+            self.schedule_draft_turn(cx);
+        }
+    }
+
+    fn request_drafts(&mut self, cx: &mut Context<Self>) {
+        if let Some(drafts) = &mut self.drafts {
+            drafts.schedule.request(false);
+            self.schedule_draft_turn(cx);
+        }
+    }
+
+    fn restart_drafts(&mut self, cx: &mut Context<Self>) {
+        if let Some(drafts) = &mut self.drafts {
+            self.sessions.take_draft_edit();
+            drafts.schedule.request(true);
+            drafts.schedule.attempt = self.sessions.draft_close_check();
+            self.schedule_draft_turn(cx);
+        }
+    }
+
+    fn observe_draft_close(&mut self, cx: &mut Context<Self>) {
+        if let Some(drafts) = &mut self.drafts {
+            drafts.schedule.observe_close(&self.sessions);
+            self.schedule_draft_turn(cx);
+        }
+    }
+
+    fn schedule_draft_turn(&mut self, cx: &mut Context<Self>) {
+        if self.sessions.is_terminal() {
+            self.drafts = None;
+            return;
+        }
+        let Some(drafts) = &mut self.drafts else {
+            return;
+        };
+        if drafts.turn.is_none() && (drafts.schedule.pass.is_some() || drafts.schedule.requested) {
+            drafts.turn = Some(cx.spawn(async move |host, cx| {
+                let _ = host.update(cx, |host, cx| host.draft_turn(cx));
+            }));
+        }
+    }
+
+    fn draft_turn(&mut self, cx: &mut Context<Self>) {
+        if self.sessions.is_terminal() {
+            self.drafts = None;
+            return;
+        }
+        let Some(drafts) = &mut self.drafts else {
+            return;
+        };
+        drafts.turn = None;
+        if drafts.schedule.advance(&mut self.sessions).is_none() {
+            let id = drafts.schedule.timer_id;
+            drafts.timer = drafts.schedule.due.map(|at| {
+                let executor = cx.background_executor().clone();
+                cx.spawn(async move |host, cx| {
+                    while let Some(left) = at.checked_duration_since(Instant::now()) {
+                        executor.timer(left.max(Duration::from_millis(1))).await;
+                    }
+                    let _ = host.update(cx, |host, cx| {
+                        if let Some(drafts) = &mut host.drafts
+                            && drafts.schedule.fire(id, Instant::now())
+                        {
+                            drafts.timer = None;
+                            host.schedule_draft_turn(cx);
+                        }
+                    });
+                })
+            });
+        }
+        self.schedule_draft_turn(cx);
+    }
 }
 
 impl Host {
@@ -747,6 +1121,8 @@ impl Render for Host {
         }
         let workspace_gallery = self.showing_workspace();
         let (body, p, workspace_decision) = if self.settings_open() {
+            #[cfg(target_os = "macos")]
+            self.tabs.record_move(None);
             let p = self.apply_appearance(window);
             let (layer, backdrop) = self.settings_layers(p, window, cx);
             (backdrop, p, Some(layer))
@@ -762,7 +1138,19 @@ impl Render for Host {
             let (body, p) = self.content(window, cx);
             (body, p, None)
         };
-        let (interactive, backdrop) = if let Some(review) = self.save_review(p, window, cx) {
+        let review = self.save_review(p, window, cx);
+        #[cfg(target_os = "macos")]
+        {
+            let busy = self.leave_actions_locked();
+            if let Some(dialog) = &mut self.dialog {
+                if review.is_some() || busy {
+                    dialog.speech.retire();
+                } else if dialog.speech.needs_active_paint(window.is_window_active()) {
+                    dialog.speech.defer(window, cx);
+                }
+            }
+        }
+        let (interactive, backdrop) = if let Some(review) = review {
             (review, Some(body))
         } else if let Some(dialog) = &self.dialog {
             (self.confirm_close(p, dialog, window, cx), Some(body))
@@ -780,7 +1168,11 @@ impl Render for Host {
             (body, None)
         };
         let content = pointer_focus(interactive, cx)
+            .child(desktop::check_pointer_activity(cx))
             .capture_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
+                if host.check_key_activity(event, window, cx) {
+                    return;
+                }
                 host.settings_key(event, window, cx);
                 if let Some(request) = &mut host.opening {
                     request.key_down();
@@ -1090,6 +1482,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_check(cx);
         if self.dialog.is_some() || self.control_blocked(intent) || self.showing_pattern() {
             return;
         }
@@ -1116,6 +1509,7 @@ impl Host {
                 window.set_window_title(&self.last_title);
                 // The copy has no disk identity. Retire work for the inspection.
                 self.sessions.replace_active(Screen::Example(presenter));
+                self.restart_drafts(cx);
                 self.focus_editor(window, cx);
             } else if inspection::navigate(session, intent) {
                 // Both navigation buttons are unavailable while the page loads.

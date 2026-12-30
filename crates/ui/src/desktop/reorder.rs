@@ -1,6 +1,6 @@
 //! Moving the header's tabs by keyboard and pointer. `WindowSessions` owns the
 //! order. This names the tabs involved, then keeps focus and reports the result.
-use super::{MAX_TAB, TAB_PADDING, TAB_TITLE_SIZE};
+use super::{MAX_TAB, TAB_PADDING, TAB_TITLE_SIZE, Tabs};
 use crate::{ButtonKind, Host, Palette, island, surfaces};
 use gpui::{
     App, Context, Div, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -315,14 +315,16 @@ impl Host {
     }
 
     fn tab_moved(&mut self, id: OpenId, cx: &mut Context<Self>) {
+        self.restart_drafts(cx);
         // Pending presses name a position, which may now hold another tab.
         self.tabs.epoch += 1;
         self.modal_press = None;
         let tabs = self.shell_tabs();
-        self.tabs.moved = tabs
+        let moved = tabs
             .iter()
             .position(|face| face.tab.id == id)
             .map(|at| text::moved_tab(&tabs[at].title, at + 1, tabs.len()).into());
+        self.tabs.record_move(moved);
         cx.notify();
     }
 
@@ -348,20 +350,156 @@ impl Host {
             .values()
             .any(|focus| focus.is_focused(window))
     }
+}
 
-    /// Mounted before the first move so that screen readers hear each change.
-    pub(super) fn move_status(&self) -> Stateful<Div> {
-        div()
-            .id("tab-move-status")
-            .role(Role::Status)
-            .when_some(self.tabs.moved.clone(), |el, moved| el.aria_label(moved))
-            .a11y_synthetic_children(|b| b.parent_node().set_live(gpui::accesskit::Live::Polite))
+impl Tabs {
+    pub(crate) fn record_move(&mut self, moved: Option<SharedString>) {
+        #[cfg(target_os = "macos")]
+        {
+            self.pending_move = moved.as_ref().map(|_| (self.epoch, Default::default()));
+        }
+        self.moved = moved;
     }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn settle_move(&mut self, live: bool, window: &Window, cx: &Context<Host>) {
+        if !live {
+            self.record_move(None);
+        } else if let Some((_, speech)) = &self.pending_move {
+            speech.defer(window, cx);
+        }
+    }
+
+    /// Keep the status mounted whenever the header is accessible.
+    pub(super) fn move_status(&mut self, passive: bool) -> Option<Stateful<Div>> {
+        if passive {
+            // VoiceOver announces an old live value again when the status remounts.
+            if cfg!(target_os = "macos") {
+                self.record_move(None);
+            }
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some((epoch, speech)) = &self.pending_move {
+            if *epoch != self.epoch {
+                self.record_move(None);
+            } else if speech.take() {
+                self.pending_move = None;
+            } else {
+                return Some(tab_move_status(None));
+            }
+        }
+        Some(tab_move_status(self.moved.clone()))
+    }
+}
+
+fn tab_move_status(moved: Option<SharedString>) -> Stateful<Div> {
+    div()
+        .id("tab-move-status")
+        .role(Role::Status)
+        .when_some(moved, |el, moved| {
+            if cfg!(target_os = "macos") {
+                el.aria_value(moved)
+            } else {
+                el.aria_label(moved)
+            }
+        })
+        .a11y_synthetic_children(|b| polite_move(b.parent_node()))
+}
+
+fn polite_move(node: &mut gpui::accesskit::Node) {
+    node.set_live(gpui::accesskit::Live::Polite);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_move_status_changes_only_with_the_result() {
+        use gpui::{
+            Element,
+            accesskit::{Live, Node},
+        };
+        let render = |position: Option<usize>| {
+            let moved = position.map(|at| text::moved_tab("Note", at, 3));
+            let face = tab_move_status(moved.clone().map(Into::into));
+            assert_eq!(face.a11y_role(), Some(Role::Status));
+            let mut node = Node::new(Role::Status);
+            face.write_a11y_info(&mut node);
+            polite_move(&mut node);
+            assert_eq!(node.live(), Some(Live::Polite));
+            let mac = cfg!(target_os = "macos");
+            assert_eq!(node.value(), moved.as_deref().filter(|_| mac));
+            assert_eq!(node.label(), moved.as_deref().filter(|_| !mac));
+            (Element::id(&face).expect("tab move status"), node)
+        };
+        let empty = render(None);
+        let moved = render(Some(2));
+        assert_eq!(empty.0, moved.0);
+        assert_eq!(moved, render(Some(2)));
+        assert_ne!(moved.1, render(Some(3)).1);
+    }
+
+    #[test]
+    fn cancelling_a_close_decision_does_not_replay_the_move_on_macos() {
+        use gpui::{Element, accesskit::Node};
+        let result = text::moved_tab("Note", 2, 3);
+        let mut tabs = Tabs {
+            moved: Some(result.clone().into()),
+            ..Default::default()
+        };
+        let live = |tabs: &mut Tabs| {
+            let face = tabs.move_status(false).expect("live header");
+            let mut node = Node::new(Role::Status);
+            face.write_a11y_info(&mut node);
+            node
+        };
+        let moved = live(&mut tabs);
+        assert_eq!(live(&mut tabs), moved);
+        assert!(tabs.move_status(true).is_none());
+        let restored = live(&mut tabs);
+        if cfg!(target_os = "macos") {
+            assert_eq!(moved.value(), Some(result.as_str()));
+            assert_eq!(restored.value(), None);
+            assert_eq!(restored.label(), None);
+        } else {
+            assert_eq!(restored, moved);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn delayed_moves_drop_superseded_stale_and_passive_results() {
+        use gpui::{Element, accesskit::Node};
+        let mut tabs = Tabs::default();
+        let queue = |tabs: &mut Tabs, result: &'static str| {
+            tabs.epoch += 1;
+            tabs.record_move(Some(result.into()));
+            let (_, speech) = tabs.pending_move.as_ref().expect("pending move");
+            speech.begin().expect("first render")
+        };
+        let value = |tabs: &mut Tabs| {
+            let face = tabs.move_status(false).expect("live header");
+            let mut node = Node::new(Role::Status);
+            face.write_a11y_info(&mut node);
+            node.value().map(str::to_owned)
+        };
+        let first = queue(&mut tabs, "first");
+        assert_eq!(value(&mut tabs), None);
+        let second = queue(&mut tabs, "second");
+        assert!(!first());
+        assert!(second());
+        assert_eq!(value(&mut tabs).as_deref(), Some("second"));
+        let stale = queue(&mut tabs, "stale");
+        tabs.epoch += 1;
+        assert_eq!(value(&mut tabs), None);
+        assert!(!stale());
+        let passive = queue(&mut tabs, "passive");
+        assert!(tabs.move_status(true).is_none());
+        assert!(!passive());
+        assert_eq!(value(&mut tabs), None);
+    }
 
     #[test]
     fn only_alt_with_a_horizontal_arrow_moves_a_tab() {

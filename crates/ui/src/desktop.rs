@@ -53,6 +53,7 @@ struct NativeState {
     rebuild: crate::content::table::Rebuild,
     scroll: ScrollHandle,
     byte_metrics: crate::content::ByteMetrics,
+    attention: frame::status::Attention,
 }
 
 impl NativeState {
@@ -60,18 +61,22 @@ impl NativeState {
         &mut self,
         scroll: &mut ScrollHandle,
         byte_metrics: &mut crate::content::ByteMetrics,
+        attention: &mut frame::status::Attention,
         viewport: impl FnOnce(&mut editor::SavedViewport),
     ) {
         std::mem::swap(&mut self.scroll, scroll);
         std::mem::swap(&mut self.byte_metrics, byte_metrics);
+        std::mem::swap(&mut self.attention, attention);
         viewport(&mut self.viewport);
     }
 }
 
 #[derive(Default)]
 pub(super) struct Tabs {
+    pub(super) checking: Option<super::close::Checking>,
     styles: styles::State,
     pub(super) byte_metrics: crate::content::ByteMetrics,
+    pub(super) attention: frame::status::Attention,
     /// Native state of every inactive tab. `WindowSessions` alone owns their order.
     parked: HashMap<OpenId, NativeState>,
     recent: Vec<PathBuf>,
@@ -89,6 +94,8 @@ pub(super) struct Tabs {
     scans: outline::Scans,
     /// Where the last moved tab went, for screen readers.
     moved: Option<gpui::SharedString>,
+    #[cfg(target_os = "macos")]
+    pending_move: Option<(u64, crate::Polite)>,
     /// The painted header, which menus use as their anchor.
     header: Option<header_layout::DocumentHeader>,
     /// The painted document status, local to its pane. Its details open above it.
@@ -175,7 +182,7 @@ impl Host {
         self.opening = None;
         self.end_drag(window, cx);
         self.tabs.epoch += 1;
-        self.tabs.moved = None;
+        self.tabs.record_move(None);
         self.tabs.pristine = false;
         self.modal_press = None;
         self.press = None;
@@ -197,6 +204,7 @@ impl Host {
     }
 
     pub(super) fn switch_tab(&mut self, id: OpenId, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_check(cx);
         if self.commit_table_input(window, cx) {
             return;
         }
@@ -224,6 +232,7 @@ impl Host {
         }
         // Retire input against the outgoing document before it is parked.
         self.end_input(window, cx);
+        self.observe_draft_edit(cx);
         let previous = self.sessions.active_id();
         if previous == Some(id) {
             self.sessions.window_returned();
@@ -231,7 +240,9 @@ impl Host {
         // Choosing the visible tab leaves a blank first note replaceable.
         let pristine = self.tabs.pristine && previous == Some(id);
         let switched = previous != Some(id) && self.sessions.activate(id);
+        self.observe_draft_close(cx);
         if switched {
+            self.observe_draft_edit(cx);
             let native = self.tabs.unpark(id);
             let outgoing = self.exchange(native);
             if let Some(previous) = previous {
@@ -249,9 +260,12 @@ impl Host {
     fn exchange(&mut self, mut native: NativeState) -> NativeState {
         self.rebuild.unmount(self.table.take());
         std::mem::swap(&mut self.rebuild, &mut native.rebuild);
-        native.exchange(&mut self.scroll, &mut self.tabs.byte_metrics, |viewport| {
-            self.editor.exchange(viewport)
-        });
+        native.exchange(
+            &mut self.scroll,
+            &mut self.tabs.byte_metrics,
+            &mut self.tabs.attention,
+            |viewport| self.editor.exchange(viewport),
+        );
         native
     }
 
@@ -284,6 +298,7 @@ impl Host {
                 self.tabs.parked.insert(previous, outgoing);
             }
         }
+        self.restart_drafts(cx);
         self.editor.reset_viewport();
         self.mounted(reason, window, cx);
     }
@@ -332,12 +347,16 @@ impl Host {
         // The outgoing document must still be active when its input retires.
         self.end_input(window, cx);
         match self.sessions.finish_close() {
-            CloseStep::Window => pell_platform::close(window),
+            CloseStep::Window => {
+                self.drafts = None;
+                pell_platform::close(window);
+            }
             CloseStep::Review(id) => {
                 self.mount_tab(id, Mount::Automatic, window, cx);
                 self.request_leave(Continuation::Close, None, window, cx);
             }
             CloseStep::Removed(_) => {
+                self.restart_drafts(cx);
                 let Some(id) = self.sessions.active_id() else {
                     self.show_empty_window(window, cx);
                     return;
@@ -352,17 +371,22 @@ impl Host {
             }
             CloseStep::Changed(id) => {
                 self.sessions.end_attempt(&mut self.file_lifecycle);
+                self.restart_drafts(cx);
                 if self.sessions.active_id() == Some(id) {
                     self.focus_screen(window, cx);
                 } else {
                     self.mount_tab(id, Mount::Automatic, window, cx);
                 }
                 self.file_failure = Some(text::CLOSE_CHANGED);
+                self.recheck_file(cx);
                 cx.notify();
             }
             CloseStep::Stale => {
                 self.sessions.end_attempt(&mut self.file_lifecycle);
+                self.restart_drafts(cx);
                 self.focus_screen(window, cx);
+                self.file_failure = Some(text::CLOSE_CHANGED);
+                self.recheck_file(cx);
                 cx.notify();
             }
         }
@@ -435,7 +459,10 @@ impl Host {
     }
 
     fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.commit_table_input(window, cx) {
+        if self.checking_close(cx) {
+            return;
+        }
+        if self.commit_before_close(window, cx) {
             return;
         }
         match CloseRoute::new(self.window_empty(), || self.hold_file_work(cx)) {
@@ -450,9 +477,7 @@ impl Host {
             CloseRoute::Tab => self.sessions.yield_focus(),
         }
         self.leave_sheet(window, cx);
-        self.sessions.begin_tab_close();
-        self.end_input(window, cx);
-        self.request_leave(Continuation::Close, None, window, cx);
+        self.start_close_check(pell_views::operations::CloseScope::Tab, window, cx);
     }
 }
 
@@ -591,6 +616,72 @@ fn more_actions(
         .collect();
     list.push((Tool::AllActions, Action::Page(Page::Actions)));
     list
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Activity {
+    Keep,
+    Cancel,
+    Work,
+}
+
+fn check_key(event: &KeyDownEvent, close_focused: bool) -> Activity {
+    let key = &event.keystroke;
+    if key.is_modifier_key()
+        || close_request(event, true).is_some()
+        || (close_focused && matches!(key.key.as_str(), "enter" | "space"))
+    {
+        Activity::Keep
+    } else if key.key == "escape" {
+        Activity::Cancel
+    } else {
+        Activity::Work
+    }
+}
+
+fn check_press(target: Option<modal::Target>, epoch: u64) -> Activity {
+    match target {
+        Some(modal::Target::Desktop(current, CLOSE_TAB)) if current == epoch => Activity::Keep,
+        Some(_) => Activity::Cancel,
+        None => Activity::Work,
+    }
+}
+
+// A control such as Files can occlude its parent. Observe the window directly,
+// then let the pressed control claim the event before deciding what to report.
+pub(super) fn check_pointer_activity(cx: &Context<Host>) -> impl IntoElement {
+    let host = cx.weak_entity();
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, window, cx| {
+                if !phase.capture() {
+                    return;
+                }
+                let _ = host.update(cx, |host, cx| {
+                    let Some(check) = host.tabs.checking.as_ref().map(|pending| pending.check)
+                    else {
+                        return;
+                    };
+                    cx.defer_in(window, move |host, _, cx| {
+                        if !host.owns_check(check) {
+                            return;
+                        }
+                        match check_press(
+                            host.modal_press.map(|press| press.target()),
+                            host.tabs.epoch,
+                        ) {
+                            Activity::Keep => {}
+                            Activity::Cancel => host.cancel_check(cx),
+                            Activity::Work => host.stop_for_input(cx),
+                        }
+                    });
+                });
+            });
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 /// Forget a press once its release has been handled. A row gets no click when
@@ -844,7 +935,8 @@ impl Host {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let epoch = self.tabs.epoch;
-        let face = if matches!(action, Action::Settings | Action::Page(Page::More)) {
+        let tab_close = slot == CLOSE_TAB && matches!(action, Action::Close);
+        let face = if tab_close || matches!(action, Action::Settings | Action::Page(Page::More)) {
             let host = cx.weak_entity();
             let accessible = action.clone();
             face.on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
@@ -858,6 +950,27 @@ impl Host {
         } else {
             face
         };
+        // A held pointer press must leave the input client focused until
+        // release. Keyboard and accessibility focus still belong to the X.
+        if tab_close {
+            let host = cx.weak_entity();
+            let destination = focus.clone();
+            let face = face.on_a11y_action(gpui::accesskit::Action::Focus, move |_, window, cx| {
+                let _ = host.update(cx, |host, cx| {
+                    if host.desktop_current(epoch) && !destination.is_focused(window) {
+                        host.modal_press = None;
+                        window.focus(&destination, cx);
+                    }
+                });
+            });
+            return self.guarded_toggle(
+                face,
+                modal::Target::Desktop(epoch, slot),
+                focus,
+                cx,
+                |host, _, window, cx| host.activate_desktop(Action::Close, window, cx),
+            );
+        }
         self.guarded_action(
             face,
             modal::Target::Desktop(epoch, slot),
@@ -914,6 +1027,13 @@ impl Host {
     }
 
     fn activate_desktop(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, Action::Close) {
+            if self.checking_close(cx) {
+                return;
+            }
+        } else {
+            self.cancel_check(cx);
+        }
         if !action.allowed(&self.sessions) {
             return;
         }
@@ -923,7 +1043,12 @@ impl Host {
             }
             return;
         }
-        if !matches!(action, Action::Command(_)) && self.commit_table_input(window, cx) {
+        let blocked = match action {
+            Action::Command(_) => false,
+            Action::Close => self.commit_before_close(window, cx),
+            _ => self.commit_table_input(window, cx),
+        };
+        if blocked {
             return;
         }
         if let Action::Page(page) = action {
@@ -1185,6 +1310,45 @@ impl Host {
             self.scan_headings(window, cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn check_key_activity(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(check) = self.tabs.checking.as_ref().map(|pending| pending.check) else {
+            return false;
+        };
+        let close_focused = self
+            .buttons
+            .get(&("desktop", CLOSE_TAB))
+            .is_some_and(|focus| focus.is_focused(window));
+        match check_key(event, close_focused) {
+            Activity::Keep => {}
+            Activity::Cancel => {
+                if self.cancel_visible_check(cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return true;
+                }
+                self.cancel_check(cx);
+            }
+            Activity::Work => {
+                // A shortcut may switch tabs or open a panel during dispatch.
+                cx.defer_in(window, move |host, _, cx| {
+                    if host.owns_check(check) {
+                        if host.menu_open() || host.tabs.menu.is_some() {
+                            host.cancel_check(cx);
+                        } else {
+                            host.stop_for_input(cx);
+                        }
+                    }
+                });
+            }
+        }
+        false
     }
 
     pub(super) fn desktop_key(
@@ -1530,6 +1694,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        self.checking_close(cx);
         // The comparison callback has no Window. Restore focus once the
         // new controls have been painted, before the next input.
         if std::mem::take(&mut self.tabs.recheck_focus) {
@@ -1601,6 +1766,9 @@ impl Host {
         };
         let passive = state == HeaderState::Passive;
         let movable = state == HeaderState::Live && tabs.len() > 1;
+        #[cfg(target_os = "macos")]
+        self.tabs
+            .settle_move(movable && window.is_window_active(), window, cx);
         // Nothing listens for the release behind a menu or decision.
         if !movable && self.tabs.gesture.cancel() {
             Self::stop_native_drag(window, cx);
@@ -1785,7 +1953,7 @@ impl Host {
                         .child(select);
                     if tab.active {
                         face = surfaces::paint(face, layer.selected(p)).child(
-                            control(1, Tool::CloseTab.label().into(), Action::Close)
+                            control(CLOSE_TAB, Tool::CloseTab.label().into(), Action::Close)
                                 .when(movable, |el| reorder::drop_target(el, id, p, cx))
                                 .size(px(TAB_CLOSE_FACE))
                                 .min_w(px(TAB_CLOSE_FACE))
@@ -1863,7 +2031,8 @@ impl Host {
             )
             .child(strip)
             .child(trailing)
-            .when(!passive, |root| root.child(self.move_status()));
+            .children(self.check_notice(p, cx))
+            .children(self.tabs.move_status(passive));
         if self.style_open() {
             return root;
         }
@@ -1960,7 +2129,8 @@ pub(super) fn passive_face(mut button: Stateful<Div>) -> Stateful<Div> {
 
 /// Recent files the plus menu lists before it links to the rest.
 const RECENT_ROWS: usize = 3;
-/// Header controls after Files and Close tab. Tabs follow them.
+/// Header controls after Files. Tabs follow them.
+const CLOSE_TAB: usize = 1;
 const OVERFLOW: usize = 2;
 const MORE: usize = 3;
 const VIEW: usize = 4;
@@ -2228,6 +2398,350 @@ fn tab_hint(details: &FileDetails<'_>) -> String {
         },
         details.destination_label()
     )
+}
+
+// Exercise the same registered input client throughout the three refusals.
+// Native input methods may also finish the mark just before delivering a click.
+#[cfg(feature = "native-checks")]
+pub(super) fn exercise_composing_close<T: gpui::EntityInputHandler>(
+    name: &'static str,
+    mut sessions: WindowSessions,
+    registered: fn(&Host, &gpui::App) -> gpui::Entity<T>,
+) {
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point};
+    use pell_views::presentation::files::Files;
+    use std::time::{Duration, Instant};
+
+    fn key(name: &'static str) -> PlatformInput {
+        let mut keystroke = gpui::Keystroke::parse(name).expect("key");
+        if name == "w" {
+            keystroke.modifiers.platform = cfg!(target_os = "macos");
+            keystroke.modifiers.control = !cfg!(target_os = "macos");
+        }
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke,
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    let original = sessions.active_table_mut().map(|mut grid| {
+        grid.set_selected(Some((1, 1)));
+        grid.cell_text(1, 1).expect("cell")
+    });
+    let completed = Rc::new(Cell::new(false));
+    let done = completed.clone();
+    let title = "Composition and Close";
+    pell_platform::run(title, move |window, cx| {
+        let view =
+            crate::build_host(title, sessions, Some((Files::native(&[]), None)), None)(window, cx);
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |host, cx| {
+            let until = Instant::now() + Duration::from_secs(3);
+            while !cx
+                .update(|window, _| window.is_window_active())
+                .expect("window")
+            {
+                assert!(Instant::now() < until, "window must be active");
+                executor.timer(Duration::from_millis(20)).await;
+            }
+            host.update_in(cx, |host, window, cx| host.focus_editor(window, cx))
+                .expect("focus");
+            if original.is_some() {
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.dispatch_event(key("f2"), cx);
+                })
+                .expect("edit cell");
+            }
+            let input = cx
+                .update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    let input = host.read_with(cx, registered).expect("host");
+                    input.update(cx, |client, cx| {
+                        client.replace_and_mark_text_in_range(Some(0..0), "日", None, window, cx)
+                    });
+                    input
+                })
+                .expect("mark");
+            for route in ["shortcut", "outside", "tab", "window", "unmark"] {
+                host.update_in(cx, |host, _, _| host.file_failure = None)
+                    .expect("reset message");
+                cx.update(|window, cx| window.draw(cx).clear(cx))
+                    .expect("draw");
+                match route {
+                    "shortcut" => {
+                        cx.update(|window, cx| {
+                            window.dispatch_event(key("w"), cx);
+                        })
+                        .expect("shortcut");
+                    }
+                    "window" => host
+                        .update_in(cx, Host::request_close)
+                        .expect("window close"),
+                    _ => {
+                        let position = cx
+                            .update(|window, cx| {
+                                let position = host
+                                    .read_with(cx, |host, _| {
+                                        let header = host.tabs.header.as_ref().expect("header");
+                                        let Fit::Visible { active_width, .. } = &header.tabs else {
+                                            panic!("visible tab")
+                                        };
+                                        point(
+                                            px(header.strip.start
+                                                + pell_design::ISLAND_INSET
+                                                + *active_width
+                                                - TAB_CLOSE
+                                                + TAB_CLOSE_FACE / 2.),
+                                            px(frame::TOP + 16.),
+                                        )
+                                    })
+                                    .expect("tab");
+                                if route == "unmark" {
+                                    input.update(cx, |client, cx| client.unmark_text(window, cx));
+                                }
+                                window.dispatch_event(
+                                    PlatformInput::MouseDown(MouseDownEvent {
+                                        button: MouseButton::Left,
+                                        position,
+                                        click_count: 1,
+                                        ..Default::default()
+                                    }),
+                                    cx,
+                                );
+                                position
+                            })
+                            .expect("down");
+                        cx.update(|window, cx| {
+                            window.draw(cx).clear(cx);
+                            let position = if route == "outside" {
+                                point(px(2.), px(100.))
+                            } else {
+                                position
+                            };
+                            window.dispatch_event(
+                                PlatformInput::MouseUp(MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position,
+                                    click_count: 1,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                        })
+                        .expect("up");
+                    }
+                }
+                if route == "unmark" {
+                    break;
+                }
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    host.read_with(cx, |host, cx| {
+                        assert!(host.dialog.is_none());
+                        if let Some(original) = &original {
+                            let cell = host.table_cell_input().expect("still editing").read(cx);
+                            assert_eq!(cell.value(), original.as_str());
+                            assert_eq!(cell.submittable(), None);
+                        }
+                        assert_eq!(
+                            host.file_failure,
+                            (route != "outside").then_some(text::CLOSE_COMPOSING),
+                            "{route}"
+                        );
+                    })
+                    .expect("host");
+                    input.update(cx, |client, cx| {
+                        assert_eq!(client.marked_text_range(window, cx), Some(0..1), "{route}");
+                        assert_eq!(
+                            client
+                                .text_for_range(0..1, &mut None, window, cx)
+                                .as_deref(),
+                            Some("日")
+                        );
+                    });
+                })
+                .expect("still composing");
+            }
+            if let Some(original) = original {
+                // A changed cell submits asynchronously. Close again once accepted.
+                let until = Instant::now() + Duration::from_secs(3);
+                let expected = format!("日{original}");
+                while !host
+                    .update_in(cx, |host, _, _| {
+                        host.sessions
+                            .active_table_mut()
+                            .and_then(|grid| grid.cell_text(1, 1))
+                            .as_ref()
+                            == Some(&expected)
+                    })
+                    .expect("table")
+                {
+                    assert!(Instant::now() < until, "cell edit must reach the document");
+                    executor.timer(Duration::from_millis(20)).await;
+                }
+                host.update_in(cx, Host::request_close).expect("retry");
+            } else {
+                host.read_with(cx, |host, _| {
+                    let Some(Screen::Example(p)) = host.sessions.active() else {
+                        panic!("note")
+                    };
+                    let input = p.source_input().expect("text");
+                    assert_eq!(input.text, "日");
+                    assert!(input.marked.is_none());
+                })
+                .expect("note");
+            }
+            host.update_in(cx, |host, _, cx| {
+                assert!(host.dialog.is_some());
+                assert!(
+                    host.file_lifecycle
+                        .decision()
+                        .expect("question")
+                        .request()
+                        .has_edits()
+                );
+                done.set(true);
+                crate::native_pass(name);
+                cx.quit();
+            })
+            .expect("ordinary edit");
+        })
+        .detach();
+        view
+    });
+    assert!(completed.get());
+}
+
+#[cfg(feature = "native-checks")]
+pub(super) fn close_host_wakes_and_observes_occluded_controls(name: &'static str) {
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point};
+    use pell_views::{operations::CloseScope, presentation::files::Files};
+    use std::time::Duration;
+
+    // Leave the read unanswered using the host's no-reader path. Restore
+    // Files before rendering so its real header control remains available.
+    fn begin(host: &mut Host, window: &mut Window, cx: &mut Context<Host>) {
+        let files = host.files.take();
+        host.start_close_check(CloseScope::Window, window, cx);
+        host.files = files;
+        assert!(host.checking_close(cx));
+    }
+
+    let files = Files::native(&[]);
+    let path = std::env::current_dir().expect("folder").join("Cargo.toml");
+    let sessions = WindowSessions::new(files.open(path).expect("document").into());
+    let done = Rc::new(Cell::new(false));
+    let completed = done.clone();
+    let title = "Close checks";
+    pell_platform::run(title, move |window, cx| {
+        let mut view = crate::build_host(title, sessions, Some((files, None)), None)(window, cx);
+        begin(&mut view, window, cx);
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |host, cx| {
+            for action in ["escape", "cancel", "typing", "text", "files", "deadline"] {
+                if action != "escape" {
+                    host.update_in(cx, begin).expect("begin");
+                }
+                if action == "deadline" {
+                    executor.timer(Duration::from_millis(2300)).await;
+                    host.update_in(cx, |host, _, cx| {
+                        assert!(!host.checking_close(cx));
+                        assert!(host.dialog.is_some());
+                        completed.set(true);
+                        crate::native_pass(name);
+                        cx.quit();
+                    })
+                    .expect("deadline");
+                    return;
+                }
+                if matches!(action, "escape" | "cancel") {
+                    executor.timer(Duration::from_millis(350)).await;
+                    host.update_in(cx, |host, window, cx| {
+                        assert!(
+                            host.check_notice(crate::window_palette(window), cx)
+                                .is_some()
+                        );
+                    })
+                    .expect("notice");
+                }
+                let release = cx
+                    .update(|window, cx| {
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                        if matches!(action, "escape" | "typing") {
+                            window.dispatch_event(
+                                PlatformInput::KeyDown(KeyDownEvent {
+                                    keystroke: gpui::Keystroke::parse(if action == "escape" {
+                                        "escape"
+                                    } else {
+                                        "x"
+                                    })
+                                    .expect("key"),
+                                    is_held: false,
+                                    prefer_character_input: false,
+                                }),
+                                cx,
+                            );
+                            return None;
+                        }
+                        let size = window.viewport_size();
+                        let position = match action {
+                            "files" => host
+                                .read_with(cx, |host, _| {
+                                    let header = host.tabs.header.as_ref().expect("header");
+                                    point(px(header.files.start + 16.), px(frame::TOP + 16.))
+                                })
+                                .expect("Files"),
+                            "cancel" => point(size.width - px(46.), size.height - px(66.)),
+                            _ => point(size.width / 2., size.height / 2.),
+                        };
+                        window.dispatch_event(
+                            PlatformInput::MouseDown(MouseDownEvent {
+                                button: MouseButton::Left,
+                                position,
+                                click_count: 1,
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                        Some(position)
+                    })
+                    .expect("input");
+                if let Some(position) = release {
+                    cx.update(|window, cx| {
+                        window.dispatch_event(
+                            PlatformInput::MouseUp(MouseUpEvent {
+                                button: MouseButton::Left,
+                                position,
+                                click_count: 1,
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                    })
+                    .expect("release");
+                }
+                host.update_in(cx, |host, window, cx| {
+                    if action == "files" {
+                        assert!(host.document_pane(window).start > 0., "Files dock opened");
+                    }
+                    assert!(!host.checking_close(cx), "{action}");
+                    assert_eq!(
+                        host.file_failure,
+                        matches!(action, "text" | "typing").then_some(text::CLOSE_STOPPED),
+                        "{action}"
+                    );
+                    assert!(host.dialog.is_none());
+                })
+                .expect("canceled");
+            }
+        })
+        .detach();
+        view
+    });
+    assert!(done.get());
 }
 
 #[cfg(test)]
@@ -3025,6 +3539,36 @@ mod tests {
     }
 
     #[test]
+    fn close_wait_distinguishes_files_cancel_text_and_repeat_close() {
+        use modal::Target;
+        assert_eq!(check_press(Some(Target::Files(4)), 7), Activity::Cancel);
+        assert_eq!(
+            check_press(Some(Target::Desktop(7, CLOSE_TAB)), 7),
+            Activity::Keep
+        );
+        assert_eq!(check_press(None, 7), Activity::Work);
+        let mut event = KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("x").expect("typing"),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(check_key(&event, false), Activity::Work);
+        event.keystroke.key = "escape".into();
+        assert_eq!(check_key(&event, false), Activity::Cancel);
+        for key in ["platform", "control", "alt", "shift", "function"] {
+            event.keystroke.key = key.into();
+            assert_eq!(check_key(&event, false), Activity::Keep);
+        }
+        event.keystroke.key = "w".into();
+        event.keystroke.modifiers.platform = cfg!(target_os = "macos");
+        event.keystroke.modifiers.control = !cfg!(target_os = "macos");
+        for held in [false, true] {
+            event.is_held = held;
+            assert_eq!(check_key(&event, false), Activity::Keep);
+        }
+    }
+
+    #[test]
     fn close_shortcut_runs_once_and_only_where_it_is_offered() {
         let press = |key: &'static str, is_held| {
             let mut keystroke = gpui::Keystroke::parse(key).expect("close key");
@@ -3111,7 +3655,7 @@ mod tests {
         assert!(!saved.contains(text::MODIFIED) && !saved.contains(text::NO_DESTINATION));
 
         assert!(sessions.activate(id));
-        sessions.begin_tab_close();
+        crate::close::checked_close(&mut sessions, pell_views::operations::CloseScope::Tab);
         assert!(matches!(sessions.finish_close(), CloseStep::Removed(closed) if closed == id));
         assert_eq!(current_hint(&sessions, id), None);
         assert_eq!(current_hint(&sessions, other), Some(clean));
@@ -3163,9 +3707,12 @@ mod tests {
     fn native_state_follows_its_tab_and_retires_with_it() {
         // Stand in for the fields `Host` mounts, which need a window to build.
         fn mount(mounted: &mut NativeState, mut next: NativeState) -> NativeState {
-            next.exchange(&mut mounted.scroll, &mut mounted.byte_metrics, |viewport| {
-                std::mem::swap(viewport, &mut mounted.viewport)
-            });
+            next.exchange(
+                &mut mounted.scroll,
+                &mut mounted.byte_metrics,
+                &mut mounted.attention,
+                |viewport| std::mem::swap(viewport, &mut mounted.viewport),
+            );
             next
         }
         let at = |y| gpui::point(px(0.), px(y));
@@ -3177,6 +3724,10 @@ mod tests {
         mounted.scroll.set_offset(gpui::point(px(-87.), px(-40.)));
         mounted.byte_metrics = crate::content::ByteMetrics::fixture(first, px(850.));
 
+        let warning = Some(("Nothing inserted.", 1));
+        assert_eq!(mounted.attention.live(warning, false), Some(1));
+        assert_eq!(mounted.attention.live(None, true), None);
+
         // A new tab starts clean and leaves the previous state parked.
         let second = workspace.add(untitled());
         let outgoing = mount(&mut mounted, NativeState::default());
@@ -3184,6 +3735,7 @@ mod tests {
         assert_eq!(mounted.viewport.offset, at(0.));
         assert_eq!(mounted.scroll.offset(), at(0.));
         assert_eq!(mounted.byte_metrics.width(), None);
+        assert_eq!(mounted.attention.live(warning, false), Some(1));
         mounted.viewport.offset = at(7.);
         mounted.viewport.follow = true;
         mounted.scroll.set_offset(at(-9.));
@@ -3197,9 +3749,10 @@ mod tests {
         assert!(!mounted.viewport.follow);
         assert_eq!(mounted.scroll.offset(), gpui::point(px(-87.), px(-40.)));
         assert_eq!(mounted.byte_metrics.width(), Some(px(850.)));
+        assert_eq!(mounted.attention.live(warning, false), None);
 
         // Closing the mounted tab restores its successor and keeps nothing else.
-        workspace.begin_tab_close();
+        crate::close::checked_close(&mut workspace, pell_views::operations::CloseScope::Tab);
         assert!(matches!(workspace.finish_close(), CloseStep::Removed(id) if id == first));
         assert_eq!(workspace.active_id(), Some(second));
         let next = tabs.unpark(second);
@@ -3208,6 +3761,7 @@ mod tests {
         assert!(mounted.viewport.follow);
         assert_eq!(mounted.scroll.offset(), at(-9.));
         assert_eq!(mounted.byte_metrics.width(), Some(px(515.)));
+        assert_eq!(mounted.attention.live(warning, false), Some(1));
         assert!(tabs.parked.is_empty());
     }
 
@@ -3228,7 +3782,7 @@ mod tests {
         let previous = workspace.add(untitled());
         let target = workspace.add(Screen::Inspection(reader));
         assert!(workspace.activate(previous));
-        workspace.begin_tab_close();
+        crate::close::checked_close(&mut workspace, pell_views::operations::CloseScope::Tab);
         assert!(matches!(workspace.finish_close(), CloseStep::Removed(id) if id == previous));
         // Deliver to a parked reader, after its position changed.
         let (first, _) = workspace.at(0).expect("remaining tab");

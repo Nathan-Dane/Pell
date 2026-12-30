@@ -29,6 +29,9 @@ pub const SAVE_BEFORE_OPEN: &str = "Save before opening another file?";
 pub const CLOSE_DOCUMENT: &str = "Close this document?";
 pub const START_NEW: &str = "Start a new note?";
 pub const OPEN_ANOTHER: &str = "Open another file?";
+pub const CLOSE_ANYWAY: &str = "Close anyway";
+pub const KEEP_RECOVERY: &str = "Close anyway keeps a recovery copy of this text. Discard doesn't.";
+pub const CHOOSE_RECOVERY: &str = "Choose Save As to keep a copy, Close anyway to keep a recovery copy, or Discard to keep neither.";
 pub const DISCARD_DOCUMENT: &str = "Discard closes this document without keeping a recovery copy. It won't delete the files listed here.";
 pub const DISCARD_UNSAVED_CHANGES: &str = "Discard unsaved changes?";
 pub const CLOSE_WARNING: &str = "Discarding edits permanently loses your unsaved changes.";
@@ -351,6 +354,8 @@ pub mod file {
     pub const PREVIOUS_LOCATION: &str = "Previous location";
     pub const BROWSE_FOLDER: &str = "Browse folder";
     pub const FOLDER_OPTIONS: &str = "Folder options";
+    pub const CURRENT_FILE: &str = "Current file";
+    pub const HOLDS_CURRENT_FILE: &str = "Contains the current file";
     pub const LOADING_FOLDER: &str = "Loading…";
     pub const EMPTY_FOLDER: &str = "Empty folder";
     pub const NO_MATCHES: &str = "No matches";
@@ -364,6 +369,12 @@ pub mod file {
     pub const FOLDER_UNSUPPORTED: &str = "This drive cannot be browsed";
     pub const FOLDER_FAILED: &str = "Could not read this folder";
     pub const PICKER_FAILED: &str = "Could not open the folder picker";
+    pub fn row_description(detail: Option<&str>, current: Option<&str>) -> Option<String> {
+        match (detail, current) {
+            (Some(detail), Some(current)) => Some(format!("{detail}. {current}")),
+            _ => detail.or(current).map(str::to_owned),
+        }
+    }
     pub fn listed_items(count: usize) -> String {
         let unit = if count == 1 { "item" } else { "items" };
         format!("{count} {unit} listed")
@@ -411,6 +422,14 @@ pub mod file {
     pub fn earlier_save(reason: &str, name: &str) -> String {
         format!("{reason} Earlier saves to check before closing · {name}")
     }
+    pub const CLOSE_COMPOSING: &str = "Finish entering the current text, then close again.";
+    pub const CLOSE_STOPPED: &str =
+        "Closing stopped because you kept working. Close again when you're ready.";
+    pub const SAVING_RECOVERY: &str = "Saving a recovery copy…";
+    pub const REMOVAL_UNKNOWN: &str = "Pell couldn't confirm that the recovery copy was removed.";
+    pub const RECOVERY_UNCONFIRMED: &str =
+        "Nothing was closed. Pell couldn't confirm the recovery copy.";
+    pub const CHECKING_FILES: &str = "Checking open files…";
     pub const CLOSE_CHANGED: &str =
         "This note changed while you were closing. Close again to check it.";
     pub const CHECK_SAVE: &str = "Check before closing";

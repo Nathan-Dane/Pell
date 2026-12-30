@@ -3614,6 +3614,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pell-appkit"
+version = "0.0.1"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "pell-clipboard"
 version = "0.0.1"
 dependencies = [
@@ -3717,6 +3724,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "objc2-app-kit 0.3.2",
+ "pell-appkit",
  "pell-clipboard",
  "pell-windows-caption",
  "raw-window-handle",

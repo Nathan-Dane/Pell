@@ -629,6 +629,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_check(cx);
         let target = FileTarget::displayed(intent);
         let file_visible = self.chrome(window).show_identity;
         let menu = if file_visible && invoker == FILE_BUTTON {
@@ -814,6 +815,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_check(cx);
         if self.file_in_flight() {
             if self.hold_file_work(cx) {
                 self.cancel_panel(window, cx);
@@ -1079,6 +1081,7 @@ impl Host {
         // Save, Cancel, close decisions and abandoned reads can all free
         // slots. Resume on state changes, without polling a busy workspace.
         cx.observe_in(&cx.entity(), window, |host, _, window, cx| {
+            host.observe_draft_close(cx);
             host.drain_system_opens(window, cx);
         })
         .detach();
@@ -1247,6 +1250,7 @@ impl Host {
                     self.add_document(opened, Mount::Automatic, window, cx);
                 } else {
                     self.add_background_document(opened);
+                    self.restart_drafts(cx);
                 }
             }
             OpenResult::Activate(id, focus) => {
@@ -1343,11 +1347,15 @@ impl Host {
             // Closing the window drops the host and its pending result.
             let _ = host.update(cx, |host, cx| {
                 if host.sessions.finish_recheck(reply) {
+                    host.request_drafts(cx);
                     host.tabs.rechecked = true;
                     let before = host.file_lifecycle.decision().map(|d| d.request());
                     let reviewing = host.file_lifecycle.review().is_some();
-                    host.sessions
-                        .refresh_file_decision(&mut host.file_lifecycle);
+                    if before.is_some() || reviewing {
+                        host.sessions
+                            .refresh_file_decision(&mut host.file_lifecycle);
+                        host.observe_draft_close(cx);
+                    }
                     if reviewing && host.file_lifecycle.review().is_none() {
                         host.modal_press = None;
                         if host.dialog.is_some() {
@@ -1384,10 +1392,12 @@ impl Host {
                 ..
             }
         );
-        let Some((owner, result)) = self
+        let completion = self
             .sessions
-            .deliver_write(&mut self.file_lifecycle, delivery)
-        else {
+            .deliver_write(&mut self.file_lifecycle, delivery);
+        self.observe_draft_close(cx);
+        self.request_drafts(cx);
+        let Some((owner, result)) = completion else {
             return;
         };
         self.reset_leave_details();
@@ -1472,6 +1482,7 @@ impl Host {
                 window.focus(&self.focus, cx);
             }
         }
+        self.restart_drafts(cx);
         cx.notify();
     }
 

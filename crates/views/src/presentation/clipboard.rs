@@ -63,7 +63,7 @@ impl Presenter {
         if !grapheme::is_boundary(text, start, limit)?
             || (start != end && !grapheme::is_boundary(text, end, limit)?)
         {
-            editor.pane.message = Some(en::PARTIAL_CHARACTER);
+            editor.pane.refuse(en::PARTIAL_CHARACTER);
             return Err(CommandError::PartialGrapheme);
         }
         // Never trust the caller's public display fields as clipboard data.
@@ -75,7 +75,7 @@ impl Presenter {
             let mut value = String::with_capacity(range.len());
             value.extend(text.chunks(range)?);
             if ambiguous(&value) || value.contains('\0') {
-                editor.pane.message = Some(en::COPY_FAILED);
+                editor.pane.refuse(en::COPY_FAILED);
                 return Err(Rejection::InvalidRange.into());
             }
             Some(value)
@@ -110,7 +110,7 @@ impl Presenter {
                     .map_err(Into::into);
             }
             (ClipboardCommand::Paste, TooLarge) => {
-                editor.pane.message = Some(editor.session.limit_message());
+                editor.pane.refuse(editor.session.limit_message());
                 return Err(Rejection::TooLarge.into());
             }
             (ClipboardCommand::Paste, _) => en::PASTE_FAILED,
@@ -123,7 +123,7 @@ impl Presenter {
             }
             _ => en::COPY_FAILED,
         };
-        editor.pane.message = Some(error);
+        editor.pane.refuse(error);
         Err(Rejection::InvalidRange.into())
     }
 }

@@ -13,7 +13,7 @@ use pell_design::placement::{
     self, CLEAR, LowerBounds, LowerInput, LowerLayout, StatusInput, StatusLayout,
 };
 use pell_views::preferences::StatusCounts;
-use pell_views::presentation::{StatusMetrics, TextMetrics, table_tools};
+use pell_views::presentation::{StatusMetrics, TextMetrics, files::labels, table_tools};
 use std::sync::{Arc, LazyLock};
 
 const LABEL_SIZE: f32 = 12.;
@@ -33,6 +33,53 @@ pub(super) enum Metrics {
     Table(table_tools::Status),
 }
 
+/// More hides the file message itself. Files may instead remove the whole
+/// island. Direct Details and a dock leave the same live row mounted.
+#[derive(Clone, Copy)]
+pub(super) struct Visibility {
+    pub panel_cover: bool,
+    unmounted: bool,
+}
+
+impl Visibility {
+    pub(super) fn new(panel: bool, details: bool, unmounted: bool) -> Self {
+        Self {
+            panel_cover: panel && !details,
+            unmounted,
+        }
+    }
+
+    pub(super) fn covered(self) -> bool {
+        self.panel_cover || self.unmounted
+    }
+}
+
+/// A cover can hide the feedback itself, so compare only visible frames.
+/// Once restored, leave the same message quiet on every subsequent repaint.
+#[derive(Default)]
+pub(crate) struct Attention {
+    last: Option<(&'static str, u64)>,
+    restored: bool,
+}
+
+impl Attention {
+    pub(crate) fn live(
+        &mut self,
+        current: Option<(&'static str, u64)>,
+        covered: bool,
+    ) -> Option<u64> {
+        if covered {
+            self.restored = true;
+            return None;
+        }
+        if current != self.last {
+            self.last = current;
+            self.restored = false;
+        }
+        current.filter(|_| !self.restored).map(|(_, serial)| serial)
+    }
+}
+
 /// The pane and mode that decide how much room the lower controls have.
 pub(super) struct StatusPane {
     pub counts: StatusCounts,
@@ -40,6 +87,7 @@ pub(super) struct StatusPane {
     pub width: f32,
     pub source: bool,
     pub sheet_open: bool,
+    pub live: Option<u64>,
 }
 
 /// Fit the lower controls to the pane. The pane's parent supplies its offset,
@@ -484,6 +532,7 @@ pub(super) fn layout(
         width,
         source,
         sheet_open,
+        live,
     }: StatusPane,
     // Opens the details. It fills the document row and never affects the fit.
     details: Option<Stateful<Div>>,
@@ -657,15 +706,7 @@ pub(super) fn layout(
         (None, marked)
     };
     let feedback = feedback.map(|(text, _)| {
-        marked_text(feedback_mark, gpui::text!(id = "status", text))
-            .id("editor-feedback")
-            .when(attention && !sheet_open, |el| {
-                el.role(Role::Status).a11y_synthetic_children(|builder| {
-                    builder
-                        .parent_node()
-                        .set_live(gpui::accesskit::Live::Polite);
-                })
-            })
+        editor_feedback(feedback_mark, text, live)
             .when(attention, |el| el.font_weight(FontWeight::MEDIUM))
             .text_color(rgb(if attention { p.ink } else { quiet }))
     });
@@ -826,6 +867,32 @@ fn notice_text(
     )
 }
 
+fn editor_feedback(mark: Option<Div>, text: &'static str, attempt: Option<u64>) -> Stateful<Div> {
+    let live = attempt.is_some();
+    let value_only = live && cfg!(target_os = "macos");
+    marked_text(mark, feedback_text(text, value_only))
+        .id(match attempt {
+            Some(serial) if value_only && serial != 0 => {
+                gpui::ElementId::from(("editor-feedback", serial))
+            }
+            _ => "editor-feedback".into(),
+        })
+        .when(live, |el| {
+            el.role(Role::Status)
+                .when(value_only, |el| el.aria_value(text))
+                .a11y_synthetic_children(|b| polite_notice(b.parent_node()))
+        })
+}
+
+// When there is no live parent value, the visible text remains readable.
+fn feedback_text(text: &'static str, value_only: bool) -> gpui::Text {
+    if value_only {
+        gpui::Text::new_inaccessible(text.into())
+    } else {
+        gpui::text!(id = "status", text)
+    }
+}
+
 fn polite_notice(node: &mut gpui::accesskit::Node) {
     node.set_live(gpui::accesskit::Live::Polite);
 }
@@ -837,6 +904,12 @@ fn announces(id: &str) -> bool {
 
 /// Screen readers get the whole message, whatever fits on screen.
 fn notice_face(p: Palette, message: Message, shown: SharedString) -> Stateful<Div> {
+    let close_message = message.id == "file-failure"
+        && matches!(
+            &*message.text,
+            labels::CLOSE_STOPPED | labels::CLOSE_COMPOSING
+        );
+    let value_only = cfg!(target_os = "macos") || close_message;
     status_shell(p)
         .id(message.id)
         .px(px(ROW_PAD))
@@ -846,10 +919,10 @@ fn notice_face(p: Palette, message: Message, shown: SharedString) -> Stateful<Di
         .whitespace_normal()
         .role(Role::Status)
         // The macOS adapter announces changes to the live value.
-        .when(announces(message.id), |face| {
+        .when(value_only || announces(message.id), |face| {
             face.aria_value(message.text.clone())
         })
-        .aria_label(message.text)
+        .when(!value_only, |face| face.aria_label(message.text))
         .a11y_synthetic_children(|b| polite_notice(b.parent_node()))
         .flex()
         .gap(px(LABEL_GAP))
@@ -902,12 +975,112 @@ fn status_shell(p: Palette) -> Div {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_failed_background_saves_announce_the_full_unclipped_notice_value() {
+    fn polite_node(face: Stateful<Div>) -> (gpui::ElementId, gpui::accesskit::Node) {
         use gpui::{
             Element,
             accesskit::{Live, Node},
         };
+        assert_eq!(face.a11y_role(), Some(Role::Status));
+        let mut node = Node::new(Role::Status);
+        face.write_a11y_info(&mut node);
+        // GPUI applies the synthetic parent callback after the element.
+        polite_notice(&mut node);
+        assert_eq!(node.live(), Some(Live::Polite));
+        (Element::id(&face).expect("status id"), node)
+    }
+
+    #[test]
+    fn more_and_covering_files_restore_readable_feedback_without_a_live_value() {
+        use gpui::Element;
+        let text = "Nothing inserted.";
+        let warning = Some((text, 1));
+        let visible = Visibility::new(false, false, false);
+        let more = Visibility::new(true, false, false);
+        let files = Visibility::new(false, false, true);
+        for (cover, hidden) in [(more, None), (files, warning)] {
+            let mut attention = Attention::default();
+            assert_eq!(attention.live(warning, visible.covered()), Some(1));
+            assert_eq!(attention.live(hidden, cover.covered()), None);
+            for _ in 0..2 {
+                let restored = attention.live(warning, visible.covered());
+                assert_eq!(restored, None);
+                assert_eq!(editor_feedback(None, text, restored).a11y_role(), None);
+                let mut node = gpui::accesskit::Node::new(Role::Label);
+                feedback_text(text, false).write_a11y_info(&mut node);
+                assert_eq!(node.value(), Some(text));
+                assert_eq!(node.live(), None);
+            }
+            assert_eq!(attention.live(None, false), None);
+            assert_eq!(attention.live(warning, false), Some(1));
+            assert_eq!(attention.live(Some((text, 2)), false), Some(2));
+        }
+    }
+
+    #[test]
+    fn dock_and_direct_details_leave_attention_live_and_new_failures_survive_covers() {
+        let mut attention = Attention::default();
+        let text = "Nothing inserted.";
+        let dock = Visibility::new(false, false, false);
+        let details = Visibility::new(true, true, false);
+        for frame in [dock, details, dock] {
+            assert_eq!(attention.live(Some((text, 1)), frame.covered()), Some(1));
+        }
+        assert_eq!(attention.live(None, true), None);
+        assert_eq!(attention.live(Some((text, 2)), false), Some(2));
+        assert_eq!(attention.live(None, true), None);
+        assert_eq!(attention.live(Some(("Changed.", 2)), false), Some(2));
+    }
+
+    #[test]
+    fn attention_feedback_has_a_stable_polite_status() {
+        use gpui::Element;
+        let text = "Nothing inserted.";
+        assert_eq!(editor_feedback(None, text, None).a11y_role(), None);
+        let feedback = polite_node(editor_feedback(None, text, Some(0)));
+        assert_eq!(
+            feedback,
+            polite_node(editor_feedback(Some(div()), text, Some(0)))
+        );
+        assert_eq!(feedback.1.label(), None);
+        assert_eq!(
+            feedback.1.value(),
+            cfg!(target_os = "macos").then_some(text)
+        );
+        if cfg!(target_os = "macos") {
+            let retry = polite_node(editor_feedback(None, text, Some(1)));
+            assert_ne!(feedback.0, retry.0);
+            assert_eq!(feedback.1.value(), retry.1.value());
+            let changed = polite_node(editor_feedback(None, "Changed.", Some(0)));
+            assert_eq!(feedback.0, changed.0);
+            assert_ne!(feedback.1.value(), changed.1.value());
+        }
+    }
+
+    #[test]
+    fn stopped_and_unfinished_close_messages_have_one_polite_value() {
+        for text in [
+            labels::CLOSE_STOPPED,
+            labels::CLOSE_COMPOSING,
+            labels::CLOSE_CHANGED,
+        ] {
+            let face = notice_face(
+                Palette::new(Default::default()),
+                Message {
+                    id: "file-failure",
+                    icon: Icon::Warning,
+                    text: text.into(),
+                },
+                text.into(),
+            );
+            let (_, node) = polite_node(face);
+            let value_only = cfg!(target_os = "macos") || text != labels::CLOSE_CHANGED;
+            assert_eq!(node.value(), value_only.then_some(text));
+            assert_eq!(node.label(), (!value_only).then_some(text));
+        }
+    }
+
+    #[test]
+    fn file_messages_keep_the_full_polite_notice_when_clipped() {
         use pell_views::presentation::styles::labels::REOPEN;
 
         let card = super::super::FileNotice::named("long folder/".repeat(20) + "data.csv", REOPEN);
@@ -915,23 +1088,23 @@ mod tests {
         let shown = card.fit(260., |s| s.chars().count() as f32 * 7.);
         assert_ne!(shown, full);
         for id in ["style-save", "settings-issue", "other-file"] {
-            let face = notice_face(
-                Palette::new(Default::default()),
-                Message {
-                    id,
-                    icon: Icon::Warning,
-                    text: full.clone(),
-                },
-                shown.clone(),
-            );
-            assert_eq!(face.a11y_role(), Some(Role::Status));
-            let mut node = Node::new(Role::Status);
-            face.write_a11y_info(&mut node);
-            // GPUI applies the synthetic parent callback after the element.
-            polite_notice(&mut node);
-            assert_eq!(node.live(), Some(Live::Polite));
-            assert_eq!(node.label(), Some(&*full));
-            assert_eq!(node.value(), (id != "other-file").then_some(&*full));
+            let render = |visible| {
+                polite_node(notice_face(
+                    Palette::new(Default::default()),
+                    Message {
+                        id,
+                        icon: Icon::Warning,
+                        text: full.clone(),
+                    },
+                    visible,
+                ))
+            };
+            let clipped = render(shown.clone());
+            assert_eq!(clipped, render(full.clone()));
+            let (_, node) = clipped;
+            let mac = cfg!(target_os = "macos");
+            assert_eq!(node.label(), (!mac).then_some(&*full));
+            assert_eq!(node.value(), (mac || id != "other-file").then_some(&*full));
             assert!(node.children().is_empty());
         }
     }

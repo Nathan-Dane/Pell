@@ -1,6 +1,6 @@
 use pell_views::{
     CloseStep,
-    operations::{FileLifecycle, OpenResult, OpenWork},
+    operations::{ClosePoll, CloseScope, FileLifecycle, OpenResult, OpenWork},
     presentation::{
         Inspection, ReadError, SourcePage, SourceSpan,
         files::{CheckedFiles, Files},
@@ -73,7 +73,14 @@ fn failure_leaves_no_document_and_close_retires_the_pending_read() {
     let (generation, pending) = start(&mut sessions, "note");
     let held = pending.execute(FILES);
     assert!(held.succeeded());
-    sessions.begin_window_close();
+    let now = std::time::Instant::now();
+    let check = sessions
+        .begin_close_check(CloseScope::Window, now)
+        .expect("close");
+    assert!(matches!(
+        sessions.poll_close_check(check, now),
+        ClosePoll::Ready
+    ));
     assert_eq!(sessions.finish_close(), CloseStep::Window);
     assert!(!sessions.cancel_open(generation));
     assert!(matches!(sessions.finish_open(held), OpenResult::Ignore));

@@ -1,6 +1,6 @@
 mod close_check;
 pub(crate) use close_check::Checking;
-pub use close_check::{CloseCheck, ClosePoll, CloseReply, CloseScope, CloseWork};
+pub use close_check::{CloseCheck, ClosePoll, CloseRefusal, CloseReply, CloseScope, CloseWork};
 mod coordination;
 pub(crate) use coordination::SystemOpens;
 mod recheck;
@@ -20,6 +20,7 @@ use crate::window::{Screen, WindowSessions};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +89,10 @@ pub struct FileLifecycle {
 }
 
 impl FileLifecycle {
+    pub fn renewal_deadline(&self) -> Option<Instant> {
+        self.decision()?.renewing.map(|(deadline, _)| deadline)
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -139,10 +144,15 @@ impl FileLifecycle {
     /// Cancel retires only the decision. An admitted write can still report
     /// its own receipt, even if another tab has returned to the front.
     pub fn answer_locked(&self, answer: CloseAnswer) -> bool {
-        matches!(
-            self.phase,
-            FilePhase::Picking(_) | FilePhase::Working { .. }
-        ) && matches!(answer, CloseAnswer::Discard)
+        self.cancel_only() && matches!(answer, CloseAnswer::Discard)
+    }
+
+    fn cancel_only(&self) -> bool {
+        self.renewal_deadline().is_some()
+            || matches!(
+                self.phase,
+                FilePhase::Picking(_) | FilePhase::Working { .. }
+            )
     }
 
     pub fn answer_leave(
@@ -153,6 +163,14 @@ impl FileLifecycle {
     ) -> Option<Transition> {
         if self.answer_locked(answer) {
             return None;
+        }
+        if let Some((_, renewed)) = self.decision()?.renewing {
+            if self.decision()?.request() != request || !sessions.renewing(renewed) {
+                return None;
+            }
+            sessions.end_attempt(self);
+            self.dismiss();
+            return Some(Transition::Stay);
         }
         let transition = sessions.answer_decision(self.take_decision()?, request, answer);
         if matches!(transition, Transition::Stay) {
@@ -178,6 +196,9 @@ impl FileLifecycle {
     }
 
     pub fn refresh_decision(&mut self, presenter: &mut Presenter) {
+        if self.renewal_deadline().is_some() {
+            return;
+        }
         self.retire_changed_review(FileSource::Document(presenter));
         let Some(decision) = &mut self.decision else {
             return;
@@ -227,7 +248,9 @@ impl FileLifecycle {
     }
 
     pub fn start_save(&mut self, source: FileSource<'_>) -> Result<FileJob, FileError> {
-        if !matches!(self.phase, FilePhase::Idle | FilePhase::Menu) {
+        if self.renewal_deadline().is_some()
+            || !matches!(self.phase, FilePhase::Idle | FilePhase::Menu)
+        {
             return Err(FileError::Stale);
         }
         let presenter = source
@@ -254,6 +277,9 @@ impl FileLifecycle {
     }
 
     pub fn confirm_replace(&mut self, source: FileSource<'_>) -> Option<FileJob> {
+        if self.renewal_deadline().is_some() {
+            return None;
+        }
         self.retire_changed_review(source);
         if !self.review()?.can_replace_for(source) {
             return None;
@@ -280,7 +306,8 @@ impl FileLifecycle {
     }
 
     pub fn start_picker(&mut self, kind: FileKind, source: FileSource<'_>) -> Option<Picker> {
-        if kind == FileKind::Save
+        if self.renewal_deadline().is_some()
+            || kind == FileKind::Save
             || !matches!(self.phase, FilePhase::Menu | FilePhase::Failed { .. })
             || (self.review.is_some() && kind != FileKind::SaveAs)
         {
@@ -491,9 +518,110 @@ impl FileLifecycle {
 }
 
 impl WindowSessions {
+    /// Start the active question after Ready or automatic advance. A
+    /// replacement or a repeated close never gets a recovery choice.
+    pub fn close_decision(&mut self) -> Transition {
+        if !self.workspace.reviewing_close() || self.verification_deadline().is_some() {
+            return Transition::Stay;
+        }
+        let Some(Screen::Example(p)) = self.workspace.active_mut() else {
+            return Transition::Proceed(Continuation::Close);
+        };
+        let mut transition = Decision::start(p, Continuation::Close);
+        if let Transition::Confirm(d) = &mut transition {
+            self.offer_copy(d);
+        }
+        transition
+    }
+
+    fn offer_copy(&mut self, decision: &mut Decision) {
+        let offered = self.eligible_copy(decision.request).is_some();
+        if let Some(Screen::Example(p)) = self.workspace.active_mut() {
+            p.set_close_offer(&mut decision.request, offered);
+        }
+    }
+
+    /// This answer has no presenter-only equivalent. It requires the
+    /// window's live checkpoint and can only proceed to verification.
+    pub fn answer_close_anyway(&mut self, flow: &mut FileLifecycle, request: CloseRequest) -> bool {
+        if flow.cancel_only()
+            || flow
+                .decision()
+                .is_none_or(|d| d.request != request || d.is_replacement())
+            || !request.offers_close_anyway()
+        {
+            return false;
+        }
+        let Some(copy) = self.eligible_copy(request) else {
+            return false;
+        };
+        let Some((snapshot, evidence, _)) = self.active().and_then(Screen::close_state) else {
+            return false;
+        };
+        if !self.workspace.accept_secured(snapshot, evidence, copy) {
+            return false;
+        }
+        if let Some(Screen::Example(p)) = self.workspace.active_mut() {
+            p.retire_close();
+        }
+        flow.decision = None;
+        flow.dismiss();
+        true
+    }
+
+    /// A failed or unsettled Save may introduce the first eligible reason.
+    fn renew_after_save(&mut self, flow: &mut FileLifecycle, previous: CloseRequest, now: Instant) {
+        let Some(d) = &mut flow.decision else { return };
+        if d.is_replacement() || d.request == previous || !self.workspace.is_closing() {
+            return;
+        }
+        if self.renew_checkpoint(d.request) {
+            d.renewing = Some((now + close_check::CHECK_BUDGET, d.request));
+            d.request = previous;
+        } else {
+            self.offer_copy(d);
+        }
+    }
+
+    /// Poll on Keeper notifications and at the returned deadline. Cancel
+    /// remains available against the displayed question throughout.
+    pub fn poll_renewal(&mut self, flow: &mut FileLifecycle, now: Instant) -> Option<Instant> {
+        if self.is_terminal() {
+            return None;
+        }
+        let (deadline, request) = flow.decision()?.renewing?;
+        if !self.renewing(request) {
+            flow.decision = None;
+            return None;
+        }
+        if !self.workspace.is_closing()
+            || !matches!(self.active(), Some(Screen::Example(p))
+            if p.pending_close() == Some(request) && !p.newer_input(request))
+        {
+            self.end_attempt(flow);
+            self.close_notice = Some(crate::en::file::CLOSE_CHANGED);
+            return None;
+        }
+        if self.poll_checkpoints(now >= deadline) {
+            return Some(deadline);
+        }
+        self.end_renewal();
+        let d = flow.decision.as_mut()?;
+        d.renewing = None;
+        d.request = request;
+        self.refresh_file_decision(flow);
+        if let Some(d) = &mut flow.decision {
+            self.offer_copy(d)
+        }
+        None
+    }
+
     /// Drop the entire leave attempt. An admitted write still belongs to
     /// its tab, as does a result that must be shown over newer input.
     pub fn end_attempt(&mut self, flow: &mut FileLifecycle) {
+        if self.is_terminal() {
+            return;
+        }
         self.cancel_close();
         flow.decision = None;
         flow.create_only = false;
@@ -501,7 +629,10 @@ impl WindowSessions {
 
     /// A recheck can end the question without authorizing the old intention.
     pub fn refresh_file_decision(&mut self, flow: &mut FileLifecycle) {
-        if let Some(Screen::Example(p)) = self.active_mut() {
+        if self.is_terminal() {
+            return;
+        }
+        if let Some(Screen::Example(p)) = self.workspace.active_mut() {
             let deciding = flow.decision.is_some();
             flow.refresh_decision(p);
             if deciding && flow.decision.is_none() {

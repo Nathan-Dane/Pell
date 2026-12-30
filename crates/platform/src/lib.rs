@@ -1,4 +1,5 @@
 //! Shared native window lifecycle for the desktop and component gallery.
+mod accessibility;
 mod materials;
 mod urls;
 pub use materials::{MaterialCapabilities, WindowMaterials, increased_contrast, reduced_motion};
@@ -39,6 +40,7 @@ pub fn run_window<V: Render + 'static, B>(
     if accept_files {
         events.register(&application);
     }
+    accessibility::install();
     application.run(move |cx: &mut App| {
         let build = prepare(events);
         #[cfg(target_os = "macos")]

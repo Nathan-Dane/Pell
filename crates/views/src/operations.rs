@@ -17,7 +17,7 @@ use std::{
 pub use pell_actions::OpenId;
 mod lifecycle;
 pub(crate) use lifecycle::{Checking, Rechecks, SystemOpens};
-pub use lifecycle::{CloseCheck, ClosePoll, CloseReply, CloseScope, CloseWork};
+pub use lifecycle::{CloseCheck, ClosePoll, CloseRefusal, CloseReply, CloseScope, CloseWork};
 pub use lifecycle::{FileCompletion, FileKind, FileLifecycle, FilePhase, PickerCompletion};
 pub use lifecycle::{OpenReply, OpenResult, OpenWork, RecheckReply, RecheckWork, WriteWork};
 
@@ -1294,6 +1294,12 @@ impl WriteJob {
 }
 
 impl FileDelivery {
+    // A successful create can be the first evidence that the bound
+    // original was missing. Recording the receipt clears disk warnings.
+    fn found_missing_original(&self) -> bool {
+        matches!(&self.result, Completed::Write(job, ..) if job.draft.found_missing)
+    }
+
     /// Let host tests inject a publication error into a rejected write.
     #[cfg(feature = "test-support")]
     pub fn with_write_failure(mut self, cause: FileError) -> Self {
@@ -1405,6 +1411,9 @@ impl FileDelivery {
     }
 }
 
+/// New and Open with file support keep the previous note in its tab.
+/// Any future replacement of a file must first use the shared close check,
+/// attempt-bound recovery question and final verification.
 pub enum Continuation {
     Close,
     New,
@@ -1413,6 +1422,8 @@ pub enum Continuation {
 
 pub struct Decision {
     request: CloseRequest,
+    // Only this displayed question can wait for its replacement.
+    renewing: Option<(std::time::Instant, CloseRequest)>,
     next: Continuation,
 }
 
@@ -1438,7 +1449,11 @@ impl Decision {
         } else {
             Continuation::Close
         };
-        Some(Self { request, next })
+        Some(Self {
+            request,
+            next,
+            renewing: None,
+        })
     }
 
     pub fn start(presenter: &mut Presenter, next: Continuation) -> Transition {
@@ -1452,7 +1467,11 @@ impl Decision {
             Continuation::Open(_) => presenter.request_open(),
         };
         match request {
-            Some(request) => Transition::Confirm(Self { request, next }),
+            Some(request) => Transition::Confirm(Self {
+                request,
+                next,
+                renewing: None,
+            }),
             None => Transition::Proceed(next),
         }
     }
@@ -1484,6 +1503,7 @@ impl Decision {
         if fresh != request {
             return Transition::Confirm(Self {
                 request: fresh,
+                renewing: None,
                 next: self.next,
             });
         }

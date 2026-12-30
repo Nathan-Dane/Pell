@@ -16,14 +16,20 @@ use gpui::{
 };
 use pell_design::appearance::SurfaceRole;
 use pell_views::operations::{
-    Continuation, Decision, FileCommand, FileKind, FilePhase, Transition,
+    CloseCheck, ClosePoll, CloseRefusal, CloseReply, CloseScope, CloseWork, Continuation, Decision,
+    FileCommand, FileKind, FilePhase, OpenId, Transition,
 };
-use pell_views::presentation::{CloseAnswer, CloseRequest, files::labels, shell::OpenState};
-use pell_views::{file_type::FileType, tool::Tool};
+use pell_views::presentation::{
+    CloseAnswer, CloseRequest,
+    files::{Files, labels},
+    shell::OpenState,
+};
+use pell_views::{file_type::FileType, tool::Tool, window::WindowSessions};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 const DETAIL_LINE: f32 = 18.;
@@ -205,6 +211,7 @@ fn shown_alone(path: Option<&str>, files: &[(String, &'static str)]) -> bool {
 struct CloseQuestion {
     dialog_id: gpui::ElementId,
     footer_id: gpui::ElementId,
+    title: &'static str,
     announcement: String,
 }
 
@@ -214,21 +221,42 @@ fn close_question(
     name: &str,
     save: Option<FileCommand>,
 ) -> CloseQuestion {
+    let title = request.title(save.is_some());
     CloseQuestion {
         dialog_id: ("close-dialog", opening_id).into(),
         footer_id: ("close-footer", request.id()).into(),
-        announcement: request.opening_announcement(name, save),
+        title,
+        announcement: if cfg!(target_os = "macos") {
+            title.to_owned()
+        } else {
+            request.opening_announcement(name, save)
+        },
     }
 }
 
-fn announce_question(node: &mut Node, announcement: String) {
+fn announce_question(node: &mut Node, announcement: Option<String>) {
     node.set_modal();
-    node.set_value(announcement);
-    node.set_live(Live::Polite);
+    if let Some(announcement) = announcement {
+        node.set_value(announcement);
+        node.set_live(Live::Polite);
+    } else {
+        node.set_live(Live::Off);
+    }
 }
 
 fn quiet_detail(node: &mut Node) {
     node.set_live(Live::Off);
+}
+
+fn save_status(attempt: u64, message: String, failed: bool) -> Stateful<Div> {
+    div()
+        .id(("leave-save-feedback", attempt))
+        .role(if failed { Role::Alert } else { Role::Status })
+        .when(!cfg!(target_os = "macos"), |el| {
+            el.aria_label(message.clone())
+        })
+        .aria_value(message)
+        .a11y_synthetic_children(move |builder| announce_feedback(builder.parent_node(), failed))
 }
 
 fn announce_feedback(node: &mut Node, failed: bool) {
@@ -274,6 +302,8 @@ fn affected_card(
 pub(super) struct Dialog {
     // Rechecks can replace the request while the same question remains open.
     opening_id: u64,
+    #[cfg(target_os = "macos")]
+    pub(super) speech: super::Polite,
     pub cancel: FocusHandle,
     pub(super) note_backdrop_offset: Rc<Cell<Option<Pixels>>>,
     save: FocusHandle,
@@ -292,12 +322,317 @@ impl Dialog {
     }
 }
 
+const NOTICE_DELAY: Duration = Duration::from_millis(150);
+
+pub(super) struct Checking {
+    pub(super) check: CloseCheck,
+    visible: bool,
+    notice_at: Instant,
+    _wake: Option<[gpui::Task<()>; 2]>,
+    readers: Vec<Option<gpui::Task<()>>>,
+}
+
+impl Checking {
+    pub(super) fn begin(
+        sessions: &mut WindowSessions,
+        scope: CloseScope,
+        now: Instant,
+    ) -> Result<Self, CloseRefusal> {
+        let check = sessions.begin_close_check(scope, now)?;
+        Ok(Self {
+            check,
+            visible: false,
+            notice_at: now + NOTICE_DELAY,
+            _wake: None,
+            readers: Vec::new(),
+        })
+    }
+
+    pub(super) fn reveal(&mut self, now: Instant) -> bool {
+        now >= self.notice_at && !std::mem::replace(&mut self.visible, true)
+    }
+}
+
+pub(super) fn refusal_owner(reason: CloseRefusal) -> Option<OpenId> {
+    match reason {
+        CloseRefusal::Question(id) | CloseRefusal::Composing(id) => Some(id),
+        _ => None,
+    }
+}
+
+pub(super) fn explain_refusal(sessions: &mut WindowSessions, reason: CloseRefusal) -> &'static str {
+    match reason {
+        CloseRefusal::Saving => labels::SAVE_BUSY,
+        CloseRefusal::Opening => labels::FILES_BUSY,
+        CloseRefusal::Composing(_) => labels::CLOSE_COMPOSING,
+        CloseRefusal::Question(id) if sessions.active_id() == Some(id) => {
+            // No host dialog owns this question. Release it without answering
+            // Discard so a fresh Close can capture the entire window again.
+            sessions.cancel_close();
+            labels::CLOSE_CHANGED
+        }
+        _ => labels::CLOSE_CHANGED,
+    }
+}
+
+fn checking_status() -> Stateful<Div> {
+    div()
+        .id("checking-files")
+        .role(Role::Status)
+        .aria_value(labels::CHECKING_FILES)
+        .a11y_synthetic_children(|b| polite_check(b.parent_node()))
+        .child(gpui::Text::new_inaccessible(labels::CHECKING_FILES.into()))
+}
+
+fn polite_check(node: &mut Node) {
+    node.set_live(Live::Polite);
+}
+
+#[test]
+fn checking_files_has_one_polite_value() {
+    use gpui::Element;
+    let status = checking_status();
+    let mut node = Node::new(Role::Status);
+    status.write_a11y_info(&mut node);
+    polite_check(&mut node);
+    assert_eq!(node.live(), Some(Live::Polite));
+    assert_eq!(node.value(), Some(labels::CHECKING_FILES));
+    assert_eq!(node.label(), None);
+}
+
+// CloseWork owns the process-wide reader permit until I/O finishes.
+// A failed spawn drops the sender and leaves the deadline in charge.
+fn start_read(work: CloseWork, files: Files) -> super::launch::Delivery<CloseReply> {
+    let (delivery, sender) = super::launch::Delivery::pair();
+    let _ = std::thread::Builder::new()
+        .name("pell-close".into())
+        .spawn(move || sender.run(|| work.execute(files)));
+    delivery
+}
+
+#[cfg(test)]
+pub(crate) fn checked_close(sessions: &mut WindowSessions, scope: CloseScope) {
+    let now = Instant::now();
+    let pending = Checking::begin(sessions, scope, now).expect("admitted");
+    loop {
+        match sessions.poll_close_check(pending.check, now) {
+            ClosePoll::Work(read) => {
+                let reply =
+                    gpui::block_on(start_read(read, Files::native(&[])).receive()).expect("reader");
+                assert!(sessions.deliver_close_check(reply, now));
+            }
+            ClosePoll::Ready => return,
+            _ => panic!("synchronous close should finish"),
+        }
+    }
+}
+
 impl Host {
+    pub(super) fn checking_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.tabs.checking.is_some() && !self.sessions.checking_close() {
+            self.file_failure = Some(labels::CLOSE_CHANGED);
+            self.cancel_check(cx);
+        }
+        self.tabs.checking.is_some()
+    }
+
+    pub(super) fn stop_for_input(&mut self, cx: &mut Context<Self>) {
+        if self.tabs.checking.is_some() {
+            self.file_failure = Some(labels::CLOSE_STOPPED);
+            self.cancel_check(cx);
+        }
+    }
+
+    pub(super) fn cancel_check(&mut self, cx: &mut Context<Self>) {
+        if self.tabs.checking.take().is_some() {
+            self.sessions.cancel_close_check();
+            self.restart_drafts(cx);
+            self.recheck_file(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn start_close_check(
+        &mut self,
+        scope: CloseScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let mut pending = match Checking::begin(&mut self.sessions, scope, now) {
+            Ok(pending) => pending,
+            Err(reason) => {
+                if let Some(id) = refusal_owner(reason)
+                    && self.sessions.active_id() != Some(id)
+                {
+                    self.switch_tab(id, window, cx);
+                }
+                self.file_failure = Some(explain_refusal(&mut self.sessions, reason));
+                self.recheck_file(cx);
+                cx.notify();
+                return;
+            }
+        };
+        let check = pending.check;
+        // Arm both clocks before dispatch. Neither waits for a reader slot.
+        pending._wake = Some([pending.notice_at, check.deadline()].map(|at| {
+            let executor = cx.background_executor().clone();
+            let timer = executor.timer(at.saturating_duration_since(Instant::now()));
+            cx.spawn_in(window, async move |host, cx| {
+                timer.await;
+                // Some platform timers round down to whole milliseconds.
+                while let Some(left) = at.checked_duration_since(Instant::now()) {
+                    executor.timer(left.max(Duration::from_millis(1))).await;
+                }
+                let _ = host.update_in(cx, |host, window, cx| {
+                    if !host.owns_check(check) || !host.checking_close(cx) {
+                        return;
+                    }
+                    host.poll_close(check, window, cx);
+                    if let Some(current) = &mut host.tabs.checking
+                        && current.check == check
+                        && current.reveal(Instant::now())
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+        }));
+        if self.file_failure.take().is_some() {
+            cx.notify();
+        }
+        self.tabs.checking = Some(pending);
+        self.observe_draft_close(cx);
+        self.poll_close(check, window, cx);
+    }
+
+    pub(super) fn owns_check(&self, check: CloseCheck) -> bool {
+        self.tabs
+            .checking
+            .as_ref()
+            .is_some_and(|c| c.check == check)
+    }
+
+    pub(super) fn poll_close(
+        &mut self,
+        check: CloseCheck,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        loop {
+            match self.sessions.poll_close_check(check, Instant::now()) {
+                ClosePoll::Work(work) => {
+                    let Some(files) = self.files else {
+                        // A non-desktop presenter has no reader. Let the deadline
+                        // produce the same safe question as an unanswered read.
+                        continue;
+                    };
+                    let delivery = start_read(work, files);
+                    let readers = &mut self.tabs.checking.as_mut().expect("live check").readers;
+                    let slot = readers.iter().position(Option::is_none).unwrap_or_else(|| {
+                        readers.push(None);
+                        readers.len() - 1
+                    });
+                    readers[slot] = Some(cx.spawn_in(window, async move |host, cx| {
+                        let reply = delivery.receive().await;
+                        let _ = host.update_in(cx, |host, window, cx| {
+                            if host.owns_check(check) && host.checking_close(cx) {
+                                host.tabs.checking.as_mut().expect("live check").readers[slot] =
+                                    None;
+                                // A failed spawn leaves this read unanswered.
+                                // The deadline will ask before discarding it.
+                                if let Some(reply) = reply {
+                                    host.sessions.deliver_close_check(reply, Instant::now());
+                                }
+                                host.poll_close(check, window, cx);
+                            }
+                        });
+                    }));
+                }
+                ClosePoll::Wait => return,
+                ClosePoll::Stale => {
+                    self.file_failure = Some(labels::CLOSE_CHANGED);
+                    self.cancel_check(cx);
+                    return;
+                }
+                ClosePoll::Ready => {
+                    self.tabs.checking = None;
+                    self.file_lifecycle.dismiss();
+                    self.modal_press = None;
+                    self.press = None;
+                    self.end_input(window, cx);
+                    self.request_leave(Continuation::Close, None, window, cx);
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(super) fn cancel_visible_check(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.tabs.checking.as_ref().is_some_and(|c| c.visible) {
+            return false;
+        }
+        self.cancel_check(cx);
+        true
+    }
+
+    pub(super) fn check_notice(&self, p: Palette, cx: &Context<Self>) -> Option<Div> {
+        let current = self.tabs.checking.as_ref().filter(|c| c.visible)?;
+        let check = current.check;
+        let cancel = button(
+            false,
+            cx,
+            p,
+            "cancel-check",
+            CloseRequest::CANCEL,
+            ButtonKind::Normal,
+        )
+        .child(CloseRequest::CANCEL)
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |host, _, window, cx| {
+                window.prevent_default();
+                if host.owns_check(check) {
+                    host.cancel_check(cx);
+                }
+            }),
+        )
+        .on_click(cx.listener(move |host, _, _, cx| {
+            if host.owns_check(check) {
+                host.cancel_check(cx);
+            }
+        }));
+        Some(
+            super::island(p)
+                .absolute()
+                .bottom(px(48.))
+                .right(px(16.))
+                .items_center()
+                .gap_2()
+                .px_2()
+                .child(checking_status())
+                .child(cancel),
+        )
+    }
+
+    pub(super) fn commit_before_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.cell_composing(cx) {
+            self.file_failure = Some(labels::CLOSE_COMPOSING);
+            cx.notify();
+            return true;
+        }
+        self.commit_table_input(window, cx)
+    }
+
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dismiss_settings(window, cx) {
+        if self.checking_close(cx) || self.dismiss_settings(window, cx) {
             return;
         }
-        if self.commit_table_input(window, cx) {
+        if self.commit_before_close(window, cx) {
             return;
         }
         if self.defer_style_close() {
@@ -305,7 +640,10 @@ impl Host {
         }
         self.sessions.yield_focus();
         if self.file_in_flight() {
-            self.hold_file_work(cx);
+            if !self.hold_file_work(cx) && self.sessions.writer().is_some() {
+                self.file_failure = Some(labels::SAVE_BUSY);
+                cx.notify();
+            }
             return;
         }
         if self.panel.is_some() {
@@ -322,12 +660,7 @@ impl Host {
             return;
         }
         self.leave_sheet(window, cx);
-        self.sessions.begin_window_close();
-        self.file_lifecycle.dismiss();
-        self.modal_press = None;
-        self.press = None;
-        self.end_input(window, cx);
-        self.request_leave(Continuation::Close, None, window, cx);
+        self.start_close_check(CloseScope::Window, window, cx);
     }
 
     pub(super) fn request_leave(
@@ -390,6 +723,8 @@ impl Host {
         self.file_lifecycle.set_decision(decision);
         let dialog = self.dialog.insert(Dialog {
             opening_id,
+            #[cfg(target_os = "macos")]
+            speech: Default::default(),
             cancel: cx.focus_handle().tab_stop(true),
             note_backdrop_offset: Rc::default(),
             save: cx.focus_handle().tab_stop(true),
@@ -440,6 +775,7 @@ impl Host {
             }
             Transition::Stay => {
                 self.file_failure = None;
+                self.recheck_file(cx);
                 self.tab_navigation = window.last_input_was_keyboard();
                 if self.files.is_some() && !replacement {
                     self.restore_close_focus(origin, window, cx);
@@ -450,6 +786,7 @@ impl Host {
                 } else {
                     self.focus_control(&dialog.previous, window, cx);
                 }
+                self.observe_draft_close(cx);
                 cx.notify();
             }
         }
@@ -502,6 +839,10 @@ impl Host {
             || self.file_lifecycle.decision().map(Decision::request) != Some(request)
         {
             return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(dialog) = &self.dialog {
+            dialog.speech.retire();
         }
         self.run_file(self.file_target(), command, window, cx);
     }
@@ -575,7 +916,11 @@ impl Host {
             })
         };
         let attempt = self.file_lifecycle.generation();
-        let title = request.title(can_save);
+        let title = question.title;
+        #[cfg(target_os = "macos")]
+        let announcement = dialog.speech.take().then_some(question.announcement);
+        #[cfg(not(target_os = "macos"))]
+        let announcement = Some(question.announcement);
         let summary = if note_discard {
             CloseRequest::FINAL_DISCARD_WARNING
         } else {
@@ -673,7 +1018,7 @@ impl Host {
                 el.aria_keyshortcuts("PageUp PageDown Home End")
             })
             .a11y_synthetic_children(move |builder| {
-                announce_question(builder.parent_node(), question.announcement);
+                announce_question(builder.parent_node(), announcement);
             })
             .on_key_down(
                 cx.listener(move |host, event: &gpui::KeyDownEvent, window, cx| {
@@ -772,14 +1117,7 @@ impl Host {
                                         },
                                     );
                                     row.child(
-                                        div()
-                                            .id(("leave-save-feedback", attempt))
-                                            .role(if failed { Role::Alert } else { Role::Status })
-                                            .aria_label(message.clone())
-                                            .aria_value(message)
-                                            .a11y_synthetic_children(move |builder| {
-                                                announce_feedback(builder.parent_node(), failed);
-                                            })
+                                        save_status(attempt, message, failed)
                                             .flex()
                                             .gap(px(FEEDBACK_GAP))
                                             .when(!failed, |el| {
@@ -1169,9 +1507,7 @@ fn retry_and_save_as_keep_spoken_names_and_search_terms() {
 
 #[test]
 fn renewed_questions_follow_the_file_and_retire_only_the_footer() {
-    use pell_views::{
-        operations::FileLifecycle, presentation::files::Files, window::WindowSessions,
-    };
+    use pell_views::{operations::FileLifecycle, presentation::files::Files};
     use std::{fs, time::SystemTime};
 
     let unique = SystemTime::now()
@@ -1206,9 +1542,17 @@ fn renewed_questions_follow_the_file_and_retire_only_the_footer() {
         close_question(opening_id, request, &name, command)
     };
     let clean = current(&sessions, first);
+    #[cfg(target_os = "macos")]
+    let speech = super::Polite::default();
+    #[cfg(target_os = "macos")]
+    let pending = speech.begin().expect("first question");
     assert_eq!(
         clean.announcement,
-        "Close this document? M.md. Choose Save As to keep a copy, or Discard to continue without one."
+        if cfg!(target_os = "macos") {
+            "Close this document?"
+        } else {
+            "Close this document? M.md. Choose Save As to keep a copy, or Discard to continue without one."
+        }
     );
     let Some(Screen::Example(p)) = sessions.active_mut() else {
         panic!("editor");
@@ -1222,9 +1566,25 @@ fn renewed_questions_follow_the_file_and_retire_only_the_footer() {
     assert_ne!(edited.footer_id, clean.footer_id);
     assert_eq!(
         edited.announcement,
-        "Save before closing? M.md. Choose Save As to keep your edits, or Discard to lose them."
+        if cfg!(target_os = "macos") {
+            "Save before closing?"
+        } else {
+            "Save before closing? M.md. Choose Save As to keep your edits, or Discard to lose them."
+        }
     );
 
+    #[cfg(target_os = "macos")]
+    {
+        assert_ne!(clean.title, edited.title);
+        assert!(speech.begin().is_none(), "renewal keeps the original wait");
+        assert!(pending());
+        let mut node = Node::new(Role::AlertDialog);
+        announce_question(
+            &mut node,
+            speech.take().then(|| edited.announcement.clone()),
+        );
+        assert_eq!(node.value(), Some(edited.title));
+    }
     let mut flow = FileLifecycle::default();
     flow.set_decision(decision);
     fs::rename(&away, &path).expect("restore original");
@@ -1232,11 +1592,17 @@ fn renewed_questions_follow_the_file_and_retire_only_the_footer() {
     sessions.refresh_file_decision(&mut flow);
     let restored = flow.decision().expect("edits remain").request();
     let save = current(&sessions, restored);
+    #[cfg(target_os = "macos")]
+    assert!(speech.begin().is_none(), "renewal after speech stays quiet");
     assert_eq!(save.dialog_id, edited.dialog_id);
     assert_ne!(save.footer_id, edited.footer_id);
     assert_eq!(
         save.announcement,
-        "Save before closing? M.md. Choose Save to keep your edits, or Discard to lose them."
+        if cfg!(target_os = "macos") {
+            "Save before closing?"
+        } else {
+            "Save before closing? M.md. Choose Save to keep your edits, or Discard to lose them."
+        }
     );
     let renamed = close_question(opening_id, restored, "Other.md", Some(FileCommand::Save));
     assert_eq!(
@@ -1288,10 +1654,70 @@ fn identical_untitled_questions_have_separate_openings() {
     assert_ne!(first.footer_id, second.footer_id);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn inactive_question_waits_for_an_uninterrupted_active_frame() {
+    let mut speech = super::Polite::default();
+    assert!(!speech.needs_active_paint(false), "opened inactive");
+    assert!(speech.needs_active_paint(true));
+    let old = speech.begin().expect("first active paint");
+    assert!(!speech.needs_active_paint(false));
+    assert!(speech.needs_active_paint(true));
+    let current = speech.begin().expect("fresh wait on return");
+    assert!(!old());
+    assert!(!speech.take());
+    assert!(current());
+    assert!(
+        !speech.needs_active_paint(false),
+        "inactive before delivery"
+    );
+    assert!(!speech.take());
+    assert!(speech.needs_active_paint(true));
+    let resumed = speech.begin().expect("wait again before delivery");
+    assert!(resumed());
+    assert!(speech.take());
+    assert!(!speech.needs_active_paint(false));
+    assert!(!speech.needs_active_paint(true));
+    assert!(speech.begin().is_none(), "already spoken");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn only_the_current_opening_speaks_its_visible_title_once() {
+    let speech = super::Polite::default();
+    let mut before = Node::new(Role::AlertDialog);
+    announce_question(&mut before, None);
+    assert!(before.is_modal());
+    assert_eq!(before.live(), Some(Live::Off));
+    assert_eq!(before.value(), None);
+    let pending = speech.begin().expect("first render");
+    assert!(speech.begin().is_none(), "redraw while waiting");
+    assert!(!speech.take());
+    assert!(pending());
+    let mut p = pell_views::presentation::Presenter::untitled();
+    p.insert_source(&p.source_capture().expect("source"), None, "edit")
+        .expect("insert");
+    let request = p.request_close().expect("edited note");
+    let question = close_question(request.id(), request, "Untitled", Some(FileCommand::SaveAs));
+    let mut after = Node::new(Role::AlertDialog);
+    announce_question(&mut after, speech.take().then_some(question.announcement));
+    assert_eq!(after.value(), Some(question.title));
+    assert_eq!(after.live(), Some(Live::Polite));
+    assert!(!speech.take(), "redraw");
+    assert!(speech.begin().is_none(), "return after failure");
+    let closed = super::Polite::default().begin().expect("another opening");
+    assert!(!closed(), "closed before delivery");
+    let interrupted = super::Polite::default();
+    let pending = interrupted.begin().expect("next question");
+    interrupted.retire();
+    assert!(!pending(), "save or deactivation before delivery");
+    assert!(interrupted.begin().is_none());
+}
+
 #[test]
 fn only_the_question_and_save_feedback_are_live() {
     let mut dialog = Node::new(Role::AlertDialog);
-    announce_question(&mut dialog, "Question? Name. Choice.".into());
+    announce_question(&mut dialog, Some("Question? Name. Choice.".into()));
     assert!(dialog.is_modal());
     assert_eq!(dialog.value(), Some("Question? Name. Choice."));
     assert_eq!(dialog.live(), Some(Live::Polite));
@@ -1302,11 +1728,25 @@ fn only_the_question_and_save_feedback_are_live() {
     assert_eq!(cue.live(), Some(Live::Off));
     assert_eq!(cue.value(), Some(CloseRequest::SCROLL_DETAILS));
 
-    let mut status = Node::new(Role::Status);
-    announce_feedback(&mut status, false);
+    let render = |text: &str, failed| {
+        use gpui::Element;
+        let face = save_status(1, text.into(), failed);
+        let mut node = Node::new(face.a11y_role().expect("save feedback"));
+        face.write_a11y_info(&mut node);
+        announce_feedback(&mut node, failed);
+        assert_eq!(node.value(), Some(text));
+        assert_eq!(node.label(), (!cfg!(target_os = "macos")).then_some(text));
+        (Element::id(&face).expect("save attempt"), node)
+    };
+    let saving = render("Saving", false);
+    assert_eq!(saving, render("Saving", false));
+    let (_, status) = saving;
+    assert_eq!(status.role(), Role::Status);
     assert_eq!(status.live(), Some(Live::Polite));
-    let mut alert = Node::new(Role::Alert);
-    announce_feedback(&mut alert, true);
+    let failure = render("Save failed", true);
+    assert_eq!(failure, render("Save failed", true));
+    let (_, alert) = failure;
+    assert_eq!(alert.role(), Role::Alert);
     assert_eq!(alert.live(), Some(Live::Assertive));
 }
 

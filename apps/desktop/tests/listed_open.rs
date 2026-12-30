@@ -1,6 +1,6 @@
 use pell_actions::OpenId;
 use pell_views::{
-    operations::{FileError, FileLifecycle, OpenReply, OpenResult},
+    operations::{ClosePoll, CloseScope, FileError, FileLifecycle, OpenReply, OpenResult},
     presentation::{
         SourceCommand,
         files::{Files, Opened},
@@ -215,7 +215,11 @@ fn replacement(dir: &Path, old_path: &Path, large: bool) -> io::Result<()> {
     assert_eq!(w.active_id(), Some(old_id));
     assert_eq!(fs::read(&path)?, next);
     assert_eq!(fs::read(&moved)?, original);
-    w.begin_tab_close();
+    let now = std::time::Instant::now();
+    let check = w
+        .begin_close_check(CloseScope::Tab, now)
+        .expect("close inspection");
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
     assert!(matches!(w.finish_close(),pell_actions::CloseStep::Removed(id) if id == old_id));
     assert_eq!(w.count(), 0);
     let reply = listed(&mut w, &target);

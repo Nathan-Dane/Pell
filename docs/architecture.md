@@ -32,6 +32,7 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 | views | Portable pane state, presentation, intent routing, file lifecycle, the folder each window browses and what tools, file types and icons mean |
 | design, ui | Portable tokens and placement rules in design, GPUI composition, controls and icon shapes in the kit |
 | platform | Activation, window geometry and native capabilities |
+| appkit | macOS accessibility focus forwarding for native windows and panels |
 | windows-caption, clipboard | Isolated native caption and plain-text clipboard bridges |
 | apps/desktop, apps/gallery | Product composition and isolated production control examples |
 | formats/core, families, adapters | Format identity, shared semantics and dialect defaults |
@@ -509,11 +510,17 @@ save, which is shown first and also limits what a comparison may offer. A match
 clears only the recheck's own finding. No answer reaches the text, history,
 baseline, write gate, picker or focus.
 
-Storage serializes writes within the process. It syncs a sibling temporary
-file and rechecks the staged bytes and destination before rename. The last
-check and rename are separate filesystem operations. An unrelated writer
-can still race that interval. This does not guarantee directory durability
-on power loss. Storage rejects extended attributes on Linux. On macOS, bounded extended
+Storage serializes writes within the process. For changed documents it tries
+to lock the verified original before staging and holds it through rename and
+settlement. Contention refuses the save immediately. This advisory lock
+applies to local macOS volumes and Linux ext2/3/4, XFS, Btrfs, F2FS and
+tmpfs. Other volumes, failed volume queries and unsupported locks retain
+the existing checks. Storage syncs a sibling temporary file and rechecks
+the staged bytes and destination before rename. A writer that ignores the
+lock can still change the file between that check and rename. This does
+not guarantee directory durability on power loss.
+
+Storage rejects extended attributes on Linux. On macOS, bounded extended
 attributes must match the captured snapshot and survive staging exactly.
 Storage alone calls the file-metadata bridge. On Windows it rejects extra
 streams and unsupported attributes and compares the owner, group and DACL
@@ -816,6 +823,14 @@ constraints. Add missing controls to the kit before using them in either app.
 The kit consumes portable state and typed intents from the views presentation
 API. Never expose native builders, styles or arbitrary child content to
 features. The layout crate is reserved for configurable island layout.
+
+Before the application runs, Platform asks the AppKit bridge to add
+`accessibilityFocusedUIElement` to GPUIWindow and GPUIPanel on the main thread.
+The content view hosts the accessibility adapter. When it returns no focused
+element or the view is missing, the superclass answers. The bridge never
+replaces a method defined by GPUI. Installation failures go to stderr and
+startup continues.
+
 Platform owns window lifetime, caption constraints, geometry and native
 capabilities. Each desktop and gallery host owns one `WindowMaterials`. On macOS
 it reads Reduce Transparency and Increase Contrast at creation and once a second,

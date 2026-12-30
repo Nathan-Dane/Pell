@@ -631,6 +631,9 @@ A successful write can update the baseline even when a pending close is stale.
    [Actions publication job](../crates/actions/src/files.rs) to
    [checked publication](../crates/storage/src/save.rs) and
    [metadata checks](../crates/storage/metadata/src/lib.rs).
+   For competing saves, follow the [document lock](../crates/storage/src/save/lock.rs)
+   from the writable original through settlement. Run
+   `cargo test --locked -p pell-storage --lib document_lock`.
 3. Follow a conflict into [review](../crates/ui/src/files/review.rs) or
    a pending decision into [close](../crates/views/src/presentation/close.rs).
    Busy must preserve the draft and any still-valid comparison.
@@ -761,6 +764,12 @@ and handles input. Platform supplies native capabilities.
    `cargo test --locked -p pell-ui --lib hint_marks`, then use the
    `scroll_thumb` and `scroll_cue` filters. By hand, compose and cancel
    in a blank note and compare the hint with the first typed character.
+
+For macOS accessibility focus, follow [startup](../crates/platform/src/accessibility.rs)
+to the [window method](../crates/platform/appkit/focus.m).
+Run `cargo test --locked -p pell-appkit --lib focus` for forwarding and
+superclass fallback. Run `cargo test --locked -p pell-platform --test gpui_focus`
+to check both stock classes in a separate process without opening a window.
 
 For window translucency follow [native materials](../crates/platform/src/materials.rs)
 through the [host](../crates/ui/src/lib.rs) to [surface recipes](../crates/ui/src/surfaces.rs).

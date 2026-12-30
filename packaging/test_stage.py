@@ -6,6 +6,7 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -76,10 +77,16 @@ class LocalPackages(PackageTest):
             self.addCleanup(patch.stop)
             setattr(self, name, patch.start())
 
+        details = mock.patch.object(stage, "seal_details")
+        self.addCleanup(details.stop)
+        self.details = details.start()
+        self.details.return_value = [b"Identifier=io.github.nathan-dane.PellLocal",
+                                     b"Signature=adhoc"]
+
     def stage(self, system, root):
         return stage.stage(BINARIES[system], root, system, "arm64", "1.2.3")
 
-    def run_main(self, system, binary, root, version="1.2.3", during_lookup=None):
+    def run_main(self, system, binary, root, version="1.2.3", during_lookup=None, public=False):
         def metadata(command, **options):
             self.assertIn("--locked", command)
             self.assertTrue(options["check"])
@@ -92,7 +99,8 @@ class LocalPackages(PackageTest):
         with mock.patch.object(subprocess, "run", metadata), \
                 mock.patch.object(sys, "platform", HOSTS[system]), \
                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
-            stage.main([str(binary), str(root)])
+            flags = ["--public"] if public else []
+            stage.main([*flags, str(binary), str(root)])
         return output.getvalue().splitlines()
 
     def test_command_line_packages_every_system(self):
@@ -151,6 +159,70 @@ class LocalPackages(PackageTest):
                 else:
                     command = path.replace("\\", "\\" * 4)
                     self.assertIn(f'Exec="{command}" %F', files[beside].decode().splitlines())
+
+    def test_public_preview(self):
+        binary = self.base / "input"
+        binary.write_bytes(mach())
+        root = self.base / "preview"
+        self.details.return_value = [b"Identifier=io.github.nathan-dane.Pell", b"Signature=adhoc"]
+        outputs = self.run_main("macos", binary, root, public=True)
+        ready = root / "ready"
+        name = "Pell-Preview-1.2.3-macos-arm64"
+        archive = name + ".zip"
+        checksum = archive + ".sha256"
+        files = tree(ready)
+        self.assertIn(str(ready / checksum), outputs)
+        digest = hashlib.sha256(files[archive]).hexdigest()
+        self.assertEqual(files[checksum], f"{digest}  {archive}\n".encode())
+        self.assertTrue(files["SHA256SUMS"].startswith(files[checksum]))
+        self.assertEqual(files["BUILD-SHA256"].decode().strip(), hashlib.sha256(mach()).hexdigest())
+        with zipfile.ZipFile(ready / archive) as source:
+            main, info, _ = PACKAGES["macos"]
+            self.assertEqual(set(source.namelist()),
+                             {f"{name}/{path}" for path in (main, info, SEAL, *NOTICES)})
+            self.assertEqual(plistlib.loads(source.read(f"{name}/{info}"))["CFBundleIdentifier"],
+                             "io.github.nathan-dane.Pell")
+        self.sign.assert_called_once()
+        staged, extracted = [call.args[0] for call in self.verify.call_args_list]
+        self.assertNotEqual(staged, extracted)
+        self.details.assert_called_once_with(extracted)
+        if sys.platform == "darwin" or shutil.which("shasum"):
+            download = self.base / "download"
+            download.mkdir()
+            for path in (archive, checksum):
+                shutil.copyfile(ready / path, download / path)
+            subprocess.run(["shasum", "-a", "256", "-c", checksum], cwd=download,
+                           stdout=subprocess.PIPE, check=True)
+
+    def test_public_rejects_other_targets_before_staging(self):
+        binary = self.base / "input"
+        for system, data in (("macos", mach(0x01000007)), ("linux", elf()), ("windows", pe())):
+            with self.subTest(system):
+                binary.write_bytes(data)
+                root = self.base / system
+                with self.assertRaises(SystemExit):
+                    self.run_main(system, binary, root, public=True)
+                self.assertFalse(root.exists())
+        self.sign.assert_not_called()
+
+    def test_extracted_identity_must_match_mode_and_ad_hoc_seal(self):
+        layout = stage.macos
+        local = "io.github.nathan-dane.PellLocal"
+        preview = "io.github.nathan-dane.Pell"
+        for public, expected, other in ((True, preview, local), (False, local, preview)):
+            for fault in ("bundle", "seal", "signature"):
+                root = self.base / f"{public}-{fault}"
+                bundle = other if fault == "bundle" else expected
+                seal = other if fault == "seal" else expected
+                self.details.return_value = [f"Identifier={seal}".encode()]
+                if fault != "signature":
+                    self.details.return_value.append(b"Signature=adhoc")
+                error = "bundle identifier" if fault == "bundle" else "ad hoc seal"
+                with self.subTest(public=public, fault=fault), mock.patch.object(
+                        stage, "macos", return_value=layout(root, "1.2.3", bundle)):
+                    with self.assertRaisesRegex(ValueError, error):
+                        stage.stage(mach(), root, "macos", "arm64", "1.2.3", public=public)
+                    self.assertFalse((root / "ready").exists())
 
     def test_every_layout_refuses_reuse_and_keeps_earlier_output(self):
         for system in PACKAGES:

@@ -166,8 +166,8 @@ struct RowLook {
     icon: u32,
     /// The arrow and note.
     mark: u32,
-    /// Whether assistive technology calls it selected. Only a file can be, so a
-    /// folder that stands in for one says nothing.
+    current_label: Option<&'static str>,
+    /// Only files expose a selection state, even when a folder stands in for one.
     selected: Option<bool>,
 }
 
@@ -234,6 +234,11 @@ impl RowLook {
             ink,
             icon,
             mark,
+            current_label: current.then_some(if row.kind == EntryKind::Folder {
+                text::HOLDS_CURRENT_FILE
+            } else {
+                text::CURRENT_FILE
+            }),
             selected: (row.kind == EntryKind::File).then_some(current),
         }
     }
@@ -330,7 +335,7 @@ fn listing_error(browser: &Browser) -> Option<BrowseError> {
 }
 
 /// The row of the document in front, or the closed folder that hides it. This is
-/// for drawing only and proves nothing about the file.
+/// for presentation only and proves nothing about the file.
 fn current_row(sessions: &WindowSessions) -> Option<Entry> {
     let path = sessions.active()?.path()?;
     row_showing(sessions.browser(), &path)
@@ -406,17 +411,22 @@ fn message_icon(state: Option<FolderState>, opening: bool) -> Option<Icon> {
     }
 }
 
-/// What a screen reader adds after a row's name, and its tooltip below it.
+/// The problem or note shared by the tooltip and accessible description.
 fn row_detail(row: &Row<'_>) -> Option<&'static str> {
     match (row.kind, row.state) {
         (_, Some(FolderState::Failed(error))) => Some(browse_error(error)),
         (_, Some(FolderState::Loading)) => Some(text::LOADING_FOLDER),
         (EntryKind::Link, _) => Some(text::FOLDER_LINK),
         (EntryKind::Unavailable, _) => Some(text::ENTRY_UNAVAILABLE),
-        // What the current row says goes here, before the note. Neither a file
-        // nor a closed folder has one.
         _ => folder_note(row),
     }
+}
+
+fn row_hint(label: &SharedString, detail: Option<&str>) -> SharedString {
+    detail.map_or_else(
+        || label.clone(),
+        |detail| format!("{label}\n{detail}").into(),
+    )
 }
 
 /// What an open folder says below its name, where its missing rows cannot. An
@@ -1232,12 +1242,14 @@ impl Host {
             ink,
             icon: icon_ink,
             mark,
+            current_label,
             selected,
             ..
         } = look;
         let origin = (place.face.left, place.face.top);
         let id = row.target.key().id();
         let detail = row_detail(row);
+        let description = text::row_description(detail, current_label);
         let secondary = p.theme.files_secondary().rgb;
         let reacts = live && (folder || row.kind == EntryKind::File);
         let epoch = self.sidebar.epoch;
@@ -1272,10 +1284,7 @@ impl Host {
         let target = within(div().id("folder-target"), place.target, origin)
             .rounded(px(ROW_RADIUS))
             .when(live, |el| {
-                let hint = detail.map_or_else(
-                    || label.clone(),
-                    |detail| format!("{label}\n{detail}").into(),
-                );
+                let hint = row_hint(&label, detail);
                 el.tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone())).into())
             })
             .when_some(
@@ -1352,7 +1361,9 @@ impl Host {
             .aria_level(usize::from(row.depth) + 1)
             .aria_position_in_set(row.place)
             .aria_size_of_set(row.siblings)
-            .when_some(detail, |el, detail| el.aria_description(detail))
+            .when_some(description, |el, description| {
+                el.aria_description(description)
+            })
             .when_some(row.expanded, |el, expanded| el.aria_expanded(expanded))
             .when_some(selected, |el, selected| el.aria_selected(selected))
             .when(focused, |el| el.aria_active_descendant());
@@ -2063,8 +2074,19 @@ mod tests {
             // Only a file is selected, and only the one that is marked.
             let file = row.kind == EntryKind::File;
             assert_eq!(look.selected, file.then_some(filled), "{}", row.label);
+            let detail = row_detail(&row);
+            let description = text::row_description(detail, look.current_label);
             if filled {
+                let expected = if file {
+                    "Current file"
+                } else {
+                    "Contains the current file"
+                };
+                assert_eq!(description.as_deref(), Some(expected), "{}", row.label);
+                assert_eq!(row_hint(&look.label, detail).as_ref(), row.label);
                 labels.push(row.label.to_owned());
+            } else {
+                assert_eq!(description.as_deref(), detail, "{}", row.label);
             }
         }
         assert_eq!(labels.len(), usize::from(current.is_some()), "{labels:?}");
@@ -2217,9 +2239,55 @@ mod tests {
             assert!(w.activate(id));
             assert_eq!(shown(&w).as_deref(), name);
         }
-        assert_eq!(current_row(&WindowSessions::empty()), None);
+        let mut empty = WindowSessions::empty();
+        *empty.browser_mut() = browse(&folder.0);
+        assert_eq!(shown(&empty), None);
         // The documents hold their files open.
         drop(w);
+    }
+
+    #[test]
+    fn current_rows_speak_the_problem_first_and_keep_the_original_tooltip() {
+        let folder = Folder::new("current-problem", &["a.md", "outer/deep.md"]);
+        let mut browser = browse(&folder.0);
+        let path = folder.0.join("outer/deep.md");
+        fs::remove_dir_all(folder.0.join("outer")).expect("remove");
+        toggle(&mut browser, "outer");
+        toggle(&mut browser, "outer");
+
+        let current = row_showing(&browser, &path).expect("closed folder");
+        let closed = browser
+            .rows(0..browser.count())
+            .find(|row| row.target == current)
+            .expect("listed folder");
+        assert_eq!(closed.expanded, Some(false));
+        let Some(FolderState::Failed(error)) = closed.state else {
+            panic!("reading the removed folder should fail")
+        };
+
+        // Simulate the current file here because active_state returns Missing
+        // for unavailable entries.
+        let mut file = browser.row(0).expect("file");
+        file.kind = EntryKind::Unavailable;
+        let p = Palette::for_scheme(pell_design::appearance::ColorScheme::Light);
+        for (row, problem, label) in [
+            (file, "Unavailable item", "Current file"),
+            (closed, browse_error(error), "Contains the current file"),
+        ] {
+            let look = RowLook::new(&row, 240., 0., Some(row.target), p);
+            let detail = row_detail(&row);
+            assert_eq!(detail, Some(problem));
+            assert_eq!(
+                text::row_description(detail, look.current_label),
+                Some(format!("{problem}. {label}"))
+            );
+            assert_eq!(
+                row_hint(&look.label, detail).as_ref(),
+                format!("{}\n{problem}", row.label)
+            );
+            assert_eq!(look.note, None);
+            assert_eq!(look.selected, None);
+        }
     }
 
     #[test]

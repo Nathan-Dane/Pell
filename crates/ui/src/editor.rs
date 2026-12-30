@@ -289,10 +289,8 @@ impl Editor {
                     {
                         return;
                     }
-                    let Some(Screen::Example(presenter)) = host.sessions.active_mut() else {
-                        return;
-                    };
-                    if presenter
+                    if host
+                        .sessions
                         .adopt_source_frame(&frame.input, frame.reading)
                         .is_err()
                     {
@@ -457,6 +455,22 @@ fn at(byte: usize) -> Anchor {
     }
 }
 
+// Admission excludes preedit. A blur still retires the native handler,
+// but must not replace the checked source target.
+pub(super) fn retire_source(sessions: &mut pell_views::window::WindowSessions) -> Option<bool> {
+    if sessions.checking_close() {
+        return None;
+    }
+    let Screen::Example(presenter) = sessions.active_mut()? else {
+        return None;
+    };
+    let input = presenter.source_capture()?;
+    presenter
+        .cancel_source(&input)
+        .expect("current source input");
+    Some(input.is_marked())
+}
+
 impl Host {
     /// Focus the text, or Files while it covers the text.
     pub(super) fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -479,13 +493,8 @@ impl Host {
         self.editor.preferred_x = None;
         self.editor.clipboard = None;
         native::retire(&mut self.editor.handler, || {
-            if let Some(Screen::Example(presenter)) = self.sessions.active_mut()
-                && let Some(input) = presenter.source_capture()
-            {
-                presenter
-                    .cancel_source(&input)
-                    .expect("current source input");
-                self.editor.track_caret |= input.is_marked();
+            if let Some(marked) = retire_source(&mut self.sessions) {
+                self.editor.track_caret |= marked;
                 cx.notify();
             }
         });
@@ -519,6 +528,7 @@ impl Host {
         let Some(input) = self.capture(window) else {
             return;
         };
+        self.stop_for_input(cx);
         let Some(Screen::Example(presenter)) = self.sessions.active_mut() else {
             return;
         };
@@ -760,6 +770,15 @@ impl Host {
 #[cfg(any(windows, test))]
 fn needs_input_draw(was_focused: bool, focused: bool, registered: bool) -> bool {
     focused && (!was_focused || !registered)
+}
+
+#[cfg(feature = "native-checks")]
+pub(super) fn composing_source_survives_close_until_unmark_before_x(name: &'static str) {
+    crate::desktop::exercise_composing_close(
+        name,
+        pell_views::window::WindowSessions::new(Screen::Example(Presenter::untitled())),
+        |host, _| host.editor.handler.clone().expect("registered source"),
+    );
 }
 
 #[cfg(test)]

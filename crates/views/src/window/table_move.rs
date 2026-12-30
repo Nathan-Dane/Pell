@@ -44,6 +44,9 @@ impl WindowSessions {
         &self,
         surface: SurfaceKey,
     ) -> Result<GridState<'_, &TablePane>, Rejection> {
+        if self.is_terminal() {
+            return Err(Rejection::Stale);
+        }
         if self.active_id() != Some(surface.open) {
             return Err(Rejection::Stale);
         }
@@ -54,6 +57,9 @@ impl WindowSessions {
     }
 
     fn table_editor(&self, open: OpenId) -> Result<(), Rejection> {
+        if self.is_terminal() {
+            return Err(Rejection::Stale);
+        }
         if self.active_id() != Some(open) {
             return Err(Rejection::Stale);
         }
@@ -130,7 +136,12 @@ impl WindowSessions {
 
     /// Cancel the current gesture or pending drop on Escape, resize or lost capture.
     pub fn cancel_table_move(&mut self) {
-        if let Some(Screen::Example(p)) = self.active_mut() {
+        if self.is_terminal() {
+            return;
+        }
+        // Focus loss and resize also retire pointer capture. Starting a
+        // gesture already took input authority through move_presenter.
+        if let Some(Screen::Example(p)) = self.workspace.active_mut() {
             p.cancel_move();
         }
     }

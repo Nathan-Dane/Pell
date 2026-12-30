@@ -428,12 +428,20 @@ impl Presenter {
                     editor.edit(target, edit)
                 };
                 if let Err(error) = result {
-                    editor.pane.message = Some(en::CONFLICT);
-                    editor.report_edit_failure(error);
+                    let message = editor.edit_failure_message(error).unwrap_or(en::CONFLICT);
+                    editor.pane.refuse(message);
                 }
             }
             (Model::Gallery(state), action) => state.activate(action),
             _ => {}
+        }
+    }
+
+    /// Identifies a new refusal even when consecutive attempts have the same explanation.
+    pub fn refusal_serial(&self) -> Option<u64> {
+        match &self.0 {
+            Model::Editor(editor) => editor.pane.message.map(|_| editor.pane.refusal_serial),
+            Model::Gallery(_) => None,
         }
     }
 
@@ -603,6 +611,44 @@ fn modes(view: PaneView, target: Option<(Snapshot, u64)>) -> Vec<Control> {
 mod tests {
     use super::*;
     use pell_actions::Session;
+
+    #[test]
+    fn repeated_clipboard_refusals_advance_only_on_attempts() {
+        let mut presenter = Presenter::sample(Session::new(SAMPLE.into()));
+        presenter.activate(presenter.present().modes[1].activation.expect("Source"));
+        assert_eq!(presenter.refusal_serial(), None);
+        for serial in 1..=2 {
+            let input = presenter.source_input().expect("source");
+            let request = presenter
+                .begin_clipboard(&input, ClipboardCommand::Paste)
+                .expect("valid input")
+                .expect("paste request");
+            assert!(
+                presenter
+                    .finish_clipboard(request, ClipboardReply::Failed)
+                    .is_err()
+            );
+            assert_eq!(presenter.refusal_serial(), Some(serial));
+            assert!(presenter.present().status_is_refusal);
+            assert_eq!(presenter.refusal_serial(), Some(serial));
+        }
+    }
+
+    #[test]
+    fn edit_refusal_clears_and_recurs_with_a_new_serial() {
+        let mut presenter = Presenter::sample(Session::new(SAMPLE.into()));
+        presenter.activate(presenter.present().modes[1].activation.expect("Source"));
+        for serial in 1..=2 {
+            let input = presenter.source_input().expect("source");
+            assert_eq!(
+                presenter.replace_source(&input, "\0"),
+                Err(Rejection::RawControl)
+            );
+            assert_eq!(presenter.refusal_serial(), Some(serial));
+            presenter.replace_source(&input, "a").expect("valid edit");
+            assert_eq!(presenter.refusal_serial(), None);
+        }
+    }
 
     fn first_task(presenter: &Presenter) -> Control {
         let Content::Note { lines, .. } = presenter.present().content else {

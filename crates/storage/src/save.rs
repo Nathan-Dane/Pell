@@ -377,16 +377,23 @@ fn replace_with_writer<'a>(
                 .map_err(Error);
         }
 
-        let lock = match coordination {
-            Coordination::Process => None,
-            Coordination::Settings => Some(lock::Sibling::acquire(path, dir, &expected.parent)?),
+        let (_document, sibling) = match coordination {
+            Coordination::Process => (lock::Document::acquire(captured.file).map_err(Error)?, None),
+            Coordination::Settings => {
+                drop(captured.file);
+                (
+                    None,
+                    Some(lock::Sibling::acquire(path, dir, &expected.parent)?),
+                )
+            }
         };
+        drop(captured.bytes);
         publish_replacement(
             path,
             expected,
             text,
-            captured,
-            lock.as_ref(),
+            &captured.metadata,
+            sibling.as_ref(),
             write,
             before_publish,
         )
@@ -399,12 +406,11 @@ fn publish_replacement<'a>(
     path: &Path,
     expected: &Version,
     text: SaveText<'a>,
-    captured: Captured,
+    metadata: &Metadata,
     lock: Option<&lock::Sibling>,
     write: impl FnOnce(&mut StageCleanup<'a>, SaveText<'a>) -> io::Result<()>,
     before_publish: impl FnOnce(&StageCleanup<'_>) -> io::Result<()>,
 ) -> io::Result<Version> {
-    drop((captured.bytes, captured.file));
     let dir = parent_path(path)?;
     let original = Expected::original(expected);
     let (stage, mut cleanup) = stage_in(dir, Arc::clone(&expected.parent), text)?;
@@ -418,7 +424,7 @@ fn publish_replacement<'a>(
         dir,
         text,
         &mut cleanup,
-        Some((expected, &captured.metadata)),
+        Some((expected, metadata)),
         File::sync_all,
         before_publish,
     )?;
@@ -785,7 +791,7 @@ fn access(metadata: &Metadata) -> Access {
     metadata.permissions().readonly()
 }
 
-fn preserve_permissions(file: &File, metadata: &Metadata) -> io::Result<()> {
+fn preserve_permissions(file: &File, metadata: &Metadata, expected: &mut Access) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, fchown};
@@ -794,11 +800,34 @@ fn preserve_permissions(file: &File, metadata: &Metadata) -> io::Result<()> {
         let group = (staged.gid() != metadata.gid()).then_some(metadata.gid());
         if owner.is_some() || group.is_some() {
             fchown(file, owner, group)?;
+            if let Some(uid) = owner {
+                expected.1 = uid;
+            }
+            if let Some(gid) = group {
+                expected.2 = gid;
+            }
         }
     }
+    #[cfg(all(test, unix))]
+    tests::inject("ownership", file)?;
     #[cfg(target_os = "macos")]
-    pell_file_metadata::preserve_flags(file, access(metadata).3)?;
-    file.set_permissions(metadata.permissions())
+    {
+        let flags = access(metadata).3;
+        pell_file_metadata::preserve_flags(file, flags)?;
+        expected.3 = flags;
+    }
+    #[cfg(all(test, target_os = "macos"))]
+    tests::inject("flags", file)?;
+    file.set_permissions(metadata.permissions())?;
+    #[cfg(unix)]
+    {
+        expected.0 = access(metadata).0;
+    }
+    #[cfg(windows)]
+    {
+        *expected = access(metadata);
+    }
+    Ok(())
 }
 
 #[derive(PartialEq, Eq)]
@@ -867,20 +896,25 @@ fn mac_attributes(file: &File) -> io::Result<MacAttributes> {
 }
 
 #[cfg(target_os = "macos")]
-fn preserve_mac_attributes(file: &File, original: &MacAttributes) -> io::Result<()> {
+fn preserve_mac_attributes(
+    file: &File,
+    original: &MacAttributes,
+    expected: &mut MacAttributes,
+) -> io::Result<()> {
     use rustix::fs::{XattrFlags, fsetxattr};
 
     // The system can supply attributes when creating the sibling. Leave an
     // exact match intact, and let the final comparison reject unexpected ones.
-    let staged = mac_attributes(file)?;
     for (name, value) in original {
-        if staged
-            .binary_search_by(|(candidate, _)| candidate.cmp(name))
-            .is_ok_and(|index| staged[index].1 == *value)
-        {
-            continue;
-        }
+        let index = match expected.binary_search_by(|(candidate, _)| candidate.cmp(name)) {
+            Ok(index) if expected[index].1 == *value => continue,
+            Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+            Err(index) => index,
+        };
         fsetxattr(file, name.as_c_str(), value, XattrFlags::CREATE)?;
+        expected.insert(index, (name.clone(), value.clone()));
+        #[cfg(test)]
+        tests::inject("attribute", file)?;
     }
     Ok(())
 }
@@ -1041,13 +1075,57 @@ struct StageMetadata {
 }
 
 impl StageMetadata {
+    // Advance the cleanup baseline only for operations that succeeded.
+    // Even an original value is foreign before we have written it.
+    fn preserve(
+        &mut self,
+        writer: &File,
+        reader: &File,
+        original: &Version,
+        metadata: &Metadata,
+    ) -> io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        preserve_mac_attributes(
+            writer,
+            &original.attributes,
+            Arc::make_mut(&mut self.attributes),
+        )?;
+        preserve_permissions(writer, metadata, &mut self.access)?;
+        #[cfg(test)]
+        tests::inject("permissions", writer)?;
+        let finished = Self::read(reader)?;
+        if finished.access != original.access {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        #[cfg(windows)]
+        if finished.security != original.security {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        #[cfg(target_os = "macos")]
+        if finished.attributes != original.attributes {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        Ok(finished)
+    }
+
     fn read(file: &File) -> io::Result<Self> {
+        Self::from_file(
+            file,
+            #[cfg(target_os = "macos")]
+            Arc::new(mac_attributes(file)?),
+        )
+    }
+
+    fn from_file(
+        file: &File,
+        #[cfg(target_os = "macos")] attributes: Arc<MacAttributes>,
+    ) -> io::Result<Self> {
         Ok(Self {
             access: access(&check_file(file)?),
             #[cfg(windows)]
             security: pell_file_metadata::metadata(file)?.into(),
             #[cfg(target_os = "macos")]
-            attributes: Arc::new(mac_attributes(file)?),
+            attributes,
         })
     }
 }
@@ -1160,7 +1238,7 @@ fn stage_in<'a>(
     // TempPath would otherwise remove a substituted file by name, including
     // when dropping the file returned in a persist_noclobber error.
     let mut builder = tempfile::Builder::new();
-    builder.disable_cleanup(true);
+    builder.prefix(".pell-save-").disable_cleanup(true);
     #[cfg(windows)]
     let stage = builder.make_in(dir, pell_file_metadata::create_stage)?;
     #[cfg(unix)]
@@ -1175,14 +1253,39 @@ fn identify_stage<'a>(
     clone_file: impl FnOnce(&File) -> io::Result<File>,
 ) -> io::Result<(tempfile::NamedTempFile, StageCleanup<'a>)> {
     let dir = parent_path(stage.path())?;
-    let baseline = StageMetadata::read(stage.as_file())?;
+    #[cfg(test)]
+    tests::STAGE_PATH.set(stage.path().to_owned());
+    // Record system-supplied attributes before an inherited ACL can refuse
+    // admission. If this first read fails, we cannot prove the stage empty.
+    #[cfg(target_os = "macos")]
+    let attributes = Arc::new(mac_attributes(stage.as_file())?);
+    let initial = || {
+        #[cfg(test)]
+        tests::inject("initial", stage.as_file())?;
+        StageMetadata::from_file(
+            stage.as_file(),
+            #[cfg(target_os = "macos")]
+            Arc::clone(&attributes),
+        )
+    };
+    let discard = |baseline: Option<&StageMetadata>| {
+        let _ = discard_empty(
+            &stage,
+            &parent,
+            baseline,
+            #[cfg(target_os = "macos")]
+            &attributes,
+        );
+    };
+    let baseline = initial().inspect_err(|_| discard(None))?;
+    #[cfg(test)]
+    let clone_file = |file: &File| {
+        tests::inject("clone", file)?;
+        clone_file(file)
+    };
     let written = clone_file(stage.as_file())
         .and_then(Handle::from_file)
-        .inspect_err(|_| {
-            #[cfg(windows)]
-            let _ = discard_empty(&stage, &parent, &baseline);
-            // Without a verified owner Unix must retain the empty file.
-        })?;
+        .inspect_err(|_| discard(Some(&baseline)))?;
     let cleanup = StageCleanup {
         baseline,
         path: stage.path().to_owned(),
@@ -1199,22 +1302,64 @@ fn identify_stage<'a>(
     Ok((stage, cleanup))
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+fn only_creation_provenance(created: &MacAttributes, current: &MacAttributes) -> bool {
+    created == current
+        && created
+            .iter()
+            .all(|(name, _)| name.to_bytes() == b"com.apple.provenance")
+}
+
+// The initial metadata query can itself be the reason for refusal (for
+// example an inherited ACL). The open creation handle still pins the file.
 fn discard_empty(
     stage: &tempfile::NamedTempFile,
     parent: &Handle,
-    baseline: &StageMetadata,
+    baseline: Option<&StageMetadata>,
+    #[cfg(target_os = "macos")] attributes: &MacAttributes,
 ) -> io::Result<()> {
     let dir = parent_path(stage.path())?;
-    check_parent(dir, parent)?;
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let name = stage.path().file_name().ok_or(ErrorKind::InvalidInput)?;
     let file = stage.as_file();
-    if StageMetadata::read(file)? != *baseline {
+    if let Some(start) = baseline
+        && StageMetadata::read(file)? != *start
+    {
         return Ok(());
     }
-    let name = dir
-        .canonicalize()?
-        .join(stage.path().file_name().ok_or(ErrorKind::InvalidInput)?);
-    if pell_file_metadata::stage_name(file)? == name && check_file(file)?.len() == 0 {
+    check_parent(dir, parent)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{AtFlags, fstat, statat, unlinkat};
+        // An empty data fork says nothing about extended attributes. An
+        // inherited macOS ACL can block admission even with no other data.
+        #[cfg(target_os = "linux")]
+        if rustix::fs::flistxattr_query(file)? != 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if !only_creation_provenance(attributes, &mac_attributes(file)?)
+            || !matches!(
+                rustix::fs::fgetxattr_query(file, "com.apple.ResourceFork"),
+                Err(rustix::io::Errno::NOATTR)
+            )
+        {
+            return Ok(());
+        }
+        let held = fstat(file)?;
+        let entry = statat(parent.as_file(), name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if (held.st_dev, held.st_ino) == (entry.st_dev, entry.st_ino)
+            && entry.st_nlink == 1
+            && entry.st_size == 0
+        {
+            unlinkat(parent.as_file(), name, AtFlags::empty())?;
+        }
+    }
+    #[cfg(windows)]
+    if pell_file_metadata::stage_name(file)? == dir.canonicalize()?.join(name)
+        && check_file(file)?.len() == 0
+    {
+        pell_file_metadata::check_default_stream(file)?;
         pell_file_metadata::delete_stage(file)?;
     }
     Ok(())
@@ -1232,27 +1377,20 @@ fn staged_version(
     let count = stage.count.take();
     let file = stage.open_owned()?;
     // Never overwrite an outside change and then adopt it as our own.
-    // Failed checks or partial metadata writes leave cleanup disarmed.
+    // A failed baseline check leaves cleanup disarmed.
     if StageMetadata::read(file.as_file())? != stage.baseline {
         return Err(ErrorKind::AlreadyExists.into());
     }
     let writer = stage.written.as_file();
     if let Some((original, metadata)) = original {
-        #[cfg(target_os = "macos")]
-        preserve_mac_attributes(writer, &original.attributes)?;
-        preserve_permissions(writer, metadata)?;
-        let finished = StageMetadata::read(file.as_file())?;
-        if finished.access != original.access {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
-        #[cfg(windows)]
-        if finished.security != original.security {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
-        #[cfg(target_os = "macos")]
-        if finished.attributes != original.attributes {
-            return Err(ErrorKind::Unsupported.into());
-        }
+        let finished = stage
+            .baseline
+            .preserve(writer, file.as_file(), original, metadata)
+            .inspect_err(|_| {
+                if count == Some(text.len_bytes()) {
+                    let _ = stage.remove_owned(text.len_bytes());
+                }
+            })?;
         stage.baseline = finished;
     }
     // A failed sync can still clean up a verified, unchanged stage.
@@ -1308,6 +1446,524 @@ mod tests {
     thread_local! {
         pub(super) static SYNC: Cell<SyncFile> = const { Cell::new(File::sync_all) };
         static FAILURE: Cell<ErrorKind> = const { Cell::new(ErrorKind::Other) };
+        pub(super) static STAGE_PATH: Cell<PathBuf> = const { Cell::new(PathBuf::new()) };
+        static FAULT: Cell<(&'static str, &'static str)> = const { Cell::new(("", "")) };
+    }
+
+    pub(super) fn inject(step: &str, mut file: &File) -> io::Result<()> {
+        let (target, change) = FAULT.get();
+        if target != step {
+            return Ok(());
+        }
+        FAULT.set(("", ""));
+        match change {
+            "" => (),
+            "bytes" => file.write_all(b"x")?,
+            #[cfg(unix)]
+            "mode" | "early mode" => {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if change == "early mode" { 0o640 } else { 0o604 };
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            #[cfg(target_os = "macos")]
+            "removed" => rustix::fs::fremovexattr(file, "org.pell.one")?,
+            #[cfg(target_os = "macos")]
+            "attribute" => rustix::fs::fsetxattr(
+                file,
+                "org.pell.other",
+                b"foreign",
+                rustix::fs::XattrFlags::CREATE,
+            )?,
+            #[cfg(target_os = "macos")]
+            "value" => rustix::fs::fsetxattr(
+                file,
+                "org.pell.one",
+                b"foreign",
+                rustix::fs::XattrFlags::REPLACE,
+            )?,
+            #[cfg(unix)]
+            "link" => {
+                let name = STAGE_PATH.take();
+                fs::hard_link(&name, name.with_extension("link"))?;
+                STAGE_PATH.set(name);
+            }
+            #[cfg(unix)]
+            "identity" => {
+                let name = STAGE_PATH.take();
+                fs::rename(&name, name.with_extension("moved"))?;
+                fs::write(
+                    &name,
+                    if file.metadata()?.len() == 0 {
+                        ""
+                    } else {
+                        "ours"
+                    },
+                )?;
+                STAGE_PATH.set(name);
+            }
+            _ => unreachable!(),
+        }
+        Err(ErrorKind::TimedOut.into())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn document_lock_fixture(version: &Version) -> io::Result<bool> {
+        let file = version.file.as_file();
+        let supported = lock::document_volume(file)?;
+        #[cfg(target_os = "macos")]
+        assert!(supported, "expected a local Mac volume for the lock test");
+        #[cfg(target_os = "linux")]
+        {
+            let kind = rustix::fs::fstatfs(file)?.f_type;
+            let action = if supported { "running" } else { "skipping" };
+            eprintln!("{action} document lock test on filesystem type {kind:#x}");
+        }
+        Ok(supported)
+    }
+
+    // A successful test harness exit could mean --exact matched zero tests.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const EXIT_LOCKED: i32 = 41;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const EXIT_REFUSED: i32 = 42;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    #[ignore = "started by the publishing process"]
+    fn document_lock_contender() -> io::Result<()> {
+        let Some(path) = std::env::var_os("PELL_TEST_LOCK_NOTE") else {
+            return Ok(());
+        };
+        let path = PathBuf::from(path);
+        let original = probe(&path)?;
+        assert_eq!(original.text(), "old");
+        if std::env::var_os("PELL_TEST_LOCK_EXIT").is_some() {
+            let _lock = lock::Document::acquire(Handle::from_file(open_regular(&path, true)?)?)?
+                .expect("supported fixture");
+            // Leave cleanup to process exit, bypassing the guard's destructor.
+            std::process::exit(EXIT_LOCKED);
+        }
+        replace(&path, &original, "old")?;
+        let draft = Document::new("other");
+        // Even a broken implementation must stop before publishing.
+        FAULT.set(("initial", ""));
+        let error = replace_snapshot(&path, &original, "", draft.content())
+            .expect_err("another process holds the original");
+        assert_eq!(error.kind(), ErrorKind::ResourceBusy);
+        assert!(!error.may_have_published());
+        assert!(STAGE_PATH.take().as_os_str().is_empty());
+        assert!(SaveText::Snapshot("", draft.content()).matches(b"other")?);
+        std::process::exit(EXIT_REFUSED)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn document_lock_refuses_a_second_process_before_staging() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let path = dir.join("note");
+        let original = create(&path, "old")?;
+        if !document_lock_fixture(&original)? {
+            return Ok(());
+        }
+        run_document_lock_child(&path, true)?;
+        original.file.as_file().try_lock()?;
+        original.file.as_file().unlock()?;
+        let saved = replace_checked(&path, &original, SaveText::Flat("winner"), |stage| {
+            run_document_lock_child(&path, false)?;
+            assert_eq!(fs::read(&path)?, b"old");
+            assert_eq!(fs::read(&stage.path)?, b"winner");
+            assert_eq!(dir.read_dir()?.count(), 2);
+            Ok(())
+        })?;
+        replace(&path, &saved, "next")?;
+        assert_eq!(
+            replace(&path, &original, "stale")
+                .expect_err("old version")
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path)?, b"next");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn run_document_lock_child(path: &Path, exit_locked: bool) -> io::Result<()> {
+        use std::time::{Duration, Instant};
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                "save::tests::document_lock_contender",
+            ])
+            .env("PELL_TEST_LOCK_NOTE", path)
+            .env_remove("PELL_TEST_LOCK_EXIT");
+        if exit_locked {
+            command.env("PELL_TEST_LOCK_EXIT", "1");
+        }
+        let mut child = command.spawn()?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(30) {
+            if let Some(status) = child.try_wait()? {
+                let expected = if exit_locked {
+                    EXIT_LOCKED
+                } else {
+                    EXIT_REFUSED
+                };
+                assert_eq!(status.code(), Some(expected));
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        child.wait()?;
+        Err(ErrorKind::TimedOut.into())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn document_lock_lasts_through_settlement_and_releases_on_every_outcome() -> io::Result<()> {
+        thread_local! {
+            static OLD: Cell<Option<File>> = const { Cell::new(None) };
+        }
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?.join("note");
+        let old = create(&path, "old")?;
+        if !document_lock_fixture(&old)? {
+            return Ok(());
+        }
+        let released = |version: &Version| -> io::Result<()> {
+            version.file.as_file().try_lock()?;
+            version.file.as_file().unlock()
+        };
+        for unwind in [false, true] {
+            let result = replace_checked(&path, &old, SaveText::Flat("new"), |_| {
+                if unwind {
+                    panic!("before publication");
+                }
+                Err(ErrorKind::PermissionDenied.into())
+            });
+            let error = SaveError::from(result.expect_err("refused"));
+            assert!(!error.may_have_published());
+            assert_eq!(
+                error.kind(),
+                if unwind {
+                    ErrorKind::Other
+                } else {
+                    ErrorKind::PermissionDenied
+                }
+            );
+            released(&old)?;
+        }
+        let saved = replace(&path, &old, "saved")?;
+        released(&old)?;
+        OLD.set(Some(open_regular(&path, true)?));
+        SYNC.set(|_| {
+            let original = OLD.take().expect("settling");
+            let busy = matches!(original.try_lock(), Err(TryLockError::WouldBlock));
+            if busy {
+                panic!("during settlement");
+            }
+            Ok(())
+        });
+        let result = replace(&path, &saved, "unclear");
+        SYNC.set(File::sync_all);
+        assert!(SaveError::from(result.expect_err("panic after rename")).may_have_published());
+        assert_eq!(fs::read(&path)?, b"unclear");
+        released(&saved)?;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn document_lock_skips_the_shared_settings_and_styles_writer() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?.join("settings");
+        let old = create(&path, "old")?;
+        if !document_lock_fixture(&old)? {
+            return Ok(());
+        }
+        old.file.as_file().try_lock()?;
+        replace_settings(&path, &old, "new")?;
+        assert_eq!(fs::read(&path)?, b"new");
+        Ok(())
+    }
+
+    #[test]
+    fn save_stage_prefix_for_creation_replacement_and_settings() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?.join("note");
+        let check = || {
+            assert!(
+                STAGE_PATH
+                    .take()
+                    .file_name()
+                    .expect("stage name")
+                    .to_string_lossy()
+                    .starts_with(".pell-save-")
+            )
+        };
+        let original = create(&path, "old")?;
+        check();
+        let saved = replace(&path, &original, "new")?;
+        check();
+        replace_settings(&path, &saved, "settings")?;
+        check();
+        Ok(())
+    }
+
+    #[test]
+    fn save_stage_initial_failures_leave_no_empty_siblings() -> io::Result<()> {
+        initial_failures("initial")
+    }
+
+    #[test]
+    fn save_stage_clone_failures_leave_no_empty_siblings() -> io::Result<()> {
+        initial_failures("clone")
+    }
+
+    fn initial_failures(step: &'static str) -> io::Result<()> {
+        for replacing in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path().canonicalize()?;
+            let path = dir.join("note");
+            let original = replacing.then(|| create(&path, "old")).transpose()?;
+            for _ in 0..2 {
+                FAULT.set((step, ""));
+                let result = match &original {
+                    Some(version) => replace(&path, version, "ours"),
+                    None => create(&path, "ours"),
+                };
+                assert_eq!(
+                    result.expect_err("stage refusal").kind(),
+                    ErrorKind::TimedOut
+                );
+                assert_eq!(dir.read_dir()?.count(), usize::from(replacing), "{step}");
+                if let Some(version) = &original {
+                    assert!(version.same_read(&path)?);
+                    assert_eq!(fs::read(&path)?, b"old");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_stage_initial_failures_keep_changed_or_linked_entries() -> io::Result<()> {
+        for step in ["initial", "clone"] {
+            for change in ["bytes", "identity", "link"] {
+                let temp = tempfile::tempdir()?;
+                let path = temp.path().canonicalize()?.join("note");
+                FAULT.set((step, change));
+                assert_eq!(
+                    create(&path, "ours").expect_err("stage refusal").kind(),
+                    ErrorKind::TimedOut
+                );
+                assert!(!path.try_exists()?);
+                let name = STAGE_PATH.take();
+                assert_eq!(
+                    fs::read(&name)?,
+                    if change == "bytes" { "x" } else { "" }.as_bytes()
+                );
+                if change == "identity" {
+                    assert!(fs::read(name.with_extension("moved"))?.is_empty());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_stage_requires_exact_creation_provenance() {
+        let provenance = |value| vec![(c"com.apple.provenance".to_owned(), vec![value])];
+        let created = provenance(1);
+        assert!(only_creation_provenance(&created, &created));
+        assert!(!only_creation_provenance(&created, &provenance(2)));
+        let empty = Vec::new();
+        assert!(only_creation_provenance(&empty, &empty));
+        assert!(!only_creation_provenance(&created, &empty));
+        assert!(!only_creation_provenance(&empty, &created));
+        let mut extra = created;
+        extra.push((c"user.pell.synthetic".to_owned(), vec![1]));
+        assert!(!only_creation_provenance(&extra, &extra));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn save_stage_initial_refusal_keeps_attribute_data() -> io::Result<()> {
+        use rustix::fs::{XattrFlags, fgetxattr, fsetxattr};
+        fn check_attribute(key: &str) -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path().canonicalize()?;
+            let stage = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempfile_in(&dir)?;
+            fsetxattr(stage.as_file(), key, b"foreign", XattrFlags::CREATE)?;
+            let name = stage.path().to_owned();
+            FAULT.set(("initial", ""));
+            let result = identify_stage(
+                stage,
+                Arc::new(directory(&dir)?),
+                SaveText::Flat("ours"),
+                File::try_clone,
+            );
+            assert!(matches!(result, Err(error) if error.kind() == ErrorKind::TimedOut));
+            let mut value = [0; 7];
+            assert_eq!(
+                fgetxattr(File::open(name)?, key, &mut value[..])?,
+                value.len()
+            );
+            assert_eq!(&value, b"foreign");
+            Ok(())
+        }
+
+        check_attribute("user.pell.synthetic")?;
+        #[cfg(target_os = "macos")]
+        check_attribute("com.apple.ResourceFork")?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_stage_initial_refusal_keeps_alternate_stream() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let stream = |path: &Path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(":extra");
+            PathBuf::from(name)
+        };
+        let stage = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .make_in(&dir, |path| {
+                drop(File::create_new(path)?);
+                fs::write(stream(path), "foreign")?;
+                // Include DELETE so a mistaken disposition would actually remove the stream.
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .access_mode(0xc001_0000)
+                    .open(path)
+            })?;
+        let extra = stream(stage.path());
+        let result = identify_stage(
+            stage,
+            Arc::new(directory(&dir)?),
+            SaveText::Flat("ours"),
+            File::try_clone,
+        );
+        assert!(matches!(result, Err(error) if error.kind() == ErrorKind::Unsupported));
+        assert_eq!(fs::read(extra)?, b"foreign");
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_stage_inherited_acl_refuses_without_leaving_empty_files() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let path = dir.join("note");
+        let original = create(&path, "old")?;
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone allow read,file_inherit"])
+                .arg(&dir)
+                .status()?
+                .success()
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                create(&dir.join("new"), "ours")
+                    .expect_err("stage refusal")
+                    .kind(),
+                ErrorKind::Unsupported
+            );
+            assert_eq!(
+                replace(&path, &original, "ours")
+                    .expect_err("stage refusal")
+                    .kind(),
+                ErrorKind::Unsupported
+            );
+            assert_eq!(dir.read_dir()?.count(), 1);
+            assert_eq!(fs::read(&path)?, b"old");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_stage_partial_metadata_cleanup_preserves_foreign_changes() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        for step in [
+            #[cfg(target_os = "macos")]
+            "attribute",
+            "ownership",
+            #[cfg(target_os = "macos")]
+            "flags",
+            "permissions",
+        ] {
+            for change in [
+                "bytes",
+                "mode",
+                "early mode",
+                #[cfg(target_os = "macos")]
+                "removed",
+                "identity",
+                #[cfg(target_os = "macos")]
+                "attribute",
+                #[cfg(target_os = "macos")]
+                "value",
+                "",
+            ] {
+                if change == "early mode" && step == "permissions" {
+                    continue;
+                }
+                let temp = tempfile::tempdir()?;
+                let path = temp.path().canonicalize()?.join("note");
+                fs::write(&path, "old")?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+                #[cfg(target_os = "macos")]
+                for key in ["org.pell.one", "org.pell.two"] {
+                    rustix::fs::fsetxattr(
+                        &open_regular(&path, true)?,
+                        key,
+                        b"value",
+                        rustix::fs::XattrFlags::CREATE,
+                    )?;
+                }
+                let original = probe(&path)?;
+                FAULT.set((step, change));
+                assert_eq!(
+                    replace(&path, &original, "ours")
+                        .expect_err("stage refusal")
+                        .kind(),
+                    ErrorKind::TimedOut
+                );
+                assert!(original.same_read(&path)?);
+                assert_eq!(fs::read(&path)?, b"old");
+                let unchanged = probe(&path)?;
+                assert_eq!(unchanged.access, original.access);
+                #[cfg(target_os = "macos")]
+                assert_eq!(unchanged.attributes, original.attributes);
+                let name = STAGE_PATH.take();
+                if change.is_empty() {
+                    assert!(!name.try_exists()?, "{step}");
+                } else {
+                    assert_eq!(
+                        fs::read(&name)?,
+                        if change == "bytes" { "oursx" } else { "ours" }.as_bytes()
+                    );
+                    if change == "identity" {
+                        assert_eq!(fs::read(name.with_extension("moved"))?, b"ours");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

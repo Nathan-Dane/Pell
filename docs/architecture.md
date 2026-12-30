@@ -168,12 +168,15 @@ browser's row token and checks visibility again. Neither command accepts
 a path. The completed request returns a tab ID and whether the file was
 already open. Reading or editing the document still requires its own grant.
 
-The [window port](../crates/views/src/window/files.rs) refuses to start
-without an open tab. It uses the same read slots, pins and ownership checks
-as the sidebar. A new tab opens in the background. Reusing an existing tab
-preserves its edits, history and focus. A pending read blocks closing a tab.
-Window close abandons the read. Only the initiating grant can poll the
-result, and revocation or a change of visit denies further requests.
+The [window port](../crates/views/src/window/files.rs) uses the same read
+slots, pins and ownership checks as the sidebar. The first file opened in
+an empty window becomes active. Later opens stay in the background. Reusing
+an existing tab preserves its edits, history and focus. A pending read
+blocks closing a tab. A new request returns `Busy` during a close check or
+close decision without interrupting either. Window close cancels queued
+reads immediately and dispatched reads when their replies arrive.
+Cancelling the close does not restart them. Only the initiating grant can
+poll the result, and revocation or a change of visit denies further requests.
 
 ## Document history and lifetime
 

@@ -138,11 +138,13 @@ impl State {
 }
 
 impl Host {
-    pub(crate) fn defer_style_close(&mut self) -> bool {
+    pub(crate) fn defer_style_close(&mut self, origin: pell_platform::CloseOrigin) -> bool {
         let Some(write) = &mut self.tabs.styles.publication else {
             return false;
         };
-        write.defer_close();
+        if origin == pell_platform::CloseOrigin::Window {
+            write.defer_close();
+        }
         true
     }
 
@@ -494,7 +496,7 @@ impl Host {
                 state.epoch += 1;
                 cx.notify();
                 if outcome == Outcome::Close {
-                    host.request_close(window, cx);
+                    host.close_window(window, cx);
                 }
             });
         })

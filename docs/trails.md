@@ -676,6 +676,20 @@ missing originals and incomparable files with real files. Run
 `cargo test --locked -p pell-storage --lib save`.
 Use disposable paths and compare exact bytes on success and refusal.
 
+## Check macOS quit
+
+Follow the [AppKit delegate and timer](../crates/platform/appkit/quit.m)
+through the [quit attempt](../crates/platform/src/quit.rs) to
+[the window close walk](../crates/ui/src/close.rs). Verify that a cancelled
+check cannot restart, and that only removal permits a positive reply.
+Run `cargo test --locked -p pell-platform --lib quit::` on any system.
+On macOS run `cargo test --locked -p pell-appkit --lib quit` for the
+stand-ins and `cargo test --locked -p pell-platform --test gpui_quit`
+for installation on the pinned backend in its own process. Neither sends
+a quit event. The [edited-note native check](../crates/ui/src/desktop.rs)
+requires an isolated test bundle and a synthetic file. Require its PASS
+marker, since premature termination can also exit successfully.
+
 ## Read and change settings
 
 Start at the [desktop profile](../apps/desktop/src/profile.rs) for location

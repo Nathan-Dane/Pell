@@ -427,6 +427,20 @@ pub(crate) fn checked_close(sessions: &mut WindowSessions, scope: CloseScope) {
     }
 }
 
+impl pell_platform::QuitHost for Host {
+    type Check = CloseCheck;
+
+    fn poll_quit(&mut self, check: CloseCheck, cx: &mut Context<Self>) -> bool {
+        self.owns_check(check) && self.checking_close(cx)
+    }
+
+    fn stop_quit(&mut self, check: CloseCheck, cx: &mut Context<Self>) {
+        if self.owns_check(check) {
+            self.stop_for_input(cx);
+        }
+    }
+}
+
 impl Host {
     pub(super) fn checking_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.tabs.checking.is_some() && !self.sessions.checking_close() {
@@ -628,15 +642,28 @@ impl Host {
         self.commit_table_input(window, cx)
     }
 
-    pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.checking_close(cx) || self.dismiss_settings(window, cx) {
-            return;
+    pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_close(window, cx, pell_platform::CloseOrigin::Window);
+    }
+
+    pub(super) fn request_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        origin: pell_platform::CloseOrigin,
+    ) -> pell_platform::CloseProgress<CloseCheck> {
+        use pell_platform::CloseProgress::*;
+        if self.checking_close(cx) {
+            return Checking(self.tabs.checking.as_ref().expect("live check").check);
+        }
+        if let Some(result) = self.dismiss_settings(window, cx, origin) {
+            return result;
         }
         if self.commit_before_close(window, cx) {
-            return;
+            return Stopped;
         }
-        if self.defer_style_close() {
-            return;
+        if self.defer_style_close(origin) {
+            return Stopped;
         }
         self.sessions.yield_focus();
         if self.file_in_flight() {
@@ -644,23 +671,27 @@ impl Host {
                 self.file_failure = Some(labels::SAVE_BUSY);
                 cx.notify();
             }
-            return;
+            return Stopped;
         }
         if self.panel.is_some() {
             self.cancel_panel(window, cx);
-            return;
+            return Dismissed;
         }
         if self.dialog.is_some() {
             self.request_leave(Continuation::Close, None, window, cx);
-            return;
+            return Stopped;
         }
         // Like a mounted comparison, a parked one is settled before leaving.
         if let Some(id) = self.sessions.pending_review() {
             self.switch_tab(id, window, cx);
-            return;
+            return Stopped;
         }
         self.leave_sheet(window, cx);
         self.start_close_check(CloseScope::Window, window, cx);
+        self.tabs
+            .checking
+            .as_ref()
+            .map_or(Stopped, |pending| Checking(pending.check))
     }
 
     pub(super) fn request_leave(

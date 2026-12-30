@@ -634,8 +634,12 @@ composition first. The text then counts as an ordinary edit.
 If the original changed, was replaced, went missing or could not be checked,
 Pell asks before closing. Choose **Save As** to keep a new copy, **Discard**
 to close without saving, or **Cancel** to keep all the tabs open. Pell cannot
-notice a file disappearing between its check and the close. Quitting the app
-does not run this check.
+notice a file disappearing between its check and the close. On Windows and
+Linux, quitting the app does not run this check.
+
+On macOS, Pell checks your open notes before it quits. If something is unsaved
+or a file cannot be checked, Pell stays open and asks. This can also stop a
+logout, restart or shutdown. Force Quit and power loss cannot be caught.
 
 If the tab still has a dot after saving or undoing your edits, check the files
 listed in the close question. Scroll long names and lists with Page Up and Page

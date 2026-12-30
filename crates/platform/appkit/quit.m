@@ -1,0 +1,125 @@
+#import "quit.h"
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+static void (^observe)(PellQuitEvent);
+void pell_observe_quit(void (^observer)(PellQuitEvent)) { observe = [observer copy]; }
+
+static BOOL definedHere(Class target, SEL selector) {
+    return class_getInstanceMethod(target, selector) !=
+           class_getInstanceMethod(class_getSuperclass(target), selector);
+}
+
+static PellInstallResult add_method(Class target, SEL selector, IMP implementation,
+                                    const char *encoding) {
+    if (!implementation) return PellAdditionFailed;
+    if (class_addMethod(target, selector, implementation, encoding)) return PellInstalled;
+    imp_removeBlock(implementation);
+    return definedHere(target, selector) ? PellAlreadyDefined : PellAdditionFailed;
+}
+
+@implementation PellQuitGuard {
+    NSTimer *_pending;
+    BOOL _ticking;
+}
+
+- (BOOL)onMainThread { return NSThread.isMainThread; }
+
+- (NSTimer *)arm:(NSApplication *)application {
+    NSTimer *timer = nil;
+    @try {
+        timer = [NSTimer timerWithTimeInterval:0.020 repeats:YES block:^(NSTimer *fired) {
+            [self fire:fired application:application];
+        }];
+        if (!timer) return nil;
+        NSRunLoop *loop = NSRunLoop.mainRunLoop;
+        [loop addTimer:timer forMode:NSDefaultRunLoopMode];
+        [loop addTimer:timer forMode:NSModalPanelRunLoopMode];
+        [loop addTimer:timer forMode:NSEventTrackingRunLoopMode];
+        if (timer.valid) return timer;
+    } @catch (NSException *exception) {}
+    [timer invalidate];
+    return nil;
+}
+
+- (void)fire:(NSTimer *)timer application:(NSApplication *)application {
+    if (!timer || timer != _pending || _ticking) return;
+    _ticking = YES;
+    int32_t answer = _callbacks.tick();
+    _ticking = NO;
+    if (answer == 0) return;
+    [timer invalidate];
+    _pending = nil;
+    if (observe) observe(answer == 1 ? PellYes : PellNo);
+    [application replyToApplicationShouldTerminate:answer == 1];
+}
+
+- (NSApplicationTerminateReply)shouldTerminate:(NSApplication *)application {
+    if (![self onMainThread] || _pending) return NSTerminateCancel;
+    if (observe) observe(PellRequested);
+    switch (_callbacks.start()) {
+        case 0: return NSTerminateNow;
+        case 1: break;
+        default: return NSTerminateCancel;
+    }
+    _pending = [self arm:application];
+    if (_pending) {
+        if (observe) observe(PellLater);
+        return NSTerminateLater;
+    }
+    // Rust clears its pending flag now and spawns the ordinary request.
+    _callbacks.fallback();
+    return NSTerminateCancel;
+}
+
+- (PellInstallResult)installOn:(Class)application delegate:(Class)delegate {
+    if (![self onMainThread]) return PellWrongThread;
+    if (!application || !delegate) return PellMissingClass;
+    SEL should = @selector(applicationShouldTerminate:);
+    SEL terminate = @selector(terminate:);
+    Class parent = class_getSuperclass(application);
+    Method inherited = class_getInstanceMethod(parent, terminate);
+    if (!inherited) return PellAdditionFailed;
+    if (definedHere(delegate, should) || definedHere(application, terminate))
+        return PellAlreadyDefined;
+
+    IMP decide = imp_implementationWithBlock(^NSApplicationTerminateReply(id receiver, NSApplication *app) {
+        return [self shouldTerminate:app];
+    });
+    // NSApplicationTerminateReply is NSUInteger on 64-bit macOS.
+    PellInstallResult result = add_method(delegate, should, decide, "Q@:@");
+    if (result != PellInstalled) return result;
+    IMP forward = imp_implementationWithBlock(^(id app, id sender) {
+        if (![self onMainThread]) return;
+        if (self->_pending) {
+            if (observe) observe(PellSuppressed);
+            return;
+        }
+        struct objc_super receiver = {app, parent};
+        ((void (*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&receiver, terminate, sender);
+    });
+    return add_method(application, terminate, forward, method_getTypeEncoding(inherited));
+}
+@end
+
+int pell_quit_methods(void) {
+    Class app = objc_lookUpClass("GPUIApplication");
+    Class delegate = objc_lookUpClass("GPUIApplicationDelegate");
+    if (!app || !delegate) return -1;
+    return definedHere(delegate, @selector(applicationShouldTerminate:)) |
+           (definedHere(app, @selector(terminate:)) << 1);
+}
+
+int pell_install_quit(int32_t (*start)(void), int32_t (*tick)(void), void (*fallback)(void)) {
+    @autoreleasepool {
+        @try {
+            PellQuitGuard *guard = [PellQuitGuard new];
+            if (!guard) return PellAdditionFailed;
+            guard.callbacks = (PellQuitCallbacks){start, tick, fallback};
+            return [guard installOn:objc_lookUpClass("GPUIApplication")
+                           delegate:objc_lookUpClass("GPUIApplicationDelegate")];
+        } @catch (NSException *exception) {
+            return PellAdditionFailed;
+        }
+    }
+}

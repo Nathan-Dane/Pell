@@ -1,4 +1,4 @@
-//! Add native focus forwarding before the application starts.
+//! Install native focus forwarding and quit handling before the application starts.
 #[derive(Clone, Copy, Debug)]
 pub enum WindowClass {
     Window,
@@ -16,9 +16,19 @@ pub enum InstallError {
 #[cfg(target_os = "macos")]
 #[expect(
     unsafe_code,
-    reason = "The bridge takes a by-value flag and returns an integer status. No objects cross the ABI."
+    reason = "Only scalar values and process-lifetime C functions cross this ABI."
 )]
 unsafe extern "C" {
+    safe fn pell_install_quit(
+        start: extern "C" fn() -> i32,
+        tick: extern "C" fn() -> i32,
+        fallback: extern "C" fn(),
+    ) -> i32;
+    safe fn pell_quit_methods() -> i32;
+    safe fn pell_send_test_quit(depth: extern "C" fn() -> u32) -> bool;
+    safe fn pell_test_quit_reply() -> i32;
+    #[cfg(test)]
+    safe fn pell_test_quit() -> i32;
     safe fn pell_install_focus(panel: bool) -> i32;
     #[cfg(test)]
     safe fn pell_test_focus() -> i32;
@@ -26,7 +36,12 @@ unsafe extern "C" {
 
 #[cfg(target_os = "macos")]
 pub fn install_focus(class: WindowClass) -> Result<(), InstallError> {
-    match pell_install_focus(matches!(class, WindowClass::Panel)) {
+    installed(pell_install_focus(matches!(class, WindowClass::Panel)))
+}
+
+#[cfg(target_os = "macos")]
+fn installed(status: i32) -> Result<(), InstallError> {
+    match status {
         0 => Ok(()),
         1 => Err(InstallError::MissingClass),
         2 => Err(InstallError::AlreadyDefined),
@@ -44,4 +59,37 @@ pub fn install_focus(_: WindowClass) -> Result<(), InstallError> {
 #[test]
 fn focus_forwards_once_and_falls_back_to_the_superclass() {
     assert_eq!(pell_test_focus(), 0, "see numbered cases in tests.m");
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_quit(
+    start: extern "C" fn() -> i32,
+    tick: extern "C" fn() -> i32,
+    fallback: extern "C" fn(),
+) -> Result<(), InstallError> {
+    installed(pell_install_quit(start, tick, fallback))
+}
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn quit_methods() -> i32 {
+    pell_quit_methods()
+}
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn send_test_quit(depth: extern "C" fn() -> u32) -> bool {
+    pell_send_test_quit(depth)
+}
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn test_quit_refused() -> bool {
+    pell_test_quit_reply() == -1
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn quit_forwards_only_outside_a_pending_attempt() {
+    assert_eq!(pell_test_quit(), 0, "see numbered cases in tests.m");
 }

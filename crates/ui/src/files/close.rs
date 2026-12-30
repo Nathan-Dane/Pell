@@ -580,9 +580,9 @@ mod native {
             let mut host =
                 crate::build_host(title, sessions, Some((files, None)), None)(window, cx);
             check(&mut host, window, cx, &path);
-            window.defer(cx, move |_, cx| {
+            window.defer(cx, move |window, _| {
                 done.set(true);
-                cx.quit();
+                window.remove_window();
             });
             host
         });

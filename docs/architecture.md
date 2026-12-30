@@ -32,7 +32,7 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 | views | Portable pane state, presentation, intent routing, file lifecycle, the folder each window browses and what tools, file types and icons mean |
 | design, ui | Portable tokens and placement rules in design, GPUI composition, controls and icon shapes in the kit |
 | platform | Activation, window geometry and native capabilities |
-| appkit | macOS accessibility focus forwarding for native windows and panels |
+| appkit | macOS accessibility focus forwarding and application termination |
 | windows-caption, clipboard | Isolated native caption and plain-text clipboard bridges |
 | apps/desktop, apps/gallery | Product composition and isolated production control examples |
 | formats/core, families, adapters | Format identity, shared semantics and dialect defaults |
@@ -830,6 +830,19 @@ The content view hosts the accessibility adapter. When it returns no focused
 element or the view is missing, the superclass answers. The bridge never
 replaces a method defined by GPUI. Installation failures go to stderr and
 startup continues.
+
+On macOS the [quit bridge](../crates/platform/appkit/quit.m) also installs
+the delegate decision and application termination methods before launch.
+Failure stops startup. A main run loop timer drives one pending request while
+nested termination is suppressed. [Platform](../crates/platform/src/quit.rs)
+tracks the guarded window and the host's close check. It releases the registry
+before updating GPUI and answers Yes only after observing window removal and
+confirming the app is free. The timer stops and clears its pending request
+before replying outside GPUI. The [host](../crates/ui/src/close.rs) uses the
+ordinary window close walk. Quit can dismiss a menu or Settings and try again,
+but never restarts a cancelled check or defers a close behind a preference
+write. The two-second file check keeps its own deadline. At 2.5 seconds the
+guard must reach the host to stop its own check before replying No.
 
 Platform owns window lifetime, caption constraints, geometry and native
 capabilities. Each desktop and gallery host owns one `WindowMaterials`. On macOS

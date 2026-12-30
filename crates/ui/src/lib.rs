@@ -94,7 +94,9 @@ impl std::ops::Deref for Palette {
 #[doc(hidden)]
 pub fn native_check(name: &str) {
     type Check = fn(&'static str);
-    let checks: [(&'static str, Check); 3] = [
+    let checks: &[(&'static str, Check)] = &[
+        #[cfg(target_os = "macos")]
+        ("edited_quit_keeps_note", desktop::edited_quit_keeps_note),
         (
             "close_host_wakes_and_observes_occluded_controls",
             desktop::close_host_wakes_and_observes_occluded_controls,
@@ -108,7 +110,11 @@ pub fn native_check(name: &str) {
             field::composing_cell_survives_close_until_unmark_before_x,
         ),
     ];
-    let Some((name, run)) = checks.into_iter().find(|(candidate, _)| *candidate == name) else {
+    let Some((name, run)) = checks
+        .iter()
+        .copied()
+        .find(|(candidate, _)| *candidate == name)
+    else {
         for (candidate, _) in checks {
             eprintln!("{candidate}");
         }
@@ -391,7 +397,7 @@ fn build_host_with_drafts(
                     &decision.request(),
                     pell_views::presentation::CloseAnswer::Cancel,
                 );
-                host.request_close(window, cx);
+                host.close_window(window, cx);
             }
         } else if matches!(host.sessions.active(), Some(Screen::Example(presenter)) if presenter.source_capture().is_some())
         {

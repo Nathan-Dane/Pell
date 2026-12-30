@@ -24,7 +24,7 @@ use listing::Item;
 use pell_actions::{
     OpenId,
     browse::{
-        BrowseFiles, FolderPage, FolderWalk, FolderWalkError, ListedFolder,
+        BrowseFiles, FolderPage, FolderWalk, FolderWalkError, ListedFolder, ListedPath,
         organize::{MoveEvidence, MoveRequest},
     },
 };
@@ -57,6 +57,23 @@ const HISTORY: usize = 8;
 /// accepts it.
 #[must_use]
 pub struct FolderPicker(u32);
+
+/// A path menu's entry or location, bound to this visit. Returning with Back
+/// can restore row keys but does not restore a menu's authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathTarget {
+    visit: u32,
+    item: Destination<Target>,
+}
+
+impl PathTarget {
+    pub fn entry(self) -> Option<Target> {
+        match self.item {
+            Destination::Entry(entry) => Some(entry),
+            _ => None,
+        }
+    }
+}
 
 pub struct Browser {
     files: BrowseFiles,
@@ -988,6 +1005,51 @@ impl Browser {
         } else {
             Ok(item)
         }
+    }
+
+    /// Name a displayed entry or the current location for a path action.
+    pub fn path_target(&self, item: Destination<Target>) -> Option<PathTarget> {
+        self.check(&Operation::CopyPath { item }).ok()?;
+        Some(PathTarget {
+            visit: self.visit_id?,
+            item,
+        })
+    }
+
+    pub fn is_path_target(&self, target: PathTarget) -> bool {
+        self.path_target(target.item) == Some(target)
+    }
+
+    /// Build the native name from the current listing. The older filter
+    /// projection supplies visibility, never the spelling or the kind.
+    pub fn listed_path(&self, target: PathTarget) -> Option<ListedPath> {
+        if !self.is_path_target(target) {
+            return None;
+        }
+        let tree = self.tree.as_ref()?;
+        let mut below = Vec::new();
+        let kind = match target.item {
+            Destination::Entry(entry) => {
+                let mut spot = entry.spot;
+                let kind = tree.item(spot)?.kind();
+                loop {
+                    below.push(tree.item(spot)?.name());
+                    if spot.folder == tree.base {
+                        break;
+                    }
+                    spot = tree.row_for(spot.folder)?;
+                }
+                below.reverse();
+                kind
+            }
+            _ => EntryKind::Folder,
+        };
+        let mut names = match target.item {
+            Destination::Root => Vec::new(),
+            _ => tree.names(),
+        };
+        names.extend(below);
+        tree.root().listed_path(&names, kind)
     }
 
     /// The picked root above a nested location has no listing in this tree.

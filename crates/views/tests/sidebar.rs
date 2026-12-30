@@ -558,6 +558,131 @@ fn links_and_special_files_are_leaves_without_a_file() {
 }
 
 #[test]
+fn path_actions_keep_native_names_relative_to_the_picked_folder() {
+    let disk = Disk::default();
+    let picked = Path::new("/Engadin");
+    let folder = "Field notes";
+    let file = "Blå & 100%.md";
+    disk.put(&[], &[(folder, FOLDER)]);
+    disk.put(
+        &[folder],
+        &[
+            (file, FILE),
+            ("Alias", EntryKind::Link),
+            ("Socket", EntryKind::Unavailable),
+        ],
+    );
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    let outer = target(&browser, folder);
+    let parent = browser
+        .path_target(Destination::Entry(outer))
+        .expect("folder target");
+    assert_eq!(
+        browser.listed_path(parent).expect("folder path").absolute(),
+        picked.join(folder)
+    );
+    assert!(browser.toggle(&outer));
+    settle(&mut browser);
+    let leaf = browser
+        .path_target(Destination::Entry(target(&browser, file)))
+        .expect("file target");
+    let relative = Path::new(folder).join(file);
+    let path = browser.listed_path(leaf).expect("file path");
+    assert_eq!(path.relative(), relative);
+    assert_eq!(path.absolute(), picked.join(&relative));
+
+    assert!(browser.enter(&outer));
+    settle(&mut browser);
+    assert!(browser.listed_path(leaf).is_none());
+    let leaf_here = browser
+        .path_target(Destination::Entry(target(&browser, file)))
+        .expect("nested file target");
+    assert_eq!(
+        browser
+            .listed_path(leaf_here)
+            .expect("same file")
+            .relative(),
+        relative
+    );
+    let current = browser.path_target(Destination::Current).expect("location");
+    assert_eq!(
+        browser
+            .listed_path(current)
+            .expect("location path")
+            .absolute(),
+        picked.join(folder)
+    );
+    let alias = browser
+        .path_target(Destination::Entry(target(&browser, "Alias")))
+        .expect("link target");
+    let alias = browser.listed_path(alias).expect("link path");
+    assert_eq!(alias.kind(), EntryKind::Link);
+    assert_eq!(alias.relative(), Path::new(folder).join("Alias"));
+    assert!(
+        browser
+            .path_target(Destination::Entry(target(&browser, "Socket")))
+            .is_none()
+    );
+    assert!(browser.back());
+    settle(&mut browser);
+    assert!(!browser.is_path_target(parent));
+    assert!(!browser.is_path_target(current));
+}
+
+#[test]
+fn path_actions_refuse_hidden_replaced_and_foreign_rows() {
+    let disk = Disk::default();
+    disk.put(&[], &[("Harbor.md", FILE), ("Lake.md", FILE)]);
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    let entry = target(&browser, "Harbor.md");
+    let path = browser
+        .path_target(Destination::Entry(entry))
+        .expect("path target");
+    let mut other = disk.browse();
+    settle(&mut other);
+    assert!(other.listed_path(path).is_none());
+
+    browser.set_filter("Lake");
+    settle(&mut browser);
+    assert!(browser.listed_path(path).is_none());
+    browser.set_filter("Harbor");
+    settle(&mut browser);
+    assert!(browser.listed_path(path).is_some());
+
+    disk.put(&[], &[("Harbor.md", EntryKind::Link), ("Lake.md", FILE)]);
+    browser.refresh();
+    settle(&mut browser);
+    assert!(browser.listed_path(path).is_none());
+    assert_eq!(row(&browser, "Harbor.md").kind, EntryKind::Link);
+}
+
+#[cfg(unix)]
+#[test]
+fn path_actions_keep_an_invalid_unicode_name_in_native_form() {
+    use std::os::unix::ffi::OsStringExt;
+    let disk = Disk::default();
+    let name = OsString::from_vec(b"note-\xff.md".to_vec());
+    disk.set(
+        &[],
+        Script::Entries(vec![FixtureEntry {
+            name: name.clone(),
+            kind: FILE,
+        }]),
+    );
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    let entry = browser.row(0).expect("row").target;
+    let target = browser
+        .path_target(Destination::Entry(entry))
+        .expect("path target");
+    let path = browser.listed_path(target).expect("native path");
+    assert_eq!(path.relative().as_os_str(), name.as_os_str());
+    assert!(path.relative().to_str().is_none());
+}
+
+#[test]
 fn a_file_carries_native_names_from_the_picked_root() {
     let disk = Disk::default();
     disk.put(&[], &[("line\nbreak", FOLDER)]);

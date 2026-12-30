@@ -626,10 +626,9 @@ system picker offers **Replace**. If the name is taken, choose another one.
 Cancel keeps the draft open. Canceling a close request does not stop a write
 that has already started.
 
-If Pell or your computer stops in the middle of a save, a file whose name
-starts with `.pell-save-` can remain in the same folder. It may hold the
-newer text. The file may be hidden on macOS and Linux. Pell never deletes
-it by itself. Check it before you delete it.
+If a save is interrupted, a file whose name starts with .pell-save- can stay
+beside the note. It may be hidden on macOS and Linux. It can contain note
+text. Pell never removes it later. Check it before you delete it.
 
 ### Check before closing
 

@@ -1645,11 +1645,12 @@ mod tests {
                     if change == "changed" {
                         stream.rewind()?;
                         stream.write_all(b"two")?;
-                    } else {
-                        // Only the synthetic stream is marked for deletion.
-                        pell_file_metadata::delete_stage(&stream)?;
                     }
                     drop(stream);
+                    if change == "removed" {
+                        // Simulate an external removal of the synthetic mark.
+                        fs::remove_file(dir.join("note:Zone.Identifier"))?;
+                    }
                     original
                 };
                 assert_eq!(recheck(&path, &original), Standing::Unknown);

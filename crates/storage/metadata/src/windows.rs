@@ -159,7 +159,7 @@ fn zone_stream(file: &File, create: bool) -> io::Result<File> {
         INVALID_HANDLE_VALUE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -190,7 +190,7 @@ fn zone_stream(file: &File, create: bool) -> io::Result<File> {
         NtCreateFile(
             &mut handle,
             if create {
-                FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE
+                FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES
             } else {
                 FILE_GENERIC_READ
             },

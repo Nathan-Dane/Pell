@@ -388,7 +388,11 @@ impl Grid {
         }
         let clips = tiles
             .iter()
-            .map(|tile| Region::padded(tile, step, pad).bounds().intersect(&viewport))
+            .map(|tile| {
+                Region::padded(tile, step, pad)
+                    .bounds()
+                    .intersect(&viewport)
+            })
             .collect();
         Some(Self {
             lines: Vec::new(),
@@ -650,7 +654,9 @@ impl Sampling {
                 self.work = self.work.checked_sub(*line).expect("recorded line cost");
             }
         }
-        lines.into_iter().map(|line| (!line.visited()).then_some(line))
+        lines
+            .into_iter()
+            .map(|line| (!line.visited()).then_some(line))
     }
 
     pub(super) fn allowance(&self, blur: &Blur, marks: usize) -> Option<Work> {
@@ -666,7 +672,8 @@ impl Sampling {
         line: Primitive<'_>,
         mask: Option<Bounds<Pixels>>,
     ) -> Option<Work> {
-        blur.glyphs.skipped(&self.groups, remaining, scale, line, mask)
+        blur.glyphs
+            .skipped(&self.groups, remaining, scale, line, mask)
     }
 
     // Commit once, after all current lines fit. On refusal the ordinary

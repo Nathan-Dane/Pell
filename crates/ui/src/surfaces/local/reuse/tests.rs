@@ -360,7 +360,12 @@ fn distant_line_motion_and_fading_reuse_both_filter_groups() {
     let row = Arc::new(dense_row(0, 1));
     let mut frame = |x, alpha, passes, runs| {
         let mut source = background();
-        source.line_color(point(px(x), px(100.)), px(24.), &row, Color { alpha, ..INK });
+        source.line_color(
+            point(px(x), px(100.)),
+            px(24.),
+            &row,
+            Color { alpha, ..INK },
+        );
         let (faces, work) = pair.paint(&[(&source, &requests)]);
         assert_eq!(pair.0.cache.blur.passes, passes);
         assert_eq!(pair.1.cache.blur.passes, 2);
@@ -402,7 +407,12 @@ fn trailing_overhang_enters_and_leaves_the_second_fractional_halo() {
     let row = Arc::new(row);
     let mut frame = |x, alpha, passes| {
         let mut source = background();
-        source.line_color(point(px(x), px(100.)), px(24.), &row, Color { alpha, ..INK });
+        source.line_color(
+            point(px(x), px(100.)),
+            px(24.),
+            &row,
+            Color { alpha, ..INK },
+        );
         let (faces, _) = pair.paint(&[(&source, &requests)]);
         assert_eq!(pair.0.cache.blur.passes, passes);
         assert_eq!(pair.1.cache.blur.passes, 2);

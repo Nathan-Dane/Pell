@@ -84,6 +84,7 @@ static PellInstallResult add_method(Class target, SEL selector, IMP implementati
         return PellAlreadyDefined;
 
     IMP decide = imp_implementationWithBlock(^NSApplicationTerminateReply(id receiver, NSApplication *app) {
+        (void)receiver;
         return [self shouldTerminate:app];
     });
     // NSApplicationTerminateReply is NSUInteger on 64-bit macOS.

@@ -136,6 +136,58 @@ fn close_checks_the_front_note_even_with_an_earlier_comparison_in_flight() {
 }
 
 #[test]
+fn quit_refuses_an_open_detached_from_the_file_menu() {
+    use pell_platform::CloseOrigin;
+    use pell_views::operations::{FileKind, PickerCompletion};
+    let mut sessions = WindowSessions::empty();
+    let mut flow = FileLifecycle::default();
+    flow.open_menu();
+    let source = sessions.file_source();
+    let picker = flow.start_picker(FileKind::Open, source).expect("picker");
+    let Some(PickerCompletion::Job(job)) =
+        flow.picked(picker, source, Ok::<_, ()>(Some("note".into())))
+    else {
+        panic!("open job")
+    };
+    let _work = sessions.start_open(&mut flow, job).expect("accepted read");
+    assert!(matches!(
+        flow.phase(),
+        pell_views::operations::FilePhase::Idle
+    ));
+    assert!(crate::close::quit_during_open(CloseOrigin::Quit, &sessions));
+    assert!(!crate::close::quit_during_open(
+        CloseOrigin::Window,
+        &sessions
+    ));
+    assert!(sessions.opening());
+}
+
+#[test]
+fn aborted_quit_rejects_late_reads_even_before_the_host_installs_its_check() {
+    let _guard = READS.lock().expect("readers");
+    let (dir, front, _) = notes();
+    let files = Files::native(&[]);
+    for installed in [false, true] {
+        let mut sessions = WindowSessions::new(files.open(front.clone()).expect("front").into());
+        let now = Instant::now();
+        let pending = Checking::begin(&mut sessions, CloseScope::Window, now).expect("check");
+        let check = pending.check;
+        let ClosePoll::Work(read) = sessions.poll_close_check(check, now) else {
+            panic!("read")
+        };
+        let mut slot = installed.then_some(pending);
+        crate::close::abort_quit_check(&mut sessions, &mut slot);
+        assert!(slot.is_none() && !sessions.checking_close());
+        assert!(!sessions.deliver_close_check(read.execute(files), now));
+        assert!(matches!(
+            sessions.poll_close_check(check, now),
+            ClosePoll::Stale
+        ));
+    }
+    fs::remove_dir_all(dir).expect("remove fixtures");
+}
+
+#[test]
 fn close_survives_idle_frames_focus_loss_and_a_new_reading_position() {
     use pell_views::presentation::{Affinity, Anchor};
     let _guard = READS.lock().expect("readers");

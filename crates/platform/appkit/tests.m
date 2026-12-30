@@ -79,7 +79,7 @@ int pell_test_focus(void) {
 - (BOOL)onMainThread { return self.main; }
 - (NSTimer *)arm:(NSApplication *)application {
     if (self.fail) return nil;
-    self.timer = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) {}];
+    self.timer = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) { (void)timer; }];
     return self.timer;
 }
 @end

@@ -427,11 +427,31 @@ pub(crate) fn checked_close(sessions: &mut WindowSessions, scope: CloseScope) {
     }
 }
 
+pub(super) fn quit_during_open(
+    origin: pell_platform::CloseOrigin,
+    sessions: &WindowSessions,
+) -> bool {
+    origin == pell_platform::CloseOrigin::Quit && sessions.opening()
+}
+
+// A panic can happen after Views starts the check but before its timers
+// and readers have been attached to the host. Retire both independently.
+pub(super) fn abort_quit_check(sessions: &mut WindowSessions, slot: &mut Option<Checking>) {
+    let pending = slot.take();
+    sessions.cancel_close_check();
+    drop(pending);
+}
+
 impl pell_platform::QuitHost for Host {
     type Check = CloseCheck;
 
     fn poll_quit(&mut self, check: CloseCheck, cx: &mut Context<Self>) -> bool {
         self.owns_check(check) && self.checking_close(cx)
+    }
+
+    fn abort_quit(&mut self) {
+        abort_quit_check(&mut self.sessions, &mut self.tabs.checking);
+        self.file_failure = Some(labels::CLOSE_STOPPED);
     }
 
     fn stop_quit(&mut self, check: CloseCheck, cx: &mut Context<Self>) {
@@ -653,6 +673,12 @@ impl Host {
         origin: pell_platform::CloseOrigin,
     ) -> pell_platform::CloseProgress<CloseCheck> {
         use pell_platform::CloseProgress::*;
+        // Opening can outlive its menu. Leave the incoming file's focus
+        // claim intact and show the same busy notice as other file work.
+        if quit_during_open(origin, &self.sessions) {
+            self.hold_file_work(cx);
+            return Stopped;
+        }
         if self.checking_close(cx) {
             return Checking(self.tabs.checking.as_ref().expect("live check").check);
         }

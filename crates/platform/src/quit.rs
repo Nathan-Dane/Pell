@@ -18,6 +18,7 @@ pub trait QuitHost: Render + Sized + 'static {
     type Check: Copy + 'static;
     fn poll_quit(&mut self, check: Self::Check, cx: &mut Context<Self>) -> bool;
     fn stop_quit(&mut self, check: Self::Check, cx: &mut Context<Self>);
+    fn abort_quit(&mut self);
 }
 
 pub(super) type Request<V> =
@@ -27,6 +28,23 @@ pub(super) type Request<V> =
 mod state {
     use super::CloseProgress;
     use std::time::{Duration, Instant};
+
+    // GPUI takes both the window and its entity out of their stores during
+    // update. Return normally to GPUI even if the host or cleanup panics.
+    pub fn with_host<H, T>(
+        host: &mut H,
+        run: impl FnOnce(&mut H) -> T,
+        abort: fn(&mut H),
+    ) -> Option<T> {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        match catch_unwind(AssertUnwindSafe(|| run(host))) {
+            Ok(result) => Some(result),
+            Err(_) => {
+                let _ = catch_unwind(AssertUnwindSafe(|| abort(host)));
+                None
+            }
+        }
+    }
 
     pub fn limit() -> Duration {
         Duration::from_millis(2500)
@@ -166,7 +184,11 @@ pub(super) mod mac {
                 fallback
                     .spawn(async move |cx| {
                         let _ = handle.update(cx, |host, window, cx| {
-                            request(host, window, cx, CloseOrigin::Window)
+                            with_host(
+                                host,
+                                |host| request(host, window, cx, CloseOrigin::Window),
+                                V::abort_quit,
+                            )
                         });
                     })
                     .detach();
@@ -179,21 +201,27 @@ pub(super) mod mac {
                     |action| {
                         UPDATE_DEPTH.set(UPDATE_DEPTH.get() + 1);
                         let depth = UpdateDepth;
-                        let result =
-                            handle.update(&mut ui.clone(), |host, window, cx| match action {
-                                Action::Begin => request(host, window, cx, CloseOrigin::Quit),
-                                Action::Poll(check) if host.poll_quit(check, cx) => {
-                                    CloseProgress::Checking(check)
-                                }
-                                Action::Stop(Some(check)) => {
-                                    host.stop_quit(check, cx);
-                                    CloseProgress::Stopped
-                                }
-                                _ => CloseProgress::Stopped,
-                            });
+                        let result = handle.update(&mut ui.clone(), |host, window, cx| {
+                            with_host(
+                                host,
+                                |host| match action {
+                                    Action::Begin => request(host, window, cx, CloseOrigin::Quit),
+                                    Action::Poll(check) if host.poll_quit(check, cx) => {
+                                        CloseProgress::Checking(check)
+                                    }
+                                    Action::Stop(Some(check)) => {
+                                        host.stop_quit(check, cx);
+                                        CloseProgress::Stopped
+                                    }
+                                    _ => CloseProgress::Stopped,
+                                },
+                                V::abort_quit,
+                            )
+                        });
                         drop(depth);
                         match result {
-                            Ok(progress) => Update::Live(progress),
+                            Ok(Some(progress)) => Update::Live(progress),
+                            Ok(None) => Update::Failed,
                             // GPUI 0.3.0 has a private AppBorrowError. A missing
                             // window is reported only after try_borrow_mut succeeds.
                             Err(error) if error.to_string() == "window not found" => {
@@ -390,6 +418,35 @@ mod tests {
             assert_eq!(host.actions, [ConfirmRemoval, ConfirmRemoval]);
             assert_eq!(host.tick(Removed), Wait);
         }
+    }
+
+    #[test]
+    fn panicking_begin_returns_the_host_and_retires_its_check_before_no() {
+        let mut attempt = Fake::new();
+        // Like GPUI, take the entity before calling the host and only put it
+        // back on normal return. Catching at the tick boundary is too late.
+        let mut entity = Some(None::<u32>);
+        let reply = Attempt::tick(
+            &attempt.slot,
+            attempt.now,
+            || false,
+            |_| {
+                let mut checking = entity.take().expect("host");
+                let result = with_host(
+                    &mut checking,
+                    |check| {
+                        *check = Some(7);
+                        panic!("after starting a read");
+                    },
+                    |check| *check = None,
+                );
+                entity = Some(checking);
+                result.map_or(Failed, Live)
+            },
+        );
+        assert_eq!(reply, No);
+        assert_eq!(entity, Some(None));
+        assert_eq!(attempt.tick(Removed), Wait);
     }
 
     #[test]

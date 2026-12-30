@@ -2,8 +2,13 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+#ifdef PELL_NATIVE_CHECKS
 static void (^observe)(PellQuitEvent);
 void pell_observe_quit(void (^observer)(PellQuitEvent)) { observe = [observer copy]; }
+#define RECORD_QUIT(event) do { if (observe) observe(event); } while (0)
+#else
+#define RECORD_QUIT(event) ((void)0)
+#endif
 
 static BOOL definedHere(Class target, SEL selector) {
     return class_getInstanceMethod(target, selector) !=
@@ -52,13 +57,13 @@ static char closeGuardKey;
     if (answer == 0) return;
     [timer invalidate];
     _pending = nil;
-    if (observe) observe(answer == 1 ? PellYes : PellNo);
+    RECORD_QUIT(answer == 1 ? PellYes : PellNo);
     [application replyToApplicationShouldTerminate:answer == 1];
 }
 
 - (NSApplicationTerminateReply)shouldTerminate:(NSApplication *)application {
     if (![self onMainThread] || _pending) return NSTerminateCancel;
-    if (observe) observe(PellRequested);
+    RECORD_QUIT(PellRequested);
     switch (_callbacks.start()) {
         case 0: return NSTerminateNow;
         case 1: break;
@@ -66,7 +71,7 @@ static char closeGuardKey;
     }
     _pending = [self arm:application];
     if (_pending) {
-        if (observe) observe(PellLater);
+        RECORD_QUIT(PellLater);
         return NSTerminateLater;
     }
     // Rust clears its pending flag now and spawns the ordinary request.
@@ -116,7 +121,7 @@ static char closeGuardKey;
     IMP forward = imp_implementationWithBlock(^(id app, id sender) {
         if (![self onMainThread]) return;
         if (self->_pending) {
-            if (observe) observe(PellSuppressed);
+            RECORD_QUIT(PellSuppressed);
             return;
         }
         struct objc_super receiver = {app, parent};
@@ -126,7 +131,7 @@ static char closeGuardKey;
 }
 @end
 
-int pell_quit_methods(void) {
+static int installedMethods(void) {
     Class app = objc_lookUpClass("GPUIApplication");
     Class delegate = objc_lookUpClass("GPUIApplicationDelegate");
     Class window = objc_lookUpClass("GPUIWindow");
@@ -140,6 +145,10 @@ int pell_quit_methods(void) {
            ((objc_getAssociatedObject(panel, &closeGuardKey) != nil) << 3);
 }
 
+#ifdef PELL_NATIVE_CHECKS
+int pell_quit_methods(void) { return installedMethods(); }
+#endif
+
 int pell_install_quit(int32_t (*start)(void), int32_t (*tick)(void), void (*fallback)(void),
                       bool (*closeWindow)(bool)) {
     @autoreleasepool {
@@ -152,7 +161,10 @@ int pell_install_quit(int32_t (*start)(void), int32_t (*tick)(void), void (*fall
             if (result != PellInstalled) return result;
             result = [guard wrapClose:objc_lookUpClass("GPUIWindow") panel:false];
             if (result != PellInstalled) return result;
-            return [guard wrapClose:objc_lookUpClass("GPUIPanel") panel:true];
+            result = [guard wrapClose:objc_lookUpClass("GPUIPanel") panel:true];
+            if (result != PellInstalled) return result;
+            // Verify both application methods and both wrappers in every build.
+            return installedMethods() == 15 ? PellInstalled : PellAdditionFailed;
         } @catch (NSException *exception) {
             return PellAdditionFailed;
         }

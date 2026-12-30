@@ -2,10 +2,10 @@
 mod accessibility;
 mod materials;
 mod quit;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "native-checks"))]
 #[doc(hidden)]
 pub use pell_appkit::test_quit_refused;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "native-checks"))]
 #[doc(hidden)]
 pub use quit::mac::send_test_quit;
 pub use quit::{CloseOrigin, CloseProgress, QuitHost};

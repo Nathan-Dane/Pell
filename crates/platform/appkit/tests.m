@@ -46,8 +46,6 @@ int pell_test_focus(void) {
 }
 
 #import "quit.h"
-#import <CoreServices/CoreServices.h>
-#include <unistd.h>
 
 @interface PellQuitParent : NSObject
 @property int forwards;
@@ -182,6 +180,10 @@ int pell_test_quit(void) {
     }
 }
 
+#ifdef PELL_NATIVE_CHECKS
+#import <CoreServices/CoreServices.h>
+#include <unistd.h>
+
 static int32_t lastReply;
 int32_t pell_test_quit_reply(void) {
     return NSThread.isMainThread ? lastReply : 0;
@@ -256,3 +258,4 @@ bool pell_send_test_quit(uint32_t (*depth)(void)) {
         }
     }
 }
+#endif

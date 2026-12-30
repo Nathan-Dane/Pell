@@ -8,7 +8,11 @@ fn main() {
     println!("cargo:rerun-if-changed=quit.m");
     println!("cargo:rerun-if-changed=tests.m");
     // The test fixture is a separate archive member referenced only by checks.
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    if cfg!(feature = "native-checks") {
+        build.define("PELL_NATIVE_CHECKS", None);
+    }
+    build
         .flag("-fobjc-arc")
         .files(["focus.m", "quit.m", "tests.m"])
         .compile("pell_appkit");

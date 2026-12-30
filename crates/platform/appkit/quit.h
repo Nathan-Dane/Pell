@@ -19,7 +19,9 @@ typedef struct {
 - (BOOL)onMainThread;
 @end
 
+#ifdef PELL_NATIVE_CHECKS
 // The isolated native check observes the actual reply boundary, including
 // replies that end the process before returning to Rust.
 typedef enum { PellRequested, PellLater, PellSuppressed, PellYes, PellNo } PellQuitEvent;
 void pell_observe_quit(void (^observer)(PellQuitEvent));
+#endif

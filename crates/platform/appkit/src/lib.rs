@@ -25,8 +25,11 @@ unsafe extern "C" {
         fallback: extern "C" fn(),
         close: extern "C" fn(bool) -> bool,
     ) -> i32;
+    #[cfg(feature = "native-checks")]
     safe fn pell_quit_methods() -> i32;
+    #[cfg(feature = "native-checks")]
     safe fn pell_send_test_quit(depth: extern "C" fn() -> u32) -> bool;
+    #[cfg(feature = "native-checks")]
     safe fn pell_test_quit_reply() -> i32;
     #[cfg(test)]
     safe fn pell_test_quit() -> i32;
@@ -72,19 +75,19 @@ pub fn install_quit(
     installed(pell_install_quit(start, tick, fallback, close))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "native-checks"))]
 #[doc(hidden)]
 pub fn quit_methods() -> i32 {
     pell_quit_methods()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "native-checks"))]
 #[doc(hidden)]
 pub fn send_test_quit(depth: extern "C" fn() -> u32) -> bool {
     pell_send_test_quit(depth)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "native-checks"))]
 #[doc(hidden)]
 pub fn test_quit_refused() -> bool {
     pell_test_quit_reply() == -1

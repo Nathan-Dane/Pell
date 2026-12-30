@@ -193,17 +193,21 @@ pub(super) mod mac {
     thread_local! {
         static GUARD: RefCell<Option<Rc<Guard>>> = const { RefCell::new(None) };
         static GONE: Cell<bool> = const { Cell::new(false) };
+        #[cfg(feature = "native-checks")]
         static UPDATE_DEPTH: Cell<u32> = const { Cell::new(0) };
         static PENDING: Cell<bool> = const { Cell::new(false) };
     }
 
+    #[cfg(feature = "native-checks")]
     struct UpdateDepth;
+    #[cfg(feature = "native-checks")]
     impl Drop for UpdateDepth {
         fn drop(&mut self) {
             UPDATE_DEPTH.set(UPDATE_DEPTH.get() - 1);
         }
     }
 
+    #[cfg(feature = "native-checks")]
     pub fn send_test_quit() -> bool {
         extern "C" fn depth() -> u32 {
             UPDATE_DEPTH.get()
@@ -269,7 +273,9 @@ pub(super) mod mac {
                     Instant::now(),
                     || GONE.get(),
                     |action| {
+                        #[cfg(feature = "native-checks")]
                         UPDATE_DEPTH.set(UPDATE_DEPTH.get() + 1);
+                        #[cfg(feature = "native-checks")]
                         let depth = UpdateDepth;
                         let result = update_or_abort(|| {
                             handle.update(&mut ui.clone(), |host, window, cx| {
@@ -293,6 +299,7 @@ pub(super) mod mac {
                                 )
                             })
                         });
+                        #[cfg(feature = "native-checks")]
                         drop(depth);
                         match result {
                             Ok(Some(progress)) => Update::Live(progress),

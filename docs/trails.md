@@ -688,8 +688,9 @@ An existing tab check keeps its scope and cannot start another walk.
 Run `cargo test --locked -p pell-platform --lib quit::` on any system.
 On macOS run `cargo test --locked -p pell-appkit --lib quit` for the
 stand-ins and `cargo test --locked -p pell-platform --test gpui_quit`
-for installation on the pinned backend in its own process. Neither sends
-a quit event. The [edited-note native check](../crates/ui/src/desktop.rs)
+for installation on the pinned backend in its own process. Add
+`--features native-checks` for explicit before and after method inspection.
+Neither test sends a quit event. The [edited-note native check](../crates/ui/src/desktop.rs)
 requires an isolated test bundle and a synthetic file. Require its PASS
 marker, since premature termination can also exit successfully.
 

@@ -15,7 +15,7 @@ mod accessibility;
 mod layout;
 mod native;
 pub(crate) mod search;
-use layout::Layout;
+use layout::{Layout, Update};
 
 type PendingClipboard = (ClipboardCommand, std::sync::Arc<()>, gpui::Task<()>);
 
@@ -23,6 +23,9 @@ type PendingClipboard = (ClipboardCommand, std::sync::Arc<()>, gpui::Task<()>);
 /// between presentations. Retire it when its semantic target changes.
 pub(crate) struct TextField {
     model: Field,
+    animation: crate::caret::animation::Animation,
+    previous: Option<Layout>,
+    update: Update,
     focus: FocusHandle,
     handler: Option<Entity<native::Native>>,
     viewport: Option<(Bounds<Pixels>, TextStyle)>,
@@ -65,6 +68,9 @@ impl TextField {
             .detach();
         Self {
             model,
+            animation: Default::default(),
+            previous: None,
+            update: Update::Snap,
             focus,
             handler: None,
             viewport: None,
@@ -77,6 +83,12 @@ impl TextField {
             inline: false,
             armed: false,
         }
+    }
+
+    fn reset_presentation(&mut self) {
+        self.animation.cancel();
+        self.previous = None;
+        self.update = Update::Snap;
     }
 
     pub(crate) fn set_number(&mut self, n: u32, w: &mut Window, cx: &mut Context<Self>) {
@@ -117,6 +129,7 @@ impl TextField {
     }
 
     pub(crate) fn caret_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_presentation();
         // Opening an empty cell leaves the selection at 0..0.
         self.armed = false;
         self.edit(window, cx, |model, target| {
@@ -205,6 +218,7 @@ impl TextField {
     }
 
     pub(crate) fn end_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_presentation();
         self.handler = None;
         self.dragging = false;
         self.composing = false;
@@ -220,11 +234,22 @@ impl TextField {
         cx: &mut Context<Self>,
         edit: impl FnOnce(&mut Field, &Target) -> Result<bool, Rejection>,
     ) {
+        self.edit_for_paint(window, cx, self.composing, edit);
+    }
+
+    fn edit_for_paint(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        composing: bool,
+        edit: impl FnOnce(&mut Field, &Target) -> Result<bool, Rejection>,
+    ) {
         let before = self.model.projection();
         if apply_edit(&mut self.model, &mut self.clipboard, edit) == Ok(true) {
             cx.emit(Event::Change(self.model.value().to_owned()));
         }
         let after = self.model.projection();
+        self.update.observe(&before, &after, composing);
         if self.armed
             && (before.text != after.text
                 || before.selection != after.selection
@@ -274,6 +299,7 @@ impl TextField {
         self.edit(window, cx, |model, target| {
             model.select(target, start, byte).map(|()| false)
         });
+        self.update.pointer();
     }
 
     /// Take focus from a press, without moving the caret.
@@ -364,8 +390,10 @@ impl TextField {
         cx.stop_propagation();
         if let Some(Command::SelectAll) = command {
             self.select_all(window, cx);
+            self.update.navigate();
         } else if let Some(command) = command {
             self.edit(window, cx, |model, target| model.command(target, command));
+            self.update.navigate();
         } else if !event.is_held {
             match key {
                 "enter" => {
@@ -457,7 +485,30 @@ impl TextField {
         keyboard_focus: bool,
         cx: &gpui::App,
     ) -> Stateful<Div> {
+        Self::mount(entity, id, label, p, keyboard_focus, true, cx)
+    }
+
+    pub(crate) fn hidden_input(
+        entity: &Entity<Self>,
+        id: impl Into<ElementId>,
+        label: &'static str,
+        p: Palette,
+        cx: &gpui::App,
+    ) -> Stateful<Div> {
+        Self::mount(entity, id, label, p, false, false, cx)
+    }
+
+    fn mount(
+        entity: &Entity<Self>,
+        id: impl Into<ElementId>,
+        label: &'static str,
+        p: Palette,
+        keyboard_focus: bool,
+        visible: bool,
+        cx: &gpui::App,
+    ) -> Stateful<Div> {
         let field = entity.read(cx);
+        let target = field.model.target();
         let focus = field.focus.clone();
         let projection = field.model.projection();
         let text_size = field.text_size;
@@ -478,7 +529,7 @@ impl TextField {
                 );
                 (painted, projection, style, layout)
             },
-            move |bounds, (entity, projection, style, layout), window, cx| {
+            move |bounds, (entity, projection, style, mut layout), window, cx| {
                 let active = entity.read(cx).active(window);
                 if active {
                     let handler = entity.update(cx, |field, cx| {
@@ -499,7 +550,14 @@ impl TextField {
                         window.invalidate_character_coordinates();
                     }
                 }
-                layout.paint(&projection, active && !entity.read(cx).armed, p, window, cx);
+                let field = entity.read(cx);
+                let current = field.model.is_current(&target);
+                let presenting = current && active && visible && !field.armed;
+                if visible && !field.armed && current {
+                    entity.update(cx, |field, cx| {
+                        layout.paint(&projection, presenting.then_some(&*field), p, window, cx);
+                    });
+                }
                 if active {
                     let drag = entity.clone();
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
@@ -518,8 +576,19 @@ impl TextField {
                     });
                 }
                 entity.update(cx, |field, _| {
+                    if !current {
+                        return;
+                    }
+                    if presenting {
+                        field.update = Update::Same;
+                    } else {
+                        field.reset_presentation();
+                    }
                     field.viewport = Some((bounds, style));
                     field.offset = layout.offset;
+                    if presenting {
+                        field.previous = Some(layout);
+                    }
                 });
             },
         )
@@ -560,6 +629,7 @@ impl TextField {
     /// The same face and text without focus, input or an accessible node.
     pub(crate) fn paint_only(entity: &Entity<Self>, p: Palette, cx: &gpui::App) -> Div {
         let field = entity.read(cx);
+        field.animation.cancel();
         let projection = field.model.projection();
         let (offset, text_size) = (field.offset, field.text_size);
         field_face(div(), p).child(
@@ -570,8 +640,8 @@ impl TextField {
                     let layout = Layout::new(&projection, bounds, offset, false, &style, window);
                     (projection, layout)
                 },
-                move |_, (projection, layout), window, cx| {
-                    layout.paint(&projection, false, p, window, cx);
+                move |_, (projection, mut layout), window, cx| {
+                    layout.paint(&projection, None, p, window, cx);
                 },
             )
             .size_full(),

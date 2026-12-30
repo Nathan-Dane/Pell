@@ -1,6 +1,7 @@
 //! All consumers of one recorded backdrop. Registration ends at first paint.
 //! Each later batch sees a longer prefix of the same ordered paint list.
 use super::{Cache, Face, Ink, MissingPolicy, Output, Request, Reuse, Source};
+use crate::surfaces::blur::Sampling;
 
 impl Request {
     // Include kernel padding and both fractional sampling neighbours.
@@ -86,10 +87,11 @@ fn render(cache: &mut Cache, stack: usize, source: &Source, requests: &[Request]
         reuse,
     } = cache;
     let reuse = &mut reuse[stack];
-    if let Some(faces) = reuse.repeat(images, source, requests) {
+    if let Some(faces) = reuse.repeat(blur, images, source, requests) {
         return faces;
     }
     let mut faces = vec![Face::Opaque; requests.len()];
+    let mut sampling = Sampling::start(blur);
     let viewport = source.viewport.unwrap_or(source.clip);
     // Skip faces already known to contain unsupported foreground. A mark
     // outside the face may still reach its kernel at the selected resolution.
@@ -133,6 +135,7 @@ fn render(cache: &mut Cache, stack: usize, source: &Source, requests: &[Request]
         ) else {
             continue;
         };
+        sampling.include(&filtered);
         for (tile, j) in group.into_iter().enumerate() {
             // Registration reach is conservative. Only the chosen grid knows
             // which padded cells actually contribute to this particular face.
@@ -165,7 +168,8 @@ fn render(cache: &mut Cache, stack: usize, source: &Source, requests: &[Request]
             };
         }
     }
-    reuse.remember(source, requests, &faces);
+    sampling.finish(blur);
+    reuse.remember(source, requests, &faces, sampling);
     faces
 }
 

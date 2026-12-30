@@ -1,5 +1,7 @@
 use super::splice::shift;
 use super::{Arc, LineLayout, Pixels, Range, Rc, Row, RowMetrics, SourceRow};
+use crate::caret::visual::Visual;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX: usize = 128;
 const MIN: usize = MAX / 2;
@@ -12,13 +14,55 @@ pub(super) struct Entry {
 }
 
 struct Block {
-    rows: Box<[Row]>,
+    rows: Box<[Kept]>,
     width: Pixels,
+}
+
+/// A measured row with what belongs to it wherever later edits place it.
+#[derive(Clone)]
+pub(super) struct Kept {
+    pub row: Row,
+    /// Never reused, even by equal text or another pane.
+    pub id: u64,
+    // A short line needs an index only if some of its glyphs must be arranged
+    // into letters. Any other short line is read when painted.
+    visual: Option<Rc<Visual>>,
+}
+
+impl Kept {
+    /// The text is the row without its break. It is only read here.
+    pub fn new(row: Row, text: &str) -> Self {
+        Self {
+            id: Self::fresh(),
+            visual: Visual::measured(&row.line, text).map(Rc::new),
+            row,
+        }
+    }
+
+    /// Another row with the same glyphs and their index.
+    pub fn again(&self, source: SourceRow) -> Self {
+        let mut kept = self.clone();
+        kept.id = Self::fresh();
+        kept.row.source = source;
+        kept
+    }
+
+    fn fresh() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 pub(super) struct RowRef<'a> {
     pub source: SourceRow,
     pub line: &'a Arc<LineLayout>,
+    pub kept: &'a Kept,
+}
+
+impl<'a> RowRef<'a> {
+    pub fn visual(&self) -> Option<&'a Rc<Visual>> {
+        self.kept.visual.as_ref()
+    }
 }
 
 impl RowMetrics {
@@ -35,7 +79,7 @@ impl RowMetrics {
         let entry = &self.blocks[index];
         let local = byte - entry.base;
         let rows = &entry.block.rows;
-        entry.first + rows.partition_point(|row| row.source.precedes(local))
+        entry.first + rows.partition_point(|kept| kept.row.source.precedes(local))
     }
 
     pub(super) fn get(&self, index: usize) -> Option<RowRef<'_>> {
@@ -43,10 +87,11 @@ impl RowMetrics {
             return None;
         }
         let entry = &self.blocks[self.block_index(index)];
-        let row = &entry.block.rows[index - entry.first];
+        let kept = &entry.block.rows[index - entry.first];
         Some(RowRef {
-            source: shift(row.source, 0, entry.base)?,
-            line: &row.line,
+            source: shift(kept.row.source, 0, entry.base)?,
+            line: &kept.row.line,
+            kept,
         })
     }
 
@@ -59,7 +104,13 @@ impl RowMetrics {
         Self::from_rows(rows.into_vec().into_iter())
     }
 
+    /// Without text, every glyph's byte counts as a letter of its own.
+    #[cfg(test)]
     pub(super) fn from_rows(rows: impl Iterator<Item = Row>) -> Self {
+        Self::from_kept(rows.map(|row| Kept::new(row, "")))
+    }
+
+    pub(super) fn from_kept(rows: impl Iterator<Item = Kept>) -> Self {
         let mut metrics = Self::default();
         // Keep enough lookahead to balance the last two blocks without
         // counting breaks in a separate pass over the projection.
@@ -82,7 +133,7 @@ impl RowMetrics {
         let first = self.len;
         let base = self.bytes;
         self.len = first.checked_add(block.rows.len())?;
-        self.bytes = base.checked_add(block.rows.last()?.source.next)?;
+        self.bytes = base.checked_add(block.rows.last()?.row.source.next)?;
         self.width = self.width.max(block.width);
         self.blocks.push(Entry { first, base, block });
         Some(())
@@ -93,7 +144,7 @@ impl RowMetrics {
     fn pack(
         &mut self,
         mut count: usize,
-        mut rows: impl Iterator<Item = Option<Row>>,
+        mut rows: impl Iterator<Item = Option<Kept>>,
     ) -> Option<()> {
         while count > 0 {
             let blocks = count.div_ceil(MAX);
@@ -102,11 +153,12 @@ impl RowMetrics {
             let mut next = 0;
             let mut width = Pixels::default();
             for _ in 0..size {
-                let mut row = rows.next()??;
+                let mut kept = rows.next()??;
+                let row = &mut kept.row;
                 row.source = shift(row.source, row.source.start, next)?;
                 next = row.source.next;
                 width = width.max(row.line.width);
-                chunk.push(row);
+                chunk.push(kept);
             }
             self.append(Rc::new(Block {
                 rows: chunk.into_boxed_slice(),
@@ -121,7 +173,7 @@ impl RowMetrics {
         &self,
         range: Range<usize>,
         count: usize,
-        rows: impl Iterator<Item = Option<Row>>,
+        rows: impl Iterator<Item = Option<Kept>>,
         bytes: usize,
     ) -> Option<Self> {
         let len = self.len.checked_sub(range.len())?.checked_add(count)?;
@@ -137,8 +189,8 @@ impl RowMetrics {
 
         // One intact neighbor always supplies enough rows, unless this
         // seam already represents the entire document.
-        let mut extra_before: &[Row] = &[];
-        let mut extra_after: &[Row] = &[];
+        let mut extra_before: &[Kept] = &[];
+        let mut extra_after: &[Kept] = &[];
         if (1..MIN).contains(&seam) {
             if let Some(entry) = suffix.split_off_first() {
                 extra_after = &entry.block.rows;

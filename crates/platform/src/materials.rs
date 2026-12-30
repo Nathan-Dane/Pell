@@ -4,6 +4,10 @@
 use gpui::WindowBackgroundAppearance;
 use gpui::{App, Window};
 
+mod preferences;
+#[cfg(any(target_os = "macos", test))]
+use preferences::Preferences;
+
 #[cfg(target_os = "macos")]
 struct PlatformText(std::sync::Arc<dyn gpui::PlatformTextSystem>);
 #[cfg(target_os = "macos")]
@@ -71,7 +75,8 @@ struct Applied {
     force_opaque: std::cell::Cell<bool>,
     capabilities: std::cell::Cell<MaterialCapabilities>,
     increased_contrast: std::cell::Cell<bool>,
-    reduced_motion: std::cell::Cell<bool>,
+    reduced_transparency: std::cell::Cell<bool>,
+    preferences: std::cell::Cell<Preferences>,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -82,18 +87,27 @@ impl Applied {
         &self,
         reduce_transparency: bool,
         increase_contrast: bool,
-        reduce_motion: bool,
+        sample: Preferences,
         set_mode: impl FnOnce(WindowBackgroundAppearance),
     ) -> bool {
+        self.reduced_transparency.set(reduce_transparency);
+        let contrast = self.increased_contrast.replace(increase_contrast) != increase_contrast;
+        let previous = self.preferences.get();
+        let next = previous.merge(sample);
+        self.preferences.set(next);
+        self.apply_surfaces(set_mode) || contrast || next.changed_from(previous)
+    }
+
+    fn apply_surfaces(&self, set_mode: impl FnOnce(WindowBackgroundAppearance)) -> bool {
         let next = if self.translucent && !self.force_opaque.get() {
-            MaterialCapabilities::macos(reduce_transparency, increase_contrast)
+            MaterialCapabilities::macos(
+                self.reduced_transparency.get(),
+                self.increased_contrast.get(),
+            )
         } else {
             MaterialCapabilities::default()
         };
-        let surfaces = next.apply_to(&self.capabilities, set_mode);
-        let contrast = self.increased_contrast.replace(increase_contrast) != increase_contrast;
-        let motion = self.reduced_motion.replace(reduce_motion) != reduce_motion;
-        surfaces || contrast || motion
+        next.apply_to(&self.capabilities, set_mode)
     }
 }
 
@@ -103,13 +117,15 @@ pub struct WindowMaterials {
     current: std::rc::Rc<Applied>,
     #[cfg(target_os = "macos")]
     _monitor: gpui::Task<()>,
+    #[cfg(target_os = "macos")]
+    _activation: gpui::Subscription,
 }
 
 impl WindowMaterials {
     /// Attach once during construction, before the first frame. A window that is
     /// not `translucent` stays opaque and still follows contrast and motion settings.
     #[cfg(target_os = "macos")]
-    pub fn new(translucent: bool, window: &Window, cx: &App) -> Self {
+    pub fn new<T: 'static>(translucent: bool, window: &mut Window, cx: &gpui::Context<T>) -> Self {
         use std::{rc::Rc, time::Duration};
 
         let current = Rc::new(Applied {
@@ -118,23 +134,26 @@ impl WindowMaterials {
         });
         apply(window, &current);
 
-        // AppKit observer registration requires unsafe code. Sample on the
-        // foreground executor even when the window is inactive and not drawing.
-        let state = current.clone();
+        // Both paths read and apply synchronously on the foreground thread.
+        // A queued callback cannot extend the lifetime of the host.
+        let state = Rc::downgrade(&current);
+        let activation = cx.observe_window_activation(window, move |_, window, _| {
+            if window.is_window_active() {
+                refresh(window, &state);
+            }
+        });
+        let state = Rc::downgrade(&current);
         let monitor = window.spawn(cx, async move |cx| {
             observe_preferences(async || {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                cx.update(|window, _| {
-                    if apply(window, &state) {
-                        window.refresh();
-                    }
-                })
+                cx.update(|window, _| refresh(window, &state))
             })
             .await
         });
         Self {
             current,
             _monitor: monitor,
+            _activation: activation,
         }
     }
 
@@ -148,7 +167,8 @@ impl WindowMaterials {
     pub fn set_force_opaque(&self, _opaque: bool, _window: &Window) {
         #[cfg(target_os = "macos")]
         if self.current.force_opaque.replace(_opaque) != _opaque {
-            apply(_window, &self.current);
+            self.current
+                .apply_surfaces(|mode| _window.set_background_appearance(mode));
         }
     }
 
@@ -185,6 +205,18 @@ async fn observe_preferences<E>(mut tick: impl AsyncFnMut() -> Result<(), E>) {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn sample_if_live(state: &std::rc::Weak<Applied>, sample: impl FnOnce(&Applied) -> bool) -> bool {
+    state.upgrade().is_some_and(|current| sample(&current))
+}
+
+#[cfg(target_os = "macos")]
+fn refresh(window: &mut Window, state: &std::rc::Weak<Applied>) {
+    if sample_if_live(state, |current| apply(window, current)) {
+        window.refresh();
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn apply(window: &Window, applied: &Applied) -> bool {
     let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
@@ -195,7 +227,7 @@ fn apply(window: &Window, applied: &Applied) -> bool {
     applied.update(
         workspace.accessibilityDisplayShouldReduceTransparency(),
         contrast,
-        motion,
+        Preferences::macos(motion, pell_appkit::prefers_non_blinking_caret()),
         |mode| window.set_background_appearance(mode),
     )
 }
@@ -229,6 +261,13 @@ impl MaterialCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn motion_sample(value: bool) -> Preferences {
+        Preferences {
+            reduce_motion: Some(value),
+            ..Default::default()
+        }
+    }
 
     /// The UI starts its filter only when this offers one.
     #[cfg(not(target_os = "macos"))]
@@ -292,7 +331,7 @@ mod tests {
             ..Default::default()
         };
         let update = |reduce, contrast| {
-            applied.update(reduce, contrast, false, |_| {});
+            applied.update(reduce, contrast, motion_sample(false), |_| {});
             applied.capabilities.get()
         };
         let opaque = MaterialCapabilities::default();
@@ -316,7 +355,7 @@ mod tests {
                 ..Applied::default()
             };
             let update = |reduce, contrast| {
-                applied.update(reduce, contrast, false, |mode| {
+                applied.update(reduce, contrast, motion_sample(false), |mode| {
                     assert!(
                         translucent,
                         "an opaque window keeps its background: {mode:?}"
@@ -345,28 +384,28 @@ mod tests {
             ..Applied::default()
         };
         let unchanged = |mode| panic!("unexpected background change: {mode:?}");
-        assert!(opaque.update(false, false, true, unchanged));
-        assert!(blurred.update(false, false, true, |mode| {
+        assert!(opaque.update(false, false, motion_sample(true), unchanged));
+        assert!(blurred.update(false, false, motion_sample(true), |mode| {
             assert_eq!(mode, WindowBackgroundAppearance::Blurred);
         }));
         for window in [&opaque, &blurred] {
-            assert!(window.reduced_motion.get());
-            assert!(!window.update(false, false, true, unchanged));
+            assert_eq!(window.preferences.get().reduce_motion, Some(true));
+            assert!(!window.update(false, false, motion_sample(true), unchanged));
         }
 
         for motion in [false, true] {
             for window in [&opaque, &blurred] {
-                assert!(window.update(false, false, motion, unchanged));
-                assert_eq!(window.reduced_motion.get(), motion);
+                assert!(window.update(false, false, motion_sample(motion), unchanged));
+                assert_eq!(window.preferences.get().reduce_motion, Some(motion));
                 assert!(!window.increased_contrast.get());
-                assert!(!window.update(false, false, motion, unchanged));
+                assert!(!window.update(false, false, motion_sample(motion), unchanged));
             }
         }
-        assert!(opaque.update(false, true, true, unchanged));
-        assert!(opaque.reduced_motion.get());
-        assert!(opaque.update(false, true, false, unchanged));
+        assert!(opaque.update(false, true, motion_sample(true), unchanged));
+        assert_eq!(opaque.preferences.get().reduce_motion, Some(true));
+        assert!(opaque.update(false, true, motion_sample(false), unchanged));
         assert!(opaque.increased_contrast.get());
-        assert!(!opaque.update(false, true, false, unchanged));
+        assert!(!opaque.update(false, true, motion_sample(false), unchanged));
     }
 
     #[test]

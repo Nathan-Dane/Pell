@@ -1,5 +1,6 @@
-use super::{LineLayout, Pixels, SourceRow, nearest};
-use gpui::ShapedGlyph;
+use super::{LineLayout, Pixels, Range, SourceRow, caret, nearest};
+use crate::caret::visual::{Lines, wide};
+use gpui::{ShapedGlyph, px};
 use std::cell::RefCell;
 
 const GROUP_SIZE: usize = 256;
@@ -149,6 +150,105 @@ fn build(line: &LineLayout) -> Vec<Group> {
         }
     }
     groups
+}
+
+#[derive(Default)]
+pub(super) struct Matches {
+    pub background: Vec<Range<Pixels>>,
+    pub current: Vec<(usize, Range<Pixels>)>,
+}
+
+// Visit measured clusters in the viewport. Hits are ordered by
+// original byte, which can run backwards or jump between adjacent glyphs.
+pub(super) fn matches(
+    rows: &caret::Rows<'_>,
+    index: usize,
+    hits: &[Range<usize>],
+    selection: &Range<usize>,
+    clip: Range<Pixels>,
+) -> Matches {
+    let row = rows.at(index);
+    let base = row.source.start;
+    let current = hits
+        .binary_search_by_key(&selection.start, |hit| hit.start)
+        .is_ok_and(|i| hits[i] == *selection);
+    let mut result = Matches::default();
+    let mut add = |byte, span: Range<Pixels>, selected| {
+        let span = span.start..span.end.max(span.start + px(1.));
+        // A settling cluster may enter the clip. Mask its underline only
+        // after the text painter has supplied the actual translation.
+        if selected {
+            result.current.push((byte, span.clone()));
+        }
+        if span.start >= clip.end || span.end <= clip.start {
+            return;
+        }
+        if let Some(last) = result.background.last_mut()
+            && last.start <= span.start
+            && span.start <= last.end
+        {
+            last.end = last.end.max(span.end);
+        } else {
+            result.background.push(span);
+        }
+    };
+    let mut visit = |bytes: Range<usize>, span| {
+        let at = hits.partition_point(|hit| hit.end <= bytes.start);
+        if hits.get(at).is_some_and(|hit| hit.start < bytes.end) {
+            let selected = current && selection.start < bytes.end && selection.end > bytes.start;
+            add(bytes.start, span, selected);
+        }
+    };
+    let line = row.layout;
+    if let Some(visual) = row.visual {
+        // Keep the settling tail (up to 14 px) and zero-width marks in
+        // reach. Only the guarded after-row callback translates the ink.
+        let left = rows.lines.left();
+        let visible = wide(clip.start) - left - 16.0..wide(clip.end) - left + 16.0;
+        let x = |edge: f64| rows.origin.x + px((left - wide(rows.origin.x) + edge) as f32);
+        for (bytes, span) in visual.visible_clusters(line, visible) {
+            visit(
+                base + bytes.start..base + bytes.end,
+                x(span.start)..x(span.end),
+            );
+        }
+    } else {
+        let glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
+        // Unindexed lines are short and complete. Keep visual extents while
+        // ordering cluster starts to recover the logical end of each one.
+        let left = rows.lines.origin(index).x;
+        let mut places = Vec::new();
+        let mut previous = None;
+        for glyph in glyphs {
+            let byte = base + glyph.index;
+            if previous.is_some_and(|(start, _)| start == byte) {
+                continue;
+            }
+            let x = left + glyph.position.x;
+            if let Some((start, from)) = previous.replace((byte, x)) {
+                places.push((start, from..x));
+            }
+        }
+        if let Some((start, from)) = previous {
+            places.push((start, from..left + line.width));
+        }
+        places.sort_unstable_by_key(|p| p.0);
+        let mut places = places.into_iter().peekable();
+        while let Some((byte, span)) = places.next() {
+            let end = places.peek().map_or(row.source.end, |p| p.0);
+            visit(byte..end, span);
+        }
+    }
+    result.background.sort_unstable_by_key(|r| r.start);
+    result.background.dedup_by(|next, last| {
+        if next.start > last.end {
+            return false;
+        }
+        last.end = last.end.max(next.end);
+        true
+    });
+    result.current.sort_unstable_by_key(|(_, span)| span.start);
+    result
 }
 
 #[cfg(test)]

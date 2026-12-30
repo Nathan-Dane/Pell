@@ -6,6 +6,7 @@ use std::ops::Range;
 
 mod contour;
 pub use contour::Arc;
+pub mod motion;
 #[cfg(test)]
 mod tests;
 
@@ -81,6 +82,11 @@ impl Row {
     }
 }
 
+/// How far a selected line start and hard break extend outward. Adapters
+/// need both to answer `joins_outside`.
+pub const LINE_START: f32 = 3.;
+pub const LINE_BREAK: f32 = 8.;
+
 /// Physical left-to-right intervals, possibly disjoint in a mixed run.
 /// Supply the x of a selected line start and selected hard break even
 /// when no glyph is visible (including an empty selected line).
@@ -129,8 +135,33 @@ pub fn selection(
     clip: Range<f32>,
     bytes: Range<usize>,
 ) -> Vec<Vec<Arc>> {
-    if visible.is_empty() || visible.start >= row_count || clip.is_empty() || bytes.is_empty() {
+    let Some(Selection { first, clip, lines }) =
+        collect(shaped, row_count, visible, clip, bytes.clone())
+    else {
         return Vec::new();
+    };
+    outline(&lines, &clip, |i, adjacent, x| {
+        shaped.joins_outside(first + i, first + adjacent, bytes.clone(), x)
+    })
+}
+
+/// Normalized intervals of consecutive rows, including unselected ones,
+/// inside one window with overscan. `first` is the index of the first row.
+struct Selection {
+    first: usize,
+    clip: Range<f32>,
+    lines: Vec<(Row, Vec<Range<f32>>)>,
+}
+
+fn collect(
+    shaped: &impl Shaped,
+    row_count: usize,
+    visible: Range<usize>,
+    clip: Range<f32>,
+    bytes: Range<usize>,
+) -> Option<Selection> {
+    if visible.is_empty() || visible.start >= row_count || clip.is_empty() || bytes.is_empty() {
+        return None;
     }
     let indices = visible.start.saturating_sub(1)..visible.end.saturating_add(1).min(row_count);
     let first = indices.start;
@@ -139,7 +170,7 @@ pub fn selection(
     // window across rows so unequal heights cannot introduce a new step.
     let margin = 2. * rows.iter().map(|row| row.radius()).fold(0., f32::max);
     let clip = clip.start - margin..clip.end + margin;
-    let lines: Vec<_> = rows
+    let lines = rows
         .into_iter()
         .enumerate()
         .map(|(offset, row)| {
@@ -149,7 +180,10 @@ pub fn selection(
                 Direction::Ltr => 1.,
                 Direction::Rtl => -1.,
             };
-            for (edge, extension) in [(spans.line_start, -3.), (spans.line_break, 8.)] {
+            for (edge, extension) in [
+                (spans.line_start, -LINE_START),
+                (spans.line_break, LINE_BREAK),
+            ] {
                 if let Some(x) = edge {
                     let end = x + outward * extension;
                     spans.intervals.push(x.min(end)..x.max(end));
@@ -172,9 +206,18 @@ pub fn selection(
             (row, intervals)
         })
         .collect();
-    contour::trace(&lines, |i, adjacent, span| {
-        let joined = |x| shaped.joins_outside(first + i, first + adjacent, bytes.clone(), x);
-        (span.start == clip.start && joined(clip.start))
-            || (span.end == clip.end && joined(clip.end))
+    Some(Selection { first, clip, lines })
+}
+
+/// Trace normalized rows. Ask about offscreen joins by local row index, only
+/// for an interval that reaches the start or end of the window.
+fn outline(
+    lines: &[(Row, Vec<Range<f32>>)],
+    clip: &Range<f32>,
+    joins_outside: impl Fn(usize, usize, f32) -> bool,
+) -> Vec<Vec<Arc>> {
+    contour::trace(lines, |i, adjacent, span| {
+        (span.start == clip.start && joins_outside(i, adjacent, clip.start))
+            || (span.end == clip.end && joins_outside(i, adjacent, clip.end))
     })
 }

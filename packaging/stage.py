@@ -105,7 +105,7 @@ MimeType=text/plain;text/csv;text/tab-separated-values;
 HOSTS = {"darwin": "macos", "win32": "windows", "linux": "linux"}
 
 
-def target(data):
+def target(data, *, installer=False):
     """Read the system and architecture from the executable's own header.
 
     An ELF header does not name Linux. Staging on the build host covers that.
@@ -121,6 +121,8 @@ def target(data):
         # ET_EXEC, or ET_DYN for a PIE. A shared library has no entry point.
         if number(16, 2) in (2, 3) and number(24, 8):
             system, arch = "linux", {183: "arm64", 62: "x64"}.get(number(18, 2))
+            if installer:
+                check_elf_entry(data, number)
     elif len(data) >= 64 and data[:2] == b"MZ":
         pe = number(60, 4)
         optional = number(pe + 20, 2)
@@ -130,9 +132,54 @@ def target(data):
                 and number(pe + 22, 2) & 0x2002 == 2  # EXECUTABLE_IMAGE, not DLL
                 and number(pe + 24, 2) == 0x20B):  # PE32+
             system, arch = "windows", {0xAA64: "arm64", 0x8664: "x64"}.get(number(pe + 4, 2))
+            if installer:
+                check_gui_entry(data, number, pe, optional)
     if arch is None:
         raise ValueError("expected a 64-bit desktop executable for one architecture")
     return system, arch
+
+
+def check_elf_entry(data, number):
+    entry = number(24, 8)
+    # Require a complete ELF64 program table and a file-backed
+    # entry point in an executable PT_LOAD segment.
+    table, count = number(32, 8), number(56, 2)
+    if (data[7] not in (0, 3) or number(20, 4) != 1
+            or number(52, 2) != 64 or number(54, 2) != 56
+            or table < 64 or table + count * 56 > len(data)):
+        raise ValueError("invalid Linux ELF header")
+    found = False
+    for pos in range(table, table + count * 56, 56):
+        if number(pos, 4) != 1:
+            continue
+        size = number(pos + 32, 8)
+        if size > number(pos + 40, 8) or number(pos + 8, 8) + size > len(data):
+            raise ValueError("invalid ELF load segment")
+        if number(pos + 4, 4) & 1 and 0 <= entry - number(pos + 16, 8) < size:
+            found = True
+    if not found:
+        raise ValueError("missing executable ELF entry point")
+
+
+def check_gui_entry(data, number, pe, optional):
+    header = pe + 24
+    table, count = header + optional, number(pe + 6, 2)
+    entry = number(header + 16, 4)
+    if (pe < 64 or number(header + 68, 2) != 2  # WINDOWS_GUI
+            or not entry or 112 + number(header + 108, 4) * 8 > optional
+            or count > 96 or table + count * 40 > len(data)):
+        raise ValueError("expected a Windows GUI executable")
+    found = False
+    for pos in range(table, table + count * 40, 40):
+        size = number(pos + 16, 4)
+        offset = number(pos + 20, 4)
+        if size and (offset < table + count * 40 or offset + size > len(data)):
+            raise ValueError("invalid PE section")
+        if (number(pos + 36, 4) & 0x20000000
+                and 0 <= entry - number(pos + 12, 4) < size):
+            found = True
+    if not found:
+        raise ValueError("missing executable PE entry point")
 
 
 def desktop_version():
@@ -260,12 +307,20 @@ def check_identity(app, identifier):
 
 def stage(data, destination, system, arch, version, *, public=False):
     """Leave `ready` in a new destination only after every file is checked."""
-    if public and (system, arch) != ("macos", "arm64"):
-        raise ValueError("--public requires a macOS arm64 executable")
+    installer = public and system != "macos"
+    if public and (system, arch) not in (
+            ("macos", "arm64"), ("windows", "x64"), ("linux", "x64")):
+        raise ValueError("--public requires macOS arm64, Windows x64 or Linux x64")
     ready = destination.resolve() / "ready"
     prefix = "Pell-Preview-" if public else "Pell-"
     name = f"{prefix}{version}-{system}-{arch}"
-    if system == "macos":
+    if installer:
+        if target(data, installer=True) != (system, arch) or HOSTS.get(sys.platform) != system:
+            raise ValueError("installer input must match the target and staging system")
+        name = f"Pell-InstallerInput-{version}-{system}-{arch}"
+        executable = "Pell.exe" if system == "windows" else "usr/bin/pell"
+        bundled, beside = {}, {}
+    elif system == "macos":
         identifier = PUBLIC_ID if public else LOCAL_ID
         executable, bundled, beside = macos(ready / name, version, identifier)
     else:
@@ -274,13 +329,20 @@ def stage(data, destination, system, arch, version, *, public=False):
     executable = f"{name}/{executable}"
     files = {executable: data}
     files.update((f"{name}/{path}", content) for path, content in bundled.items())
-    files.update((f"{name}/{path}", (ROOT / path).read_bytes()) for path in NOTICES)
+    notices = f"{name}/usr/share/doc/pell" if installer and system == "linux" else name
+    files.update((f"{notices}/{path}", (ROOT / path).read_bytes()) for path in NOTICES)
+    if installer:
+        files["SHA256SUMS"] = f"{hashlib.sha256(data).hexdigest()}  {executable}\n".encode()
 
     destination.mkdir(mode=0o700)
     work = ready.with_name("incomplete")
     work.mkdir()
     write_files(work, ((path, file_mode(path, executable), content)
                        for path, content in {**files, **beside}.items()))
+    if installer:
+        check_tree(work, files, executable)
+        work.rename(ready)
+        return [ready / executable, ready / "SHA256SUMS"]
     if system == "macos":
         app = Path(name) / "Pell.app"
         # Compare the complete copy to the identified input before signing.
@@ -326,7 +388,8 @@ def stage(data, destination, system, arch, version, *, public=False):
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--public", action="store_true",
-                        help="stage the public Apple silicon bundle and ZIP checksum")
+                        help="stage the Apple silicon preview ZIP or provisional installer "
+                             "inputs only for Windows x64 or Linux x64")
     parser.add_argument("binary", type=Path)
     parser.add_argument("destination", type=Path, help="new directory on this host")
     args = parser.parse_args(arguments)

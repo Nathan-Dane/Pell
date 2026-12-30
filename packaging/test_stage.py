@@ -44,6 +44,23 @@ def pe(machine=0x8664, flags=0x22, magic=0x20B, optional=240):
             + struct.pack("<H", magic) + bytes(max(optional - 2, 0)))
 
 
+def gui_pe(subsystem=2, entry=0x1000, **options):
+    data = bytearray(pe(**options))
+    struct.pack_into("<H", data, 70, 1)  # One section
+    struct.pack_into("<I", data, 88 + 16, entry)
+    struct.pack_into("<H", data, 88 + 68, subsystem)
+    section = struct.pack("<8sIIII12xI", b".text", 1, 0x1000, 1, len(data) + 40, 0x60000020)
+    return bytes(data) + section + b"\0"
+
+
+def linux_elf(flags=5, **options):
+    data = bytearray(elf(**options))
+    struct.pack_into("<Q", data, 32, 64)
+    struct.pack_into("<HHH", data, 52, 64, 56, 1)
+    segment = struct.pack("<II6Q", 1, flags, 120, 0x1040, 0, 1, 1, 1)
+    return bytes(data) + segment + b"\0"
+
+
 BINARIES = {"macos": mach(), "windows": pe(), "linux": elf()}
 SEAL = "Pell.app/Contents/_CodeSignature/CodeResources"
 
@@ -194,13 +211,81 @@ class LocalPackages(PackageTest):
             subprocess.run(["shasum", "-a", "256", "-c", checksum], cwd=download,
                            stdout=subprocess.PIPE, check=True)
 
+    def test_public_installer_inputs_only(self):
+        binary = self.base / "input"
+        for system, data, path, docs in (
+            ("windows", gui_pe(), "Pell.exe", ""),
+            ("linux", linux_elf(), "usr/bin/pell", "usr/share/doc/pell/"),
+        ):
+            root = self.base / f"日本 %= {system}"
+            binary.write_bytes(data)
+            outputs = self.run_main(system, binary, root, public=True,
+                                    during_lookup=lambda: binary.write_bytes(b"replacement"))
+            ready = root / "ready"
+            name = f"Pell-InstallerInput-1.2.3-{system}-x64"
+            main = f"{name}/{path}"
+            digest = hashlib.sha256(data).hexdigest()
+            expected = {main: data, "SHA256SUMS": f"{digest}  {main}\n".encode()}
+            for notice in NOTICES:
+                expected[f"{name}/{docs}{notice}"] = (stage.ROOT / notice).read_bytes()
+            self.assertEqual(tree(ready), expected)
+            self.assertEqual(outputs, [str(ready / main), str(ready / "SHA256SUMS")])
+            if os.name != "nt":
+                for file in expected:
+                    self.assertEqual((ready / file).stat().st_mode & 0o7777,
+                                     0o755 if file == main else 0o644)
+            binary.write_bytes(data)
+            with self.assertRaises(SystemExit):
+                self.run_main(system, binary, root, public=True)
+            self.assertEqual(tree(ready), expected)
+        self.sign.assert_not_called()
+        self.verify.assert_not_called()
+
+    def test_public_installer_input_must_be_complete_before_promotion(self):
+        write = stage.write_files
+        binary = self.base / "input"
+        for system, data, filename in (("windows", gui_pe(), "Pell.exe"),
+                                       ("linux", linux_elf(), "usr/bin/pell")):
+            binary.write_bytes(data)
+            faults = [filename, "LICENSE", "SHA256SUMS", "extra", "missing", "interrupted"]
+            if os.name != "nt":
+                faults.append("permissions")
+            for fault in faults:
+                def tamper(work, entries):
+                    write(work, entries)
+                    if fault == "extra":
+                        (work / "extra").mkdir()
+                    elif fault == "missing":
+                        (work / "SHA256SUMS").unlink()
+                    elif fault == "interrupted":
+                        raise OSError("write failed")
+                    elif fault == "permissions":
+                        next(work.rglob(filename)).chmod(0o644)
+                    else:
+                        next(work.rglob(fault)).write_bytes(b"changed")
+
+                root = self.base / f"{system}-{Path(fault).name}"
+                with self.subTest(system=system, fault=fault), mock.patch.object(
+                        stage, "write_files", tamper):
+                    with self.assertRaises(SystemExit):
+                        self.run_main(system, binary, root, public=True)
+                    self.assertEqual(list(root.iterdir()), [root / "incomplete"])
+
     def test_public_rejects_other_targets_before_staging(self):
         binary = self.base / "input"
-        for system, data in (("macos", mach(0x01000007)), ("linux", elf()), ("windows", pe())):
-            with self.subTest(system):
+        cases = {
+            "macos": [mach(0x01000007)],
+            "linux": [elf(), gui_pe(), linux_elf(machine=183), linux_elf(flags=4),
+                      linux_elf(entry=0x1041), linux_elf()[:-1], linux_elf()[:100]],
+            "windows": [pe(), linux_elf(), gui_pe(machine=0xAA64), gui_pe(subsystem=3),
+                        gui_pe(flags=0x2022), gui_pe(entry=0), gui_pe(entry=0x1001),
+                        gui_pe()[:-1], gui_pe()[:350]],
+        }
+        for system, samples in cases.items():
+            for index, data in enumerate(samples):
                 binary.write_bytes(data)
                 root = self.base / system
-                with self.assertRaises(SystemExit):
+                with self.subTest(system=system, index=index), self.assertRaises(SystemExit):
                     self.run_main(system, binary, root, public=True)
                 self.assertFalse(root.exists())
         self.sign.assert_not_called()

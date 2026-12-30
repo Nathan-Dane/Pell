@@ -1,5 +1,6 @@
 //! Portable appearance and placement shared by the kit.
 pub mod appearance;
+pub mod caret;
 pub mod placement;
 pub mod table;
 

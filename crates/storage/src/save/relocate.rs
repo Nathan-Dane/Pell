@@ -1,0 +1,1308 @@
+//! One exclusive move, serialized with saves. Other processes can still
+//! replace a name between validation and dispatch. Never try to undo a move.
+use super::Version;
+use crate::listing::{DirectoryPin, SourcePin};
+use std::ffi::OsStr;
+use std::io::{self, ErrorKind};
+use std::path::PathBuf;
+
+impl Version {
+    /// The spelling attached to this capture. This does not check the current
+    /// occupant or confer any authority to open or save by name.
+    pub fn captured_path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[must_use]
+#[derive(Debug)]
+pub enum Relocation {
+    Refused(io::Error),
+    OutcomeUnknown {
+        old: PathBuf,
+        new: PathBuf,
+        error: io::Error,
+    },
+    /// The call reported an error, but checked evidence places the reviewed
+    /// entry at the new location. This gives no attribution or undo authority.
+    ArrivedAfterError {
+        old: PathBuf,
+        new: PathBuf,
+        /// Same order as the supplied versions. Unresolved bindings stay suspended.
+        rebound: Vec<Option<Version>>,
+        synced: bool,
+    },
+    Applied {
+        old: PathBuf,
+        new: PathBuf,
+        /// Same order as the supplied versions. Keep unresolved sessions
+        /// intact and suspend their original bindings.
+        rebound: Vec<Option<Version>>,
+        /// The call succeeded but the reviewed entry's location is uncertain.
+        location_unconfirmed: bool,
+        /// Both held parents were flushed. No version counts as a save.
+        synced: bool,
+    },
+}
+
+/// Run on local APFS under the application's reservation of all affected tabs.
+/// The caller supplies every affected version, including folder descendants.
+/// After validation, under the save lock, `authorize` must check the live
+/// grant and expiry and consume the plan without blocking or reentering Save.
+pub fn relocate(
+    source: &SourcePin,
+    destination: &DirectoryPin,
+    name: &OsStr,
+    held: &[&Version],
+    authorize: impl FnOnce() -> io::Result<()>,
+) -> Relocation {
+    #[cfg(target_os = "macos")]
+    return macos::run(source, destination, name, held, authorize);
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (source, destination, name, held, authorize);
+        Relocation::Refused(ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::super::{Handle, Stamp, catch_save, check_file, lock::Document, serialize, stamp};
+    use super::*;
+    use crate::listing::Kind;
+    use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, fstatfs, renameat_with, statat};
+    use std::collections::HashSet;
+    use std::fs::File;
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{FileExt, MetadataExt},
+    };
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn require(condition: bool) -> io::Result<()> {
+        if condition {
+            Ok(())
+        } else {
+            Err(io::Error::other("relocation evidence changed"))
+        }
+    }
+
+    fn local(file: &File) -> io::Result<()> {
+        let fs = fstatfs(file)?;
+        // A matching device number alone does not establish a local APFS volume.
+        let supported = fs.f_flags & libc::MNT_LOCAL as u32 != 0
+            && fs.f_fstypename.map(|c| c as u8).starts_with(b"apfs\0");
+        if !supported {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        Ok(())
+    }
+
+    fn same(a: &File, b: &File) -> io::Result<bool> {
+        let a = a.metadata()?;
+        let b = b.metadata()?;
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+
+    fn open(parent: &File, name: &OsStr, flags: OFlags) -> io::Result<File> {
+        let flags = flags | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let fd = rustix::fs::openat(parent, name, flags, Mode::empty())?;
+        let file = File::from(fd);
+        if file.metadata()?.dev() != parent.metadata()?.dev() {
+            return Err(ErrorKind::CrossesDevices.into());
+        }
+        Ok(file)
+    }
+
+    fn readable(parent: &File) -> io::Result<File> {
+        // Reopen the held directory without resolving its absolute path.
+        let file = open(parent, OsStr::new("."), OFlags::DIRECTORY | OFlags::RDONLY)?;
+        require(same(&file, parent)?)?;
+        Ok(file)
+    }
+
+    fn sync(parent: &File) -> bool {
+        matches!(catch_save(|| readable(parent)?.sync_all()), Ok(Ok(())))
+    }
+
+    #[derive(PartialEq, Eq, Debug)]
+    enum Entry {
+        Missing,
+        Held,
+        Other,
+    }
+
+    fn lookup(parent: &File, name: &OsStr, held: &File) -> io::Result<Entry> {
+        let stat = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => return Ok(Entry::Missing),
+            other => other?,
+        };
+        let expected = rustix::fs::fstat(held)?;
+        if (stat.st_dev, stat.st_ino) == (expected.st_dev, expected.st_ino) {
+            Ok(Entry::Held)
+        } else {
+            Ok(Entry::Other)
+        }
+    }
+
+    #[derive(PartialEq, Eq, Debug)]
+    enum Location {
+        Old,
+        New,
+        Uncertain,
+    }
+
+    fn location(old: Entry, new: Entry) -> Location {
+        match (old, new) {
+            (Entry::Held, Entry::Missing | Entry::Other) => Location::Old,
+            (Entry::Missing | Entry::Other, Entry::Held) => Location::New,
+            _ => Location::Uncertain,
+        }
+    }
+
+    struct Plan<'a> {
+        source: &'a SourcePin,
+        destination: &'a DirectoryPin,
+        from: &'a OsStr,
+        to: &'a OsStr,
+        old: PathBuf,
+        new: PathBuf,
+    }
+
+    impl<'a> Plan<'a> {
+        fn prepare(
+            source: &'a SourcePin,
+            destination: &'a DirectoryPin,
+            to: &'a OsStr,
+        ) -> io::Result<Self> {
+            let root = source.parent().root_pin();
+            let from = source
+                .relative()
+                .file_name()
+                .ok_or(ErrorKind::InvalidInput)?;
+            if !root.same_root(destination.root_pin())
+                || to.is_empty()
+                || to == "."
+                || to == ".."
+                || to.as_bytes().iter().any(|b| matches!(b, b'/' | 0))
+                || (from == to && source.parent().relative() == destination.relative())
+            {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            source.revalidate()?;
+            destination.revalidate()?;
+            for file in [
+                source.parent().held_folder(),
+                destination.held_folder(),
+                source.held_file(),
+            ] {
+                local(file)?;
+            }
+            // Compare actual ancestors, including alternate spellings.
+            let mut cursor = root.directory(Path::new(""))?.held_folder().try_clone()?;
+            require(!same(&cursor, source.held_file())?)?;
+            for component in destination.relative() {
+                cursor = open(&cursor, component, OFlags::DIRECTORY | OFlags::RDONLY)?;
+                if same(&cursor, source.held_file())? {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+            }
+            require(same(&cursor, destination.held_folder())?)?;
+            Ok(Self {
+                source,
+                destination,
+                from,
+                to,
+                old: root.path().join(source.relative()),
+                new: root.path().join(destination.relative()).join(to),
+            })
+        }
+
+        fn origin(&self) -> &File {
+            self.source.parent().held_folder()
+        }
+        fn target(&self) -> &File {
+            self.destination.held_folder()
+        }
+
+        fn case_alias(&self) -> io::Result<bool> {
+            Ok(self.from != self.to
+                && same(self.origin(), self.target())?
+                && match (self.from.to_str(), self.to.to_str()) {
+                    (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+                    _ => self
+                        .from
+                        .as_bytes()
+                        .eq_ignore_ascii_case(self.to.as_bytes()),
+                })
+        }
+
+        // Two successful lookups may name one directory entry. Require its
+        // actual spelling, bounded even in a very large directory.
+        fn spelling(&self) -> io::Result<Location> {
+            let dir = rustix::fs::Dir::read_from(readable(self.origin())?)?;
+            for entry in dir.take(65_536) {
+                let entry = entry?;
+                let name = entry.file_name().to_bytes();
+                if name == self.from.as_bytes() {
+                    return Ok(Location::Old);
+                }
+                if name == self.to.as_bytes() {
+                    return Ok(Location::New);
+                }
+            }
+            Ok(Location::Uncertain)
+        }
+
+        fn observe(&self) -> io::Result<Location> {
+            let held = self.source.held_file();
+            let old = lookup(self.origin(), self.from, held)?;
+            let new = lookup(self.target(), self.to, held)?;
+            self.source.parent().revalidate()?;
+            self.destination.revalidate()?;
+            if old == Entry::Held
+                && new == Entry::Held
+                && self.case_alias()?
+                && (self.source.kind() == Kind::Directory || held.metadata()?.nlink() == 1)
+            {
+                return self.spelling();
+            }
+            Ok(location(old, new))
+        }
+
+        fn ready(&self) -> io::Result<()> {
+            self.destination.revalidate()?;
+            let held = self.source.held_file();
+            match lookup(self.target(), self.to, held)? {
+                Entry::Missing => (),
+                Entry::Held if self.case_alias()? && self.spelling()? == Location::Old => (),
+                _ => return Err(ErrorKind::AlreadyExists.into()),
+            }
+            self.source.revalidate()
+        }
+
+        fn dispatch(&self) -> io::Result<()> {
+            renameat_with(
+                self.origin(),
+                self.from,
+                self.target(),
+                self.to,
+                RenameFlags::NOREPLACE,
+            )?;
+            Ok(())
+        }
+    }
+
+    struct Binding<'a> {
+        original: &'a Version,
+        suffix: &'a Path,
+    }
+
+    impl<'a> Binding<'a> {
+        fn new(plan: &Plan<'_>, original: &'a Version) -> io::Result<Self> {
+            let suffix = original
+                .path
+                .strip_prefix(&plan.old)
+                .map_err(|_| ErrorKind::InvalidInput)?;
+            let direct = suffix.as_os_str().is_empty();
+            if direct != (plan.source.kind() == Kind::File) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            // Path comparisons normalize interior dots and repeated slashes.
+            let exact = if direct {
+                plan.old.clone()
+            } else {
+                plan.old.join(suffix.components().collect::<PathBuf>())
+            };
+            if exact.as_os_str() != original.path.as_os_str()
+                || suffix
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            Ok(Self { original, suffix })
+        }
+
+        // Descend from the actual held folder on both sides of the move.
+        // The absolute spelling is only a label for the resulting version.
+        fn reach(&self, plan: &Plan<'_>, moved: bool) -> io::Result<File> {
+            let (parent, name) = if self.suffix.as_os_str().is_empty() {
+                if moved {
+                    // This parent also has to support a future Save's sync.
+                    (readable(plan.target())?, plan.to)
+                } else {
+                    (plan.origin().try_clone()?, plan.from)
+                }
+            } else {
+                let mut parent = readable(plan.source.held_file())?;
+                for component in self.suffix.parent().ok_or(ErrorKind::InvalidInput)? {
+                    parent = open(&parent, component, OFlags::DIRECTORY | OFlags::RDONLY)?;
+                }
+                (
+                    parent,
+                    self.suffix.file_name().ok_or(ErrorKind::InvalidInput)?,
+                )
+            };
+            if (!moved || !self.suffix.as_os_str().is_empty())
+                && !same(&parent, self.original.parent.as_file())?
+            {
+                return Err(ErrorKind::NotFound.into());
+            }
+            let held = self.original.file.as_file();
+            if lookup(&parent, name, held)? != Entry::Held {
+                return Err(ErrorKind::NotFound.into());
+            }
+            Ok(parent)
+        }
+
+        fn read(&self, plan: &Plan<'_>, moved: bool) -> io::Result<(Version, Stamp)> {
+            let parent = self.reach(plan, moved)?;
+            let file = self.original.file.as_file();
+            if self.suffix.as_os_str().is_empty() {
+                require(same(file, plan.source.held_file())?)?;
+            }
+            let before = stamp(&check_file(file)?)?;
+            require(
+                before.access == self.original.access
+                    && before.len == self.original.text.len() as u64,
+            )?;
+            require(super::super::mac_attributes(file)? == *self.original.attributes)?;
+            let mut buffer = [0; 16 * 1024];
+            let mut offset = 0;
+            for chunk in self.original.text.as_bytes().chunks(buffer.len()) {
+                file.read_exact_at(&mut buffer[..chunk.len()], offset)?;
+                require(&buffer[..chunk.len()] == chunk)?;
+                offset += chunk.len() as u64;
+            }
+            require(file.read_at(&mut buffer[..1], offset)? == 0)?;
+            require(stamp(&check_file(file)?)? == before)?;
+            let path = if !moved {
+                self.original.path.clone()
+            } else if self.suffix.as_os_str().is_empty() {
+                plan.new.clone()
+            } else {
+                plan.new.join(self.suffix)
+            };
+            Ok((
+                Version {
+                    path,
+                    settled: false,
+                    parent: Arc::new(Handle::from_file(parent)?),
+                    ..self.original.clone()
+                },
+                before,
+            ))
+        }
+
+        // Recheck the whole batch after the last potentially long read.
+        fn verify(&self, plan: &Plan<'_>, moved: bool, expected: &Stamp) -> io::Result<()> {
+            self.reach(plan, moved)?;
+            require(&stamp(&self.original.file.as_file().metadata()?)? == expected)
+        }
+    }
+
+    fn validate<'a>(plan: &Plan<'_>, held: &[&'a Version]) -> io::Result<Vec<Binding<'a>>> {
+        let bindings = held
+            .iter()
+            .map(|version| Binding::new(plan, version))
+            .collect::<io::Result<Vec<_>>>()?;
+        let stamps = bindings
+            .iter()
+            .map(|binding| binding.read(plan, false).map(|(_, stamp)| stamp))
+            .collect::<io::Result<Vec<_>>>()?;
+        for (binding, stamp) in bindings.iter().zip(&stamps) {
+            binding.verify(plan, false, stamp)?;
+        }
+        plan.ready()?;
+        Ok(bindings)
+    }
+
+    fn lock_documents(plan: &Plan<'_>, bindings: &[Binding<'_>]) -> io::Result<Vec<Document>> {
+        let mut locked = HashSet::new();
+        let mut documents = Vec::new();
+        let mut acquire = |parent: &File, name: &OsStr, held: &File| -> io::Result<()> {
+            require(lookup(parent, name, held)? == Entry::Held)?;
+            // A clone shares the open file description and would not contend
+            // independently with another lock on that description.
+            let file = open(
+                parent,
+                name,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY,
+            )?;
+            require(same(&file, held)?)?;
+            let metadata = file.metadata()?;
+            require(metadata.is_file())?;
+            if locked.insert((metadata.dev(), metadata.ino())) {
+                let document =
+                    Document::acquire(Handle::from_file(file)?)?.ok_or(ErrorKind::Unsupported)?;
+                documents.push(document);
+            }
+            Ok(())
+        };
+        if plan.source.kind() == Kind::File {
+            acquire(plan.origin(), plan.from, plan.source.held_file())?;
+        } else {
+            // Only held descendants participate. A closed, untracked file
+            // below the folder may still be open for saving in another process.
+            for binding in bindings {
+                let parent = binding.reach(plan, false)?;
+                let name = binding.suffix.file_name().ok_or(ErrorKind::InvalidInput)?;
+                acquire(&parent, name, binding.original.file.as_file())?;
+            }
+        }
+        Ok(documents)
+    }
+
+    fn recheck_locked(
+        plan: &Plan<'_>,
+        bindings: &[Binding<'_>],
+        documents: Vec<Document>,
+    ) -> io::Result<Vec<Document>> {
+        for binding in bindings {
+            binding.reach(plan, false)?;
+        }
+        plan.ready()?;
+        Ok(documents)
+    }
+
+    fn rebind(plan: &Plan<'_>, bindings: &[Binding<'_>]) -> io::Result<Vec<Option<Version>>> {
+        let captures: Vec<_> = bindings
+            .iter()
+            .map(|binding| binding.read(plan, true).ok())
+            .collect();
+        let versions = bindings
+            .iter()
+            .zip(captures)
+            .map(|(binding, capture)| {
+                let (version, stamp) = capture?;
+                binding.verify(plan, true, &stamp).ok()?;
+                Some(version)
+            })
+            .collect();
+        let reached = plan.destination.source(plan.to, plan.source.kind())?;
+        require(same(reached.held_file(), plan.source.held_file())?)?;
+        // On a case-insensitive volume the target can still resolve to the
+        // held object after the spelling has reverted during verification.
+        require(plan.observe()? == Location::New)?;
+        Ok(versions)
+    }
+
+    enum Effect {
+        Refused(io::Error),
+        Unknown(io::Error),
+        ArrivedAfterError(io::Error),
+        Applied(bool),
+    }
+
+    fn once(
+        call: impl FnOnce() -> io::Result<()>,
+        observe: impl FnOnce() -> io::Result<Location>,
+    ) -> Effect {
+        let result = match catch_save(call) {
+            Err(error) => return Effect::Unknown(error),
+            Ok(result) => result,
+        };
+        let observed = catch_save(observe)
+            .and_then(|r| r)
+            .unwrap_or(Location::Uncertain);
+        match (result, observed) {
+            (Ok(()), Location::New) => Effect::Applied(true),
+            (Ok(()), _) => Effect::Applied(false),
+            (Err(error), Location::New) => Effect::ArrivedAfterError(error),
+            (Err(error), Location::Old) => Effect::Refused(error),
+            (Err(error), _) => Effect::Unknown(error),
+        }
+    }
+
+    fn finish(
+        effect: Effect,
+        old: PathBuf,
+        new: PathBuf,
+        count: usize,
+        flush: impl FnOnce() -> bool,
+        check: impl FnOnce() -> io::Result<Vec<Option<Version>>>,
+    ) -> Relocation {
+        let verified = || {
+            catch_save(check)
+                .and_then(|result| result)
+                .and_then(|versions| {
+                    require(versions.len() == count)?;
+                    Ok(versions)
+                })
+        };
+        match effect {
+            Effect::Applied(confirmed) => {
+                let synced = flush();
+                let rebound = confirmed.then(verified).and_then(Result::ok);
+                Relocation::Applied {
+                    old,
+                    new,
+                    synced,
+                    location_unconfirmed: rebound.is_none(),
+                    rebound: rebound.unwrap_or_else(|| vec![None; count]),
+                }
+            }
+            Effect::ArrivedAfterError(error) => {
+                let synced = flush();
+                match verified() {
+                    Ok(rebound) => Relocation::ArrivedAfterError {
+                        old,
+                        new,
+                        rebound,
+                        synced,
+                    },
+                    Err(_) => Relocation::OutcomeUnknown { old, new, error },
+                }
+            }
+            Effect::Unknown(error) => {
+                flush();
+                Relocation::OutcomeUnknown { old, new, error }
+            }
+            Effect::Refused(error) => Relocation::Refused(error),
+        }
+    }
+
+    fn before<T>(
+        prepare: impl FnOnce() -> io::Result<T>,
+        authorize: impl FnOnce() -> io::Result<()>,
+    ) -> Result<T, Relocation> {
+        catch_save(|| {
+            let prepared = prepare()?;
+            authorize()?;
+            Ok(prepared)
+        })
+        .and_then(|result| result)
+        .map_err(Relocation::Refused)
+    }
+
+    pub(super) fn run(
+        source: &SourcePin,
+        destination: &DirectoryPin,
+        name: &OsStr,
+        held: &[&Version],
+        authorize: impl FnOnce() -> io::Result<()>,
+    ) -> Relocation {
+        let prepared = before(
+            || {
+                let save = serialize()?;
+                let plan = Plan::prepare(source, destination, name)?;
+                let bindings = validate(&plan, held)?;
+                let documents = lock_documents(&plan, &bindings)?;
+                let documents = recheck_locked(&plan, &bindings, documents)?;
+                // Tuple fields drop in order, including on authorization refusal.
+                Ok((documents, save, plan, bindings))
+            },
+            authorize,
+        );
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(refusal) => return refusal,
+        };
+        let (_documents, _save, plan, bindings) = &prepared;
+        let effect = once(|| plan.dispatch(), || plan.observe());
+        finish(
+            effect,
+            plan.old.clone(),
+            plan.new.clone(),
+            held.len(),
+            || sync(plan.origin()) & sync(plan.target()),
+            || rebind(plan, bindings),
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::{listing::Root, save::probe};
+        use std::fs;
+
+        #[test]
+        fn dispatch_and_observation_are_single_shot() {
+            use Entry::*;
+            for (old, new, expected) in [
+                (Held, Missing, Location::Old),
+                (Missing, Held, Location::New),
+                (Held, Held, Location::Uncertain),
+                (Other, Held, Location::New),
+                (Held, Other, Location::Old),
+                (Other, Other, Location::Uncertain),
+                (Missing, Other, Location::Uncertain),
+                (Other, Missing, Location::Uncertain),
+                (Missing, Missing, Location::Uncertain),
+            ] {
+                let mut calls = 0;
+                let mut checks = 0;
+                let effect = once(
+                    || {
+                        calls += 1;
+                        Err(ErrorKind::Interrupted.into())
+                    },
+                    || {
+                        checks += 1;
+                        Ok(location(old, new))
+                    },
+                );
+                assert_eq!((calls, checks), (1, 1));
+                assert!(matches!(
+                    (effect, expected),
+                    (Effect::Refused(_), Location::Old)
+                        | (Effect::ArrivedAfterError(_), Location::New)
+                        | (Effect::Unknown(_), Location::Uncertain)
+                ));
+            }
+        }
+
+        #[test]
+        fn final_authorization_runs_only_after_validation() {
+            let validated = std::cell::Cell::new(false);
+            let result = before(
+                || {
+                    validated.set(true);
+                    Ok(())
+                },
+                || {
+                    assert!(validated.get());
+                    Err(ErrorKind::PermissionDenied.into())
+                },
+            );
+            assert!(
+                matches!(result, Err(Relocation::Refused(error)) if error.kind() == ErrorKind::PermissionDenied)
+            );
+            let result = before::<()>(
+                || Err(ErrorKind::InvalidInput.into()),
+                || panic!("stale plan"),
+            );
+            assert!(
+                matches!(result, Err(Relocation::Refused(error)) if error.kind() == ErrorKind::InvalidInput)
+            );
+        }
+
+        #[test]
+        fn regular_source_is_locked_before_authorization_even_without_a_binding() -> io::Result<()>
+        {
+            let temp = tempfile::tempdir()?;
+            let base = temp.path().canonicalize()?;
+            let path = base.join("note");
+            fs::write(&path, b"saved")?;
+            let root = Root::open(&base)?.pin()?;
+            let parent = root.directory(Path::new(""))?;
+            let source = parent.source(OsStr::new("note"), Kind::File)?;
+            let plan = Plan::prepare(&source, &parent, OsStr::new("new"))?;
+            let observer = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+            let observed = std::cell::Cell::new(false);
+            let result = before(
+                || lock_documents(&plan, &validate(&plan, &[])?),
+                || {
+                    observed.set(matches!(
+                        observer.try_lock(),
+                        Err(std::fs::TryLockError::WouldBlock)
+                    ));
+                    Err(ErrorKind::PermissionDenied.into())
+                },
+            );
+            assert!(
+                matches!(result, Err(Relocation::Refused(error)) if error.kind() == ErrorKind::PermissionDenied)
+            );
+            assert!(observed.get());
+            assert!(observer.try_lock().is_ok());
+
+            observed.set(false);
+            let result = before(
+                || lock_documents(&plan, &validate(&plan, &[])?),
+                || {
+                    observed.set(true);
+                    Ok(())
+                },
+            );
+            assert!(
+                matches!(result, Err(Relocation::Refused(error)) if error.kind() == ErrorKind::ResourceBusy)
+            );
+            assert!(!observed.get());
+            Ok(())
+        }
+
+        #[test]
+        fn folder_locks_each_held_identity_once_and_releases_on_refusal() -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let base = temp.path().canonicalize()?;
+            fs::create_dir(base.join("notes"))?;
+            let first_path = base.join("notes/first");
+            let second_path = base.join("notes/second");
+            for path in [&first_path, &second_path] {
+                fs::write(path, b"saved")?;
+            }
+            let root = Root::open(&base)?.pin()?;
+            let parent = root.directory(Path::new(""))?;
+            let source = parent.source(OsStr::new("notes"), Kind::Directory)?;
+            let plan = Plan::prepare(&source, &parent, OsStr::new("archive"))?;
+            let first = probe(&first_path)?;
+            let recaptured = probe(&first_path)?;
+            let second = probe(&second_path)?;
+            let bindings = validate(&plan, &[&first, &recaptured, &second])?;
+            let first_observer = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&first_path)?;
+            let second_observer = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&second_path)?;
+            let lock_count = std::cell::Cell::new(0);
+            let observed = std::cell::Cell::new(false);
+            let result = before(
+                || {
+                    let documents = lock_documents(&plan, &bindings)?;
+                    lock_count.set(documents.len());
+                    Ok(documents)
+                },
+                || {
+                    let blocked = |file: &File| {
+                        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+                    };
+                    observed.set(blocked(&first_observer) && blocked(&second_observer));
+                    Err(ErrorKind::PermissionDenied.into())
+                },
+            );
+            assert!(
+                matches!(result, Err(Relocation::Refused(error)) if error.kind() == ErrorKind::PermissionDenied)
+            );
+            assert_eq!(lock_count.get(), 2);
+            assert!(observed.get());
+            assert!(first_observer.try_lock().is_ok());
+            assert!(second_observer.try_lock().is_ok());
+            first_observer.unlock()?;
+
+            assert!(matches!(
+                lock_documents(&plan, &bindings),
+                Err(error) if error.kind() == ErrorKind::ResourceBusy
+            ));
+            assert!(first_observer.try_lock().is_ok());
+            Ok(())
+        }
+
+        #[test]
+        fn mismatch_after_locks_refuses_before_authorization_and_releases_them() -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let base = temp.path().canonicalize()?;
+            fs::create_dir(base.join("notes"))?;
+            let path = base.join("notes/note");
+            let other = base.join("notes/other");
+            fs::write(&path, b"saved")?;
+            fs::write(&other, b"saved")?;
+            let root = Root::open(&base)?.pin()?;
+            let parent = root.directory(Path::new(""))?;
+            let source = parent.source(OsStr::new("notes"), Kind::Directory)?;
+            let plan = Plan::prepare(&source, &parent, OsStr::new("archive"))?;
+            let note = probe(&path)?;
+            let other = probe(&other)?;
+            let bindings = validate(&plan, &[&note, &other])?;
+            let note_observer = File::open(&path)?;
+            let other_observer = File::open(other.captured_path())?;
+            let authorized = std::cell::Cell::new(false);
+            let acquired = std::cell::Cell::new(false);
+            let result = before(
+                || {
+                    let documents = lock_documents(&plan, &bindings)?;
+                    acquired.set(documents.len() == 2);
+                    // Script a stale identity at the final descent without changing the tree.
+                    let mismatched = Binding {
+                        original: &other,
+                        suffix: bindings[0].suffix,
+                    };
+                    recheck_locked(&plan, &[mismatched], documents)
+                },
+                || {
+                    authorized.set(true);
+                    Ok(())
+                },
+            );
+            assert!(
+                matches!(result, Err(Relocation::Refused(error)) if error.kind() == ErrorKind::NotFound)
+            );
+            assert!(acquired.get());
+            assert!(!authorized.get());
+            assert!(note_observer.try_lock().is_ok());
+            assert!(other_observer.try_lock().is_ok());
+            Ok(())
+        }
+
+        #[test]
+        fn panics_preserve_the_effect_boundary() {
+            assert!(matches!(
+                before::<()>(|| panic!("validation"), || Ok(())),
+                Err(Relocation::Refused(_))
+            ));
+            assert!(matches!(
+                before(|| Ok(()), || panic!("authorization")),
+                Err(Relocation::Refused(_))
+            ));
+            assert!(matches!(
+                once(|| panic!("dispatch"), || panic!("unexpected check")),
+                Effect::Unknown(_)
+            ));
+            assert!(matches!(
+                once(|| Ok(()), || panic!("observation")),
+                Effect::Applied(false)
+            ));
+            assert!(matches!(
+                once(
+                    || Err(ErrorKind::Interrupted.into()),
+                    || panic!("observation")
+                ),
+                Effect::Unknown(_)
+            ));
+            let result = finish(
+                Effect::Applied(true),
+                "old".into(),
+                "new".into(),
+                2,
+                || false,
+                || panic!("rebind"),
+            );
+            let Relocation::Applied {
+                old,
+                new,
+                rebound,
+                location_unconfirmed,
+                synced,
+            } = result
+            else {
+                panic!("success must survive");
+            };
+            assert_eq!(old, Path::new("old"));
+            assert_eq!(new, Path::new("new"));
+            assert!(location_unconfirmed && !synced);
+            assert_eq!(rebound.len(), 2);
+            assert!(rebound.iter().all(Option::is_none));
+        }
+
+        #[test]
+        fn arrival_after_error_can_lose_confirmation() {
+            let result = finish(
+                Effect::ArrivedAfterError(ErrorKind::Interrupted.into()),
+                "old".into(),
+                "new".into(),
+                1,
+                || true,
+                || Err(ErrorKind::NotFound.into()),
+            );
+            assert!(matches!(
+                result,
+                Relocation::OutcomeUnknown { old, new, error }
+                    if old == Path::new("old") && new == Path::new("new")
+                        && error.kind() == ErrorKind::Interrupted
+            ));
+
+            let result = finish(
+                Effect::Applied(false),
+                "old".into(),
+                "new".into(),
+                1,
+                || true,
+                || panic!("must not rebind an unconfirmed arrival"),
+            );
+            assert!(matches!(
+                result,
+                Relocation::Applied { location_unconfirmed: true, rebound, .. }
+                    if matches!(rebound.as_slice(), [None])
+            ));
+        }
+
+        #[test]
+        fn checked_descent_rejects_stale_evidence_and_unrelated_paths() -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let base = temp.path().canonicalize()?;
+            fs::create_dir_all(base.join("notes/sub"))?;
+            let path = base.join("notes/sub/a");
+            let sibling = base.join("notes/sub/b");
+            for file in [&path, &sibling] {
+                fs::write(file, b"saved")?;
+            }
+            let root = Root::open(&base)?.pin()?;
+            let parent = root.directory(Path::new(""))?;
+            let source = parent.source(OsStr::new("notes"), Kind::Directory)?;
+            // Static fixture. No rename, mount assumptions or live substitutions.
+            let plan = Plan {
+                source: &source,
+                destination: &parent,
+                from: OsStr::new("notes"),
+                to: OsStr::new("archive"),
+                old: base.join("notes"),
+                new: base.join("archive"),
+            };
+            let mut first = probe(&path)?;
+            first.settled = true;
+            let second = probe(&sibling)?;
+            let bindings = validate(&plan, &[&first, &second])?;
+            let (rebound, _) = bindings[0].read(&plan, true)?;
+            assert_eq!(rebound.path, base.join("archive/sub/a"));
+            assert!(rebound.same_held(&first)? && !rebound.is_settled());
+            assert!(rebind(&plan, &bindings).is_err()); // destination absent
+            let mut stale = second.clone();
+            stale.text = "other".into();
+            assert!(validate(&plan, &[&first, &stale]).is_err());
+            stale = second.clone();
+            stale.access.0 ^= 1;
+            assert!(validate(&plan, &[&first, &stale]).is_err());
+            stale = second.clone();
+            stale.parent = Arc::new(Handle::from_file(parent.held_folder().try_clone()?)?);
+            assert!(validate(&plan, &[&stale]).is_err());
+            for wrong in [
+                "notes/sub/a",
+                "notes-old/sub/b",
+                "notes/../notes/sub/b",
+                "notes//sub/b",
+            ] {
+                stale = second.clone();
+                stale.path = base.join(wrong);
+                assert!(validate(&plan, &[&stale]).is_err());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn scripted_arrival_rebinds_only_proven_descendants() -> io::Result<()> {
+            use std::io::{Seek, SeekFrom};
+            let temp = tempfile::tempdir()?;
+            let base = temp.path().canonicalize()?;
+            fs::create_dir_all(base.join("archive/sub"))?;
+            let path = base.join("archive/sub/note");
+            fs::write(&path, b"\xef\xbb\xbftext\r\n")?;
+            let direct_path = base.join("archive/direct");
+            fs::write(&direct_path, "x".repeat(16 * 1024 + 1))?;
+            let root = Root::open(&base)?.pin()?;
+            let parent = root.directory(Path::new(""))?;
+            let source = parent.source(OsStr::new("archive"), Kind::Directory)?;
+            // Model the post-call state without changing the tree.
+            let plan = Plan {
+                source: &source,
+                destination: &parent,
+                from: OsStr::new("notes"),
+                to: OsStr::new("archive"),
+                old: base.join("notes"),
+                new: base.join("archive"),
+            };
+            let mut first = probe(&path)?;
+            first.path = base.join("notes/sub/note");
+            first.settled = true;
+            let mut stale = first.clone();
+            stale.text = "different".into();
+            let mut direct = probe(&direct_path)?;
+            direct.path = base.join("notes/direct");
+            let mut shared = direct.file.as_file();
+            shared.seek(SeekFrom::Start(7))?;
+            let bindings = [
+                Binding::new(&plan, &first)?,
+                Binding::new(&plan, &stale)?,
+                Binding::new(&plan, &direct)?,
+            ];
+            assert_eq!(plan.observe()?, Location::New);
+            let effect = once(|| Err(ErrorKind::Interrupted.into()), || plan.observe());
+            let result = finish(
+                effect,
+                plan.old.clone(),
+                plan.new.clone(),
+                bindings.len(),
+                || false,
+                || rebind(&plan, &bindings),
+            );
+            let Relocation::ArrivedAfterError {
+                old,
+                new,
+                rebound,
+                synced,
+            } = result
+            else {
+                panic!("checked arrival after an error must stay neutral");
+            };
+            assert_eq!(old, plan.old);
+            assert_eq!(new, plan.new);
+            assert!(!synced);
+            let verified = rebound[0].as_ref().expect("verified descendant");
+            assert_eq!(verified.path, path);
+            assert_eq!(verified.text(), first.text());
+            assert!(!verified.is_settled() && verified.same_held(&first)?);
+            assert!(rebound[1].is_none());
+            let child = rebound[2].as_ref().expect("direct child");
+            assert_eq!(child.path, direct_path);
+            assert!(Arc::ptr_eq(&child.file, &direct.file));
+            assert_eq!(shared.stream_position()?, 7);
+            assert!(child.parent.same(&direct.parent)?);
+            Ok(())
+        }
+
+        #[test]
+        fn case_collision_requires_the_held_object() -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let base = temp.path().canonicalize()?;
+            fs::write(base.join("note"), b"one")?;
+            let root = Root::open(&base)?.pin()?;
+            let parent = root.directory(Path::new(""))?;
+            let source = parent.source(OsStr::new("note"), Kind::File)?;
+            let plan = Plan {
+                source: &source,
+                destination: &parent,
+                from: OsStr::new("note"),
+                to: OsStr::new("NOTE"),
+                old: base.join("note"),
+                new: base.join("NOTE"),
+            };
+            if !plan.new.try_exists()? {
+                fs::write(&plan.new, b"two")?;
+                assert_eq!(
+                    plan.ready().expect_err("different file").kind(),
+                    ErrorKind::AlreadyExists
+                );
+            } else {
+                plan.ready()?;
+                assert_eq!(plan.observe()?, Location::Old);
+                // Script an earlier success followed by the old spelling.
+                // Both lookups reach the same object throughout this fixture.
+                let version = probe(&plan.old)?;
+                let binding = Binding::new(&plan, &version)?;
+                let receipt = finish(
+                    Effect::Applied(true),
+                    plan.old.clone(),
+                    plan.new.clone(),
+                    1,
+                    || true,
+                    || rebind(&plan, &[binding]),
+                );
+                assert!(matches!(receipt, Relocation::Applied {
+                    location_unconfirmed: true, rebound, ..
+                } if matches!(rebound.as_slice(), [None])));
+            }
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "requires an isolated private local APFS fixture and explicit relocation clearance"]
+        fn relocate_checked_entries_on_private_apfs() -> io::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+            fn identity(path: &Path) -> io::Result<(u64, u64)> {
+                let metadata = path.symlink_metadata()?;
+                assert!(metadata.is_file() || metadata.is_dir());
+                Ok((metadata.dev(), metadata.ino()))
+            }
+
+            fn private_directory(path: &Path, uid: u32) -> io::Result<(u64, u64)> {
+                assert_eq!(path.canonicalize()?, path);
+                let metadata = path.symlink_metadata()?;
+                assert!(metadata.is_dir());
+                assert_eq!((metadata.uid(), metadata.mode() & 0o7777), (uid, 0o700));
+                let held = File::from(rustix::fs::open(
+                    path,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?);
+                let opened = held.metadata()?;
+                assert_eq!(
+                    (opened.dev(), opened.ino()),
+                    (metadata.dev(), metadata.ino())
+                );
+                pell_file_metadata::check_private(&held)?;
+                local(&held)?;
+                let volume = fstatfs(&held)?;
+                assert!(
+                    volume
+                        .f_mntfromname
+                        .map(|c| c as u8)
+                        .starts_with(b"/dev/disk")
+                );
+                Ok((opened.dev(), opened.ino()))
+            }
+
+            fn entries(path: &Path, expected: &[&str]) -> io::Result<()> {
+                let mut names = fs::read_dir(path)?
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<io::Result<Vec<_>>>()?;
+                names.sort_unstable();
+                let mut expected = expected
+                    .iter()
+                    .copied()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>();
+                expected.sort_unstable();
+                assert_eq!(names, expected, "contents of {}", path.display());
+                Ok(())
+            }
+
+            let base =
+                PathBuf::from(std::env::var_os("PELL_APFS_FIXTURE").expect("private fixture root"));
+            let user = std::process::Command::new("/usr/bin/id")
+                .arg("-u")
+                .output()?;
+            assert!(user.status.success() && user.stderr.is_empty());
+            let uid = std::str::from_utf8(&user.stdout)
+                .expect("numeric uid")
+                .trim()
+                .parse::<u32>()
+                .expect("numeric uid");
+            assert_ne!(uid, 0);
+            let base_identity = private_directory(&base, uid)?;
+            entries(&base, &[])?;
+
+            let mut outer = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(&base)?;
+            let root = outer.path().to_owned();
+            let outer_identity = private_directory(&root, uid)?;
+            assert_eq!(outer_identity.0, base_identity.0);
+            entries(&root, &[])?;
+            // Validate the exact outer identity before removing it, even on unwind.
+            outer.disable_cleanup(true);
+            let result = std::panic::catch_unwind(|| -> io::Result<()> {
+                let make = |path: &Path, contents: &str| -> io::Result<Version> {
+                    let mut file = File::options()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(path)?;
+                    let meta = file.metadata()?;
+                    assert_eq!(
+                        (meta.uid(), meta.dev(), meta.mode() & 0o7777, meta.nlink()),
+                        (uid, base_identity.0, 0o600, 1)
+                    );
+                    pell_file_metadata::check_private(&file)?;
+                    file.write_all(contents.as_bytes())?;
+                    probe(path)
+                };
+                let notes = root.join("notes");
+                let destination = root.join("destination");
+                for dir in [&notes, &destination] {
+                    fs::DirBuilder::new().mode(0o700).create(dir)?;
+                    assert_eq!(private_directory(dir, uid)?.0, base_identity.0);
+                }
+                let regular = make(&root.join("regular"), "\u{feff}regular\r\n")?;
+                let first = make(&notes.join("first"), "first\n")?;
+                let second = make(&notes.join("second"), "second\r\n")?;
+                let case = make(&root.join("case-note"), "case\n")?;
+                let occupied = make(&root.join("occupied"), "keep these bytes\n")?;
+                let pin = Root::open(&root)?.pin()?;
+                let origin = pin.directory(Path::new(""))?;
+                let target = pin.directory(Path::new("destination"))?;
+                let move_checked =
+                    |from: &str, kind, to: &str, folder: &DirectoryPin, held: &[&Version]| {
+                        let source = origin.source(OsStr::new(from), kind)?;
+                        let calls = std::cell::Cell::new(0);
+                        let receipt = relocate(&source, folder, OsStr::new(to), held, || {
+                            calls.set(calls.get() + 1);
+                            Ok(())
+                        });
+                        Ok::<_, io::Error>((receipt, calls.get()))
+                    };
+                let applied = |(receipt, calls), old: &Path, new: &Path| {
+                    let Relocation::Applied {
+                        old: actual_old,
+                        new: actual_new,
+                        location_unconfirmed: false,
+                        synced: true,
+                        rebound,
+                    } = receipt
+                    else {
+                        panic!("expected confirmed and synced relocation, got {receipt:?}");
+                    };
+                    assert_eq!(calls, 1);
+                    assert_eq!((actual_old.as_path(), actual_new.as_path()), (old, new));
+                    rebound
+                };
+                let binding = |original: &Version, rebound: &Option<Version>, path: &Path| {
+                    let checked = rebound.as_ref().expect("checked binding");
+                    assert_eq!(checked.captured_path(), path);
+                    assert!(original.same_held(checked)?);
+                    assert!(checked.same_object(path)?);
+                    assert!(!checked.is_settled());
+                    assert_eq!(checked.text(), original.text());
+                    assert_eq!(fs::read(path)?, original.text().as_bytes());
+                    Ok::<_, io::Error>(())
+                };
+
+                let regular_new = destination.join("renamed");
+                let rebound = applied(
+                    move_checked("regular", Kind::File, "renamed", &target, &[&regular])?,
+                    regular.captured_path(),
+                    &regular_new,
+                );
+                assert_eq!(rebound.len(), 1);
+                binding(&regular, &rebound[0], &regular_new)?;
+                assert!(!regular.captured_path().try_exists()?);
+                let saved = crate::save::replace(
+                    &regular_new,
+                    rebound[0].as_ref().expect("checked binding"),
+                    "saved at the new path\n",
+                )?;
+                assert!(saved.is_settled());
+                assert!(saved.same_object(&regular_new)?);
+                assert_eq!(fs::read(&regular_new)?, b"saved at the new path\n");
+                assert!(!regular.captured_path().try_exists()?);
+
+                let folder_identity = identity(&notes)?;
+                let archive = destination.join("archive");
+                let rebound = applied(
+                    move_checked(
+                        "notes",
+                        Kind::Directory,
+                        "archive",
+                        &target,
+                        &[&first, &second],
+                    )?,
+                    &notes,
+                    &archive,
+                );
+                assert_eq!(rebound.len(), 2);
+                assert_eq!(identity(&archive)?, folder_identity);
+                assert!(!notes.try_exists()?);
+                binding(&first, &rebound[0], &archive.join("first"))?;
+                binding(&second, &rebound[1], &archive.join("second"))?;
+                entries(&archive, &["first", "second"])?;
+                entries(&destination, &["archive", "renamed"])?;
+
+                let case_new = root.join("CASE-NOTE");
+                let rebound = applied(
+                    move_checked("case-note", Kind::File, "CASE-NOTE", &origin, &[&case])?,
+                    case.captured_path(),
+                    &case_new,
+                );
+                assert_eq!(rebound.len(), 1);
+                binding(&case, &rebound[0], &case_new)?;
+                // Directory entries prove exact spelling, including on case-insensitive APFS.
+                entries(&root, &["CASE-NOTE", "destination", "occupied"])?;
+
+                let (receipt, calls) = move_checked(
+                    "CASE-NOTE",
+                    Kind::File,
+                    "occupied",
+                    &origin,
+                    &[rebound[0].as_ref().expect("checked binding")],
+                )?;
+                assert!(
+                    matches!(receipt, Relocation::Refused(error) if error.kind() == ErrorKind::AlreadyExists)
+                );
+                assert_eq!(calls, 0);
+                binding(&case, &rebound[0], &case_new)?;
+                assert!(occupied.same_object(occupied.captured_path())?);
+                assert_eq!(
+                    fs::read(occupied.captured_path())?,
+                    occupied.text().as_bytes()
+                );
+                entries(&root, &["CASE-NOTE", "destination", "occupied"])?;
+                Ok(())
+            });
+            assert_eq!(private_directory(&base, uid)?, base_identity);
+            assert_eq!(private_directory(&root, uid)?, outer_identity);
+            outer.close()?;
+            assert!(!root.try_exists()?);
+            assert_eq!(private_directory(&base, uid)?, base_identity);
+            entries(&base, &[])?;
+            match result {
+                Ok(result) => result,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+    }
+}

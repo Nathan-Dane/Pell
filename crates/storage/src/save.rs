@@ -14,6 +14,8 @@ use std::time::SystemTime;
 
 mod listed;
 mod lock;
+mod relocate;
+pub use relocate::{Relocation, relocate};
 mod standing;
 pub use standing::{Standing, recheck};
 

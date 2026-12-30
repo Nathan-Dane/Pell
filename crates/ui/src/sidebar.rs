@@ -13,8 +13,8 @@ use super::{
     modal, surfaces,
 };
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, KeyDownEvent, Pixels, Role, SharedString, Size,
-    Stateful, Window, div, prelude::*, px, rgb,
+    AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Role, SharedString,
+    Size, Stateful, Window, div, prelude::*, px, rgb,
 };
 use pell_design::{
     appearance::SurfaceRole,
@@ -67,6 +67,24 @@ fn within<E: Styled>(child: E, area: Area, (left, top): (f32, f32)) -> E {
         .top(px(area.top - top))
         .w(px(area.width))
         .h(px(area.height))
+}
+
+/// Compare the shaped name with its label box, after icons and controls have
+/// taken their room. These display labels escape native line breaks.
+fn name_clipped(
+    window: &Window,
+    name: &SharedString,
+    room: f32,
+    size: f32,
+    weight: FontWeight,
+) -> bool {
+    let mut run = window.text_style().to_run(name.len());
+    run.font.weight = weight;
+    window
+        .text_system()
+        .shape_line(name.clone(), px(size), &[run], None)
+        .width
+        > px(room)
 }
 
 /// Where the focus is when Escape arrives.
@@ -978,7 +996,7 @@ impl Host {
         let inset = (target.left + BUTTON_BORDER, target.top + BUTTON_BORDER);
         let label = tool.label;
         self.sidebar_control(face, tool.slot, live, cx, tool.activate)
-            .when(live, |el| {
+            .when(live && tool.slot != BROWSE, |el| {
                 el.tooltip(move |_, cx| cx.new(|_| Hint(p, label.clone())).into())
             })
             .child(within(div(), icon, inset).child(lead(tool.icon, p.ink)))
@@ -988,7 +1006,7 @@ impl Host {
     fn location_row(
         &mut self,
         place: browser::Location,
-        location: Option<&Location>,
+        location: Option<(&Location, bool)>,
         origin: (f32, f32),
         live: bool,
         p: Palette,
@@ -1006,12 +1024,19 @@ impl Host {
             };
             row.push(self.tool(tool, origin, live, p, cx));
         }
-        let (name, path) = location.map_or_else(Default::default, |location| {
-            (location.label.clone(), location.full_path.clone())
-        });
+        let (name, path, clipped) = location
+            .map_or_else(Default::default, |(location, clipped)| {
+                (location.label.clone(), location.full_path.clone(), clipped)
+            });
+        let label: SharedString = format!("{} · {name}", text::BROWSE_LOCATIONS).into();
+        let hint = if clipped {
+            label.clone()
+        } else {
+            text::BROWSE_LOCATIONS.into()
+        };
         let tool = ToolButton {
             slot: BROWSE,
-            label: format!("{} · {name}", text::BROWSE_LOCATIONS).into(),
+            label,
             place: place.browse,
             radius: ROW_RADIUS,
             // The folder on show, not a command.
@@ -1024,8 +1049,10 @@ impl Host {
             .flex()
             .items_center()
             .text_size(px(search::TEXT_SIZE))
+            .font_weight(FontWeight::NORMAL)
             .child(
                 div()
+                    .w_full()
                     .truncate()
                     .child(gpui::Text::new_inaccessible(name.into())),
             );
@@ -1039,12 +1066,19 @@ impl Host {
                         .capture_any_mouse_down(cx.listener(move |host, event, window, cx| {
                             if host.context_press(epoch, event, window, cx) {
                                 host.show_location_options(
-                                    popup::LocationOrigin::Button,
+                                    popup::LocationOrigin::ButtonAt(event.position),
                                     window,
                                     cx,
                                 );
                             }
                         }))
+                        .child(
+                            div()
+                                .id(("location-hint", usize::from(clipped)))
+                                .absolute()
+                                .inset_0()
+                                .tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone())).into()),
+                        )
                 })
                 .child(label),
         );
@@ -1074,7 +1108,7 @@ impl Host {
     fn sidebar_tools(
         &mut self,
         contents: &Contents,
-        location: Option<&Location>,
+        location: Option<(&Location, bool)>,
         origin: (f32, f32),
         live: bool,
         p: Palette,
@@ -1103,7 +1137,7 @@ impl Host {
             label: location
                 .map_or_else(
                     || Tool::Sort.label().to_owned(),
-                    |location| text::sort_in(&location.label),
+                    |(location, _)| text::sort_in(&location.label),
                 )
                 .into(),
             place: contents.sort,
@@ -1164,7 +1198,20 @@ impl Host {
         // Describing it builds its path, so do that once for everything here.
         let location = self.sessions.browser().location();
         let location = location.as_ref();
-        let tools = self.sidebar_tools(&contents, location, origin, live, p, cx);
+        let named_location = location.map(|location| {
+            let clipped = live
+                && contents.location.is_some_and(|place| {
+                    name_clipped(
+                        window,
+                        &location.label.as_str().into(),
+                        place.label.width,
+                        search::TEXT_SIZE,
+                        FontWeight::NORMAL,
+                    )
+                });
+            (location, clipped)
+        });
+        let tools = self.sidebar_tools(&contents, named_location, origin, live, p, cx);
         let warnings = self.sidebar_warnings(
             notices == NoticePlace::InSheet,
             contents.list.width,

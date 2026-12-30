@@ -346,11 +346,15 @@ mod macos {
                     self.suffix.file_name().ok_or(ErrorKind::InvalidInput)?,
                 )
             };
-            if !moved || !self.suffix.as_os_str().is_empty() {
-                require(same(&parent, self.original.parent.as_file())?)?;
+            if (!moved || !self.suffix.as_os_str().is_empty())
+                && !same(&parent, self.original.parent.as_file())?
+            {
+                return Err(ErrorKind::NotFound.into());
             }
             let held = self.original.file.as_file();
-            require(lookup(&parent, name, held)? == Entry::Held)?;
+            if lookup(&parent, name, held)? != Entry::Held {
+                return Err(ErrorKind::NotFound.into());
+            }
             Ok(parent)
         }
 
@@ -426,14 +430,14 @@ mod macos {
             let file = open(
                 parent,
                 name,
-                OFlags::RDWR | OFlags::NONBLOCK | OFlags::NOCTTY,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY,
             )?;
             require(same(&file, held)?)?;
             let metadata = file.metadata()?;
             require(metadata.is_file())?;
             if locked.insert((metadata.dev(), metadata.ino())) {
                 let document =
-                    Document::acquire(Handle::from_file(file)?)?.ok_or(ErrorKind::ResourceBusy)?;
+                    Document::acquire(Handle::from_file(file)?)?.ok_or(ErrorKind::Unsupported)?;
                 documents.push(document);
             }
             Ok(())
@@ -448,6 +452,17 @@ mod macos {
                 let name = binding.suffix.file_name().ok_or(ErrorKind::InvalidInput)?;
                 acquire(&parent, name, binding.original.file.as_file())?;
             }
+        }
+        Ok(documents)
+    }
+
+    fn recheck_locked(
+        plan: &Plan<'_>,
+        bindings: &[Binding<'_>],
+        documents: Vec<Document>,
+    ) -> io::Result<Vec<Document>> {
+        for binding in bindings {
+            binding.reach(plan, false)?;
         }
         plan.ready()?;
         Ok(documents)
@@ -576,6 +591,7 @@ mod macos {
                 let plan = Plan::prepare(source, destination, name)?;
                 let bindings = validate(&plan, held)?;
                 let documents = lock_documents(&plan, &bindings)?;
+                let documents = recheck_locked(&plan, &bindings, documents)?;
                 // Tuple fields drop in order, including on authorization refusal.
                 Ok((documents, save, plan, bindings))
             },
@@ -764,6 +780,52 @@ mod macos {
                 Err(error) if error.kind() == ErrorKind::ResourceBusy
             ));
             assert!(first_observer.try_lock().is_ok());
+            Ok(())
+        }
+
+        #[test]
+        fn mismatch_after_locks_refuses_before_authorization_and_releases_them() -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let base = temp.path().canonicalize()?;
+            fs::create_dir(base.join("notes"))?;
+            let path = base.join("notes/note");
+            let other = base.join("notes/other");
+            fs::write(&path, b"saved")?;
+            fs::write(&other, b"saved")?;
+            let root = Root::open(&base)?.pin()?;
+            let parent = root.directory(Path::new(""))?;
+            let source = parent.source(OsStr::new("notes"), Kind::Directory)?;
+            let plan = Plan::prepare(&source, &parent, OsStr::new("archive"))?;
+            let note = probe(&path)?;
+            let other = probe(&other)?;
+            let bindings = validate(&plan, &[&note, &other])?;
+            let note_observer = File::open(&path)?;
+            let other_observer = File::open(other.captured_path())?;
+            let authorized = std::cell::Cell::new(false);
+            let acquired = std::cell::Cell::new(false);
+            let result = before(
+                || {
+                    let documents = lock_documents(&plan, &bindings)?;
+                    acquired.set(documents.len() == 2);
+                    // Script a stale identity at the final descent without changing the tree.
+                    let mismatched = Binding {
+                        original: &other,
+                        suffix: bindings[0].suffix,
+                    };
+                    recheck_locked(&plan, &[mismatched], documents)
+                },
+                || {
+                    authorized.set(true);
+                    Ok(())
+                },
+            );
+            assert!(
+                matches!(result, Err(Relocation::Refused(error)) if error.kind() == ErrorKind::NotFound)
+            );
+            assert!(acquired.get());
+            assert!(!authorized.get());
+            assert!(note_observer.try_lock().is_ok());
+            assert!(other_observer.try_lock().is_ok());
             Ok(())
         }
 

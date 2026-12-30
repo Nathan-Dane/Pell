@@ -1077,5 +1077,232 @@ mod macos {
             }
             Ok(())
         }
+
+        #[test]
+        #[ignore = "requires an isolated private local APFS fixture and explicit relocation clearance"]
+        fn relocate_checked_entries_on_private_apfs() -> io::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+            fn identity(path: &Path) -> io::Result<(u64, u64)> {
+                let metadata = path.symlink_metadata()?;
+                assert!(metadata.is_file() || metadata.is_dir());
+                Ok((metadata.dev(), metadata.ino()))
+            }
+
+            fn private_directory(path: &Path, uid: u32) -> io::Result<(u64, u64)> {
+                assert_eq!(path.canonicalize()?, path);
+                let metadata = path.symlink_metadata()?;
+                assert!(metadata.is_dir());
+                assert_eq!((metadata.uid(), metadata.mode() & 0o7777), (uid, 0o700));
+                let held = File::from(rustix::fs::open(
+                    path,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?);
+                let opened = held.metadata()?;
+                assert_eq!(
+                    (opened.dev(), opened.ino()),
+                    (metadata.dev(), metadata.ino())
+                );
+                pell_file_metadata::check_private(&held)?;
+                local(&held)?;
+                let volume = fstatfs(&held)?;
+                assert!(
+                    volume
+                        .f_mntfromname
+                        .map(|c| c as u8)
+                        .starts_with(b"/dev/disk")
+                );
+                Ok((opened.dev(), opened.ino()))
+            }
+
+            fn entries(path: &Path, expected: &[&str]) -> io::Result<()> {
+                let mut names = fs::read_dir(path)?
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<io::Result<Vec<_>>>()?;
+                names.sort_unstable();
+                let mut expected = expected
+                    .iter()
+                    .copied()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>();
+                expected.sort_unstable();
+                assert_eq!(names, expected, "contents of {}", path.display());
+                Ok(())
+            }
+
+            let base =
+                PathBuf::from(std::env::var_os("PELL_APFS_FIXTURE").expect("private fixture root"));
+            let user = std::process::Command::new("/usr/bin/id")
+                .arg("-u")
+                .output()?;
+            assert!(user.status.success() && user.stderr.is_empty());
+            let uid = std::str::from_utf8(&user.stdout)
+                .expect("numeric uid")
+                .trim()
+                .parse::<u32>()
+                .expect("numeric uid");
+            assert_ne!(uid, 0);
+            let base_identity = private_directory(&base, uid)?;
+            entries(&base, &[])?;
+
+            let mut outer = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(&base)?;
+            let root = outer.path().to_owned();
+            let outer_identity = private_directory(&root, uid)?;
+            assert_eq!(outer_identity.0, base_identity.0);
+            entries(&root, &[])?;
+            // Validate the exact outer identity before removing it, even on unwind.
+            outer.disable_cleanup(true);
+            let result = std::panic::catch_unwind(|| -> io::Result<()> {
+                let make = |path: &Path, contents: &str| -> io::Result<Version> {
+                    let mut file = File::options()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(path)?;
+                    let meta = file.metadata()?;
+                    assert_eq!(
+                        (meta.uid(), meta.dev(), meta.mode() & 0o7777, meta.nlink()),
+                        (uid, base_identity.0, 0o600, 1)
+                    );
+                    pell_file_metadata::check_private(&file)?;
+                    file.write_all(contents.as_bytes())?;
+                    probe(path)
+                };
+                let notes = root.join("notes");
+                let destination = root.join("destination");
+                for dir in [&notes, &destination] {
+                    fs::DirBuilder::new().mode(0o700).create(dir)?;
+                    assert_eq!(private_directory(dir, uid)?.0, base_identity.0);
+                }
+                let regular = make(&root.join("regular"), "\u{feff}regular\r\n")?;
+                let first = make(&notes.join("first"), "first\n")?;
+                let second = make(&notes.join("second"), "second\r\n")?;
+                let case = make(&root.join("case-note"), "case\n")?;
+                let occupied = make(&root.join("occupied"), "keep these bytes\n")?;
+                let pin = Root::open(&root)?.pin()?;
+                let origin = pin.directory(Path::new(""))?;
+                let target = pin.directory(Path::new("destination"))?;
+                let move_checked =
+                    |from: &str, kind, to: &str, folder: &DirectoryPin, held: &[&Version]| {
+                        let source = origin.source(OsStr::new(from), kind)?;
+                        let calls = std::cell::Cell::new(0);
+                        let receipt = relocate(&source, folder, OsStr::new(to), held, || {
+                            calls.set(calls.get() + 1);
+                            Ok(())
+                        });
+                        Ok::<_, io::Error>((receipt, calls.get()))
+                    };
+                let applied = |(receipt, calls), old: &Path, new: &Path| {
+                    let Relocation::Applied {
+                        old: actual_old,
+                        new: actual_new,
+                        location_unconfirmed: false,
+                        synced: true,
+                        rebound,
+                    } = receipt
+                    else {
+                        panic!("expected confirmed and synced relocation, got {receipt:?}");
+                    };
+                    assert_eq!(calls, 1);
+                    assert_eq!((actual_old.as_path(), actual_new.as_path()), (old, new));
+                    rebound
+                };
+                let binding = |original: &Version, rebound: &Option<Version>, path: &Path| {
+                    let checked = rebound.as_ref().expect("checked binding");
+                    assert_eq!(checked.captured_path(), path);
+                    assert!(original.same_held(checked)?);
+                    assert!(checked.same_object(path)?);
+                    assert!(!checked.is_settled());
+                    assert_eq!(checked.text(), original.text());
+                    assert_eq!(fs::read(path)?, original.text().as_bytes());
+                    Ok::<_, io::Error>(())
+                };
+
+                let regular_new = destination.join("renamed");
+                let rebound = applied(
+                    move_checked("regular", Kind::File, "renamed", &target, &[&regular])?,
+                    regular.captured_path(),
+                    &regular_new,
+                );
+                assert_eq!(rebound.len(), 1);
+                binding(&regular, &rebound[0], &regular_new)?;
+                assert!(!regular.captured_path().try_exists()?);
+                let saved = crate::save::replace(
+                    &regular_new,
+                    rebound[0].as_ref().expect("checked binding"),
+                    "saved at the new path\n",
+                )?;
+                assert!(saved.is_settled());
+                assert!(saved.same_object(&regular_new)?);
+                assert_eq!(fs::read(&regular_new)?, b"saved at the new path\n");
+                assert!(!regular.captured_path().try_exists()?);
+
+                let folder_identity = identity(&notes)?;
+                let archive = destination.join("archive");
+                let rebound = applied(
+                    move_checked(
+                        "notes",
+                        Kind::Directory,
+                        "archive",
+                        &target,
+                        &[&first, &second],
+                    )?,
+                    &notes,
+                    &archive,
+                );
+                assert_eq!(rebound.len(), 2);
+                assert_eq!(identity(&archive)?, folder_identity);
+                assert!(!notes.try_exists()?);
+                binding(&first, &rebound[0], &archive.join("first"))?;
+                binding(&second, &rebound[1], &archive.join("second"))?;
+                entries(&archive, &["first", "second"])?;
+                entries(&destination, &["archive", "renamed"])?;
+
+                let case_new = root.join("CASE-NOTE");
+                let rebound = applied(
+                    move_checked("case-note", Kind::File, "CASE-NOTE", &origin, &[&case])?,
+                    case.captured_path(),
+                    &case_new,
+                );
+                assert_eq!(rebound.len(), 1);
+                binding(&case, &rebound[0], &case_new)?;
+                // Directory entries prove exact spelling, including on case-insensitive APFS.
+                entries(&root, &["CASE-NOTE", "destination", "occupied"])?;
+
+                let (receipt, calls) = move_checked(
+                    "CASE-NOTE",
+                    Kind::File,
+                    "occupied",
+                    &origin,
+                    &[rebound[0].as_ref().expect("checked binding")],
+                )?;
+                assert!(
+                    matches!(receipt, Relocation::Refused(error) if error.kind() == ErrorKind::AlreadyExists)
+                );
+                assert_eq!(calls, 0);
+                binding(&case, &rebound[0], &case_new)?;
+                assert!(occupied.same_object(occupied.captured_path())?);
+                assert_eq!(
+                    fs::read(occupied.captured_path())?,
+                    occupied.text().as_bytes()
+                );
+                entries(&root, &["CASE-NOTE", "destination", "occupied"])?;
+                Ok(())
+            });
+            assert_eq!(private_directory(&base, uid)?, base_identity);
+            assert_eq!(private_directory(&root, uid)?, outer_identity);
+            outer.close()?;
+            assert!(!root.try_exists()?);
+            assert_eq!(private_directory(&base, uid)?, base_identity);
+            entries(&base, &[])?;
+            match result {
+                Ok(result) => result,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
     }
 }

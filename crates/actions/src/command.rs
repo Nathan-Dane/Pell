@@ -40,6 +40,12 @@ pub const FIND_SEARCH: Definition = Definition {
     purpose: "Find literal text in Source or the displayed table cells.",
 };
 
+pub const FIND_STEP: Definition = Definition {
+    id: "find.step",
+    access: &[Access::Read],
+    purpose: "Return the next or previous match without changing the selection.",
+};
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Hits {
     /// UTF-8 byte ranges in the original text.
@@ -64,6 +70,9 @@ pub trait FindWork: Send + 'static {
 pub trait FindPort: DocumentPort {
     type Case;
     type Work: FindWork;
+    type Position;
+    type Direction;
+    type Step;
 
     fn find_search(
         &self,
@@ -75,6 +84,13 @@ pub trait FindPort: DocumentPort {
         &self,
         delivery: <Self::Work as FindWork>::Delivery,
     ) -> Result<SearchResult, Rejection>;
+    fn find_step(
+        &self,
+        delivery: <Self::Work as FindWork>::Delivery,
+        from: &Self::Position,
+        direction: Self::Direction,
+        wrap: bool,
+    ) -> Result<Option<Self::Step>, Rejection>;
 }
 
 pub const FILES_LIST: Definition = Definition {

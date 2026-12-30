@@ -8,7 +8,8 @@ use pell_actions::{
     DOCUMENT_READ, DOCUMENT_REDO, DOCUMENT_REPLACE, DOCUMENT_UNDO, Edit, EditOutcome, OpenId,
     Rejection, Snapshot,
     command::{
-        Access, Definition, DocumentPort, DocumentText, FILES_LIST, FIND_SEARCH, OPEN_LISTED,
+        Access, Definition, DocumentPort, DocumentText, FILES_LIST, FIND_SEARCH, FIND_STEP,
+        OPEN_LISTED,
     },
 };
 
@@ -19,6 +20,7 @@ pub fn commands() -> &'static [Definition] {
         DOCUMENT_UNDO,
         DOCUMENT_REDO,
         FIND_SEARCH,
+        FIND_STEP,
         FILES_LIST,
         OPEN_LISTED,
     ]
@@ -419,6 +421,7 @@ mod tests {
                 "document.undo",
                 "document.redo",
                 "find.search",
+                "find.step",
                 "files.list",
                 "files.open_listed"
             ]

@@ -3,7 +3,10 @@ use super::{
     find::{Delivery, Work},
 };
 use crate::{
-    presentation::find::{Case, Find},
+    presentation::{
+        Direction,
+        find::{Case, Find, FindReply, Position, Step},
+    },
     surface::{ContentKey, Display},
 };
 use pell_actions::{
@@ -30,7 +33,13 @@ impl WindowSessions {
         &mut self,
         open: OpenId,
         input: HostInput,
-    ) -> impl FindPort<Case = Case, Work = Work<Find>> + '_ {
+    ) -> impl FindPort<
+        Case = Case,
+        Work = Work<Find>,
+        Position = Position,
+        Direction = Direction,
+        Step = Step,
+    > + '_ {
         Port {
             window: self,
             open,
@@ -44,6 +53,17 @@ impl WindowSessions {
 }
 
 impl Port<'_> {
+    fn checked_find(&self, delivery: Delivery<Find>) -> Result<(Snapshot, FindReply), Rejection> {
+        let reply = self.window.deliver_find(delivery)?;
+        let ContentKey::Session(snapshot) = reply.content() else {
+            return Err(Rejection::Unavailable);
+        };
+        if self.snapshot() != Some(snapshot) {
+            return Err(Rejection::Stale);
+        }
+        Ok((snapshot, reply))
+    }
+
     fn presenter(&self) -> Result<&Presenter, Rejection> {
         let (_, screen) = self
             .window
@@ -60,6 +80,9 @@ impl Port<'_> {
 impl FindPort for Port<'_> {
     type Case = Case;
     type Work = Work<Find>;
+    type Position = Position;
+    type Direction = Direction;
+    type Step = Step;
 
     fn find_search(
         &self,
@@ -72,18 +95,23 @@ impl FindPort for Port<'_> {
     }
 
     fn deliver_find(&self, delivery: Delivery<Find>) -> Result<SearchResult, Rejection> {
-        let reply = self.window.deliver_find(delivery)?;
-        let ContentKey::Session(snapshot) = reply.content() else {
-            return Err(Rejection::Unavailable);
-        };
-        if self.snapshot() != Some(snapshot) {
-            return Err(Rejection::Stale);
-        }
+        let (snapshot, reply) = self.checked_find(delivery)?;
         Ok(SearchResult {
             snapshot,
             hidden_rows: reply.hidden_rows(),
             hits: reply.into_hits(),
         })
+    }
+
+    fn find_step(
+        &self,
+        delivery: Delivery<Find>,
+        from: &Position,
+        direction: Direction,
+        wrap: bool,
+    ) -> Result<Option<Step>, Rejection> {
+        let (_, reply) = self.checked_find(delivery)?;
+        reply.step(from, direction, wrap)
     }
 }
 

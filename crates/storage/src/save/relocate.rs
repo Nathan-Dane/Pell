@@ -68,10 +68,11 @@ pub fn relocate(
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::super::{Handle, Stamp, catch_save, check_file, serialize, stamp};
+    use super::super::{Handle, Stamp, catch_save, check_file, lock::Document, serialize, stamp};
     use super::*;
     use crate::listing::Kind;
     use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, fstatfs, renameat_with, statat};
+    use std::collections::HashSet;
     use std::fs::File;
     use std::os::unix::{
         ffi::OsStrExt,
@@ -415,6 +416,43 @@ mod macos {
         Ok(bindings)
     }
 
+    fn lock_documents(plan: &Plan<'_>, bindings: &[Binding<'_>]) -> io::Result<Vec<Document>> {
+        let mut locked = HashSet::new();
+        let mut documents = Vec::new();
+        let mut acquire = |parent: &File, name: &OsStr, held: &File| -> io::Result<()> {
+            require(lookup(parent, name, held)? == Entry::Held)?;
+            // A clone shares the open file description and would not contend
+            // independently with another lock on that description.
+            let file = open(
+                parent,
+                name,
+                OFlags::RDWR | OFlags::NONBLOCK | OFlags::NOCTTY,
+            )?;
+            require(same(&file, held)?)?;
+            let metadata = file.metadata()?;
+            require(metadata.is_file())?;
+            if locked.insert((metadata.dev(), metadata.ino())) {
+                let document =
+                    Document::acquire(Handle::from_file(file)?)?.ok_or(ErrorKind::ResourceBusy)?;
+                documents.push(document);
+            }
+            Ok(())
+        };
+        if plan.source.kind() == Kind::File {
+            acquire(plan.origin(), plan.from, plan.source.held_file())?;
+        } else {
+            // Only held descendants participate. A closed, untracked file
+            // below the folder may still be open for saving in another process.
+            for binding in bindings {
+                let parent = binding.reach(plan, false)?;
+                let name = binding.suffix.file_name().ok_or(ErrorKind::InvalidInput)?;
+                acquire(&parent, name, binding.original.file.as_file())?;
+            }
+        }
+        plan.ready()?;
+        Ok(documents)
+    }
+
     fn rebind(plan: &Plan<'_>, bindings: &[Binding<'_>]) -> io::Result<Vec<Option<Version>>> {
         let captures: Vec<_> = bindings
             .iter()
@@ -534,17 +572,20 @@ mod macos {
     ) -> Relocation {
         let prepared = before(
             || {
-                let lock = serialize()?;
+                let save = serialize()?;
                 let plan = Plan::prepare(source, destination, name)?;
                 let bindings = validate(&plan, held)?;
-                Ok((lock, plan, bindings))
+                let documents = lock_documents(&plan, &bindings)?;
+                // Tuple fields drop in order, including on authorization refusal.
+                Ok((documents, save, plan, bindings))
             },
             authorize,
         );
-        let (_lock, plan, bindings) = match prepared {
+        let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(refusal) => return refusal,
         };
+        let (_, _, plan, bindings) = &prepared;
         let effect = once(|| plan.dispatch(), || plan.observe());
         finish(
             effect,
@@ -552,7 +593,7 @@ mod macos {
             plan.new.clone(),
             held.len(),
             || sync(plan.origin()) & sync(plan.target()),
-            || rebind(&plan, &bindings),
+            || rebind(plan, bindings),
         )
     }
 
@@ -621,6 +662,109 @@ mod macos {
             assert!(
                 matches!(result, Err(Relocation::Refused(error)) if error.kind() == ErrorKind::InvalidInput)
             );
+        }
+
+        #[test]
+        fn regular_source_is_locked_before_authorization_even_without_a_binding() -> io::Result<()>
+        {
+            let temp = tempfile::tempdir()?;
+            let base = temp.path().canonicalize()?;
+            let path = base.join("note");
+            fs::write(&path, b"saved")?;
+            let root = Root::open(&base)?.pin()?;
+            let parent = root.directory(Path::new(""))?;
+            let source = parent.source(OsStr::new("note"), Kind::File)?;
+            let plan = Plan::prepare(&source, &parent, OsStr::new("new"))?;
+            let observer = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+            let observed = std::cell::Cell::new(false);
+            let result = before(
+                || lock_documents(&plan, &validate(&plan, &[])?),
+                || {
+                    observed.set(matches!(
+                        observer.try_lock(),
+                        Err(std::fs::TryLockError::WouldBlock)
+                    ));
+                    Err(ErrorKind::PermissionDenied.into())
+                },
+            );
+            assert!(
+                matches!(result, Err(Relocation::Refused(error)) if error.kind() == ErrorKind::PermissionDenied)
+            );
+            assert!(observed.get());
+            assert!(observer.try_lock().is_ok());
+
+            observed.set(false);
+            let result = before(
+                || lock_documents(&plan, &validate(&plan, &[])?),
+                || {
+                    observed.set(true);
+                    Ok(())
+                },
+            );
+            assert!(
+                matches!(result, Err(Relocation::Refused(error)) if error.kind() == ErrorKind::ResourceBusy)
+            );
+            assert!(!observed.get());
+            Ok(())
+        }
+
+        #[test]
+        fn folder_locks_each_held_identity_once_and_releases_on_refusal() -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let base = temp.path().canonicalize()?;
+            fs::create_dir(base.join("notes"))?;
+            let first_path = base.join("notes/first");
+            let second_path = base.join("notes/second");
+            for path in [&first_path, &second_path] {
+                fs::write(path, b"saved")?;
+            }
+            let root = Root::open(&base)?.pin()?;
+            let parent = root.directory(Path::new(""))?;
+            let source = parent.source(OsStr::new("notes"), Kind::Directory)?;
+            let plan = Plan::prepare(&source, &parent, OsStr::new("archive"))?;
+            let first = probe(&first_path)?;
+            let recaptured = probe(&first_path)?;
+            let second = probe(&second_path)?;
+            let bindings = validate(&plan, &[&first, &recaptured, &second])?;
+            let first_observer = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&first_path)?;
+            let second_observer = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&second_path)?;
+            let lock_count = std::cell::Cell::new(0);
+            let observed = std::cell::Cell::new(false);
+            let result = before(
+                || {
+                    let documents = lock_documents(&plan, &bindings)?;
+                    lock_count.set(documents.len());
+                    Ok(documents)
+                },
+                || {
+                    let blocked = |file: &File| {
+                        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+                    };
+                    observed.set(blocked(&first_observer) && blocked(&second_observer));
+                    Err(ErrorKind::PermissionDenied.into())
+                },
+            );
+            assert!(
+                matches!(result, Err(Relocation::Refused(error)) if error.kind() == ErrorKind::PermissionDenied)
+            );
+            assert_eq!(lock_count.get(), 2);
+            assert!(observed.get());
+            assert!(first_observer.try_lock().is_ok());
+            assert!(second_observer.try_lock().is_ok());
+            first_observer.unlock()?;
+
+            assert!(matches!(
+                lock_documents(&plan, &bindings),
+                Err(error) if error.kind() == ErrorKind::ResourceBusy
+            ));
+            assert!(first_observer.try_lock().is_ok());
+            Ok(())
         }
 
         #[test]

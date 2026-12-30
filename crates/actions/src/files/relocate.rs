@@ -96,9 +96,13 @@ impl MoveReceipt {
         denied: Option<Reason>,
     ) -> Result<Self, Reason> {
         match result {
-            save::Relocation::Refused(error) => {
-                Err(denied.unwrap_or_else(|| storage_reason(error)))
-            }
+            save::Relocation::Refused(error) => Err(denied.unwrap_or_else(|| {
+                if error.kind() == std::io::ErrorKind::ResourceBusy {
+                    Reason::Busy
+                } else {
+                    storage_reason(error)
+                }
+            })),
             save::Relocation::OutcomeUnknown { old, new, .. } => Ok(Self::new(
                 bindings,
                 old,
@@ -236,6 +240,17 @@ impl MovedBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_lock_refusal_is_reported_as_busy() {
+        let result = MoveReceipt::from_storage(
+            Vec::new(),
+            save::Relocation::Refused(std::io::ErrorKind::ResourceBusy.into()),
+            None,
+        );
+        assert!(matches!(result, Err(Reason::Busy)));
+    }
+
     #[test]
     fn unknown_keeps_all_bindings_and_rejects_recaptured_bytes() -> std::io::Result<()> {
         let root = tempfile::tempdir()?;

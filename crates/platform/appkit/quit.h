@@ -6,6 +6,7 @@ typedef struct {
     int32_t (*tick)(void);  // 0 wait, 1 yes, otherwise no
     void (*fallback)(void);
     bool (*close)(bool panel);
+    void (*released)(void); // once after a refusal has unwound
 } PellQuitCallbacks;
 
 // One instance retained by the installed methods. Tests install on
@@ -16,12 +17,17 @@ typedef struct {
 - (PellInstallResult)wrapClose:(Class)target panel:(bool)panel;
 - (NSTimer *)arm:(NSApplication *)application;
 - (void)fire:(NSTimer *)timer application:(NSApplication *)application;
+- (NSTimer *)armUnwind;
+- (void)finishUnwind:(NSTimer *)timer;
 - (BOOL)onMainThread;
 @end
 
 #ifdef PELL_NATIVE_CHECKS
 // The isolated native check observes the actual reply boundary, including
 // replies that end the process before returning to Rust.
-typedef enum { PellRequested, PellLater, PellSuppressed, PellYes, PellNo } PellQuitEvent;
+typedef enum {
+    PellRequested, PellLater, PellSuppressed, PellYes, PellNo,
+    PellDelegateCancelled, PellReplyReturned, PellTerminateReturned, PellUnwound
+} PellQuitEvent;
 void pell_observe_quit(void (^observer)(PellQuitEvent));
 #endif

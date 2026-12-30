@@ -852,8 +852,14 @@ ordinary window close walk. Quit can dismiss a menu or Settings and try again,
 but never restarts a cancelled check or defers a close behind a preference
 write. The two-second file check keeps its own deadline. At 2.5 seconds the
 guard must reach the host to stop its own check before replying No. If the
-last window has already gone when the answer is No, the deferred last-window
-quit runs once. A host panic is caught inside the update so GPUI can restore
+answer is No, the guard continues to suppress termination while AppKit
+unwinds. A one-shot timer in default mode releases the guard only after
+all forwarded `terminate:` calls return. If the timer cannot run, termination
+stays blocked. Ordinary window close remains available during this interval.
+After release, Platform activates the app or runs the deferred last-window
+quit once, including when the window closed after No.
+
+A host panic is caught inside the update so GPUI can restore
 the window and entity. An unwind escaping the update is fatal.
 
 Platform owns window lifetime, caption constraints, geometry and native

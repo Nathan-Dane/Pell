@@ -15,11 +15,14 @@ fn main() {
         );
         #[cfg(feature = "native-checks")]
         assert_eq!(pell_appkit::quit_methods(), 0);
-        assert_eq!(install_quit(cancel, cancel, fallback, close), Ok(()));
+        assert_eq!(
+            install_quit(cancel, cancel, fallback, close, fallback),
+            Ok(())
+        );
         #[cfg(feature = "native-checks")]
         assert_eq!(pell_appkit::quit_methods(), 15);
         assert_eq!(
-            install_quit(cancel, cancel, fallback, close),
+            install_quit(cancel, cancel, fallback, close, fallback),
             Err(InstallError::AlreadyDefined)
         );
     }

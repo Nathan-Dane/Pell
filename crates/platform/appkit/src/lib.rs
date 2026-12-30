@@ -24,6 +24,7 @@ unsafe extern "C" {
         tick: extern "C" fn() -> i32,
         fallback: extern "C" fn(),
         close: extern "C" fn(bool) -> bool,
+        released: extern "C" fn(),
     ) -> i32;
     #[cfg(feature = "native-checks")]
     safe fn pell_quit_methods() -> i32;
@@ -71,8 +72,9 @@ pub fn install_quit(
     tick: extern "C" fn() -> i32,
     fallback: extern "C" fn(),
     close: extern "C" fn(bool) -> bool,
+    released: extern "C" fn(),
 ) -> Result<(), InstallError> {
-    installed(pell_install_quit(start, tick, fallback, close))
+    installed(pell_install_quit(start, tick, fallback, close, released))
 }
 
 #[cfg(all(target_os = "macos", feature = "native-checks"))]

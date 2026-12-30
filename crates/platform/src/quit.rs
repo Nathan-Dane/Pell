@@ -86,6 +86,25 @@ mod state {
         Duration::from_millis(2500)
     }
 
+    // After No, ordinary close is available again, but its last-window
+    // quit must wait until AppKit can accept a new request.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Phase {
+        Idle,
+        Checking,
+        Refused,
+    }
+
+    impl Phase {
+        pub fn allows_close(self) -> bool {
+            self != Self::Checking
+        }
+
+        pub fn defers_quit(self) -> bool {
+            self != Self::Idle
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Action<C> {
         ConfirmRemoval,
@@ -195,7 +214,7 @@ pub(super) mod mac {
         static GONE: Cell<bool> = const { Cell::new(false) };
         #[cfg(feature = "native-checks")]
         static UPDATE_DEPTH: Cell<u32> = const { Cell::new(0) };
-        static PENDING: Cell<bool> = const { Cell::new(false) };
+        static PHASE: Cell<Phase> = const { Cell::new(Phase::Idle) };
     }
 
     #[cfg(feature = "native-checks")]
@@ -239,7 +258,7 @@ pub(super) mod mac {
                     .spawn(async move |cx| {
                         loop {
                             let Some(guard) = guard() else { return };
-                            if PENDING.get()
+                            if !PHASE.get().allows_close()
                                 || GONE.get()
                                 || !guard.queue.current(&ticket, Instant::now())
                             {
@@ -322,9 +341,11 @@ pub(super) mod mac {
 
     pub fn closed(quit: LastWindowQuit) -> bool {
         GONE.set(true);
-        if PENDING.get()
+        if PHASE.get().defers_quit()
             && let Some(guard) = guard()
         {
+            #[cfg(feature = "native-checks")]
+            eprintln!("Deferring last-window quit in {:?}", PHASE.get());
             guard.last_window.set(Some(quit));
             return true;
         }
@@ -359,7 +380,7 @@ pub(super) mod mac {
             let Some(guard) = guard() else { return 0 };
             guard.queue.clear();
             (guard.start)();
-            PENDING.set(true);
+            PHASE.set(Phase::Checking);
             1
         })
         .unwrap_or(-1)
@@ -367,7 +388,7 @@ pub(super) mod mac {
 
     extern "C" fn fallback() {
         let _ = std::panic::catch_unwind(|| {
-            PENDING.set(false);
+            PHASE.set(Phase::Idle);
             window_close(false);
         });
     }
@@ -379,41 +400,58 @@ pub(super) mod mac {
             if result == Reply::Wait {
                 return 0;
             }
-            PENDING.set(false);
-            if GONE.get() {
-                GUARD.take();
-            }
             if let Some(guard) = guard {
                 guard.queue.clear();
-                if result == Reply::Yes {
-                    return 1;
-                }
-                let quit = guard.last_window.take();
-                guard
-                    .app
-                    .spawn(async move |cx| {
-                        cx.update(|cx| {
-                            if let Some(quit) = quit {
-                                if cx.windows().is_empty() {
-                                    quit(cx);
-                                }
-                            } else {
-                                cx.activate(true);
-                            }
-                        })
-                    })
-                    .detach();
             }
+            if result == Reply::Yes {
+                PHASE.set(Phase::Idle);
+                GUARD.take();
+                return 1;
+            }
+            PHASE.set(Phase::Refused);
             -1
         })
         .unwrap_or_else(|_| {
-            PENDING.set(false);
+            PHASE.set(Phase::Refused);
             -1
         })
     }
 
+    extern "C" fn released() {
+        let _ = std::panic::catch_unwind(|| {
+            if PHASE.get() != Phase::Refused {
+                return;
+            }
+            PHASE.set(Phase::Idle);
+            let Some(guard) = guard() else { return };
+            if GONE.get() {
+                GUARD.take();
+            }
+            // Do not clear the close queue here. A new ticket may have
+            // arrived between the refusal and the default-mode callback.
+            let quit = guard.last_window.take();
+            guard
+                .app
+                .spawn(async move |cx| {
+                    cx.update(|cx| {
+                        if let Some(quit) = quit {
+                            if cx.windows().is_empty() {
+                                #[cfg(feature = "native-checks")]
+                                eprintln!("Running deferred last-window quit");
+                                quit(cx);
+                            }
+                        } else {
+                            cx.activate(true);
+                        }
+                    })
+                })
+                .detach();
+        });
+    }
+
     pub fn install() {
-        if let Err(error) = pell_appkit::install_quit(start, tick, fallback, window_close) {
+        if let Err(error) = pell_appkit::install_quit(start, tick, fallback, window_close, released)
+        {
             eprintln!("Could not install the macOS quit guard: {error:?}");
             std::process::exit(1);
         }
@@ -424,6 +462,16 @@ pub(super) mod mac {
 mod tests {
     use super::{CloseProgress::*, state::Action::*, state::Reply::*, state::Update::*, state::*};
     use std::{cell::Cell, time::Instant};
+
+    #[test]
+    fn refusal_allows_window_close_but_defers_last_window_quit_until_release() {
+        assert!(!Phase::Checking.allows_close());
+        assert!(Phase::Checking.defers_quit());
+        assert!(Phase::Refused.allows_close());
+        assert!(Phase::Refused.defers_quit());
+        assert!(Phase::Idle.allows_close());
+        assert!(!Phase::Idle.defers_quit());
+    }
 
     struct Fake {
         slot: Cell<Option<Attempt<u32>>>,

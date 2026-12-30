@@ -638,7 +638,9 @@ notice a file disappearing between its check and the close. On Windows and
 Linux, quitting the app does not run this check.
 
 On macOS, Pell checks your open notes before it quits. If something is unsaved
-or a file cannot be checked, Pell stays open and asks. This can also stop a
+or a file cannot be checked, Pell stays open and asks. Pell ignores repeated
+quit requests while macOS finishes handling the first request. You can still
+use the window’s close button. An unanswered question can also stop a
 logout, restart or shutdown. Force Quit and power loss cannot be caught.
 
 If the tab still has a dot after saving or undoing your edits, check the files

@@ -28,6 +28,10 @@ static char closeGuardKey;
 @implementation PellQuitGuard {
     NSTimer *_pending;
     BOOL _ticking;
+    BOOL _blocked;
+    NSTimer *_unwind;
+    NSUInteger _terminateDepth;
+    BOOL _retryAfterReturn;
 }
 
 - (BOOL)onMainThread { return NSThread.isMainThread; }
@@ -49,6 +53,42 @@ static char closeGuardKey;
     return nil;
 }
 
+// A refusal can return while AppKit is still running its modal termination
+// loop. Apple events can reach the delegate directly.
+// Wait for default mode even when there is no terminate: call on the stack.
+- (NSTimer *)armUnwind {
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0 repeats:NO block:^(NSTimer *fired) {
+        [self finishUnwind:fired];
+    }];
+    if (timer) [NSRunLoop.mainRunLoop addTimer:timer forMode:NSDefaultRunLoopMode];
+    return timer;
+}
+
+- (void)awaitUnwind {
+    @try {
+        NSTimer *timer = [self armUnwind];
+        if (timer.valid) {
+            _unwind = timer;
+            return;
+        }
+    } @catch (NSException *exception) {}
+    NSLog(@"Pell could not observe termination unwind. Further quit requests remain blocked.");
+}
+
+- (void)finishUnwind:(NSTimer *)timer {
+    if (!timer || timer != _unwind || ![self onMainThread]) return;
+    [timer invalidate];
+    _unwind = nil;
+    if (_terminateDepth) {
+        // Do not spin a zero-interval timer in a nested default-mode loop.
+        _retryAfterReturn = YES;
+        return;
+    }
+    _blocked = NO;
+    RECORD_QUIT(PellUnwound);
+    _callbacks.released();
+}
+
 - (void)fire:(NSTimer *)timer application:(NSApplication *)application {
     if (!timer || timer != _pending || _ticking) return;
     _ticking = YES;
@@ -57,12 +97,21 @@ static char closeGuardKey;
     if (answer == 0) return;
     [timer invalidate];
     _pending = nil;
+    if (answer == 1) _blocked = NO;
     RECORD_QUIT(answer == 1 ? PellYes : PellNo);
     [application replyToApplicationShouldTerminate:answer == 1];
+    if (answer != 1) {
+        RECORD_QUIT(PellReplyReturned);
+        [self awaitUnwind];
+    }
 }
 
 - (NSApplicationTerminateReply)shouldTerminate:(NSApplication *)application {
-    if (![self onMainThread] || _pending) return NSTerminateCancel;
+    if (![self onMainThread]) return NSTerminateCancel;
+    if (_blocked) {
+        RECORD_QUIT(PellDelegateCancelled);
+        return NSTerminateCancel;
+    }
     RECORD_QUIT(PellRequested);
     switch (_callbacks.start()) {
         case 0: return NSTerminateNow;
@@ -71,6 +120,7 @@ static char closeGuardKey;
     }
     _pending = [self arm:application];
     if (_pending) {
+        _blocked = YES;
         RECORD_QUIT(PellLater);
         return NSTerminateLater;
     }
@@ -120,12 +170,22 @@ static char closeGuardKey;
     if (result != PellInstalled) return result;
     IMP forward = imp_implementationWithBlock(^(id app, id sender) {
         if (![self onMainThread]) return;
-        if (self->_pending) {
+        if (self->_blocked) {
             RECORD_QUIT(PellSuppressed);
             return;
         }
         struct objc_super receiver = {app, parent};
-        ((void (*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&receiver, terminate, sender);
+        self->_terminateDepth++;
+        @try {
+            ((void (*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&receiver, terminate, sender);
+        } @finally {
+            self->_terminateDepth--;
+            RECORD_QUIT(PellTerminateReturned);
+            if (!self->_terminateDepth && self->_retryAfterReturn) {
+                self->_retryAfterReturn = NO;
+                [self awaitUnwind];
+            }
+        }
     });
     return add_method(application, terminate, forward, method_getTypeEncoding(inherited));
 }
@@ -150,12 +210,12 @@ int pell_quit_methods(void) { return installedMethods(); }
 #endif
 
 int pell_install_quit(int32_t (*start)(void), int32_t (*tick)(void), void (*fallback)(void),
-                      bool (*closeWindow)(bool)) {
+                      bool (*closeWindow)(bool), void (*released)(void)) {
     @autoreleasepool {
         @try {
             PellQuitGuard *guard = [PellQuitGuard new];
             if (!guard) return PellAdditionFailed;
-            guard.callbacks = (PellQuitCallbacks){start, tick, fallback, closeWindow};
+            guard.callbacks = (PellQuitCallbacks){start, tick, fallback, closeWindow, released};
             PellInstallResult result = [guard installOn:objc_lookUpClass("GPUIApplication")
                            delegate:objc_lookUpClass("GPUIApplicationDelegate")];
             if (result != PellInstalled) return result;

@@ -51,9 +51,15 @@ int pell_test_focus(void) {
 @property int forwards;
 @property int replies;
 @property BOOL answer;
+@property(copy) void (^duringTerminate)(void);
 @end
 @implementation PellQuitParent
-- (void)terminate:(id)sender { self.forwards++; }
+- (void)terminate:(id)sender {
+    self.forwards++;
+    void (^action)(void) = self.duringTerminate;
+    self.duringTerminate = nil;
+    if (action) action();
+}
 - (void)replyToApplicationShouldTerminate:(BOOL)answer {
     self.replies++;
     self.answer = answer;
@@ -89,9 +95,19 @@ int pell_test_focus(void) {
 @property BOOL main;
 @property BOOL fail;
 @property(strong) NSTimer *timer;
+@property(strong) NSTimer *unwind;
+@property BOOL failUnwind;
 @end
 @implementation PellTestGuard
 - (BOOL)onMainThread { return self.main; }
+- (NSTimer *)armUnwind {
+    if (self.failUnwind) return nil;
+    __weak PellTestGuard *weakGuard = self;
+    self.unwind = [NSTimer timerWithTimeInterval:0 repeats:NO block:^(NSTimer *timer) {
+        [weakGuard finishUnwind:timer];
+    }];
+    return self.unwind;
+}
 - (NSTimer *)arm:(NSApplication *)application {
     if (self.fail) return nil;
     self.timer = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) { (void)timer; }];
@@ -105,7 +121,8 @@ static bool closeWindow(bool panel) {
     ++closeCalls;
     return guarded && !panel;
 }
-static int starts, decision, fallbacks, ticks;
+static int starts, decision, fallbacks, ticks, releases;
+static void releasedQuit(void) { ++releases; }
 static PellTestGuard *fixture;
 static NSApplication *sender;
 static int32_t startQuit(void) { return starts; }
@@ -119,7 +136,7 @@ int pell_test_quit(void) {
     @autoreleasepool {
         @try {
             fixture = [PellTestGuard new];
-            fixture.callbacks = (PellQuitCallbacks){startQuit, tickQuit, fallbackQuit, closeWindow};
+            fixture.callbacks = (PellQuitCallbacks){startQuit, tickQuit, fallbackQuit, closeWindow, releasedQuit};
             Class app = PellQuitApp.class, delegate = PellQuitDelegate.class;
             if ([fixture installOn:app delegate:delegate] != PellWrongThread) return 1;
             fixture.main = YES;
@@ -166,13 +183,49 @@ int pell_test_quit(void) {
             [fixture fire:old application:sender];
             if (old.valid || windowApp.replies != 1 || windowApp.answer) return 14;
             [windowApp terminate:nil];
-            if (windowApp.forwards != 1) return 15;
+            if (windowApp.forwards || releases || !fixture.unwind.valid) return 15;
+            if ([owner applicationShouldTerminate:sender] != NSTerminateCancel) return 30;
+            int calls = closeCalls;
+            if ([window windowShouldClose:window] || closeCalls != calls + 1) return 31;
+            NSTimer *first = fixture.unwind;
+            [first fire];
+            [fixture finishUnwind:first];
+            if (releases != 1 || first.valid) return 32;
+
+            // A nested default-mode loop can fire before terminate: returns.
+            __block NSTimer *early = nil;
+            __block BOOL later = NO;
+            windowApp.duringTerminate = ^{
+                later = [owner applicationShouldTerminate:sender] == NSTerminateLater;
+                [fixture fire:fixture.timer application:sender];
+                early = fixture.unwind;
+                [early fire];
+                [sender terminate:nil];
+            };
+            [windowApp terminate:nil];
+            if (!later || windowApp.forwards != 1 || releases != 1 || early.valid ||
+                !fixture.unwind.valid || fixture.unwind == early) return 33;
+            [fixture finishUnwind:first];
+            [fixture finishUnwind:early];
+            if ([owner applicationShouldTerminate:sender] != NSTerminateCancel) return 34;
+            [fixture.unwind fire];
+            if (releases != 2 || windowApp.replies != 2 || windowApp.answer) return 35;
             if ([owner applicationShouldTerminate:sender] != NSTerminateLater) return 16;
             decision = 1;
             [fixture fire:old application:sender];
-            if (windowApp.replies != 1) return 17;
+            if (windowApp.replies != 2) return 17;
             [fixture fire:fixture.timer application:sender];
-            if (windowApp.replies != 2 || !windowApp.answer || fixture.timer.valid) return 18;
+            if (windowApp.replies != 3 || !windowApp.answer || fixture.timer.valid || releases != 2) return 18;
+
+            // A failed observation leaves both termination entry points blocked.
+            fixture.failUnwind = YES;
+            decision = -1;
+            if ([owner applicationShouldTerminate:sender] != NSTerminateLater) return 36;
+            [fixture fire:fixture.timer application:sender];
+            [fixture finishUnwind:first];
+            [windowApp terminate:nil];
+            if (windowApp.forwards != 1 || windowApp.replies != 4 || releases != 2 ||
+                [owner applicationShouldTerminate:sender] != NSTerminateCancel) return 37;
             return 0;
         } @catch (NSException *exception) {
             return 19;
@@ -202,7 +255,18 @@ static bool recordQuit(uint32_t (*depth)(void)) {
             lastReply = 0;
             fprintf(stderr, "Later attempt=%lu\n", (unsigned long)++attempt);
         } else if (event == PellSuppressed) {
-            fprintf(stderr, "Suppressed terminate attempt=%lu\n", (unsigned long)attempt);
+            fprintf(stderr, "Suppressed terminate attempt=%lu after_no=%d\n",
+                    (unsigned long)attempt, lastReply == -1);
+        } else if (event == PellDelegateCancelled) {
+            fprintf(stderr, "Cancelled delegate attempt=%lu after_no=%d\n",
+                    (unsigned long)attempt, lastReply == -1);
+        } else if (event == PellReplyReturned) {
+            fprintf(stderr, "Refusal returned attempt=%lu\n", (unsigned long)attempt);
+        } else if (event == PellTerminateReturned) {
+            fprintf(stderr, "Terminate returned attempt=%lu\n", (unsigned long)attempt);
+        } else if (event == PellUnwound) {
+            fprintf(stderr, "Unwound attempt=%lu default_mode=%d\n", (unsigned long)attempt,
+                    [NSRunLoop.currentRunLoop.currentMode isEqual:NSDefaultRunLoopMode]);
         } else {
             lastReply = event == PellYes ? 1 : -1;
             fprintf(stderr, "Reply attempt=%lu yes=%d borrow_depth=%u elapsed_ms=%.3f\n",
@@ -252,6 +316,7 @@ bool pell_send_test_quit(uint32_t (*depth)(void)) {
             NSError *error = nil;
             [event sendEventWithOptions:NSAppleEventSendNoReply | NSAppleEventSendNeverInteract |
                 NSAppleEventSendDontRecord timeout:1 error:&error];
+            fprintf(stderr, "Quit send returned error=%d\n", error != nil);
             return !error;
         } @catch (NSException *exception) {
             return false;

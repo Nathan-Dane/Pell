@@ -694,6 +694,13 @@ Neither test sends a quit event. The [edited-note native check](../crates/ui/src
 requires an isolated test bundle and a synthetic file. Require its PASS
 marker, since premature termination can also exit successfully.
 
+For a refusal, trace the live window, No reply and return from the enclosing
+Apple event send or `terminate:` before the default-mode timer releases the
+guard. Check overlapping `terminate:` and Apple events separately. Neither may
+discard the edit or replay a quit. Check that a later quit asks again. If the
+last window closes during the refusal, expect one deferred quit after release
+and an unguarded request that terminates immediately.
+
 ## Read and change settings
 
 Start at the [desktop profile](../apps/desktop/src/profile.rs) for location

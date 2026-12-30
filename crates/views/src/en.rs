@@ -356,6 +356,26 @@ pub mod file {
     pub const PREVIOUS_LOCATION: &str = "Previous location";
     pub const BROWSE_FOLDER: &str = "Browse folder";
     pub const FOLDER_OPTIONS: &str = "Folder options";
+    pub const FILE_OPTIONS: &str = "File options";
+    pub const LINK_OPTIONS: &str = "Link options";
+    pub const COPY_PATH: &str = "Copy path";
+    pub const COPY_RELATIVE_PATH: &str = "Copy relative path";
+    #[cfg(target_os = "macos")]
+    pub const REVEAL_PATH: &str = "Reveal in Finder";
+    #[cfg(windows)]
+    pub const REVEAL_PATH: &str = "Reveal in File Explorer";
+    #[cfg(not(any(target_os = "macos", windows)))]
+    pub const REVEAL_PATH: &str = "Reveal in file manager";
+    pub const PATH_COPIED: &str = "Path copied";
+    pub const RELATIVE_PATH_COPIED: &str = "Relative path copied";
+    pub const PATH_COPY_FAILED: &str = "Pell could not copy the path. Try again.";
+    pub const PATH_NOT_TEXT: &str = "This name cannot be copied as text.";
+    pub fn reveal_missing(name: &str, location: &str) -> String {
+        format!("{name} is no longer in {location}. Refresh Files.")
+    }
+    pub fn reveal_failed(name: &str) -> String {
+        format!("Pell could not reveal {name}.")
+    }
     pub const CURRENT_FILE: &str = "Current file";
     pub const HOLDS_CURRENT_FILE: &str = "Contains the current file";
     pub const LOADING_FOLDER: &str = "Loading…";

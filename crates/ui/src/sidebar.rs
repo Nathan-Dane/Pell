@@ -8,7 +8,7 @@ use super::{
     controls::{self, BUTTON_BORDER},
     desktop,
     field::search::{self, Fit, Search},
-    files,
+    files, frame,
     icon::{Hint, Icon, lead},
     modal, surfaces,
 };
@@ -29,8 +29,9 @@ use pell_design::{
 use pell_views::{
     presentation::{Intent, files::labels as text, sidebar::Location},
     tool::Tool,
-    window::browser::Browser,
+    window::browser::{Browser, PathTarget},
 };
+use std::sync::{Arc, Weak};
 
 mod lines;
 mod popup;
@@ -139,6 +140,18 @@ struct ListedFocus {
     row: Option<(u64, pell_views::presentation::sidebar::Target)>,
 }
 
+struct PathCopy {
+    target: PathTarget,
+    ticket: Arc<()>,
+    feedback: u64,
+}
+
+/// A pending filter still paints old rows. Wait for the new projection before
+/// accepting their names for a clipboard write.
+pub(super) fn path_copy_current(browser: &Browser, target: PathTarget) -> bool {
+    browser.is_path_target(target) && (target.entry().is_none() || !browser.is_filter_pending())
+}
+
 /// Whether Files is showing. A dock that folds away in a narrow window returns
 /// with the space. Leaving a sheet closes Files, so nothing returns.
 pub(super) struct Sidebar {
@@ -167,7 +180,14 @@ pub(super) struct Sidebar {
     /// Why the last folder choice failed. The next attempt clears it. A folder
     /// that could not be read reports through the browser's own state.
     choice_failure: Option<&'static str>,
-    /// Changes with the mode, so a press cannot outlive the surface it began on.
+    // Keep the queued exchange alive through menu dismissal and retire it
+    // as soon as the browser no longer vouches for its displayed target.
+    path_copy: Option<PathCopy>,
+    pub(super) path_reveal: bool,
+    pub(super) path_news: Option<SharedString>,
+    path_warning: Option<frame::FileNotice>,
+    path_feedback: u64,
+    /// Changes with the mode or a newly opened menu, so old input cannot act.
     epoch: u64,
 }
 
@@ -189,12 +209,76 @@ impl Default for Sidebar {
             popup: None,
             picking: false,
             choice_failure: None,
+            path_copy: None,
+            path_reveal: false,
+            path_news: None,
+            path_warning: None,
+            path_feedback: 0,
             epoch: 0,
         }
     }
 }
 
 impl Sidebar {
+    pub(super) fn begin_path_feedback(&mut self) -> u64 {
+        self.path_feedback += 1;
+        self.path_warning = None;
+        self.path_news = None;
+        self.path_feedback
+    }
+
+    pub(super) fn path_feedback_current(&self, feedback: u64) -> bool {
+        self.path_feedback == feedback
+    }
+
+    pub(super) fn warn_path(&mut self, warning: frame::FileNotice) {
+        self.path_warning = Some(warning);
+    }
+
+    pub(super) fn begin_path_copy(
+        &mut self,
+        target: PathTarget,
+        feedback: u64,
+    ) -> Option<Weak<()>> {
+        if self.path_copy.is_some() {
+            return None;
+        }
+        let ticket = Arc::new(());
+        let queued = Arc::downgrade(&ticket);
+        self.path_copy = Some(PathCopy {
+            target,
+            ticket,
+            feedback,
+        });
+        Some(queued)
+    }
+
+    fn retire_stale_path_copy(&mut self, browser: &Browser) {
+        if self
+            .path_copy
+            .as_ref()
+            .is_some_and(|copy| !path_copy_current(browser, copy.target))
+        {
+            self.path_copy = None;
+        }
+    }
+
+    /// Only the owner of the current slot can free it. A later attempted path
+    /// action may already have reported a result while this one was running.
+    pub(super) fn finish_path_copy(&mut self, ticket: &Weak<()>, browser: &Browser) -> bool {
+        let Some(copy) = self
+            .path_copy
+            .as_ref()
+            .filter(|copy| std::ptr::eq(Arc::as_ptr(&copy.ticket), ticket.as_ptr()))
+        else {
+            return false;
+        };
+        let current =
+            path_copy_current(browser, copy.target) && self.path_feedback_current(copy.feedback);
+        self.path_copy = None;
+        current
+    }
+
     fn press_file(&mut self, entry: pell_views::presentation::sidebar::Target, enter: bool) {
         // A previous click may finish during this key press. It must not
         // move focus to an editor that would receive the remaining repeats.
@@ -277,7 +361,7 @@ impl Sidebar {
         self.mode() != Mode::Hidden
     }
 
-    fn epoch(&self) -> u64 {
+    pub(super) fn epoch(&self) -> u64 {
         self.epoch
     }
 
@@ -292,8 +376,12 @@ impl Sidebar {
         let before = self.mode();
         change(self);
         self.full &= self.visible();
-        let changed = self.mode() != before;
+        let mode = self.mode();
+        let changed = mode != before;
         if changed {
+            if mode == Mode::Hidden {
+                self.path_copy = None;
+            }
             self.epoch += 1;
             self.popup = None;
             self.end_drag();
@@ -489,6 +577,32 @@ impl Host {
 
     pub(super) fn sidebar_current(&self, epoch: u64) -> bool {
         self.sidebar.admits(epoch, None) && self.sidebar_ready()
+    }
+
+    pub(super) fn can_deliver_reveal(
+        &self,
+        epoch: u64,
+        target: PathTarget,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> bool {
+        let browser = self.sessions.browser();
+        let still_focused = match target.entry() {
+            Some(entry) => {
+                self.tree_focus()
+                    .is_some_and(|tree| tree.is_focused(window))
+                    && browser
+                        .focused_row()
+                        .and_then(|row| browser.row(row))
+                        .is_some_and(|row| row.target == entry)
+            }
+            None => self.sidebar_focused(window, cx),
+        };
+        still_focused
+            && browser.is_path_target(target)
+            && self.sidebar_current(epoch)
+            && self.sidebar.visible()
+            && window.is_window_active()
     }
 
     /// Like `sidebar_current`, for a control that can be an item of a menu.
@@ -1051,10 +1165,12 @@ impl Host {
         let location = self.sessions.browser().location();
         let location = location.as_ref();
         let tools = self.sidebar_tools(&contents, location, origin, live, p, cx);
-        // A dock's messages are in the document pane.
-        let warnings = (notices == NoticePlace::InSheet)
-            .then(|| self.sheet_warnings(contents.list.width, p, window))
-            .flatten();
+        let warnings = self.sidebar_warnings(
+            notices == NoticePlace::InSheet,
+            contents.list.width,
+            p,
+            window,
+        );
         let end = if warnings.is_some() {
             ListEnd::Messages
         } else {
@@ -1136,15 +1252,32 @@ impl Host {
         self.track_sidebar_drag(root, cx)
     }
 
-    /// File warnings inside a sheet too wide to leave room beside it. They take
-    /// height from the tree, never from the controls, and scroll if they must.
-    fn sheet_warnings(&self, width: f32, p: Palette, window: &Window) -> Option<AnyElement> {
-        let progress = self.background_file_feedback();
+    /// Files action feedback belongs with the tree. Other file notices join it
+    /// in a sheet too wide to leave room beside it.
+    fn sidebar_warnings(
+        &self,
+        in_sheet: bool,
+        width: f32,
+        p: Palette,
+        window: &Window,
+    ) -> Option<AnyElement> {
         // Scrolling clips here, so leave a pixel for each message's outline.
-        let notices = self.listed_file_notices(p, width - 2., progress, window);
+        let width = width - 2.;
+        let mut notices = Vec::new();
+        if let Some(warning) = &self.sidebar.path_warning {
+            notices.push(warning.listed_warning("files-path-warning", width, p, window));
+        }
+        if in_sheet {
+            notices.extend(self.listed_file_notices(
+                p,
+                width,
+                self.background_file_feedback(),
+                window,
+            ));
+        }
         (!notices.is_empty()).then(|| {
             div()
-                .id("sheet-warnings")
+                .id("files-warnings")
                 // The tree gives way first, down to its last rows. Then these
                 // scroll.
                 .min_h_0()
@@ -1393,6 +1526,97 @@ mod tests {
     }
 
     #[test]
+    fn a_path_copy_ticket_follows_the_listing_and_cannot_clear_a_newer_copy() -> io::Result<()> {
+        use pell_views::presentation::sidebar::Destination;
+
+        let root = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-copy-ticket-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join("Harbor"))?;
+        let file = root.join("Harbor/Tides.md");
+        fs::write(&file, "")?;
+        let mut browser = Browser::default();
+        let picker = browser.begin_choice();
+        assert!(browser.finish_choice(picker, Some(root.clone())));
+        let finish = |browser: &mut Browser| {
+            while let Some(work) = browser.next_work() {
+                browser.deliver(work.run());
+            }
+        };
+        finish(&mut browser);
+        let harbor = browser.row(0).expect("folder").target;
+        assert!(browser.enter(&harbor));
+        finish(&mut browser);
+        let entry = browser.row(0).expect("file").target;
+        let target = browser
+            .path_target(Destination::Entry(entry))
+            .expect("file path");
+        let current = browser
+            .path_target(Destination::Current)
+            .expect("location path");
+        let mut sidebar = wide();
+        sidebar.show();
+        let begin = |sidebar: &mut Sidebar, target| {
+            let feedback = sidebar.begin_path_feedback();
+            sidebar
+                .begin_path_copy(target, feedback)
+                .expect("copy slot")
+        };
+
+        sidebar.show_popup(popup::Popup::at_origin());
+        let filtering = begin(&mut sidebar, target);
+        sidebar.retire_popup();
+        assert!(
+            filtering.upgrade().is_some(),
+            "dismissing the menu keeps the copy"
+        );
+        browser.set_filter("elsewhere");
+        sidebar.retire_stale_path_copy(&browser);
+        assert!(
+            filtering.upgrade().is_none(),
+            "a pending filter retires the row ticket"
+        );
+        finish(&mut browser);
+        browser.set_filter("");
+
+        let removed = begin(&mut sidebar, target);
+        fs::remove_file(file)?;
+        browser.refresh();
+        finish(&mut browser);
+        sidebar.retire_stale_path_copy(&browser);
+        assert!(removed.upgrade().is_none(), "refresh removed the row");
+
+        let previous_visit = begin(&mut sidebar, current);
+        assert!(browser.back());
+        sidebar.retire_stale_path_copy(&browser);
+        assert!(previous_visit.upgrade().is_none(), "Back retired the visit");
+        let here = browser
+            .path_target(Destination::Current)
+            .expect("new location path");
+        let newest = begin(&mut sidebar, here);
+        assert!(!sidebar.finish_path_copy(&previous_visit, &browser));
+        assert!(
+            newest.upgrade().is_some(),
+            "an old reply leaves the new slot alone"
+        );
+
+        let busy = sidebar.begin_path_feedback();
+        assert!(sidebar.begin_path_copy(here, busy).is_none());
+        sidebar.warn_path(text::PATH_COPY_FAILED.into());
+        assert!(
+            !sidebar.finish_path_copy(&newest, &browser),
+            "a newer warning wins"
+        );
+        assert!(sidebar.path_warning.is_some());
+        assert!(
+            sidebar.path_copy.is_none(),
+            "the matching completion frees its slot"
+        );
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn an_open_menu_takes_input_from_every_other_control() {
         let mut sidebar = wide();
         sidebar.show();
@@ -1435,6 +1659,19 @@ mod tests {
         for slot in behind.into_iter().chain(items) {
             assert!(!sidebar.admits(epoch, slot));
         }
+    }
+
+    #[test]
+    fn a_reopened_menu_refuses_input_from_the_previous_menu() {
+        let mut sidebar = wide();
+        sidebar.show();
+        sidebar.show_popup(popup::Popup::at_origin());
+        let epoch = sidebar.epoch();
+        assert!(sidebar.admits(epoch, Some(FIRST_ITEM)));
+        sidebar.retire_popup();
+        sidebar.show_popup(popup::Popup::at_origin());
+        assert!(!sidebar.admits(epoch, Some(FIRST_ITEM)));
+        assert!(sidebar.admits(sidebar.epoch(), Some(FIRST_ITEM)));
     }
 
     #[test]

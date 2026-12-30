@@ -44,6 +44,11 @@ pub(super) fn open_child(folder: &File, name: &OsStr) -> io::Result<File> {
     }
 }
 
+pub(super) fn child_kind(folder: &Folder, name: &OsStr) -> io::Result<Kind> {
+    let stat = statat(folder, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(kind(FileType::from_raw_mode(stat.st_mode)))
+}
+
 /// Open one direct child that is a regular file, and read which file it is.
 pub(super) fn open_file(folder: &Folder, name: &OsStr) -> io::Result<(File, Identity)> {
     // Opening a device can already have an effect, so look before opening.
@@ -92,7 +97,7 @@ pub(super) fn read(
                 continue;
             }
             // Some filesystems leave the kind out of the directory entry.
-            let kind = match entry.file_type() {
+            let file_type = match entry.file_type() {
                 FileType::Unknown => dir
                     .fd()
                     .and_then(|fd| statat(fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW))
@@ -104,15 +109,64 @@ pub(super) fn read(
             return Some(Ok(Entry {
                 name: name.to_owned(),
                 path: path.join(name),
-                kind: match kind {
-                    FileType::RegularFile => Kind::File,
-                    FileType::Directory => Kind::Directory,
-                    FileType::Symlink => Kind::Link,
-                    _ => Kind::Unavailable,
-                },
+                kind: kind(file_type),
             }));
         }
     }))
+}
+
+fn kind(file_type: FileType) -> Kind {
+    match file_type {
+        FileType::RegularFile => Kind::File,
+        FileType::Directory => Kind::Directory,
+        FileType::Symlink => Kind::Link,
+        _ => Kind::Unavailable,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reveal_checks_a_link_itself_and_rejects_replaced_descendants() -> io::Result<()> {
+    use std::{fs, os::unix::fs::symlink};
+
+    let dir = tempfile::tempdir()?;
+    let root = super::Root::open(dir.path())?;
+    let folder = dir.path().join("notes");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("Harbor.md"), "")?;
+    symlink("missing", folder.join("alias"))?;
+    let file = Path::new("notes/Harbor.md");
+    let alias = Path::new("notes/alias");
+    root.check_reveal(file, Kind::File)?;
+    root.check_reveal(alias, Kind::Link)?;
+    assert_eq!(
+        root.check_reveal(alias, Kind::File)
+            .expect_err("a link has the wrong kind")
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        root.check_reveal(Path::new("notes/missing"), Kind::File)
+            .expect_err("missing leaf")
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+
+    fs::rename(&folder, dir.path().join("moved"))?;
+    symlink("moved", folder)?;
+    assert_eq!(
+        root.check_reveal(file, Kind::File)
+            .expect_err("parent became a link")
+            .kind(),
+        io::ErrorKind::NotADirectory
+    );
+    assert_eq!(
+        root.check_reveal(Path::new("notes"), Kind::Directory)
+            .expect_err("folder became a link")
+            .kind(),
+        io::ErrorKind::NotADirectory
+    );
+    Ok(())
 }
 
 #[cfg(test)]

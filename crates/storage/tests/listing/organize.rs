@@ -3,10 +3,49 @@ use std::io;
 
 #[cfg(windows)]
 #[test]
-fn organization_requires_a_native_adapter() -> io::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = Root::open(dir.path())?;
-    assert!(matches!(root.pin(), Err(e) if e.kind() == io::ErrorKind::Unsupported));
+fn nested_windows_creation_keeps_identity_and_refuses_collisions() -> io::Result<()> {
+    use pell_storage::listing::{CreateResult, Kind};
+    use std::{ffi::OsStr, fs, path::Path};
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().canonicalize()?;
+    let root = Root::open(&path)?.pin()?;
+    let top = root.directory(Path::new(""))?;
+    assert!(matches!(
+        top.create_folder(OsStr::new("notes")),
+        CreateResult::Applied {
+            location_unconfirmed: None,
+            ..
+        }
+    ));
+    top.source(OsStr::new("notes"), Kind::Directory)?
+        .revalidate()?;
+    let notes = root.directory(Path::new("notes"))?;
+    let leaf = OsStr::new("note-🌱.txt");
+    let CreateResult::Applied {
+        result,
+        location_unconfirmed: None,
+    } = notes.create_file(leaf)
+    else {
+        panic!("expected a verified empty file");
+    };
+    let disk = path.join("notes").join(leaf);
+    assert_eq!(result.listed_file()?.path(), disk);
+    assert!(fs::read(&disk)?.is_empty());
+    fs::write(&disk, b"original")?;
+    result.revalidate()?;
+    assert!(
+        matches!(notes.create_file(leaf),CreateResult::Refused(e) if e.kind()==io::ErrorKind::AlreadyExists)
+    );
+    assert!(
+        matches!(top.create_folder(OsStr::new("notes")),CreateResult::Refused(e) if e.kind()==io::ErrorKind::AlreadyExists)
+    );
+    for name in [r"..\escape", "note:stream", "CON.txt", "trailing."] {
+        assert!(matches!(
+            notes.create_file(OsStr::new(name)),
+            CreateResult::Refused(_)
+        ));
+    }
+    assert_eq!(fs::read(disk)?, b"original");
     Ok(())
 }
 

@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+pub mod duplicate;
 mod file;
 mod organize;
 pub use file::ListedFile;
@@ -107,6 +108,25 @@ impl Root {
         let parent = self.descend(above)?;
         let (file, identity) = native::open_file(&parent, name)?;
         ListedFile::new(self.clone(), relative, parent, file, identity)
+    }
+
+    /// Check a listed spelling before revealing it in the file manager.
+    /// Descendants are checked relative to their open parent without following
+    /// links. The caller must run this off the input thread.
+    pub fn check_reveal(&self, relative: &Path, expected: Kind) -> io::Result<()> {
+        if expected == Kind::Directory {
+            return self.descend(relative).map(drop);
+        }
+        let name = relative.file_name().ok_or_else(not_child_names)?;
+        let above = relative.parent().unwrap_or(Path::new(""));
+        let parent = self.descend(above)?;
+        match expected {
+            #[cfg(unix)]
+            Kind::File | Kind::Link if native::child_kind(&parent, name)? == expected => Ok(()),
+            #[cfg(windows)]
+            Kind::File => native::open_file(&parent, name).map(drop),
+            _ => Err(io::ErrorKind::Unsupported.into()),
+        }
     }
 
     /// Open a descendant folder, one checked child at a time.

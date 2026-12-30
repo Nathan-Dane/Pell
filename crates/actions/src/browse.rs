@@ -15,9 +15,10 @@ mod fixture;
 pub use fixture::{FixtureEntry, FixtureFolder};
 mod folder;
 use folder::Folder;
-pub use folder::ListedFolder;
+pub use folder::{FolderPage, FolderRow, FolderToken, FolderWalk, FolderWalkError, ListedFolder};
 pub mod organize;
 mod pinned;
+pub mod prepare;
 pub use pinned::PinnedFile;
 
 /// What a folder reported about an entry. A link is never followed.
@@ -170,6 +171,61 @@ impl BrowseRoot {
     /// The picked folder itself. Every folder below it comes from a listing.
     pub fn folder(&self) -> ListedFolder {
         ListedFolder::picked(self.clone())
+    }
+
+    /// Describe a listed path using its original components. This does no I/O.
+    pub fn listed_path(&self, names: &[&OsStr], kind: EntryKind) -> Option<ListedPath> {
+        Some(ListedPath {
+            root: self.clone(),
+            relative: relative(names)?,
+            kind,
+        })
+    }
+}
+
+/// A native spelling below the picked folder, with enough authority to check
+/// its listed kind just before handing the spelling to the system file manager.
+pub struct ListedPath {
+    root: BrowseRoot,
+    relative: PathBuf,
+    kind: EntryKind,
+}
+
+impl ListedPath {
+    pub fn kind(&self) -> EntryKind {
+        self.kind
+    }
+
+    pub fn relative(&self) -> &Path {
+        &self.relative
+    }
+
+    pub fn absolute(&self) -> PathBuf {
+        let root = self.root.path();
+        if self.relative.as_os_str().is_empty() {
+            // A selected volume keeps its root separator.
+            root.components().collect()
+        } else {
+            root.join(&self.relative)
+        }
+    }
+
+    /// Run off the input thread. A successful check does not pin the path for
+    /// the system file manager, which resolves the spelling independently.
+    pub fn check_reveal(&self) -> Result<(), BrowseError> {
+        let kind = match self.kind {
+            EntryKind::File => Kind::File,
+            EntryKind::Folder => Kind::Directory,
+            EntryKind::Link => Kind::Link,
+            EntryKind::Unavailable => return Err(BrowseError::Unsupported),
+        };
+        match &self.root.0.source {
+            RootSource::Native(root) => root
+                .check_reveal(&self.relative, kind)
+                .map_err(|error| BrowseError::below_root(&error)),
+            #[cfg(feature = "test-support")]
+            RootSource::Fixture(_) => Err(BrowseError::Unsupported),
+        }
     }
 }
 

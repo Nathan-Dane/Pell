@@ -1,10 +1,11 @@
 //! The menus that open from the sidebar's own controls: sorting and browsing,
-//! and a folder's options. They list only what works now.
+//! and entry or location options. They list only what works now.
 use super::{BROWSE, CONTROLS, FIRST_ITEM, Mode, SORT, Sidebar, control_id, lines, tree::Stand};
 use crate::{
     Host, Palette,
     controls::{self, MENU_LINE_HEIGHT},
     desktop::close_request,
+    files::PathAction,
     icon::{Hint, Icon, LEAD, lead},
     modal,
     new_note::file_shortcut,
@@ -21,14 +22,14 @@ use pell_design::{
 use pell_views::{
     presentation::{
         files::labels as text,
-        sidebar::{EntryKind, Target as Entry},
+        sidebar::{Destination, EntryKind, Target as Entry},
     },
     tool::Tool,
-    window::browser::{Browser, Place},
+    window::browser::{Browser, PathTarget, Place},
 };
 
 /// The most items any of these menus has.
-pub(super) const MAX_ITEMS: usize = 3;
+pub(super) const MAX_ITEMS: usize = 5;
 const CAPTION_SIZE: f32 = 12.;
 const CAPTION_LINE: f32 = CAPTION_SIZE * 1.42;
 /// Left of a caption, and right of it.
@@ -57,25 +58,57 @@ impl Origin {
     }
 }
 
+/// The list uses the folder name as its keyboard anchor only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocationOrigin {
+    Button,
+    ButtonAt(gpui::Point<Pixels>),
+    List,
+    Pointer(gpui::Point<Pixels>),
+}
+
+impl LocationOrigin {
+    fn anchor(self, button: impl FnOnce() -> Option<Area>) -> Option<Area> {
+        match self {
+            Self::ButtonAt(at) | Self::Pointer(at) => Some(pointer_anchor(at)),
+            Self::Button | Self::List => button(),
+        }
+    }
+}
+
+pub(super) fn pointer_anchor(at: gpui::Point<Pixels>) -> Area {
+    Area {
+        left: at.x.into(),
+        top: at.y.into(),
+        width: 0.,
+        height: 0.,
+    }
+}
+
 pub(super) enum Kind {
     /// Sort and browse. Leaving or entering the full sidebar closes it.
-    Sort {
-        full: bool,
+    Sort { full: bool, picked: bool },
+    Row {
+        target: PathTarget,
+        kind: EntryKind,
+        name: String,
     },
-    Folder(Entry, String),
+    Location {
+        place: Place,
+        from: LocationOrigin,
+        target: PathTarget,
+    },
     /// The picked folder, the current one inside it and the picker.
-    Browse {
-        from: Origin,
-        places: Vec<Place>,
-    },
+    Browse { from: Origin, places: Vec<Place> },
 }
 
 pub(super) struct Popup {
     pub kind: Kind,
+    parts: Vec<Part>,
     /// The control it opened from, in the window it was measured in.
     anchor: Area,
     client: Size<Pixels>,
-    /// The row that a folder's options opened beside.
+    /// The row that the options opened beside.
     pub stand: Option<Stand>,
     /// A caption too tall for the window. Every menu starts at its first line.
     caption: ScrollHandle,
@@ -88,11 +121,14 @@ pub(super) enum Item {
     Browse,
     Full,
     Restore,
+    Refresh,
+    CollapseAll,
     Name,
     Enter,
     Picked,
     Current,
     Open,
+    Path(PathAction),
 }
 
 impl Item {
@@ -101,12 +137,17 @@ impl Item {
         match self {
             Self::Picked => "picked-place",
             Self::Current => "current-place",
+            Self::Refresh => text::REFRESH,
+            Self::CollapseAll => text::COLLAPSE_ALL,
             Self::Name => text::SORT_NAME,
             Self::Open => Tool::OpenFolder.label(),
             Self::Browse => Tool::BrowseFolders.label(),
             Self::Full => Tool::FullSidebar.label(),
             Self::Restore => Tool::RestoreSidebar.label(),
             Self::Enter => Tool::BrowseFolder.label(),
+            Self::Path(PathAction::Copy) => text::COPY_PATH,
+            Self::Path(PathAction::CopyRelative) => text::COPY_RELATIVE_PATH,
+            Self::Path(PathAction::Reveal) => text::REVEAL_PATH,
         }
     }
 
@@ -115,12 +156,17 @@ impl Item {
         match self {
             // The chosen order, not a command.
             Self::Name => Some(Icon::Check),
+            Self::Refresh => Some(Icon::Retry),
+            Self::CollapseAll => Some(Icon::CollapseAll),
             Self::Picked | Self::Current => None,
             Self::Open => Some(Tool::OpenFolder.icon()),
             Self::Browse => Some(Tool::BrowseFolders.icon()),
             Self::Full => Some(Tool::FullSidebar.icon()),
             Self::Restore => Some(Tool::RestoreSidebar.icon()),
             Self::Enter => Some(Tool::BrowseFolder.icon()),
+            Self::Path(PathAction::Copy) => Some(Icon::CopyPath),
+            Self::Path(PathAction::CopyRelative) => Some(Icon::CopyRelativePath),
+            Self::Path(PathAction::Reveal) => Some(Icon::Reveal),
         }
     }
 }
@@ -134,6 +180,36 @@ enum Part {
 
 /// A folder's options, below its name.
 const FOLDER: &[Part] = &[Part::Caption, Part::Item(Item::Enter)];
+
+const LOCATION: &[Part] = &[
+    Part::Caption,
+    Part::Item(Item::Refresh),
+    Part::Item(Item::CollapseAll),
+];
+
+const fn sort(size: Item) -> [Part; 5] {
+    [
+        Part::Item(Item::Browse),
+        Part::Item(size),
+        Part::Rule,
+        Part::Caption,
+        Part::Item(Item::Name),
+    ]
+}
+
+const fn sort_with_folder(size: Item) -> [Part; 8] {
+    let [browse, size, rule, caption, order] = sort(size);
+    [
+        browse,
+        size,
+        rule,
+        Part::Item(Item::Refresh),
+        Part::Item(Item::CollapseAll),
+        rule,
+        caption,
+        order,
+    ]
+}
 
 /// The folders to browse, with the current one last if it is inside the other.
 const PICKED: &[Part] = &[
@@ -151,39 +227,70 @@ const NESTED: &[Part] = &[
 ];
 
 impl Kind {
+    pub(super) fn sort(mode: Mode, browser: &Browser) -> Self {
+        Self::Sort {
+            full: mode == Mode::Full,
+            picked: browser.state().is_some(),
+        }
+    }
+
     fn parts(&self) -> &'static [Part] {
         match self {
             Self::Browse { places, .. } if places.len() > 1 => NESTED,
             Self::Browse { .. } => PICKED,
-            Self::Sort { full: false } => &[
-                Part::Item(Item::Browse),
-                Part::Item(Item::Full),
-                Part::Rule,
-                Part::Caption,
-                Part::Item(Item::Name),
-            ],
-            Self::Sort { full: true } => &[
-                Part::Item(Item::Browse),
-                Part::Item(Item::Restore),
-                Part::Rule,
-                Part::Caption,
-                Part::Item(Item::Name),
-            ],
-            Self::Folder(..) => FOLDER,
+            Self::Sort { full, picked } => match (*full, *picked) {
+                (false, false) => const { &sort(Item::Full) },
+                (true, false) => const { &sort(Item::Restore) },
+                (false, true) => const { &sort_with_folder(Item::Full) },
+                (true, true) => const { &sort_with_folder(Item::Restore) },
+            },
+            Self::Location { .. } => LOCATION,
+            Self::Row {
+                kind: EntryKind::Folder,
+                ..
+            } => FOLDER,
+            Self::Row { .. } => &[Part::Caption],
         }
     }
 
+    fn path_target(&self) -> Option<(PathTarget, EntryKind)> {
+        match *self {
+            Self::Row { target, kind, .. } => Some((target, kind)),
+            Self::Location { target, .. } => Some((target, EntryKind::Folder)),
+            _ => None,
+        }
+    }
+
+    fn menu_parts(&self, clipboard: bool) -> Vec<Part> {
+        let mut parts = self.parts().to_vec();
+        if let Some((target, kind)) = self.path_target() {
+            let actions = [
+                PathAction::Copy,
+                PathAction::CopyRelative,
+                PathAction::Reveal,
+            ]
+            .into_iter()
+            .filter(|action| action.available(kind, clipboard))
+            .filter(|action| *action != PathAction::CopyRelative || target.entry().is_some());
+            let mut actions = actions.peekable();
+            if parts.len() > 1 && actions.peek().is_some() {
+                parts.push(Part::Rule);
+            }
+            parts.extend(actions.map(|action| Part::Item(Item::Path(action))));
+        }
+        parts
+    }
+
+    #[cfg(test)]
     fn items(&self) -> impl Iterator<Item = Item> + use<> {
-        self.parts().iter().filter_map(|part| match part {
-            Part::Item(item) => Some(*item),
-            Part::Caption | Part::Rule => None,
-        })
+        items(self.parts())
     }
 
     fn caption(&self) -> &str {
         match self {
             Self::Sort { .. } => text::SORT_BY,
-            Self::Folder(_, name) => name,
+            Self::Row { name, .. } => name,
+            Self::Location { place, .. } => &place.location.label,
             Self::Browse { .. } => text::BROWSE_TITLE,
         }
     }
@@ -200,43 +307,81 @@ impl Kind {
         }
     }
 
-    /// The button this menu belongs to. A folder's options belong to the tree.
+    /// The button to return to, or the tree.
     fn trigger(&self) -> Option<usize> {
         match self {
             Self::Sort { .. } => Some(SORT),
             Self::Browse { from, .. } => Some(from.slot()),
-            Self::Folder(..) => None,
+            Self::Location {
+                from: LocationOrigin::Button | LocationOrigin::ButtonAt(_),
+                ..
+            } => Some(BROWSE),
+            Self::Location { .. } | Self::Row { .. } => None,
+        }
+    }
+
+    fn anchor_slot(&self) -> Option<usize> {
+        match self {
+            Self::Location {
+                from: LocationOrigin::ButtonAt(_),
+                ..
+            } => None,
+            Self::Location {
+                from: LocationOrigin::List,
+                ..
+            } => Some(BROWSE),
+            _ => self.trigger(),
         }
     }
 
     fn label(&self) -> &'static str {
         match self {
             Self::Sort { .. } => text::SORT,
-            Self::Folder(..) => text::FOLDER_OPTIONS,
+            Self::Location { .. }
+            | Self::Row {
+                kind: EntryKind::Folder,
+                ..
+            } => text::FOLDER_OPTIONS,
+            Self::Row {
+                kind: EntryKind::Link,
+                ..
+            } => text::LINK_OPTIONS,
+            Self::Row { .. } => text::FILE_OPTIONS,
             Self::Browse { .. } => text::BROWSE_TITLE,
         }
     }
 
-    /// Whether the folder this menu acts on has left the tree, or its places
-    /// belong to another location. Opening a folder's options focused its row,
+    /// Whether the entry this menu acts on has left the tree, or its places
+    /// belong to another location. Opening an entry's options focused its row,
     /// and that focus moves on only when the row is gone.
     pub(super) fn is_gone(&self, browser: &Browser) -> bool {
         match self {
-            Self::Sort { .. } => false,
+            Self::Sort { picked, .. } => *picked != browser.state().is_some(),
+            Self::Location { place, target, .. } => {
+                !browser.is_path_target(*target) || browser.places().last() != Some(place)
+            }
             Self::Browse { places, .. } => *places != browser.places(),
-            Self::Folder(..) => self.folder_row(browser).is_none(),
+            Self::Row { .. } => self.menu_row(browser).is_none(),
         }
     }
 
-    /// Where the folder this menu acts on is listed now.
-    pub(super) fn folder_row(&self, browser: &Browser) -> Option<usize> {
-        let Self::Folder(entry, _) = self else {
+    /// Where the entry this menu acts on is listed now.
+    pub(super) fn menu_row(&self, browser: &Browser) -> Option<usize> {
+        let Self::Row { target, kind, .. } = *self else {
             return None;
         };
         let index = browser.focused_row()?;
         let row = browser.row(index)?;
-        (row.kind == EntryKind::Folder && row.target.key() == entry.key()).then_some(index)
+        (row.kind == kind && Some(row.target) == target.entry() && browser.is_path_target(target))
+            .then_some(index)
     }
+}
+
+fn items(parts: &[Part]) -> impl Iterator<Item = Item> + '_ {
+    parts.iter().filter_map(|part| match part {
+        Part::Item(item) => Some(*item),
+        Part::Caption | Part::Rule => None,
+    })
 }
 
 impl Part {
@@ -398,35 +543,38 @@ fn step(at: usize, count: usize, key: &str, shift: bool) -> Option<usize> {
 }
 
 impl Sidebar {
+    pub(super) fn show_popup(&mut self, popup: Popup) {
+        self.epoch += 1;
+        self.popup = Some(popup);
+    }
+
     /// Drop the menu when another surface takes the focus.
     pub(crate) fn retire_popup(&mut self) {
         self.popup = None;
     }
 
-    /// Whether this folder's options are open, which keeps their button shown.
+    /// Whether this row's options are open, which keeps its button shown.
     pub(super) fn shows_options(&self, entry: &Entry) -> bool {
-        matches!(&self.popup, Some(Popup { kind: Kind::Folder(shown, _), .. })
-            if shown.key() == entry.key())
+        matches!(&self.popup, Some(Popup { kind: Kind::Row { target, .. }, .. })
+            if target.entry() == Some(*entry))
     }
 
-    /// Remember where the row of the folder menu that just opened stands.
-    pub(super) fn stand_beside(&mut self, stand: Stand) {
-        if let Some(popup) = &mut self.popup {
-            popup.stand = Some(stand);
-        }
-    }
-
-    /// Whether the open menu belongs to this button.
+    /// The folder name reports expansion only for its list of places.
     pub(super) fn opened_from(&self, slot: usize) -> bool {
-        let trigger = self.popup.as_ref().and_then(|popup| popup.kind.trigger());
+        let trigger = self.popup.as_ref().and_then(|popup| match &popup.kind {
+            Kind::Location { .. } => None,
+            kind => kind.trigger(),
+        });
         trigger == Some(slot)
     }
 }
 
 impl Popup {
-    fn new(kind: Kind, anchor: Area, client: Size<Pixels>) -> Self {
+    fn new(kind: Kind, anchor: Area, client: Size<Pixels>, clipboard: bool) -> Self {
+        let parts = kind.menu_parts(clipboard);
         Self {
             kind,
+            parts,
             anchor,
             client,
             stand: None,
@@ -435,19 +583,24 @@ impl Popup {
         }
     }
 
-    /// Whether what it acts on has gone, or a folder's row has another place.
-    /// `row` is where [`Kind::folder_row`] finds that folder now.
-    fn is_over(&self, row: Option<usize>, browser: &Browser) -> bool {
-        match self.stand {
-            Some(stand) => row != Some(stand.row),
-            None => self.kind.is_gone(browser),
-        }
+    fn items(&self) -> impl Iterator<Item = Item> + '_ {
+        items(&self.parts)
+    }
+
+    /// Whether what it acts on has gone or its row has another place.
+    /// `row` is where [`Kind::menu_row`] finds it now.
+    fn is_over(&self, client: Size<Pixels>, row: Option<usize>, browser: &Browser) -> bool {
+        self.client != client
+            || match self.stand {
+                Some(stand) => row != Some(stand.row),
+                None => self.kind.is_gone(browser),
+            }
     }
 
     /// Bring an item into view if the menu is taller than the window.
     fn reveal(&self, item: usize) {
         let limit = self.scroll.max_offset().y.into();
-        let Some((part, top)) = resting(self.kind.parts(), item, limit) else {
+        let Some((part, top)) = resting(&self.parts, item, limit) else {
             return;
         };
         // This also replaces an earlier request that was not painted yet.
@@ -485,7 +638,15 @@ impl Popup {
             width: 28.,
             height: 30.,
         };
-        Self::new(Kind::Sort { full: false }, anchor, Size::default())
+        Self::new(
+            Kind::Sort {
+                full: false,
+                picked: false,
+            },
+            anchor,
+            Size::default(),
+            true,
+        )
     }
 }
 
@@ -494,18 +655,25 @@ impl Host {
         &mut self,
         kind: Kind,
         anchor: Area,
+        stand: Option<Stand>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.sidebar_ready() || self.sidebar.mode() == Mode::Hidden {
+        if !self.sidebar_current(self.sidebar.epoch()) || self.sidebar.mode() == Mode::Hidden {
             return;
         }
+        let clipboard = pell_platform::Clipboard::for_window(window).is_some();
+        let mut popup = Popup::new(kind, anchor, window.viewport_size(), clipboard);
+        if popup.items().next().is_none() {
+            return;
+        }
+        popup.stand = stand;
         // The menu covers the edge, so nothing may still be dragging it.
         self.end_sidebar_drag(cx);
         self.press = None;
         self.end_input(window, cx);
         self.modal_press = None;
-        self.sidebar.popup = Some(Popup::new(kind, anchor, window.viewport_size()));
+        self.sidebar.show_popup(popup);
         self.tab_navigation = window.last_input_was_keyboard();
         let first = self.button_focus(control_id(FIRST_ITEM), cx).clone();
         self.focus_control(&first, window, cx);
@@ -522,6 +690,40 @@ impl Host {
         }
     }
 
+    pub(super) fn show_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = Kind::sort(self.sidebar.mode(), self.sessions.browser());
+        let anchor = self.sidebar_contents(window, cx).sort.target;
+        self.open_popup(kind, anchor, None, window, cx);
+    }
+
+    pub(super) fn show_location_options(
+        &mut self,
+        from: LocationOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let browser = self.sessions.browser();
+        let (Some(place), Some(target)) = (
+            browser.places().pop(),
+            browser.path_target(Destination::Current),
+        ) else {
+            return;
+        };
+        if let Some(anchor) = from.anchor(|| self.trigger_area(BROWSE, window, cx)) {
+            self.open_popup(
+                Kind::Location {
+                    place,
+                    from,
+                    target,
+                },
+                anchor,
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+
     /// List the folders this window can browse, or go straight to the picker
     /// before there is one.
     pub(super) fn show_places(
@@ -534,18 +736,19 @@ impl Host {
         if places.is_empty() {
             self.browse_folders(window, cx);
         } else if let Some(anchor) = self.trigger_area(from.slot(), window, cx) {
-            self.open_popup(Kind::Browse { from, places }, anchor, window, cx);
+            self.open_popup(Kind::Browse { from, places }, anchor, None, window, cx);
         }
     }
 
     /// Close the menu and return to the control it opened from.
-    pub(super) fn close_popup(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Kind> {
+    fn close_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Popup> {
         let popup = self.sidebar.popup.take()?;
         self.modal_press = None;
+        if popup.stand.is_some()
+            && let Some(view) = &mut self.sidebar.view
+        {
+            view.keep_scroll_on_focus = true;
+        }
         let focus = match popup.kind.trigger() {
             Some(slot) => Some(self.button_focus(control_id(slot), cx).clone()),
             None => self.tree_focus(),
@@ -554,12 +757,12 @@ impl Host {
             window.focus(&focus, cx);
         }
         cx.notify();
-        Some(popup.kind)
+        Some(popup)
     }
 
     /// A menu ends with the space it was placed in, with the folders it acts on
     /// or when another surface takes over. Until then it keeps the focus and
-    /// stays below its button. Run this before anything is placed.
+    /// follows its button, if any. Run this before anything is placed.
     pub(super) fn settle_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(popup) = &self.sidebar.popup else {
             return;
@@ -569,16 +772,16 @@ impl Host {
             return;
         }
         let browser = self.sessions.browser();
-        let row = popup.kind.folder_row(browser);
-        if popup.client != window.viewport_size() || popup.is_over(row, browser) {
+        let row = popup.kind.menu_row(browser);
+        if popup.is_over(window.viewport_size(), row, browser) {
             self.close_popup(window, cx);
             if let Some(row) = row {
                 self.scroll_tree(row);
             }
             return;
         }
-        let count = popup.kind.items().count();
-        let trigger = popup.kind.trigger();
+        let count = popup.items().count();
+        let trigger = popup.kind.anchor_slot();
         // Assistive technology can move focus behind the menu.
         if !(0..count).any(|item| self.sidebar_control_focused(FIRST_ITEM + item, window)) {
             let first = self.button_focus(control_id(FIRST_ITEM), cx).clone();
@@ -594,16 +797,22 @@ impl Host {
         }
     }
 
-    /// End a folder's options when the list moved under them, and show the folder
+    /// End the row's options when the list moved under them, and show the row
     /// again. A menu that has replaced them since stays.
-    pub(super) fn leave_folder_options(
+    pub(super) fn leave_row_options(
         &mut self,
-        stand: Option<Stand>,
+        stand: Stand,
+        epoch: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let popup = self.sidebar.popup.as_ref();
-        let Some(stand) = stand.filter(|_| popup.is_some_and(|popup| popup.stand == stand)) else {
+        if self.sidebar.epoch != epoch
+            || !self
+                .sidebar
+                .popup
+                .as_ref()
+                .is_some_and(|popup| popup.stand == Some(stand))
+        {
             return;
         };
         self.close_popup(window, cx);
@@ -642,8 +851,8 @@ impl Host {
         if m.control || m.alt || m.platform {
             return reaches_window(event);
         }
-        if key.key == "escape" {
-            if !event.is_held {
+        if let Some(escape) = modal::Escape::from_event(event) {
+            if escape == modal::Escape::Fresh {
                 self.close_popup(window, cx);
             }
             return true;
@@ -656,7 +865,7 @@ impl Host {
             cx.notify();
             return true;
         }
-        let count = popup.kind.items().count();
+        let count = popup.items().count();
         let at = (FIRST_ITEM..CONTROLS)
             .position(|slot| self.sidebar_control_focused(slot, window))
             .unwrap_or_default();
@@ -672,22 +881,68 @@ impl Host {
     }
 
     fn choose_item(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = self.close_popup(window, cx);
-        match (item, kind) {
-            (Item::Browse, Some(_)) => self.show_places(Origin::Sort, window, cx),
-            (Item::Open, Some(_)) => self.browse_folders(window, cx),
-            (Item::Picked | Item::Current, Some(kind)) => {
-                if let Some(place) = kind.place(item) {
+        let Some(popup) = self.close_popup(window, cx) else {
+            return;
+        };
+        let browser = self.sessions.browser();
+        if popup.is_over(
+            window.viewport_size(),
+            popup.kind.menu_row(browser),
+            browser,
+        ) || popup.stand.is_some_and(|stand| {
+            self.sidebar
+                .view
+                .as_ref()
+                .is_some_and(|view| view.stand_moved(stand))
+        }) || !popup.items().any(|offered| offered == item)
+        {
+            return;
+        }
+        match item {
+            Item::Browse => self.show_places(Origin::Sort, window, cx),
+            Item::Refresh => {
+                if popup.kind.trigger().is_none()
+                    && let Some(view) = &mut self.sidebar.view
+                {
+                    view.keep_scroll_on_focus = true;
+                }
+                self.sessions.browser_mut().refresh();
+                self.browsed(window, cx);
+            }
+            Item::CollapseAll => {
+                let browser = self.sessions.browser_mut();
+                browser.collapse_all();
+                if let Some(row) = browser.focused_row() {
+                    self.scroll_tree(row);
+                }
+                self.browsed(window, cx);
+            }
+            Item::Open => self.browse_folders(window, cx),
+            Item::Picked | Item::Current => {
+                if let Some(place) = popup.kind.place(item) {
                     self.visit_place(&place.target, window, cx);
                 }
             }
-            (Item::Full | Item::Restore, Some(_)) => {
+            Item::Full | Item::Restore => {
                 self.sidebar.toggle_full();
                 cx.notify();
             }
-            (Item::Enter, Some(Kind::Folder(entry, _))) => self.enter_folder(&entry, window, cx),
+            Item::Enter => {
+                if let Some(entry) = popup
+                    .kind
+                    .path_target()
+                    .and_then(|(target, _)| target.entry())
+                {
+                    self.enter_folder(&entry, window, cx);
+                }
+            }
+            Item::Path(action) => {
+                if let Some((target, _)) = popup.kind.path_target() {
+                    self.run_path_action(target, action, window, cx);
+                }
+            }
             // Rows are always in this order, so choosing it only confirms it.
-            (Item::Name, _) | (_, None) | (Item::Enter, Some(_)) => {}
+            Item::Name => {}
         }
     }
 
@@ -703,10 +958,9 @@ impl Host {
         let row: f32 = menu.row_height.into();
         let client = window.viewport_size();
         let client = (client.width.into(), client.height.into());
-        let parts = popup.kind.parts();
+        let parts = popup.parts.clone();
         let caption = SharedString::from(popup.kind.caption().to_owned());
         let places: Vec<Option<Place>> = popup
-            .kind
             .items()
             .map(|item| popup.kind.place(item).cloned())
             .collect();
@@ -743,14 +997,14 @@ impl Host {
                 None => row,
             })
             .collect();
-        let tall = fit_caption(parts, &rows, tall, painted, space.max_height);
-        let place = browser::popup(client, popup.anchor, height(parts, &rows, tall));
+        let tall = fit_caption(&parts, &rows, tall, painted, space.max_height);
+        let place = browser::popup(client, popup.anchor, height(&parts, &rows, tall));
         let label = popup.kind.label();
         let (scroll, card_scroll) = (popup.caption.clone(), popup.scroll.clone());
         let mut places = places.into_iter();
         let mut slot = FIRST_ITEM;
         let mut content = Vec::new();
-        let areas = layout(parts, &rows, tall, place.width);
+        let areas = layout(&parts, &rows, tall, place.width);
         for ((part, area), gap) in parts.iter().zip(&areas).zip(gaps(&areas)) {
             let indent = px(area.left - MENU_INSET);
             let part = match part {
@@ -804,16 +1058,19 @@ impl Host {
             .aria_label(label)
             .a11y_synthetic_children(|b| b.parent_node().set_modal())
             .children(content);
+        let epoch = self.sidebar.epoch();
         Some(
             div()
                 .id("files-popup-layer")
                 .absolute()
                 .inset_0()
                 .occlude()
-                .on_any_mouse_down(cx.listener(|host, event, window, cx| {
+                .on_any_mouse_down(cx.listener(move |host, event, window, cx| {
                     window.prevent_default();
                     controls::clear_focus_cues(host, event, window, cx);
-                    host.close_popup(window, cx);
+                    if host.sidebar.epoch() == epoch {
+                        host.close_popup(window, cx);
+                    }
                     cx.stop_propagation();
                 }))
                 .child(card.on_any_mouse_down(|_, _, cx| cx.stop_propagation())),
@@ -906,7 +1163,10 @@ mod tests {
             (false, Item::Full, "Full sidebar", Icon::SidebarFull),
             (true, Item::Restore, "Restore sidebar", Icon::SidebarRestore),
         ] {
-            let menu = Kind::Sort { full };
+            let menu = Kind::Sort {
+                full,
+                picked: false,
+            };
             // The rule and caption come between the actions and the order.
             assert_eq!(
                 menu.parts(),
@@ -918,9 +1178,62 @@ mod tests {
                     Part::Item(Item::Name),
                 ]
             );
-            assert_eq!(menu.items().count(), MAX_ITEMS);
+            assert_eq!(menu.items().count(), 3);
             assert_eq!((size.label(), size.icon()), (label, Some(icon)));
         }
+    }
+
+    #[test]
+    fn five_items_fit_and_every_key_can_reach_both_ends() {
+        for full in [false, true] {
+            let menu = Kind::Sort { full, picked: true };
+            let size = if full { Item::Restore } else { Item::Full };
+            assert_eq!(
+                menu.parts(),
+                [
+                    Part::Item(Item::Browse),
+                    Part::Item(size),
+                    Part::Rule,
+                    Part::Item(Item::Refresh),
+                    Part::Item(Item::CollapseAll),
+                    Part::Rule,
+                    Part::Caption,
+                    Part::Item(Item::Name),
+                ]
+            );
+            assert_eq!(menu.items().count(), MAX_ITEMS);
+            assert_eq!(menu.trigger(), Some(SORT));
+            for row in [MENU_ROW_HEIGHT, COARSE_MENU_ROW_HEIGHT] {
+                for scale in [1_f32, 1.75] {
+                    let snap = |value: f32| (value * scale).round() / scale;
+                    let rows = [snap(row); MAX_ITEMS];
+                    let tall = height(menu.parts(), &rows, snap(CAPTION_LINE));
+                    let place = browser::popup((430., 390.), Popup::at_origin().anchor, tall);
+                    assert!(tall <= place.max_height);
+                    let areas = layout(menu.parts(), &rows, snap(CAPTION_LINE), place.width);
+                    for (at, part) in [0, 1, 3, 4, 7].into_iter().enumerate() {
+                        assert_eq!(resting(menu.parts(), at, 0.).expect("item").0, part);
+                        assert!(areas[part].top + areas[part].height <= tall);
+                        let next = (at + 1) % MAX_ITEMS;
+                        for key in ["down", "tab"] {
+                            assert_eq!(step(at, MAX_ITEMS, key, false), Some(next));
+                        }
+                        assert_eq!(step(next, MAX_ITEMS, "up", false), Some(at));
+                        assert_eq!(step(next, MAX_ITEMS, "tab", true), Some(at));
+                        assert_eq!(step(at, MAX_ITEMS, "home", false), Some(0));
+                        assert_eq!(step(at, MAX_ITEMS, "end", false), Some(4));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            (Item::Refresh.label(), Item::Refresh.icon()),
+            ("Refresh", Some(Icon::Retry))
+        );
+        assert_eq!(
+            (Item::CollapseAll.label(), Item::CollapseAll.icon()),
+            ("Collapse all", Some(Icon::CollapseAll))
+        );
     }
 
     fn near(actual: f32, expected: f32) {
@@ -945,7 +1258,10 @@ mod tests {
         let coarse = COARSE_MENU_ROW_HEIGHT;
         assert_eq!((fine, coarse), (28., 36.));
         for full in [false, true] {
-            let menu = Kind::Sort { full };
+            let menu = Kind::Sort {
+                full,
+                picked: false,
+            };
             let expected = [
                 [4., 4., 286., 28.],
                 [4., 32., 286., 28.],
@@ -1020,6 +1336,42 @@ mod tests {
     }
 
     #[test]
+    fn pointer_options_keep_their_anchor_at_each_edge() {
+        let button = Popup::at_origin().anchor;
+        for from in [LocationOrigin::Button, LocationOrigin::List] {
+            assert_eq!(from.anchor(|| Some(button)), Some(button));
+        }
+        for left in [0., 110., 429.] {
+            for top in [0., 120., 389.] {
+                let at = point(px(left), px(top));
+                let anchor = pointer_anchor(at);
+                for from in [LocationOrigin::Pointer(at), LocationOrigin::ButtonAt(at)] {
+                    assert_eq!(from.anchor(|| panic!("used button")), Some(anchor));
+                }
+                assert_eq!(
+                    (anchor.left, anchor.top, anchor.width, anchor.height),
+                    (left, top, 0., 0.)
+                );
+                let rows = [COARSE_MENU_ROW_HEIGHT; 2];
+                let limit = browser::popup((430., 390.), anchor, 0.).max_height;
+                if (left, top) == (110., 120.) {
+                    let place = browser::popup((430., 390.), anchor, 80.);
+                    assert_eq!((place.left, place.top), (110., 126.));
+                }
+                for painted in painted_lines() {
+                    let caption = fit_caption(LOCATION, &rows, 900., painted, limit);
+                    near(caption / painted, (caption / painted).round());
+                    let tall = height(LOCATION, &rows, caption);
+                    let place = browser::popup((430., 390.), anchor, tall);
+                    assert!(place.left >= 8. && place.left + place.width <= 422.);
+                    assert!(place.top >= 8. && place.top + tall <= 382.01);
+                    assert!(tall <= limit);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_places_menu_opens_beside_either_button() {
         let area = |left, top, width| Area {
             left,
@@ -1061,6 +1413,10 @@ mod tests {
         };
         let mut browser = Browser::default();
         assert!(browser.places().is_empty(), "the picker opens directly");
+        let modes = [Mode::Dock, Mode::Sheet, Mode::Full];
+        for mode in modes {
+            assert_eq!(Kind::sort(mode, &browser).items().count(), 3);
+        }
         let picker = browser.begin_choice();
         assert!(browser.finish_choice(picker, Some(root.join("same"))));
         finish(&mut browser);
@@ -1069,6 +1425,18 @@ mod tests {
             places: browser.places(),
         };
 
+        for mode in modes {
+            let sort = Kind::sort(mode, &browser);
+            assert_eq!(sort.items().count(), 5);
+            assert_eq!(
+                sort.items().nth(1),
+                Some(if mode == Mode::Full {
+                    Item::Restore
+                } else {
+                    Item::Full
+                })
+            );
+        }
         let picked = menu(&browser, Origin::Sort);
         assert_eq!(picked.parts(), PICKED);
         assert_eq!(picked.trigger(), Some(SORT));
@@ -1083,13 +1451,56 @@ mod tests {
         assert_eq!(Item::Open.label(), "Open folder…");
         assert_eq!(Item::Open.icon(), Some(Icon::FolderBrowse));
 
+        let target = browser
+            .path_target(Destination::Current)
+            .expect("current location");
+        let options = |from| Kind::Location {
+            place: picked.place(Item::Picked).expect("location").clone(),
+            from,
+            target,
+        };
+        let mut sidebar = Sidebar::default();
+        for (from, anchor, focus) in [
+            (LocationOrigin::Button, Some(BROWSE), Some(BROWSE)),
+            (
+                LocationOrigin::ButtonAt(point(px(110.), px(120.))),
+                None,
+                Some(BROWSE),
+            ),
+            (LocationOrigin::List, Some(BROWSE), None),
+            (
+                LocationOrigin::Pointer(point(px(429.), px(389.))),
+                None,
+                None,
+            ),
+        ] {
+            let kind = options(from);
+            assert_eq!(
+                kind.parts(),
+                [
+                    Part::Caption,
+                    Part::Item(Item::Refresh),
+                    Part::Item(Item::CollapseAll)
+                ]
+            );
+            assert_eq!(kind.caption(), "same");
+            assert_eq!(kind.label(), text::FOLDER_OPTIONS);
+            assert!(!kind.is_gone(&browser));
+            assert_eq!((kind.anchor_slot(), kind.trigger()), (anchor, focus));
+            sidebar.popup = Some(Popup {
+                kind,
+                ..Popup::at_origin()
+            });
+            assert!(!sidebar.opened_from(BROWSE));
+        }
         let inner = browser.row(0).expect("inner folder").target;
         assert!(browser.enter(&inner));
         assert!(picked.is_gone(&browser));
+        assert!(options(LocationOrigin::Button).is_gone(&browser));
         finish(&mut browser);
         let nested = menu(&browser, Origin::Location);
         assert_eq!(nested.parts(), NESTED);
-        assert_eq!(nested.items().count(), MAX_ITEMS);
+        assert_eq!(nested.items().count(), 3);
         assert_eq!(nested.trigger(), Some(BROWSE));
         // Equal names have different paths, and only one is marked.
         let outer = nested.place(Item::Picked).expect("picked folder");
@@ -1136,13 +1547,25 @@ mod tests {
             rows: browser.count(),
         };
         let mut popup = Popup {
-            kind: Kind::Folder(entry, "m".into()),
+            kind: Kind::Row {
+                target: browser
+                    .path_target(Destination::Entry(entry))
+                    .expect("folder path target"),
+                kind: EntryKind::Folder,
+                name: "m".into(),
+            },
             ..Popup::at_origin()
         };
+        assert_eq!(popup.kind.parts(), [Part::Caption, Part::Item(Item::Enter)]);
+        assert_eq!(
+            (popup.kind.trigger(), popup.kind.anchor_slot()),
+            (None, None)
+        );
         popup.stand = Some(Stand::new(list, 1, 0.));
+        assert!(popup.is_over(gpui::size(px(430.), px(390.)), Some(1), &browser));
         let found = |popup: &Popup, browser: &Browser| {
-            let row = popup.kind.folder_row(browser);
-            (row, popup.is_over(row, browser))
+            let row = popup.kind.menu_row(browser);
+            (row, popup.is_over(popup.client, row, browser))
         };
         assert_eq!(found(&popup, &browser), (Some(1), false));
         browser.refresh();
@@ -1160,6 +1583,79 @@ mod tests {
         finish(&mut browser);
         assert_eq!(found(&popup, &browser), (None, true));
         std::fs::remove_dir_all(&root).expect("clean up");
+    }
+
+    #[test]
+    fn path_menu_parts_follow_the_row_kind_and_platform_capabilities() {
+        let mut browser = Browser::default();
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary folder")
+            .join(format!("pell-path-menu-{}", std::process::id()));
+        std::fs::create_dir(&root).expect("create folder");
+        std::fs::write(root.join("note.md"), "").expect("file");
+        let choice = browser.begin_choice();
+        assert!(browser.finish_choice(choice, Some(root.clone())));
+        while let Some(work) = browser.next_work() {
+            browser.deliver(work.run());
+        }
+        let target = browser.path_target(Destination::Current).expect("current");
+        let location = Kind::Location {
+            place: browser.places().pop().expect("current place"),
+            from: LocationOrigin::Button,
+            target,
+        };
+        let offered = |mode: &Kind, clipboard| {
+            let parts = mode.menu_parts(clipboard);
+            items(&parts).collect::<Vec<_>>()
+        };
+        let copy = Item::Path(PathAction::Copy);
+        let reveal = Item::Path(PathAction::Reveal);
+        let mut expected = vec![Item::Refresh, Item::CollapseAll, copy];
+        if cfg!(any(target_os = "macos", windows)) {
+            expected.push(reveal);
+        }
+        assert_eq!(offered(&location, true), expected);
+        expected.retain(|&item| item != copy);
+        assert_eq!(offered(&location, false), expected);
+
+        let row = browser.row(0).expect("file row");
+        let target = browser
+            .path_target(Destination::Entry(row.target))
+            .expect("file target");
+        for kind in [
+            EntryKind::Folder,
+            EntryKind::File,
+            EntryKind::Link,
+            EntryKind::Unavailable,
+        ] {
+            let row = Kind::Row {
+                target,
+                kind,
+                name: "name".into(),
+            };
+            if kind == EntryKind::Unavailable {
+                assert!(offered(&row, true).is_empty());
+                continue;
+            }
+            let actions = offered(&row, false);
+            let can_reveal =
+                cfg!(target_os = "macos") || (cfg!(windows) && kind != EntryKind::Link);
+            let mut expected = Vec::new();
+            if kind == EntryKind::Folder {
+                expected.push(Item::Enter);
+                assert!(row.menu_parts(true).contains(&Part::Rule));
+            }
+            if can_reveal {
+                expected.push(reveal);
+            }
+            assert_eq!(actions, expected);
+            let end = usize::from(kind == EntryKind::Folder);
+            expected.insert(end, copy);
+            expected.insert(end + 1, Item::Path(PathAction::CopyRelative));
+            assert_eq!(offered(&row, true), expected);
+        }
+        std::fs::remove_dir_all(root).expect("clean up");
     }
 
     #[test]
@@ -1213,7 +1709,11 @@ mod tests {
             assert_eq!(areas[0].top, MENU_INSET + 4.);
         }
         for full in [false, true] {
-            let parts = Kind::Sort { full }.parts();
+            let parts = Kind::Sort {
+                full,
+                picked: false,
+            }
+            .parts();
             let areas = layout(parts, &[MENU_ROW_HEIGHT; MAX_ITEMS], CAPTION_LINE, 294.);
             near(scrolls(&areas, 100.), 22.04);
         }
@@ -1456,7 +1956,11 @@ mod tests {
             ((430., 390.), false, 204., 128.),
         ] {
             let tall = height(
-                Kind::Sort { full }.parts(),
+                Kind::Sort {
+                    full,
+                    picked: false,
+                }
+                .parts(),
                 &[MENU_ROW_HEIGHT; MAX_ITEMS],
                 CAPTION_LINE,
             );
@@ -1471,7 +1975,14 @@ mod tests {
             width: 26.,
             height: 30.,
         };
-        for parts in [FOLDER, Kind::Sort { full: false }.parts()] {
+        for parts in [
+            FOLDER,
+            Kind::Sort {
+                full: false,
+                picked: false,
+            }
+            .parts(),
+        ] {
             for row in [MENU_ROW_HEIGHT, COARSE_MENU_ROW_HEIGHT] {
                 let tall = height(parts, &[row; MAX_ITEMS], CAPTION_LINE);
                 let place = browser::popup((740., 510.), low, tall);

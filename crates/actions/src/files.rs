@@ -10,6 +10,9 @@ use std::{
 
 mod owners;
 pub use owners::{HeldFile, HeldOwner};
+// Checked worker path kept private until a host can reserve every affected tab.
+#[allow(dead_code)]
+mod relocate;
 mod source;
 #[cfg(feature = "test-support")]
 pub use source::Script;

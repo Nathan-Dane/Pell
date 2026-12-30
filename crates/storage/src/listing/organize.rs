@@ -3,11 +3,11 @@
 //! Rechecking detects stale plans, but cannot lock out an external rename
 //! after the last check. Effects always use the originally held parent.
 
+use super::native::Folder;
 use super::{Kind, ListedFile, Root};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::{fs::File, sync::Arc};
 
 /// Whether one exclusive creation took effect. Never retry an uncertain call.
@@ -25,32 +25,37 @@ pub enum CreateResult<T> {
     },
 }
 
+// Distinguish a panic before dispatch from one inside an attempted call.
+// A panic while checking a successful call can only add a warning.
+pub(super) fn guarded<T>(action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)).unwrap_or_else(|payload| {
+        // A panic payload can itself panic on drop.
+        std::mem::forget(payload);
+        Err(io::Error::other("organization interrupted"))
+    })
+}
+
 /// The selected folder held open for a mutation scope.
 #[derive(Clone)]
 pub struct RootPin {
-    #[cfg(unix)]
     root: Root,
-    #[cfg(unix)]
-    folder: Arc<File>,
+    folder: Arc<Folder>,
 }
 
 /// The selected root and each real folder on the way to a destination.
 #[derive(Clone)]
 pub struct DirectoryPin {
-    #[cfg(unix)]
     root: RootPin,
-    #[cfg(unix)]
     relative: PathBuf,
-    #[cfg(unix)]
-    chain: Arc<[File]>,
+    chain: Arc<[Folder]>,
 }
 
 /// One reviewed child. This proves object continuity, not unchanged bytes.
 #[derive(Clone)]
 pub struct SourcePin {
-    #[cfg(unix)]
+    #[cfg(windows)]
+    verified: bool,
     parent: DirectoryPin,
-    #[cfg(unix)]
     held: Arc<File>,
     relative: PathBuf,
     kind: Kind,
@@ -63,6 +68,81 @@ impl SourcePin {
 
     pub fn kind(&self) -> Kind {
         self.kind
+    }
+}
+
+impl RootPin {
+    /// Display spelling only. Never resolve a later command through it.
+    pub fn path(&self) -> &Path {
+        &self.root.path
+    }
+
+    /// Even choosing the same directory twice gives independent scopes.
+    pub fn same_root(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.folder, &other.folder)
+    }
+}
+
+#[derive(Debug)]
+struct FileInheritance;
+
+impl std::fmt::Display for FileInheritance {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("cannot verify access for the new file")
+    }
+}
+
+impl std::error::Error for FileInheritance {}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn file_access(inspection: io::Result<()>) -> io::Result<()> {
+    inspection.map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, FileInheritance))
+}
+
+impl DirectoryPin {
+    /// Check the held parent's macOS ACL without relying on the requested
+    /// mode. An empty file with inherited access could be uneditable.
+    pub fn check_new_file_access(&self) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            file_access(pell_file_metadata::check_file_inheritance(
+                self.held_folder(),
+            ))
+        }
+        #[cfg(not(target_os = "macos"))]
+        Ok(())
+    }
+
+    pub fn file_access_refused(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|e| e.is::<FileInheritance>())
+    }
+
+    /// Create exclusively without an additional application guard.
+    pub fn create_file(&self, name: &OsStr) -> CreateResult<SourcePin> {
+        self.create_file_if(name, || Ok(()))
+    }
+
+    pub fn create_folder(&self, name: &OsStr) -> CreateResult<()> {
+        self.create_folder_if(name, || Ok(()))
+    }
+
+    pub(crate) fn root_pin(&self) -> &RootPin {
+        &self.root
+    }
+    pub(crate) fn relative(&self) -> &Path {
+        &self.relative
+    }
+    pub(crate) fn held_folder(&self) -> &Folder {
+        self.chain.last().unwrap_or(&self.root.folder)
+    }
+}
+
+impl SourcePin {
+    pub(crate) fn parent(&self) -> &DirectoryPin {
+        &self.parent
+    }
+    pub(crate) fn held_file(&self) -> &File {
+        &self.held
     }
 }
 
@@ -188,35 +268,46 @@ mod unix {
         }
     }
 
+    pub(super) fn authorize_file(
+        inspection: io::Result<()>,
+        authorize: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        inspection?;
+        authorize()
+    }
+
     // Both rustix calls return EINTR directly. A second attempt could create
     // another entry or misreport an earlier success as a collision.
     pub(super) fn create_once<T>(
         name: &OsStr,
         mut revalidate: impl FnMut() -> io::Result<()>,
+        authorize: impl FnOnce() -> io::Result<()>,
         effect: impl FnOnce() -> rustix::io::Result<T>,
     ) -> CreateResult<T> {
-        if let Err(error) = leaf(name).and_then(|()| revalidate()) {
+        if let Err(error) = guarded(|| {
+            leaf(name)?;
+            revalidate()?;
+            authorize()
+        }) {
             return CreateResult::Refused(error);
         }
-        match effect() {
+        match guarded(|| effect().map_err(io::Error::from)) {
             Ok(result) => CreateResult::Applied {
                 result,
-                location_unconfirmed: revalidate().err(),
+                location_unconfirmed: guarded(revalidate).err(),
             },
-            Err(error @ rustix::io::Errno::EXIST) => CreateResult::Refused(error.into()),
-            Err(error) => CreateResult::OutcomeUnknown(error.into()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                CreateResult::Refused(error)
+            }
+            Err(error) => CreateResult::OutcomeUnknown(error),
         }
     }
 
     impl DirectoryPin {
-        fn folder(&self) -> &File {
-            self.chain.last().unwrap_or(&self.root.folder)
-        }
-
         pub fn revalidate(&self) -> io::Result<()> {
-            self.root.revalidate()?;
+            self.root_pin().revalidate()?;
             let mut parent = self.root.folder.as_ref();
-            for (name, held) in names(&self.relative)?.zip(self.chain.iter()) {
+            for (name, held) in names(self.relative())?.zip(self.chain.iter()) {
                 let reached = self.root.child(parent, name, Kind::Directory)?;
                 check(&reached, native::identity(held)?)?;
                 parent = held;
@@ -237,19 +328,25 @@ mod unix {
         pub fn source(&self, name: &OsStr, expected: Kind) -> io::Result<SourcePin> {
             leaf(name)?;
             self.revalidate()?;
-            let file = self.root.child(self.folder(), name, expected)?;
+            let file = self.root.child(self.held_folder(), name, expected)?;
             Ok(self.pin_child(name, expected, file))
         }
 
         /// Create exclusively and retain the actual new file even if its
         /// name changes before a separately authorized open.
-        pub fn create_file(&self, name: &OsStr) -> CreateResult<SourcePin> {
+        /// Consume the nonblocking guard once after verifying the held parent.
+        pub fn create_file_if(
+            &self,
+            name: &OsStr,
+            authorize: impl FnOnce() -> io::Result<()>,
+        ) -> CreateResult<SourcePin> {
             create_once(
                 name,
                 || self.revalidate(),
+                || authorize_file(self.check_new_file_access(), authorize),
                 || {
                     let file = openat(
-                        self.folder(),
+                        self.held_folder(),
                         name,
                         OFlags::RDONLY
                             | OFlags::CREATE
@@ -265,11 +362,23 @@ mod unix {
 
         /// mkdirat returns no handle. Report creation without attributing
         /// the new identity to a subsequent occupant of the name.
-        pub fn create_folder(&self, name: &OsStr) -> CreateResult<()> {
+        /// Consume the nonblocking guard once after verifying the held parent.
+        pub fn create_folder_if(
+            &self,
+            name: &OsStr,
+            authorize: impl FnOnce() -> io::Result<()>,
+        ) -> CreateResult<()> {
             create_once(
                 name,
                 || self.revalidate(),
-                || mkdirat(self.folder(), name, Mode::RWXU | Mode::RWXG | Mode::RWXO),
+                authorize,
+                || {
+                    mkdirat(
+                        self.held_folder(),
+                        name,
+                        Mode::RWXU | Mode::RWXG | Mode::RWXO,
+                    )
+                },
             )
         }
     }
@@ -278,7 +387,7 @@ mod unix {
         pub fn revalidate(&self) -> io::Result<()> {
             let name = self.relative.file_name().ok_or_else(not_child_names)?;
             let reached = self.parent.source(name, self.kind)?;
-            check(&reached.held, native::identity(&self.held)?)
+            check(reached.held_file(), native::identity(self.held_file())?)
         }
 
         /// For a separately authorized open, check the readable descriptor
@@ -289,7 +398,7 @@ mod unix {
             }
             self.revalidate()?;
             let name = self.relative.file_name().ok_or_else(not_child_names)?;
-            let parent = self.parent.folder().try_clone()?;
+            let parent = self.parent().held_folder().try_clone()?;
             let (file, identity) = native::open_file(&parent, name)?;
             check(&self.held, identity)?;
             ListedFile::new(
@@ -310,15 +419,76 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn new_file_rechecks_inheritance_before_consuming_authority() {
+        for kind in [
+            io::ErrorKind::Unsupported,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::Interrupted,
+        ] {
+            let mut inspections = [Ok(()), Err(kind.into())].into_iter();
+            let mut inspect = || file_access(inspections.next().expect("single recheck"));
+            inspect().expect("initial access");
+            let mut authorized = false;
+            let mut created = false;
+            let result = unix::create_once(
+                OsStr::new("note"),
+                || Ok(()),
+                || {
+                    unix::authorize_file(inspect(), || {
+                        authorized = true;
+                        Ok(())
+                    })
+                },
+                || {
+                    created = true;
+                    Ok(())
+                },
+            );
+            assert!(
+                matches!(result, CreateResult::Refused(error) if DirectoryPin::file_access_refused(&error))
+            );
+            assert!(!authorized && !created);
+        }
+    }
+
+    #[test]
     fn refusal_before_dispatch_skips_the_call() {
         let result = unix::create_once::<()>(
             OsStr::new("new"),
             || Err(io::ErrorKind::Interrupted.into()),
+            || panic!("stale parent must prevent authorization"),
             || panic!("stale parent must prevent dispatch"),
         );
         assert!(
             matches!(result, CreateResult::Refused(e) if e.kind() == io::ErrorKind::Interrupted)
         );
+    }
+
+    #[test]
+    fn creation_panics_keep_the_effect_boundary() {
+        let name = OsStr::new("note");
+        let denied = unix::create_once(name, || Ok(()), || panic!("guard"), || Ok(()));
+        assert!(matches!(denied, CreateResult::Refused(_)));
+        let uncertain = unix::create_once::<()>(name, || Ok(()), || Ok(()), || panic!("call"));
+        assert!(matches!(uncertain, CreateResult::OutcomeUnknown(_)));
+        let mut checked = false;
+        let result = unix::create_once(
+            name,
+            || {
+                assert!(!checked, "postcheck");
+                checked = true;
+                Ok(())
+            },
+            || Ok(()),
+            || Ok(()),
+        );
+        assert!(matches!(
+            result,
+            CreateResult::Applied {
+                location_unconfirmed: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -332,6 +502,7 @@ mod tests {
                     checks += 1;
                     Ok(())
                 },
+                || Ok(()),
                 || {
                     calls += 1;
                     Err(error)
@@ -363,6 +534,7 @@ mod tests {
                     }
                     Ok(())
                 },
+                || Ok(()),
                 || Ok(42),
             );
             let CreateResult::Applied {
@@ -443,45 +615,265 @@ mod tests {
 
 #[cfg(windows)]
 mod windows {
+    use super::super::{native, not_child_names};
     use super::*;
+    use pell_file_metadata::identity;
 
-    fn unsupported<T>() -> io::Result<T> {
-        Err(io::ErrorKind::Unsupported.into())
+    type Creation<T> = io::Result<io::Result<(T, Option<io::Error>)>>;
+
+    fn create_once<T, R>(
+        mut revalidate: impl FnMut() -> io::Result<()>,
+        authorize: impl FnOnce() -> io::Result<()>,
+        effect: impl FnOnce() -> Creation<T>,
+        retain: impl FnOnce(T, bool) -> R,
+    ) -> CreateResult<R> {
+        if let Err(error) = guarded(|| {
+            revalidate()?;
+            authorize()
+        }) {
+            return CreateResult::Refused(error);
+        }
+        let attempted = match guarded(|| Ok(effect())) {
+            Ok(value) => value,
+            Err(error) => return CreateResult::OutcomeUnknown(error),
+        };
+        match attempted {
+            Err(error) => CreateResult::Refused(error),
+            Ok(Err(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
+                CreateResult::Refused(error)
+            }
+            Ok(Err(error)) => CreateResult::OutcomeUnknown(error),
+            Ok(Ok((held, warning))) => {
+                // Check the parent even if verification of the created handle failed.
+                let parent_warning = guarded(revalidate).err();
+                CreateResult::Applied {
+                    result: retain(held, warning.is_none()),
+                    location_unconfirmed: warning.or(parent_warning),
+                }
+            }
+        }
+    }
+
+    fn same(expected: native::Identity, actual: native::Identity) -> io::Result<()> {
+        if actual != expected {
+            return Err(io::Error::other("the entry changed since review"));
+        }
+        Ok(())
     }
 
     impl Root {
         pub fn pin(&self) -> io::Result<RootPin> {
-            unsupported()
+            let folder = Folder::open_strict(&self.path)?;
+            same(self.identity, folder.identity()?)?;
+            Ok(RootPin {
+                root: self.clone(),
+                folder: Arc::new(folder),
+            })
         }
     }
+
     impl RootPin {
         pub fn revalidate(&self) -> io::Result<()> {
-            unsupported()
+            self.root.pin().map(drop)
         }
-        pub fn directory(&self, _: &Path) -> io::Result<DirectoryPin> {
-            unsupported()
+
+        pub fn directory(&self, relative: &Path) -> io::Result<DirectoryPin> {
+            self.revalidate()?;
+            let mut chain = Vec::new();
+            let mut spelling = PathBuf::new();
+            for component in relative.components() {
+                let std::path::Component::Normal(name) = component else {
+                    return Err(not_child_names());
+                };
+                let parent = chain.last().unwrap_or(self.folder.as_ref());
+                chain.push(parent.open_child(name)?);
+                spelling.push(name);
+            }
+            if spelling.as_os_str() != relative.as_os_str() {
+                return Err(not_child_names());
+            }
+            Ok(DirectoryPin {
+                root: self.clone(),
+                relative: spelling,
+                chain: chain.into(),
+            })
         }
     }
+
     impl DirectoryPin {
         pub fn revalidate(&self) -> io::Result<()> {
-            unsupported()
+            let fresh = self.root_pin().directory(self.relative())?;
+            for (held, reached) in self.chain.iter().zip(fresh.chain.iter()) {
+                same(held.identity()?, reached.identity()?)?;
+            }
+            Ok(())
         }
-        pub fn source(&self, _: &OsStr, _: Kind) -> io::Result<SourcePin> {
-            unsupported()
+
+        fn pin_child(&self, name: &OsStr, kind: Kind, file: File, verified: bool) -> SourcePin {
+            SourcePin {
+                verified,
+                parent: self.clone(),
+                held: Arc::new(file),
+                relative: self.relative.join(name),
+                kind,
+            }
         }
-        pub fn create_file(&self, _: &OsStr) -> CreateResult<SourcePin> {
-            CreateResult::Refused(io::ErrorKind::Unsupported.into())
+
+        pub fn source(&self, name: &OsStr, expected: Kind) -> io::Result<SourcePin> {
+            self.revalidate()?;
+            let parent = self.held_folder();
+            let file = match expected {
+                Kind::Directory => File::from(parent.open_child(name)?),
+                Kind::File => {
+                    let file = parent.open_file(name)?;
+                    if !parent.same_file_volume(&file)? || !Folder::single_link(&file)? {
+                        return Err(io::ErrorKind::Unsupported.into());
+                    }
+                    file
+                }
+                _ => return Err(io::ErrorKind::Unsupported.into()),
+            };
+            identity(&file)?;
+            Ok(self.pin_child(name, expected, file, true))
         }
-        pub fn create_folder(&self, _: &OsStr) -> CreateResult<()> {
-            CreateResult::Refused(io::ErrorKind::Unsupported.into())
+
+        /// Consume the nonblocking guard once after verifying the held parent.
+        pub fn create_file_if(
+            &self,
+            name: &OsStr,
+            authorize: impl FnOnce() -> io::Result<()>,
+        ) -> CreateResult<SourcePin> {
+            create_once(
+                || self.revalidate(),
+                authorize,
+                || self.held_folder().create_file(name),
+                |file, verified| self.pin_child(name, Kind::File, file, verified),
+            )
+        }
+
+        /// Consume the nonblocking guard once after verifying the held parent.
+        pub fn create_folder_if(
+            &self,
+            name: &OsStr,
+            authorize: impl FnOnce() -> io::Result<()>,
+        ) -> CreateResult<()> {
+            create_once(
+                || self.revalidate(),
+                authorize,
+                || self.held_folder().create_child(name),
+                |_, _| (),
+            )
         }
     }
+
     impl SourcePin {
         pub fn revalidate(&self) -> io::Result<()> {
-            unsupported()
+            // A later occupant cannot supply missing creation evidence.
+            if !self.verified {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let name = self.relative.file_name().ok_or_else(not_child_names)?;
+            let fresh = self.parent().source(name, self.kind)?;
+            same(identity(self.held_file())?, identity(fresh.held_file())?)
         }
+
         pub fn listed_file(&self) -> io::Result<ListedFile> {
-            unsupported()
+            if self.kind != Kind::File {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            self.revalidate()?;
+            ListedFile::new(
+                self.parent.root.root.clone(),
+                &self.relative,
+                self.parent.held_folder().try_clone()?,
+                self.held.try_clone()?,
+                identity(&self.held)?,
+            )
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use io::ErrorKind::{AlreadyExists, Interrupted, NotFound};
+
+        #[test]
+        fn only_a_call_collision_proves_refusal_after_dispatch() {
+            for kind in [AlreadyExists, Interrupted] {
+                let mut checks = 0;
+                let outcome = create_once(
+                    || {
+                        checks += 1;
+                        Ok(())
+                    },
+                    || Ok(()),
+                    || Ok(Err(kind.into())),
+                    |_: (), _| (),
+                );
+                assert_eq!(checks, 1);
+                match outcome {
+                    CreateResult::Refused(error) if kind == AlreadyExists => {
+                        assert_eq!(error.kind(), kind)
+                    }
+                    CreateResult::OutcomeUnknown(error) if kind == Interrupted => {
+                        assert_eq!(error.kind(), kind)
+                    }
+                    _ => panic!("incorrect classification"),
+                }
+            }
+        }
+
+        #[test]
+        fn creation_survives_either_or_both_postcheck_failures() {
+            for child_error in [None, Some(AlreadyExists), Some(Interrupted)] {
+                for parent_error in [None, Some(NotFound)] {
+                    let mut checks = 0;
+                    let outcome = create_once(
+                        || {
+                            checks += 1;
+                            if checks == 2
+                                && let Some(kind) = parent_error
+                            {
+                                return Err(kind.into());
+                            }
+                            Ok(())
+                        },
+                        || Ok(()),
+                        || Ok(Ok((42, child_error.map(io::Error::from)))),
+                        |held, verified| (held, verified),
+                    );
+                    let CreateResult::Applied {
+                        result,
+                        location_unconfirmed,
+                    } = outcome
+                    else {
+                        panic!("creation succeeded");
+                    };
+                    assert_eq!(checks, 2);
+                    assert_eq!(result, (42, child_error.is_none()));
+                    assert_eq!(
+                        location_unconfirmed.map(|e| e.kind()),
+                        child_error.or(parent_error)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn revoked_creation_is_terminal_before_dispatch() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().canonicalize()?;
+    let parent = Root::open(&path)?.pin()?.directory(Path::new(""))?;
+    let denied = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    assert!(
+        matches!(parent.create_file_if(OsStr::new("note"),denied),CreateResult::Refused(e) if e.kind()==io::ErrorKind::PermissionDenied)
+    );
+    assert!(
+        matches!(parent.create_folder_if(OsStr::new("notes"),denied),CreateResult::Refused(e) if e.kind()==io::ErrorKind::PermissionDenied)
+    );
+    assert_eq!(std::fs::read_dir(&path)?.count(), 0);
+    Ok(())
 }

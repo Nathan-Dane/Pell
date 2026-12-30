@@ -1891,9 +1891,10 @@ impl Host {
                         widths[index]
                     };
                     let room = title_room(width, icons, tab.active);
-                    let fitted = fit_title(name, folder, tabs[index].shared, room, |text| {
-                        title_width(window, text)
-                    });
+                    let (fitted, clipped) =
+                        fit_title(name, folder, tabs[index].shared, room, |text| {
+                            title_width(window, text)
+                        });
                     let label = tab.status.label(title);
                     let ink = if tab.active {
                         tab_ink(p, true)
@@ -1915,12 +1916,23 @@ impl Host {
                         .text_size(px(TAB_TITLE_SIZE))
                         .font_weight(TAB_TITLE_WEIGHT)
                         .text_color(gpui::rgb(ink))
-                        .when(state == HeaderState::Live, |el| {
-                            el.tooltip(move |_, cx| {
-                                let host = host.clone();
-                                cx.new(|_| TabHint { host, id }).into()
-                            })
-                        })
+                        .when(
+                            state == HeaderState::Live
+                                && (clipped || tab.status != shell::TabStatus::Clean),
+                            |el| {
+                                // The hover view from the previous fit must retire on reflow.
+                                el.child(
+                                    div()
+                                        .id(("tab-hint", usize::from(clipped)))
+                                        .absolute()
+                                        .inset_0()
+                                        .tooltip(move |_, cx| {
+                                            let host = host.clone();
+                                            cx.new(|_| TabHint { host, id, clipped }).into()
+                                        }),
+                                )
+                            },
+                        )
                         .when(icons, |el| {
                             el.child(
                                 div()
@@ -2230,28 +2242,32 @@ fn common_start(a: &str, b: &str) -> usize {
 
 /// Shorten a title to its room. A long folder gives way until only the start of
 /// its difference shows, then the name does. `shared` is where that starts.
+/// Return whether the filename itself lost any text.
 fn fit_title(
     name: &str,
     folder: &str,
     shared: usize,
     room: f32,
     measure: impl Fn(&str) -> f32,
-) -> String {
+) -> (String, bool) {
     let whole = measure(name);
     if whole + measure(folder) <= room {
-        return format!("{name}{folder}");
+        return (format!("{name}{folder}"), false);
     }
-    if folder.is_empty() {
-        return fit_name(name, room, measure);
-    }
-    let shared = shared.max(FOLDER_MARK.len());
-    let cue = graphemes(&folder[shared..])
-        .nth(FOLDER_CUE)
-        .map_or(folder.len(), |(at, _)| shared + at);
-    let least = measure(&format!("{}…", &folder[..cue])).min(room * FOLDER_SHARE);
-    let folder = fit_folder(folder, shared, least.max(room - whole), &measure);
+    let folder = if folder.is_empty() {
+        String::new()
+    } else {
+        let shared = shared.max(FOLDER_MARK.len());
+        let cue = graphemes(&folder[shared..])
+            .nth(FOLDER_CUE)
+            .map_or(folder.len(), |(at, _)| shared + at);
+        let least = measure(&format!("{}…", &folder[..cue])).min(room * FOLDER_SHARE);
+        fit_folder(folder, shared, least.max(room - whole), &measure)
+    };
     // The name takes what is left, so no gap opens before the folder.
-    fit_name(name, room - measure(&folder), &measure) + &folder
+    let fitted = fit_name(name, room - measure(&folder), &measure);
+    let clipped = fitted != name;
+    (fitted + &folder, clipped)
 }
 
 /// Keep the extension while it leaves room for some of the name.
@@ -2369,6 +2385,7 @@ fn tab_ink(p: Palette, active: bool) -> u32 {
 struct TabHint {
     host: WeakEntity<Host>,
     id: OpenId,
+    clipped: bool,
 }
 
 impl Render for TabHint {
@@ -2378,14 +2395,32 @@ impl Render for TabHint {
         };
         let host = host.read(cx);
         // A closed or replaced tab leaves nothing to describe.
-        let text = current_hint(&host.sessions, self.id);
+        let text = if self.clipped {
+            current_hint(&host.sessions, self.id)
+        } else {
+            current_details(&host.sessions, self.id).and_then(|details| tab_status_hint(&details))
+        };
         pointer_hint(host.desktop_palette(window), text, window, cx)
     }
 }
 
 fn current_hint(sessions: &WindowSessions, id: OpenId) -> Option<String> {
+    current_details(sessions, id).map(|details| tab_hint(&details))
+}
+
+fn current_details(sessions: &WindowSessions, id: OpenId) -> Option<FileDetails<'_>> {
     let (_, screen) = sessions.at(sessions.position(id)?)?;
-    screen.details().map(|details| tab_hint(&details))
+    screen.details()
+}
+
+fn tab_status_hint(details: &FileDetails<'_>) -> Option<String> {
+    if details.identity.modified {
+        Some(text::MODIFIED.to_owned())
+    } else {
+        details
+            .needs_confirmation()
+            .then(|| details.state().to_owned())
+    }
 }
 
 /// The full name, then the complete path or the lack of a saved destination.
@@ -2945,7 +2980,7 @@ mod tests {
                 .max()
                 .unwrap_or(0);
             let measure = |text: &str| 6. * text.chars().count() as f32;
-            let fitted = fit_title(name, folder, shared, room, measure);
+            let (fitted, _) = fit_title(name, folder, shared, room, measure);
             assert!(measure(&fitted) <= room, "{fitted} is wider than {room}");
             fitted.replace(std::path::MAIN_SEPARATOR, "/")
         })
@@ -2961,6 +2996,24 @@ mod tests {
         }
         assert_eq!(fit("x.md", [" · src"], 60.), ["x.md · src"]);
         assert_eq!(fit("Plan.md", [""], 42.), ["Plan.md"]);
+    }
+
+    #[test]
+    fn tab_hover_needs_a_shortened_name_even_when_the_folder_is_shortened() {
+        let measure = |text: &str| 6. * text.chars().count() as f32;
+        let name = "Survey.txt";
+        let fit = |width, icons| fit_title(name, "", 0, title_room(width, icons, true), measure);
+        assert_eq!(fit(113., false), (name.to_owned(), false));
+        assert!(fit(113., true).1);
+        assert!(fit(112., false).1);
+
+        let folder = " · alpha-project";
+        let (fitted, clipped) = fit_title(name, folder, 0, 110., measure);
+        assert!(fitted.starts_with(name) && fitted.ends_with('…'));
+        assert!(!clipped);
+        let (fitted, clipped) = fit_title(name, folder, 0, 68., measure);
+        assert!(!fitted.starts_with(name));
+        assert!(clipped);
     }
 
     #[test]
@@ -3582,11 +3635,13 @@ mod tests {
         let screen = untitled();
         let mut details = screen.details().expect("draft details");
         let draft = details.identity.name.clone();
+        assert_eq!(tab_status_hint(&details), None);
         assert_eq!(
             tab_hint(&details),
             format!("{draft}\n{}", text::NO_DESTINATION)
         );
         details.identity.modified = true;
+        assert_eq!(tab_status_hint(&details).as_deref(), Some(text::MODIFIED));
         let edited = text::tab_name(&draft, true);
         assert_eq!(
             tab_hint(&details),

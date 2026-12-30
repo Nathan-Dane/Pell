@@ -3,10 +3,10 @@ use pell_views::{
     icon::Icon,
     operations::OpenId,
     presentation::sidebar::{
-        ActiveState, BrowseError, Destination, EntryKind, FolderState, Move, Operation, Preview,
-        Reason, Row, Target,
+        ActiveState, BrowseError, Destination, EntryKind, FolderPage, FolderState, Move, Operation,
+        Preview, Reason, Row, Target,
     },
-    window::browser::{Browser, PlaceTarget, Reply, Work},
+    window::browser::{Browser, MoveWalk, PlaceTarget, Reply, Work},
 };
 use std::{
     collections::HashMap,
@@ -555,6 +555,131 @@ fn links_and_special_files_are_leaves_without_a_file() {
         browser.move_focus(Move::Into);
     }
     assert!(browser.next_work().is_none(), "nothing was followed");
+}
+
+#[test]
+fn path_actions_keep_native_names_relative_to_the_picked_folder() {
+    let disk = Disk::default();
+    let picked = Path::new("/Engadin");
+    let folder = "Field notes";
+    let file = "Blå & 100%.md";
+    disk.put(&[], &[(folder, FOLDER)]);
+    disk.put(
+        &[folder],
+        &[
+            (file, FILE),
+            ("Alias", EntryKind::Link),
+            ("Socket", EntryKind::Unavailable),
+        ],
+    );
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    let outer = target(&browser, folder);
+    let parent = browser
+        .path_target(Destination::Entry(outer))
+        .expect("folder target");
+    assert_eq!(
+        browser.listed_path(parent).expect("folder path").absolute(),
+        picked.join(folder)
+    );
+    assert!(browser.toggle(&outer));
+    settle(&mut browser);
+    let leaf = browser
+        .path_target(Destination::Entry(target(&browser, file)))
+        .expect("file target");
+    let relative = Path::new(folder).join(file);
+    let path = browser.listed_path(leaf).expect("file path");
+    assert_eq!(path.relative(), relative);
+    assert_eq!(path.absolute(), picked.join(&relative));
+
+    assert!(browser.enter(&outer));
+    settle(&mut browser);
+    assert!(browser.listed_path(leaf).is_none());
+    let leaf_here = browser
+        .path_target(Destination::Entry(target(&browser, file)))
+        .expect("nested file target");
+    assert_eq!(
+        browser
+            .listed_path(leaf_here)
+            .expect("same file")
+            .relative(),
+        relative
+    );
+    let current = browser.path_target(Destination::Current).expect("location");
+    assert_eq!(
+        browser
+            .listed_path(current)
+            .expect("location path")
+            .absolute(),
+        picked.join(folder)
+    );
+    let alias = browser
+        .path_target(Destination::Entry(target(&browser, "Alias")))
+        .expect("link target");
+    let alias = browser.listed_path(alias).expect("link path");
+    assert_eq!(alias.kind(), EntryKind::Link);
+    assert_eq!(alias.relative(), Path::new(folder).join("Alias"));
+    assert!(
+        browser
+            .path_target(Destination::Entry(target(&browser, "Socket")))
+            .is_none()
+    );
+    assert!(browser.back());
+    settle(&mut browser);
+    assert!(!browser.is_path_target(parent));
+    assert!(!browser.is_path_target(current));
+}
+
+#[test]
+fn path_actions_refuse_hidden_replaced_and_foreign_rows() {
+    let disk = Disk::default();
+    disk.put(&[], &[("Harbor.md", FILE), ("Lake.md", FILE)]);
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    let entry = target(&browser, "Harbor.md");
+    let path = browser
+        .path_target(Destination::Entry(entry))
+        .expect("path target");
+    let mut other = disk.browse();
+    settle(&mut other);
+    assert!(other.listed_path(path).is_none());
+
+    browser.set_filter("Lake");
+    settle(&mut browser);
+    assert!(browser.listed_path(path).is_none());
+    browser.set_filter("Harbor");
+    settle(&mut browser);
+    assert!(browser.listed_path(path).is_some());
+
+    disk.put(&[], &[("Harbor.md", EntryKind::Link), ("Lake.md", FILE)]);
+    browser.refresh();
+    settle(&mut browser);
+    assert!(browser.listed_path(path).is_none());
+    assert_eq!(row(&browser, "Harbor.md").kind, EntryKind::Link);
+}
+
+#[cfg(unix)]
+#[test]
+fn path_actions_keep_an_invalid_unicode_name_in_native_form() {
+    use std::os::unix::ffi::OsStringExt;
+    let disk = Disk::default();
+    let name = OsString::from_vec(b"note-\xff.md".to_vec());
+    disk.set(
+        &[],
+        Script::Entries(vec![FixtureEntry {
+            name: name.clone(),
+            kind: FILE,
+        }]),
+    );
+    let mut browser = disk.browse();
+    settle(&mut browser);
+    let entry = browser.row(0).expect("row").target;
+    let target = browser
+        .path_target(Destination::Entry(entry))
+        .expect("path target");
+    let path = browser.listed_path(target).expect("native path");
+    assert_eq!(path.relative().as_os_str(), name.as_os_str());
+    assert!(path.relative().to_str().is_none());
 }
 
 #[test]
@@ -1835,4 +1960,374 @@ fn dropping_over_links_and_unavailable_entries_uses_the_container_only() {
                 .is_err()
         );
     }
+}
+
+fn move_page(browser: &mut Browser, entry: Target, query: &str) -> (MoveWalk, FolderPage) {
+    let walk = browser.move_walk(entry, query).expect("listed source");
+    let reply = walk.next_page(|| false).expect("worker page");
+    let (walk, page) = browser.deliver_move_page(reply).expect("live page");
+    assert!(page.done);
+    (walk, page)
+}
+
+#[test]
+fn move_to_search_reaches_beyond_the_location_and_marks_the_source_parent() {
+    let (disk, mut browser) = engadin();
+    disk.put(&[], &[("Transport", FOLDER), ("Archive", FOLDER)]);
+    disk.put(&["Archive"], &[("Winter", FOLDER)]);
+    disk.put(&["Archive", "Winter"], &[]);
+    assert!(browser.enter(&target(&browser, "Transport")));
+    settle(&mut browser);
+    toggle(&mut browser, "Route");
+    settle(&mut browser);
+    let entry = target(&browser, "Pass.md");
+    let (mut walk, page) = move_page(&mut browser, entry, "");
+    let here: Vec<_> = page.rows.iter().filter(|row| row.here_now).collect();
+    assert_eq!(here.len(), 1);
+    assert_eq!(here[0].name, "Route");
+    let to = Destination::Folder(here[0].token);
+    assert_eq!(
+        browser.check_move(&mut walk, &Operation::Move { entry, to }),
+        Ok(Preview::Unchanged)
+    );
+    let root = &page.rows[0];
+    assert_eq!(root.depth, 0);
+    assert_eq!(
+        browser.check_move(
+            &mut walk,
+            &Operation::Move {
+                entry,
+                to: Destination::Folder(root.token)
+            }
+        ),
+        Ok(Preview::Ready)
+    );
+
+    let (mut search, page) = move_page(&mut browser, entry, " WIN ");
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].name, "Winter");
+    let to = Destination::Folder(page.rows[0].token);
+    let operation = Operation::Move { entry, to };
+    let (preview, folder) = browser
+        .resolve_move(&mut search, &operation)
+        .expect("checked destination");
+    assert_eq!(preview, Preview::Ready);
+    assert_eq!(
+        folder.components(),
+        [OsStr::new("Archive"), OsStr::new("Winter")]
+    );
+    assert_eq!(
+        browser.check_move(&mut walk, &operation),
+        Err(Reason::Stale)
+    );
+    assert_eq!(
+        browser.check_move(
+            &mut search,
+            &Operation::Move {
+                entry: target(&browser, "Timetable.csv"),
+                to
+            }
+        ),
+        Err(Reason::Stale)
+    );
+    for request in [
+        operation,
+        Operation::NewFile {
+            at: to,
+            name: "a".into(),
+        },
+        Operation::NewFolder {
+            at: to,
+            name: "b".into(),
+        },
+        Operation::CopyPath { item: to },
+        Operation::CopyRelativePath { item: to },
+        Operation::Reveal { item: to },
+    ] {
+        assert_eq!(browser.check(&request), Err(Reason::Stale));
+        if !matches!(request, Operation::Move { .. }) {
+            assert_eq!(
+                browser.check_move(&mut search, &request),
+                Err(Reason::Stale)
+            );
+        }
+    }
+}
+
+#[test]
+fn move_to_checks_unexpanded_cycles_and_cached_collisions() {
+    let (disk, mut browser) = engadin();
+    let entry = target(&browser, "Transport");
+    let (mut walk, page) = move_page(&mut browser, entry, "");
+    assert_eq!(page.rows.len(), 3);
+    for row in page.rows.iter().skip(1) {
+        let to = Destination::Folder(row.token);
+        assert_eq!(
+            browser.check_move(&mut walk, &Operation::Move { entry, to }),
+            Err(Reason::Cycle)
+        );
+    }
+    disk.put(&["Transport"], &[("lake.md", FILE)]);
+    toggle(&mut browser, "Transport");
+    settle(&mut browser);
+    toggle(&mut browser, "Transport");
+    let entry = target(&browser, "lake.md");
+    let (mut walk, page) = move_page(&mut browser, entry, "transport");
+    let to = Destination::Folder(page.rows[0].token);
+    assert_eq!(
+        browser.check_move(&mut walk, &Operation::Move { entry, to }),
+        Err(Reason::Exists)
+    );
+}
+
+#[test]
+fn move_to_retires_pages_and_tokens_even_when_the_source_key_survives() {
+    use pell_views::presentation::sidebar::FolderWalkError;
+    let (_, mut browser) = engadin();
+    let entry = target(&browser, "lake.md");
+    let (mut walk, page) = move_page(&mut browser, entry, "route");
+    let operation = Operation::Move {
+        entry,
+        to: Destination::Folder(page.rows[0].token),
+    };
+    let pending = || browser.move_walk(entry, "").expect("walk");
+    let reply = pending().next_page(|| false).expect("worker page");
+    let queued = pending();
+    browser.refresh();
+    assert!(matches!(
+        queued.next_page(|| false),
+        Err(FolderWalkError::Stale)
+    ));
+    assert!(matches!(
+        browser.deliver_move_page(reply),
+        Err(FolderWalkError::Stale)
+    ));
+    assert_eq!(
+        browser.check_move(&mut walk, &operation),
+        Err(Reason::Stale)
+    );
+    let during = browser
+        .move_walk(entry, "")
+        .expect("old rows")
+        .next_page(|| false)
+        .expect("page");
+    settle(&mut browser);
+    assert_eq!(target(&browser, "lake.md"), entry);
+    assert!(matches!(
+        browser.deliver_move_page(during),
+        Err(FolderWalkError::Stale)
+    ));
+
+    let (mut walk, page) = move_page(&mut browser, entry, "route");
+    let operation = Operation::Move {
+        entry,
+        to: Destination::Folder(page.rows[0].token),
+    };
+    let (_, other) = engadin();
+    assert_eq!(other.check_move(&mut walk, &operation), Err(Reason::Stale));
+    assert_eq!(
+        browser.check_move(&mut walk, &operation),
+        Ok(Preview::Ready)
+    );
+    assert!(browser.enter(&target(&browser, "Transport")));
+    assert!(browser.back());
+    assert_eq!(target(&browser, "lake.md"), entry);
+    assert_eq!(
+        browser.check_move(&mut walk, &operation),
+        Err(Reason::Stale)
+    );
+}
+
+#[test]
+fn hiding_the_move_source_retires_its_pending_page() {
+    let (_, mut browser) = engadin();
+    toggle(&mut browser, "Transport");
+    settle(&mut browser);
+    let entry = target(&browser, "Timetable.csv");
+    let reply = browser
+        .move_walk(entry, "")
+        .expect("visible")
+        .next_page(|| false)
+        .expect("page");
+    toggle(&mut browser, "Transport");
+    assert!(browser.move_walk(entry, "").is_err());
+    assert!(browser.deliver_move_page(reply).is_err());
+}
+
+#[test]
+fn native_move_request_requires_the_issuing_walk_and_a_change() {
+    let (_, mut browser) = engadin();
+    let entry = target(&browser, "lake.md");
+    let gesture = browser.move_gesture(entry).expect("gesture");
+    let (mut walk, page) = move_page(&mut browser, entry, "route");
+    let op = Operation::Move {
+        entry,
+        to: Destination::Folder(page.rows[0].token),
+    };
+    assert!(matches!(
+        browser.move_request(&gesture, &op, None),
+        Err(Reason::Stale)
+    ));
+    assert!(matches!(
+        browser.move_request(&gesture, &op, Some(&mut walk)),
+        Ok(Some(_))
+    ));
+    assert!(matches!(
+        browser.move_request(
+            &gesture,
+            &Operation::Move {
+                entry,
+                to: Destination::Current
+            },
+            None
+        ),
+        Ok(None)
+    ));
+    browser.refresh();
+    assert!(matches!(
+        browser.move_request(&gesture, &op, Some(&mut walk)),
+        Err(Reason::Stale)
+    ));
+}
+
+#[test]
+fn refresh_and_back_retire_direct_gestures_and_pending_pins() {
+    let (_, mut browser) = engadin();
+    for back in [false, true] {
+        let entry = target(&browser, "lake.md");
+        let gesture = browser.move_gesture(entry).expect("start");
+        let rename = Operation::Rename {
+            entry,
+            name: "ridge.md".into(),
+        };
+        let drag = Operation::Move {
+            entry,
+            to: Destination::Entry(target(&browser, "Transport")),
+        };
+        let work = browser
+            .move_request(&gesture, &rename, None)
+            .expect("fresh")
+            .expect("pin");
+        let completed = browser
+            .move_request(&gesture, &drag, None)
+            .expect("fresh drag")
+            .expect("pin")
+            .run();
+        if back {
+            assert!(browser.enter(&target(&browser, "Transport")));
+            assert!(browser.back());
+        } else {
+            browser.refresh();
+        }
+        settle(&mut browser);
+        assert_eq!(target(&browser, "lake.md"), entry);
+        assert!(!gesture.live());
+        for operation in [&rename, &drag] {
+            assert!(matches!(
+                browser.move_request(&gesture, operation, None),
+                Err(Reason::Stale)
+            ));
+        }
+        assert!(matches!(
+            browser.deliver_move_pin(completed),
+            Err(Reason::Stale)
+        ));
+        assert!(matches!(
+            browser.deliver_move_pin(work.run()),
+            Err(Reason::Stale)
+        ));
+    }
+}
+
+#[test]
+fn hover_expansion_preserves_the_drag_until_a_fresh_drop() {
+    let (disk, mut browser) = engadin();
+    let mut entries = many(600);
+    entries.extend(listed(&[("Route", FOLDER)]));
+    disk.set(&["Transport"], Script::Entries(entries));
+    let entry = target(&browser, "lake.md");
+    let gesture = browser.move_gesture(entry).expect("start drag");
+    let walk = browser.move_walk(entry, "").expect("chooser");
+    toggle(&mut browser, "Transport");
+    assert!(gesture.live());
+    assert!(matches!(
+        walk.next_page(|| false),
+        Err(pell_views::presentation::sidebar::FolderWalkError::Stale)
+    ));
+    assert!(step(&mut browser));
+    assert_eq!(row(&browser, "Transport").state, Some(FolderState::Loading));
+    assert!(gesture.live());
+    settle(&mut browser);
+    assert!(gesture.live());
+    let route = target(&browser, "Route");
+    let to = browser
+        .drop_destination(&route)
+        .expect("newly visible destination");
+    assert_eq!(to, Destination::Entry(route));
+    let drag = Operation::Move { entry, to };
+    let pin = |browser: &Browser| {
+        browser
+            .move_request(&gesture, &drag, None)
+            .expect("original drag")
+            .expect("pin")
+            .run()
+    };
+    let first = pin(&browser);
+    assert!(matches!(
+        browser.deliver_move_pin(first),
+        Err(Reason::Unsupported)
+    ));
+    let pending = pin(&browser);
+    toggle(&mut browser, "Transport");
+    assert!(gesture.live());
+    assert_eq!(browser.drop_destination(&route), None);
+    assert!(matches!(
+        browser.move_request(&gesture, &drag, None),
+        Err(Reason::Stale)
+    ));
+    assert!(matches!(
+        browser.deliver_move_pin(pending),
+        Err(Reason::Stale)
+    ));
+}
+
+#[test]
+fn retrying_a_source_ancestor_retires_nested_drags() {
+    let (_, mut browser) = engadin();
+    for folder in ["Transport", "Route"] {
+        toggle(&mut browser, folder);
+        settle(&mut browser);
+    }
+    let entry = target(&browser, "Pass.md");
+    let gesture = browser.move_gesture(entry).expect("drag");
+    let transport = target(&browser, "Transport");
+    assert!(browser.retry(&transport));
+    assert!(!gesture.live());
+    let during = browser.move_gesture(entry).expect("retained source");
+    settle(&mut browser);
+    assert_eq!(target(&browser, "Pass.md"), entry);
+    assert!(!during.live());
+}
+
+#[test]
+fn filtered_hover_preserves_the_visible_source_until_the_query_changes() {
+    let (_, mut browser) = engadin();
+    browser.set_filter("a");
+    settle(&mut browser);
+    let entry = target(&browser, "lake.md");
+    let gesture = browser.move_gesture(entry).expect("filtered drag");
+    toggle(&mut browser, "Transport");
+    settle(&mut browser);
+    let to = Destination::Entry(target(&browser, "Transport"));
+    let operation = Operation::Move { entry, to };
+    assert!(matches!(
+        browser.move_request(&gesture, &operation, None),
+        Ok(Some(_))
+    ));
+    browser.set_filter("lake");
+    assert!(!gesture.live());
+    assert!(matches!(
+        browser.move_request(&gesture, &operation, None),
+        Err(Reason::Stale)
+    ));
 }

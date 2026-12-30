@@ -1,6 +1,14 @@
 //! Shared native window lifecycle for the desktop and component gallery.
 mod accessibility;
 mod materials;
+mod quit;
+#[cfg(all(target_os = "macos", feature = "native-checks"))]
+#[doc(hidden)]
+pub use pell_appkit::test_quit_refused;
+#[cfg(all(target_os = "macos", feature = "native-checks"))]
+#[doc(hidden)]
+pub use quit::mac::send_test_quit;
+pub use quit::{CloseOrigin, CloseProgress, QuitHost};
 mod urls;
 pub use materials::{MaterialCapabilities, WindowMaterials, increased_contrast, reduced_motion};
 pub use urls::OpenEvents;
@@ -41,18 +49,27 @@ pub fn run_window<V: Render + 'static, B>(
         events.register(&application);
     }
     accessibility::install();
+    #[cfg(target_os = "macos")]
+    quit::mac::install();
     application.run(move |cx: &mut App| {
         let build = prepare(events);
         #[cfg(target_os = "macos")]
         materials::install_text_system(cx, text);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
-                cx.quit();
+                let quit: fn(&mut App) = |cx| cx.quit();
+                #[cfg(target_os = "macos")]
+                if quit::mac::closed(quit) {
+                    return;
+                }
+                quit(cx);
             }
         })
         .detach();
         let bounds = Bounds::centered(None, launch_size(accept_files), cx);
         let options = WindowOptions {
+            // The macOS close bridge distinguishes this class from GPUIPanel.
+            kind: gpui::WindowKind::Normal,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(430.), px(390.))),
             titlebar: Some(TitlebarOptions {
@@ -77,16 +94,17 @@ pub fn run_window<V: Render + 'static, B>(
 
 /// Veto native close synchronously. Run the decision outside the platform
 /// callback, against the live root of this window, even for a clean close.
-pub fn guard_close<V: Render + 'static>(
-    window: &Window,
-    cx: &Context<V>,
-    request: fn(&mut V, &mut Window, &mut Context<V>),
-) {
+pub fn guard_close<V: QuitHost>(window: &Window, cx: &Context<V>, request: quit::Request<V>) {
     let handle = window.window_handle().downcast::<V>().expect("window root");
+    #[cfg(target_os = "macos")]
+    quit::mac::register(handle, cx.to_async(), request);
+    #[cfg(not(target_os = "macos"))]
     window.on_window_should_close(cx, move |_, cx| {
         cx.spawn(async move |cx| {
             // A previous close may already have removed this window.
-            let _ = handle.update(cx, request);
+            let _ = handle.update(cx, |host, window, cx| {
+                request(host, window, cx, CloseOrigin::Window)
+            });
         })
         .detach();
         false

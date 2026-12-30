@@ -231,6 +231,75 @@ fn adapters(root: &Path, packages: &[Value]) -> Result<HashSet<String>> {
     Ok(adapters)
 }
 
+// A direct GPUI quit bypasses the window close walk on some platforms.
+// Keep the two lifetime exits together in Platform, including on macOS.
+fn quit_sites(dir: &Path) -> Result<()> {
+    use syn::visit::{self, Visit};
+    #[derive(Default)]
+    struct Calls {
+        closed: usize,
+        failed: usize,
+        total: usize,
+    }
+    impl<'ast> Visit<'ast> for Calls {
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            if !item.attrs.iter().any(|attr| attr.path().is_ident("test")) {
+                visit::visit_item_fn(self, item);
+            }
+        }
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            let before = self.total;
+            if call.method == "quit" {
+                self.total += 1;
+            }
+            visit::visit_expr_method_call(self, call);
+            if call.method == "on_window_closed" {
+                self.closed += self.total - before;
+            }
+        }
+        fn visit_expr_if(&mut self, branch: &'ast syn::ExprIf) {
+            self.visit_expr(&branch.cond);
+            let before = self.total;
+            self.visit_block(&branch.then_branch);
+            if let syn::Expr::Let(binding) = &*branch.cond
+                && let syn::Pat::TupleStruct(pattern) = binding.pat.as_ref()
+                && pattern.path.is_ident("Err")
+                && let syn::Expr::Await(task) = &*binding.expr
+                && let syn::Expr::Path(name) = &*task.base
+                && name.path.is_ident("opening")
+            {
+                self.failed += self.total - before;
+            }
+            if let Some((_, other)) = &branch.else_branch {
+                self.visit_expr(other);
+            }
+        }
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            quit_sites(&path)?;
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let source = fs::read_to_string(&path)?;
+            let lifecycle = path == Path::new("crates/platform/src/lib.rs");
+            if !lifecycle && !source.contains("quit") {
+                continue;
+            }
+            let mut calls = Calls::default();
+            calls.visit_file(&syn::parse_file(&source)?);
+            let expected = if lifecycle { (2, 1, 1) } else { (0, 0, 0) };
+            if (calls.total, calls.closed, calls.failed) != expected {
+                return Err(format!(
+                    "{}: only last-window removal and failed window opening may quit",
+                    path.display()
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn architecture() -> Result<()> {
     let output = cargo()
         .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
@@ -241,6 +310,14 @@ fn architecture() -> Result<()> {
     let metadata: Value = serde_json::from_slice(&output.stdout)?;
     boundary::portable(&fs::read_to_string("Cargo.lock")?)?;
     boundary::exports(Path::new("crates/actions/src"))?;
+    for root in [
+        "crates/platform/src",
+        "crates/ui/src",
+        "apps/desktop/src",
+        "apps/gallery/src",
+    ] {
+        quit_sites(Path::new(root))?;
+    }
     let root = fs::read_to_string("Cargo.toml")?.parse::<toml::Table>()?;
     let bridge_lints = bridge_lints(&root)?;
     let pins = &root["workspace"]["dependencies"];

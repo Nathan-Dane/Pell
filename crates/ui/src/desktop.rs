@@ -74,6 +74,8 @@ impl NativeState {
 #[derive(Default)]
 pub(super) struct Tabs {
     pub(super) checking: Option<super::close::Checking>,
+    /// From admission through the first poll, including synchronous Ready.
+    pub(super) starting_close: Option<super::close::StartingClose>,
     styles: styles::State,
     pub(super) byte_metrics: crate::content::ByteMetrics,
     pub(super) attention: frame::status::Attention,
@@ -467,7 +469,7 @@ impl Host {
         }
         match CloseRoute::new(self.window_empty(), || self.hold_file_work(cx)) {
             CloseRoute::Window => {
-                self.request_close(window, cx);
+                self.close_window(window, cx);
                 return;
             }
             CloseRoute::Held => {
@@ -2512,7 +2514,7 @@ pub(super) fn exercise_composing_close<T: gpui::EntityInputHandler>(
                         .expect("shortcut");
                     }
                     "window" => host
-                        .update_in(cx, Host::request_close)
+                        .update_in(cx, Host::close_window)
                         .expect("window close"),
                     _ => {
                         let position = cx
@@ -2616,7 +2618,7 @@ pub(super) fn exercise_composing_close<T: gpui::EntityInputHandler>(
                     assert!(Instant::now() < until, "cell edit must reach the document");
                     executor.timer(Duration::from_millis(20)).await;
                 }
-                host.update_in(cx, Host::request_close).expect("retry");
+                host.update_in(cx, Host::close_window).expect("retry");
             } else {
                 host.read_with(cx, |host, _| {
                     let Some(Screen::Example(p)) = host.sessions.active() else {
@@ -2628,7 +2630,7 @@ pub(super) fn exercise_composing_close<T: gpui::EntityInputHandler>(
                 })
                 .expect("note");
             }
-            host.update_in(cx, |host, _, cx| {
+            host.update_in(cx, |host, window, _| {
                 assert!(host.dialog.is_some());
                 assert!(
                     host.file_lifecycle
@@ -2639,7 +2641,7 @@ pub(super) fn exercise_composing_close<T: gpui::EntityInputHandler>(
                 );
                 done.set(true);
                 crate::native_pass(name);
-                cx.quit();
+                window.remove_window();
             })
             .expect("ordinary edit");
         })
@@ -2681,12 +2683,12 @@ pub(super) fn close_host_wakes_and_observes_occluded_controls(name: &'static str
                 }
                 if action == "deadline" {
                     executor.timer(Duration::from_millis(2300)).await;
-                    host.update_in(cx, |host, _, cx| {
+                    host.update_in(cx, |host, window, cx| {
                         assert!(!host.checking_close(cx));
                         assert!(host.dialog.is_some());
                         completed.set(true);
                         crate::native_pass(name);
-                        cx.quit();
+                        window.remove_window();
                     })
                     .expect("deadline");
                     return;
@@ -2777,6 +2779,60 @@ pub(super) fn close_host_wakes_and_observes_occluded_controls(name: &'static str
         view
     });
     assert!(done.get());
+}
+
+// A successful process exit alone would also pass when AppKit drops the edit.
+// Require the post-event question and unchanged bytes before the PASS marker.
+#[cfg(all(feature = "native-checks", target_os = "macos"))]
+pub(super) fn edited_quit_keeps_note(name: &'static str) {
+    use pell_views::presentation::files::Files;
+    use std::{fs, time::Duration};
+
+    let path = std::env::current_dir()
+        .expect("fixture directory")
+        .join("note.txt");
+    assert_eq!(fs::read(&path).expect("fixture"), b"original");
+    let files = Files::native(&[]);
+    let mut sessions = WindowSessions::new(files.open(path.clone()).expect("note").into());
+    let Some(Screen::Example(note)) = sessions.active_mut() else {
+        panic!("editor")
+    };
+    note.insert_source(&note.source_input().expect("input"), None, "x")
+        .expect("edit");
+    let title = "Edited quit";
+    pell_platform::run(title, move |window, cx| {
+        let view = crate::build_host(title, sessions, Some((files, None)), None)(window, cx);
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |host, cx| {
+            assert!(pell_platform::send_test_quit());
+            for _ in 0..150 {
+                executor.timer(Duration::from_millis(20)).await;
+                if host
+                    .read_with(cx, |host, _| host.dialog.is_some())
+                    .expect("still open")
+                    && pell_platform::test_quit_refused()
+                {
+                    assert_eq!(fs::read(&path).expect("note"), b"original");
+                    host.update_in(cx, |host, window, _| {
+                        assert!(
+                            host.file_lifecycle
+                                .decision()
+                                .expect("question")
+                                .request()
+                                .has_edits()
+                        );
+                        crate::native_pass(name);
+                        window.remove_window();
+                    })
+                    .expect("question");
+                    return;
+                }
+            }
+            panic!("quit did not ask about the edit");
+        })
+        .detach();
+        view
+    });
 }
 
 #[cfg(test)]

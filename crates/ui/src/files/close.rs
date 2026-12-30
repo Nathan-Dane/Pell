@@ -136,6 +136,113 @@ fn close_checks_the_front_note_even_with_an_earlier_comparison_in_flight() {
 }
 
 #[test]
+fn window_quit_abandons_a_slow_open_and_still_reviews_edits() {
+    use pell_views::operations::{FileKind, PickerCompletion};
+    for edited in [false, true] {
+        let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
+        if edited {
+            edit(editor(&mut sessions));
+        }
+        let mut flow = FileLifecycle::default();
+        flow.open_menu();
+        let source = sessions.file_source();
+        let picker = flow.start_picker(FileKind::Open, source).expect("picker");
+        let Some(PickerCompletion::Job(job)) =
+            flow.picked(picker, source, Ok::<_, ()>(Some("note".into())))
+        else {
+            panic!("open job")
+        };
+        let _work = sessions.start_open(&mut flow, job).expect("accepted read");
+        assert!(sessions.opening());
+        checked_close(&mut sessions, CloseScope::Window);
+        assert!(!sessions.opening());
+        if edited {
+            assert!(prompt(&mut sessions).request().has_edits());
+        } else {
+            assert_eq!(sessions.finish_close(), CloseStep::Window);
+        }
+    }
+}
+
+#[test]
+fn abort_after_ready_releases_only_the_new_walk_and_allows_retry() {
+    let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    edit(editor(&mut sessions));
+    checked_close(&mut sessions, CloseScope::Window);
+    let owner = sessions.active_id().expect("note");
+    assert_eq!(sessions.close_origin(), Some(owner));
+    crate::close::abort_quit_check(&mut sessions, &mut None, false);
+    assert_eq!(sessions.close_origin(), Some(owner));
+    crate::close::abort_quit_check(&mut sessions, &mut None, true);
+    assert_eq!(sessions.close_origin(), None);
+    checked_close(&mut sessions, CloseScope::Window);
+    assert!(prompt(&mut sessions).request().has_edits());
+}
+
+#[test]
+fn abort_after_dialog_insertion_allows_retry_and_cancel() {
+    use crate::close::StartingClose;
+    let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    edit(editor(&mut sessions));
+    let mut flow = FileLifecycle::default();
+    checked_close(&mut sessions, CloseScope::Window);
+    let mut start = StartingClose::default();
+    let mut dialog = None;
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dialog = Some(start.install(&mut flow, prompt(&mut sessions)));
+        panic!("focus after insertion");
+    }));
+    assert!(failure.is_err() && dialog.is_some() && flow.decision().is_some());
+    start.retire(&mut flow, &mut dialog, |id| *id);
+    crate::close::abort_quit_check(&mut sessions, &mut None, true);
+    assert!(dialog.is_none() && flow.decision().is_none());
+
+    checked_close(&mut sessions, CloseScope::Window);
+    let retry = prompt(&mut sessions);
+    let request = retry.request();
+    assert!(request.has_edits());
+    flow.set_decision(retry);
+    dialog = Some(request.id());
+    // An unrelated abort cannot remove a question it did not install.
+    start.retire(&mut flow, &mut dialog, |id| *id);
+    assert_eq!(dialog, Some(request.id()));
+    assert!(matches!(
+        flow.answer_leave(&mut sessions, request, CloseAnswer::Cancel),
+        Some(Transition::Stay)
+    ));
+    assert!(flow.decision().is_none() && sessions.close_origin().is_none());
+    assert_eq!(
+        editor(&mut sessions).source_input().expect("text").text,
+        "x"
+    );
+}
+
+#[test]
+fn aborted_quit_rejects_late_reads_even_before_the_host_installs_its_check() {
+    let _guard = READS.lock().expect("readers");
+    let (dir, front, _) = notes();
+    let files = Files::native(&[]);
+    for installed in [false, true] {
+        let mut sessions = WindowSessions::new(files.open(front.clone()).expect("front").into());
+        let now = Instant::now();
+        let pending = Checking::begin(&mut sessions, CloseScope::Window, now).expect("check");
+        let check = pending.check;
+        let ClosePoll::Work(read) = sessions.poll_close_check(check, now) else {
+            panic!("read")
+        };
+        let mut slot = installed.then_some(pending);
+        crate::close::abort_quit_check(&mut sessions, &mut slot, true);
+        assert!(slot.is_none() && !sessions.checking_close());
+        assert!(!sessions.deliver_close_check(read.execute(files), now));
+        assert!(matches!(
+            sessions.poll_close_check(check, now),
+            ClosePoll::Stale
+        ));
+    }
+    fs::remove_dir_all(dir).expect("remove fixtures");
+}
+
+#[test]
 fn close_survives_idle_frames_focus_loss_and_a_new_reading_position() {
     use pell_views::presentation::{Affinity, Anchor};
     let _guard = READS.lock().expect("readers");
@@ -580,9 +687,9 @@ mod native {
             let mut host =
                 crate::build_host(title, sessions, Some((files, None)), None)(window, cx);
             check(&mut host, window, cx, &path);
-            window.defer(cx, move |_, cx| {
+            window.defer(cx, move |window, _| {
                 done.set(true);
-                cx.quit();
+                window.remove_window();
             });
             host
         });

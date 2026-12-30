@@ -17,7 +17,7 @@ use gpui::{
 use pell_design::appearance::SurfaceRole;
 use pell_views::operations::{
     CloseCheck, ClosePoll, CloseRefusal, CloseReply, CloseScope, CloseWork, Continuation, Decision,
-    FileCommand, FileKind, FilePhase, OpenId, Transition,
+    FileCommand, FileKind, FileLifecycle, FilePhase, OpenId, Transition,
 };
 use pell_views::presentation::{
     CloseAnswer, CloseRequest,
@@ -427,6 +427,83 @@ pub(crate) fn checked_close(sessions: &mut WindowSessions, scope: CloseScope) {
     }
 }
 
+#[derive(Default)]
+pub(super) struct StartingClose {
+    question: Option<u64>,
+}
+
+impl StartingClose {
+    pub(super) fn install(&mut self, flow: &mut FileLifecycle, decision: Decision) -> u64 {
+        let id = decision.request().id();
+        self.question = Some(id);
+        flow.set_decision(decision);
+        id
+    }
+
+    // Focus or layout can panic between installing the decision and
+    // presenting the dialog. Retire only the pieces owned by this walk.
+    pub(super) fn retire<D>(
+        &self,
+        flow: &mut FileLifecycle,
+        dialog: &mut Option<D>,
+        opening_id: impl FnOnce(&D) -> u64,
+    ) {
+        let Some(id) = self.question else { return };
+        if flow
+            .decision()
+            .is_some_and(|decision| decision.request().id() == id)
+        {
+            let _ = flow.take_decision();
+        }
+        if dialog.as_ref().map(opening_id) == Some(id) {
+            *dialog = None;
+        }
+    }
+}
+
+// Ready consumes the check before retiring input. Only an admitted first
+// poll can have created a new walk in this update. Leave earlier questions alone.
+pub(super) fn abort_quit_check(
+    sessions: &mut WindowSessions,
+    slot: &mut Option<Checking>,
+    starting: bool,
+) {
+    let pending = slot.take();
+    if starting && !sessions.checking_close() {
+        let _ = sessions.cancel_close();
+    } else {
+        sessions.cancel_close_check();
+    }
+    drop(pending);
+}
+
+impl pell_platform::QuitHost for Host {
+    type Check = CloseCheck;
+
+    fn poll_quit(&mut self, check: CloseCheck, cx: &mut Context<Self>) -> bool {
+        self.owns_check(check) && self.checking_close(cx)
+    }
+
+    fn abort_quit(&mut self, cx: &mut Context<Self>) {
+        let start = self.tabs.starting_close.take();
+        let starting = start.is_some();
+        if let Some(start) = start {
+            start.retire(&mut self.file_lifecycle, &mut self.dialog, |dialog| {
+                dialog.opening_id
+            });
+        }
+        abort_quit_check(&mut self.sessions, &mut self.tabs.checking, starting);
+        self.file_failure = Some(labels::CLOSE_STOPPED);
+        cx.notify();
+    }
+
+    fn stop_quit(&mut self, check: CloseCheck, cx: &mut Context<Self>) {
+        if self.owns_check(check) {
+            self.stop_for_input(cx);
+        }
+    }
+}
+
 impl Host {
     pub(super) fn checking_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.tabs.checking.is_some() && !self.sessions.checking_close() {
@@ -473,6 +550,7 @@ impl Host {
                 return;
             }
         };
+        self.tabs.starting_close = Some(StartingClose::default());
         let check = pending.check;
         // Arm both clocks before dispatch. Neither waits for a reader slot.
         pending._wake = Some([pending.notice_at, check.deadline()].map(|at| {
@@ -504,6 +582,7 @@ impl Host {
         self.tabs.checking = Some(pending);
         self.observe_draft_close(cx);
         self.poll_close(check, window, cx);
+        self.tabs.starting_close = None;
     }
 
     pub(super) fn owns_check(&self, check: CloseCheck) -> bool {
@@ -628,15 +707,36 @@ impl Host {
         self.commit_table_input(window, cx)
     }
 
-    pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.checking_close(cx) || self.dismiss_settings(window, cx) {
-            return;
+    pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_close(window, cx, pell_platform::CloseOrigin::Window);
+    }
+
+    pub(super) fn request_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        origin: pell_platform::CloseOrigin,
+    ) -> pell_platform::CloseProgress<CloseCheck> {
+        use pell_platform::CloseProgress::*;
+        if self.checking_close(cx) {
+            return Checking(self.tabs.checking.as_ref().expect("live check").check);
+        }
+        if let Some(result) = self.dismiss_settings(window, cx, origin) {
+            if matches!(result, Stopped) && origin == pell_platform::CloseOrigin::Quit {
+                self.file_failure = Some(labels::CLOSE_STOPPED);
+                cx.notify();
+            }
+            return result;
         }
         if self.commit_before_close(window, cx) {
-            return;
+            return Stopped;
         }
-        if self.defer_style_close() {
-            return;
+        if self.defer_style_close(origin) {
+            if origin == pell_platform::CloseOrigin::Quit {
+                self.file_failure = Some(labels::CLOSE_STOPPED);
+                cx.notify();
+            }
+            return Stopped;
         }
         self.sessions.yield_focus();
         if self.file_in_flight() {
@@ -644,23 +744,27 @@ impl Host {
                 self.file_failure = Some(labels::SAVE_BUSY);
                 cx.notify();
             }
-            return;
+            return Stopped;
         }
         if self.panel.is_some() {
             self.cancel_panel(window, cx);
-            return;
+            return Dismissed;
         }
         if self.dialog.is_some() {
             self.request_leave(Continuation::Close, None, window, cx);
-            return;
+            return Stopped;
         }
         // Like a mounted comparison, a parked one is settled before leaving.
         if let Some(id) = self.sessions.pending_review() {
             self.switch_tab(id, window, cx);
-            return;
+            return Stopped;
         }
         self.leave_sheet(window, cx);
         self.start_close_check(CloseScope::Window, window, cx);
+        self.tabs
+            .checking
+            .as_ref()
+            .map_or(Stopped, |pending| Checking(pending.check))
     }
 
     pub(super) fn request_leave(
@@ -719,8 +823,13 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         self.tab_navigation = window.last_input_was_keyboard();
-        let opening_id = decision.request().id();
-        self.file_lifecycle.set_decision(decision);
+        let opening_id = if let Some(start) = &mut self.tabs.starting_close {
+            start.install(&mut self.file_lifecycle, decision)
+        } else {
+            let id = decision.request().id();
+            self.file_lifecycle.set_decision(decision);
+            id
+        };
         let dialog = self.dialog.insert(Dialog {
             opening_id,
             #[cfg(target_os = "macos")]

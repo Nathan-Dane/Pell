@@ -8,9 +8,17 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+native-checks = ["pell-appkit/native-checks"]
+
 [[test]]
 name = "gpui_focus"
 path = "appkit/gpui_focus.rs"
+harness = false
+
+[[test]]
+name = "gpui_quit"
+path = "appkit/gpui_quit.rs"
 harness = false
 
 [dependencies]

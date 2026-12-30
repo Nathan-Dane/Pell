@@ -676,6 +676,31 @@ missing originals and incomparable files with real files. Run
 `cargo test --locked -p pell-storage --lib save`.
 Use disposable paths and compare exact bytes on success and refusal.
 
+## Check macOS quit
+
+Follow the [AppKit delegate and timer](../crates/platform/appkit/quit.m)
+through the [quit attempt](../crates/platform/src/quit.rs) to
+[the window close walk](../crates/ui/src/close.rs). Verify that a cancelled
+check cannot restart, and that only removal permits a positive reply.
+Check both native window delegate wrappers, including ordinary close during
+a borrowed update. A detached Open is abandoned by the window close walk.
+An existing tab check keeps its scope and cannot start another walk.
+Run `cargo test --locked -p pell-platform --lib quit::` on any system.
+On macOS run `cargo test --locked -p pell-appkit --lib quit` for the
+stand-ins and `cargo test --locked -p pell-platform --test gpui_quit`
+for installation on the pinned backend in its own process. Add
+`--features native-checks` for explicit before and after method inspection.
+Neither test sends a quit event. The [edited-note native check](../crates/ui/src/desktop.rs)
+requires an isolated test bundle and a synthetic file. Require its PASS
+marker, since premature termination can also exit successfully.
+
+For a refusal, trace the live window, No reply and return from the enclosing
+Apple event send or `terminate:` before the default-mode timer releases the
+guard. Check overlapping `terminate:` and Apple events separately. Neither may
+discard the edit or replay a quit. Check that a later quit asks again. If the
+last window closes during the refusal, expect one deferred quit after release
+and an unguarded request that terminates immediately.
+
 ## Read and change settings
 
 Start at the [desktop profile](../apps/desktop/src/profile.rs) for location

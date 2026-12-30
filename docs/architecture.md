@@ -32,7 +32,7 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 | views | Portable pane state, presentation, intent routing, file lifecycle, the folder each window browses and what tools, file types and icons mean |
 | design, ui | Portable tokens and placement rules in design, GPUI composition, controls and icon shapes in the kit |
 | platform | Activation, window geometry and native capabilities |
-| appkit | macOS accessibility focus forwarding for native windows and panels |
+| appkit | macOS accessibility focus forwarding and application termination |
 | windows-caption, clipboard | Isolated native caption and plain-text clipboard bridges |
 | apps/desktop, apps/gallery | Product composition and isolated production control examples |
 | formats/core, families, adapters | Format identity, shared semantics and dialect defaults |
@@ -827,9 +827,40 @@ features. The layout crate is reserved for configurable island layout.
 Before the application runs, Platform asks the AppKit bridge to add
 `accessibilityFocusedUIElement` to GPUIWindow and GPUIPanel on the main thread.
 The content view hosts the accessibility adapter. When it returns no focused
-element or the view is missing, the superclass answers. The bridge never
-replaces a method defined by GPUI. Installation failures go to stderr and
-startup continues.
+element or the view is missing, the superclass answers. Focus installation
+never replaces a GPUI method. Installation failures go to stderr and startup
+continues.
+
+On macOS the [quit bridge](../crates/platform/appkit/quit.m) also installs
+the delegate decision and application termination methods before launch.
+Failure stops startup. The sole exception to leaving GPUI methods intact is
+`windowShouldClose:` on GPUIWindow and GPUIPanel. Each class must define its
+own method. The wrapper forwards unguarded requests to the saved implementation.
+The one guarded desktop window is a normal GPUIWindow. Its native close always
+returns No and queues the ordinary close outside the GPUI borrow. Repeated
+requests coalesce and a pending quit supersedes queued work. This avoids
+GPUI accepting a close when it cannot borrow the app. Windows still uses
+GPUI's callback and a reentrant close during a borrow remains unverified.
+
+A main run loop timer drives one pending request while
+nested termination is suppressed. [Platform](../crates/platform/src/quit.rs)
+tracks the guarded window and the host's close check. It releases the registry
+before updating GPUI and answers Yes only after observing window removal and
+confirming the app is free. The timer stops and clears its pending request
+before replying outside GPUI. The [host](../crates/ui/src/close.rs) uses the
+ordinary window close walk. Quit can dismiss a menu or Settings and try again,
+but never restarts a cancelled check or defers a close behind a preference
+write. The two-second file check keeps its own deadline. At 2.5 seconds the
+guard must reach the host to stop its own check before replying No. If the
+answer is No, the guard continues to suppress termination while AppKit
+unwinds. A one-shot timer in default mode releases the guard only after
+all forwarded `terminate:` calls return. If the timer cannot run, termination
+stays blocked. Ordinary window close remains available during this interval.
+After release, Platform activates the app or runs the deferred last-window
+quit once, including when the window closed after No.
+
+A host panic is caught inside the update so GPUI can restore
+the window and entity. An unwind escaping the update is fatal.
 
 Platform owns window lifetime, caption constraints, geometry and native
 capabilities. Each desktop and gallery host owns one `WindowMaterials`. On macOS

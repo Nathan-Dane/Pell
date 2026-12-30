@@ -178,6 +178,16 @@ impl Profile {
         }
     }
 
+    fn close_for(&mut self, shown: Shown, origin: pell_platform::CloseOrigin) -> Close {
+        let held = self.close;
+        let result = self.request_close(shown);
+        if origin == pell_platform::CloseOrigin::Quit {
+            // A quit cannot leave its own hold or cancel a previous window close.
+            self.close = held;
+        }
+        result
+    }
+
     /// Only a write is worth waiting for. Repeated requests stay one close.
     fn request_close(&mut self, shown: Shown) -> Close {
         if shown == Shown::Open {
@@ -249,7 +259,7 @@ impl Host {
                 host.sync_settings(p, true, window, cx);
                 cx.notify();
                 if settled == Settled::Close {
-                    host.request_close(window, cx);
+                    host.close_window(window, cx);
                 }
             });
         })
@@ -418,24 +428,29 @@ impl Host {
         cx.notify();
     }
 
-    /// Whether Settings takes this window close.
-    pub(super) fn dismiss_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Distinguish a dismissed panel from a write that would hold the close.
+    pub(super) fn dismiss_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        origin: pell_platform::CloseOrigin,
+    ) -> Option<pell_platform::CloseProgress<pell_views::operations::CloseCheck>> {
         let shown = self.settings_shown(cx);
-        match self.profile.request_close(shown) {
+        match self.profile.close_for(shown, origin) {
             Close::Dialog => {
                 if let Some(dialog) = &self.profile.dialog {
                     dialog
                         .panel
                         .update(cx, |panel, cx| panel.dismiss(window, cx));
                 }
-                true
+                Some(pell_platform::CloseProgress::Dismissed)
             }
-            Close::Hold => true,
+            Close::Hold => Some(pell_platform::CloseProgress::Stopped),
             Close::Retire => {
                 self.retire_settings(window, cx);
-                false
+                None
             }
-            Close::Window => false,
+            Close::Window => None,
         }
     }
 
@@ -646,6 +661,23 @@ mod tests {
         profile
             .proposal(profile.revision, light())
             .expect("editable profile")
+    }
+
+    #[test]
+    fn quit_during_a_settings_write_never_adds_a_held_close() {
+        use pell_platform::CloseOrigin;
+        let disk = Disk::new("quit", DARK);
+        let mut profile = disk.profile();
+        let job = change(&profile);
+        let (revision, result) = disk.run(&mut profile, job);
+        assert_eq!(
+            profile.close_for(Shown::Leaving, CloseOrigin::Quit),
+            Close::Hold
+        );
+        assert_eq!(
+            profile.finish(revision, result, Shown::Gone),
+            Some(Settled::Stay)
+        );
     }
 
     #[test]

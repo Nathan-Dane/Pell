@@ -238,6 +238,11 @@ impl Default for Sidebar {
 }
 
 impl Sidebar {
+    // A stationary pointer can still be over the row behind the menu.
+    fn show_hints(&self, live: bool) -> bool {
+        live && self.popup.is_none()
+    }
+
     pub(super) fn begin_path_feedback(&mut self) -> u64 {
         self.path_feedback += 1;
         self.path_warning = None;
@@ -996,7 +1001,7 @@ impl Host {
         let inset = (target.left + BUTTON_BORDER, target.top + BUTTON_BORDER);
         let label = tool.label;
         self.sidebar_control(face, tool.slot, live, cx, tool.activate)
-            .when(live && tool.slot != BROWSE, |el| {
+            .when(self.sidebar.show_hints(live) && tool.slot != BROWSE, |el| {
                 el.tooltip(move |_, cx| cx.new(|_| Hint(p, label.clone())).into())
             })
             .child(within(div(), icon, inset).child(lead(tool.icon, p.ink)))
@@ -1072,13 +1077,15 @@ impl Host {
                                 );
                             }
                         }))
-                        .child(
-                            div()
-                                .id(("location-hint", usize::from(clipped)))
-                                .absolute()
-                                .inset_0()
-                                .tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone())).into()),
-                        )
+                        .when(self.sidebar.show_hints(live), |el| {
+                            el.child(
+                                div()
+                                    .id(("location-hint", usize::from(clipped)))
+                                    .absolute()
+                                    .inset_0()
+                                    .tooltip(move |_, cx| cx.new(|_| Hint(p, hint.clone())).into()),
+                            )
+                        })
                 })
                 .child(label),
         );
@@ -1374,6 +1381,17 @@ mod tests {
         let mut sidebar = Sidebar::default();
         sidebar.settle(true, false);
         sidebar
+    }
+
+    #[test]
+    fn filename_hints_stay_out_of_open_menus() {
+        let mut sidebar = Sidebar::default();
+        assert!(sidebar.show_hints(true));
+        sidebar.show_popup(popup::Popup::at_origin());
+        assert!(!sidebar.show_hints(true));
+        sidebar.popup = None;
+        assert!(sidebar.show_hints(true));
+        assert!(!sidebar.show_hints(false));
     }
 
     #[test]

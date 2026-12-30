@@ -1405,7 +1405,8 @@ impl Host {
         } else {
             FontWeight::NORMAL
         };
-        let clipped = live
+        let hints = self.sidebar.show_hints(live);
+        let clipped = hints
             && name_clipped(
                 window,
                 &label,
@@ -1446,7 +1447,7 @@ impl Host {
         });
         let target = within(div().id("folder-target"), place.target, origin)
             .rounded(px(ROW_RADIUS))
-            .when(live, |el| {
+            .when(hints, |el| {
                 el.children(row_hint(&label, detail, clipped).map(|hint| {
                     div()
                         .id(("folder-hint", usize::from(clipped)))
@@ -1496,7 +1497,9 @@ impl Host {
                 .opacity(if shown { 1. } else { 0. })
                 .group_hover(ROW, |style| style.opacity(1.))
                 .hover(move |style| style.opacity(1.).bg(surfaces::color(options_hover)))
-                .tooltip(move |_, cx| cx.new(|_| Hint(p, label.into())).into())
+                .when(hints, |el| {
+                    el.tooltip(move |_, cx| cx.new(|_| Hint(p, label.into())).into())
+                })
                 .child(lead(Tool::FolderOptions.icon(), secondary));
             let press = modal::Target::FolderOptions(epoch, entry.key());
             self.guarded_row(button, press, cx, move |host, window, cx| {

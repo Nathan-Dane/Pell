@@ -34,7 +34,6 @@ use pell_views::window::browser::PathTarget;
 use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PathAction {
@@ -117,6 +116,27 @@ fn copy_path_text(path: &Path) -> Option<String> {
         return ordinary.to_str().map(str::to_owned);
     }
     path.to_str().map(str::to_owned)
+}
+
+fn reveal_missing(path: &Path, name: &str) -> String {
+    let Some(parent) = path.parent() else {
+        return text::reveal_failed(name);
+    };
+    let label = CloseRequest::native_label(parent.file_name().unwrap_or(parent.as_os_str()));
+    text::reveal_missing(name, &label)
+}
+
+#[test]
+fn path_reveal_names_the_items_actual_parent() {
+    let deeper = Path::new("Field notes").join("Harbor");
+    assert_eq!(
+        reveal_missing(&deeper.join("Tides.md"), "Tides.md"),
+        "Tides.md is no longer in Harbor. Refresh Files."
+    );
+    assert_eq!(
+        reveal_missing(&deeper, "Harbor"),
+        "Harbor is no longer in Field notes. Refresh Files."
+    );
 }
 
 #[test]
@@ -1268,28 +1288,6 @@ impl Host {
         }
     }
 
-    fn path_warning(&mut self, warning: frame::FileNotice) {
-        self.clear_path_warning();
-        let message = warning.full();
-        if self.file_notice.as_ref().is_some() {
-            self.sidebar.path_news = Some(message);
-        } else {
-            self.sidebar.path_warning = Some(message);
-            self.file_notice.replace(Some(warning));
-        }
-    }
-
-    fn clear_path_warning(&mut self) {
-        if let Some(message) = self.sidebar.path_warning.take()
-            && self
-                .file_notice
-                .as_ref()
-                .is_some_and(|warning| warning.full() == message)
-        {
-            self.file_notice.replace(None);
-        }
-    }
-
     pub(super) fn run_path_action(
         &mut self,
         target: PathTarget,
@@ -1305,22 +1303,21 @@ impl Host {
         if !action.available(listed.kind(), clipboard.is_some()) {
             return;
         }
-        let location = (action == PathAction::Reveal)
-            .then(|| browser.location())
-            .flatten();
-        self.clear_path_warning();
-        self.sidebar.path_news = None;
+        if action != PathAction::Reveal && !crate::sidebar::path_copy_current(browser, target) {
+            return;
+        }
+        let feedback = self.sidebar.begin_path_feedback();
         if action == PathAction::Reveal {
             let path = listed.absolute();
             #[cfg(windows)]
             let path = ordinary_windows_path(&path).unwrap_or(path);
             let name = CloseRequest::native_label(path.file_name().unwrap_or(path.as_os_str()));
             if self.sidebar.path_reveal || path.to_str().is_none() || path.parent().is_none() {
-                self.path_warning(frame::FileNotice::message(text::reveal_failed(&name)));
+                self.sidebar
+                    .warn_path(frame::FileNotice::message(text::reveal_failed(&name)));
                 cx.notify();
                 return;
             }
-            let location = location.map(|location| location.label);
             let epoch = self.sidebar.epoch();
             self.sidebar.path_reveal = true;
             let job = cx.background_spawn(async move { listed.check_reveal() });
@@ -1331,15 +1328,17 @@ impl Host {
                     if !host.can_deliver_reveal(epoch, target, window, cx) {
                         return;
                     }
-                    match (result, location.as_deref()) {
-                        (Ok(()), _) => cx.reveal_path(&path),
-                        (Err(BrowseError::Missing), Some(location)) => {
-                            host.path_warning(frame::FileNotice::message(text::reveal_missing(
-                                &name, location,
-                            )));
+                    match result {
+                        Ok(()) => cx.reveal_path(&path),
+                        Err(error) if host.sidebar.path_feedback_current(feedback) => {
+                            let message = if error == BrowseError::Missing {
+                                reveal_missing(&path, &name)
+                            } else {
+                                text::reveal_failed(&name)
+                            };
+                            host.sidebar.warn_path(frame::FileNotice::message(message));
                         }
-                        (Err(_), _) => host
-                            .path_warning(frame::FileNotice::message(text::reveal_failed(&name))),
+                        Err(_) => {}
                     }
                     cx.notify();
                 });
@@ -1358,25 +1357,28 @@ impl Host {
             copy_path_text(&listed.absolute())
         };
         let Some(path) = path else {
-            self.path_warning(text::PATH_NOT_TEXT.into());
+            self.sidebar.warn_path(text::PATH_NOT_TEXT.into());
             cx.notify();
             return;
         };
-        if self.sidebar.path_copy.is_some() {
-            self.path_warning(text::PATH_COPY_FAILED.into());
+        let Some(ticket) = self.sidebar.begin_path_copy(target, feedback) else {
+            self.sidebar.warn_path(text::PATH_COPY_FAILED.into());
             cx.notify();
             return;
-        }
-        let pending = Arc::new(());
-        let ticket = Arc::downgrade(&pending);
-        self.sidebar.path_copy = Some(pending);
+        };
+        let queued = ticket.clone();
         let job = cx.background_spawn(async move {
-            crate::editor::transfer(&ticket, clipboard, Some(&path), path.len())
+            crate::editor::transfer(&queued, clipboard, Some(&path), path.len())
         });
         cx.spawn_in(window, async move |host, cx| {
             let reply = job.await;
             let _ = host.update_in(cx, |host, _, cx| {
-                host.sidebar.path_copy = None;
+                if !host
+                    .sidebar
+                    .finish_path_copy(&ticket, host.sessions.browser())
+                {
+                    return;
+                }
                 if matches!(reply, Some(ClipboardReply::Written(_))) {
                     host.sidebar.path_news = Some(
                         if relative {
@@ -1387,7 +1389,7 @@ impl Host {
                         .into(),
                     );
                 } else {
-                    host.path_warning(text::PATH_COPY_FAILED.into());
+                    host.sidebar.warn_path(text::PATH_COPY_FAILED.into());
                 }
                 cx.notify();
             });

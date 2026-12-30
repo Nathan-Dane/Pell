@@ -640,6 +640,7 @@ impl Host {
 
     /// Run every job the browser allows now. Each reply makes room for more.
     pub(crate) fn run_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar.retire_stale_path_copy(self.sessions.browser());
         while let Some(work) = self.sessions.browser_mut().next_work() {
             let job = cx.background_spawn(async move { work.run() });
             cx.spawn_in(window, async move |host, cx| {

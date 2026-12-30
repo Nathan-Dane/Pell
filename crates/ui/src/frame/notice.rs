@@ -1,6 +1,6 @@
 //! A message about a file that may not be the one on screen.
-use crate::modal::filename::fit_middle;
-use gpui::SharedString;
+use crate::{Palette, modal::filename::fit_middle};
+use gpui::{Div, SharedString, Stateful, Window};
 use pell_views::icon::Icon;
 use std::borrow::Cow;
 
@@ -41,8 +41,23 @@ impl FileNotice {
     }
 
     /// The complete message, for assistive technology and Document details.
-    pub(crate) fn full(&self) -> SharedString {
+    pub(super) fn full(&self) -> SharedString {
         self.join(self.name.as_deref())
+    }
+
+    pub(crate) fn listed_warning(
+        &self,
+        id: &'static str,
+        width: f32,
+        p: Palette,
+        window: &Window,
+    ) -> Stateful<Div> {
+        let message = Message {
+            id,
+            icon: Icon::Warning,
+            text: self.full(),
+        };
+        super::status::listed_notice(window, p, message, Some(self), width)
     }
 
     /// Shorten the middle of the name to share one line with the reason. Beside

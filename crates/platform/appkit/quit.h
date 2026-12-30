@@ -5,13 +5,15 @@ typedef struct {
     int32_t (*start)(void); // -1 cancel, 0 unguarded, 1 guarded
     int32_t (*tick)(void);  // 0 wait, 1 yes, otherwise no
     void (*fallback)(void);
+    bool (*close)(bool panel);
 } PellQuitCallbacks;
 
-// One instance retained by the two installed methods. Tests install on
+// One instance retained by the installed methods. Tests install on
 // stand-ins and drive the same timer body without starting NSApplication.
 @interface PellQuitGuard : NSObject
 @property PellQuitCallbacks callbacks;
 - (PellInstallResult)installOn:(Class)application delegate:(Class)delegate;
+- (PellInstallResult)wrapClose:(Class)target panel:(bool)panel;
 - (NSTimer *)arm:(NSApplication *)application;
 - (void)fire:(NSTimer *)timer application:(NSApplication *)application;
 - (BOOL)onMainThread;

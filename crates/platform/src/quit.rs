@@ -46,6 +46,34 @@ mod state {
         }
     }
 
+    // A retired ticket cannot become current again after a new quit, a
+    // replacement guard or window removal. Coalesce nested native requests.
+    #[derive(Default)]
+    pub struct CloseQueue(std::cell::RefCell<Option<std::rc::Rc<()>>>);
+
+    impl CloseQueue {
+        pub fn enqueue(&self) -> Option<std::rc::Rc<()>> {
+            let mut slot = self.0.borrow_mut();
+            if slot.is_some() {
+                return None;
+            }
+            let ticket = std::rc::Rc::new(());
+            *slot = Some(ticket.clone());
+            Some(ticket)
+        }
+
+        pub fn current(&self, ticket: &std::rc::Rc<()>) -> bool {
+            self.0
+                .borrow()
+                .as_ref()
+                .is_some_and(|active| std::rc::Rc::ptr_eq(active, ticket))
+        }
+
+        pub fn clear(&self) {
+            self.0.take();
+        }
+    }
+
     pub fn limit() -> Duration {
         Duration::from_millis(2500)
     }
@@ -109,19 +137,18 @@ mod state {
             } else {
                 Action::Begin
             };
-            use std::panic::{AssertUnwindSafe, catch_unwind};
-            match catch_unwind(AssertUnwindSafe(|| update(action))) {
-                Ok(Update::Busy) => {}
-                Ok(Update::Removed) if matches!(action, Action::ConfirmRemoval) => {
+            match update(action) {
+                Update::Busy => {}
+                Update::Removed if matches!(action, Action::ConfirmRemoval) => {
                     return Reply::Yes;
                 }
-                Ok(Update::Live(_)) if gone() && !matches!(action, Action::ConfirmRemoval) => {}
-                Ok(Update::Live(CloseProgress::Dismissed))
+                Update::Live(_) if gone() && !matches!(action, Action::ConfirmRemoval) => {}
+                Update::Live(CloseProgress::Dismissed)
                     if matches!(action, Action::Begin) && current.calls < 2 =>
                 {
                     current.calls += 1;
                 }
-                Ok(Update::Live(CloseProgress::Checking(check)))
+                Update::Live(CloseProgress::Checking(check))
                     if matches!(action, Action::Begin | Action::Poll(_)) =>
                 {
                     current.check = Some(check);
@@ -144,10 +171,14 @@ pub(super) mod mac {
         time::Instant,
     };
 
+    type LastWindowQuit = fn(&mut gpui::App);
+
     struct Guard {
         start: Box<dyn Fn()>,
         tick: Box<dyn Fn() -> Reply>,
-        fallback: Box<dyn Fn()>,
+        close: Box<dyn Fn(Rc<()>)>,
+        queue: CloseQueue,
+        last_window: Cell<Option<LastWindowQuit>>,
         app: AsyncApp,
     }
 
@@ -172,6 +203,15 @@ pub(super) mod mac {
         pell_appkit::send_test_quit(depth)
     }
 
+    // Host unwinds are caught while the entity is leased. An unwind from
+    // GPUI itself may already have lost the window. Never continue in that state.
+    fn update_or_abort<T>(run: impl FnOnce() -> T) -> T {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| {
+            eprintln!("GPUI failed while updating the guarded window");
+            std::process::abort()
+        })
+    }
+
     pub fn register<V: QuitHost>(handle: WindowHandle<V>, app: AsyncApp, request: Request<V>) {
         let attempt = Rc::new(Cell::new(None));
         let start = attempt.clone();
@@ -180,16 +220,29 @@ pub(super) mod mac {
         let guard = Guard {
             app,
             start: Box::new(move || start.set(Some(Attempt::new(Instant::now())))),
-            fallback: Box::new(move || {
+            queue: CloseQueue::default(),
+            last_window: Cell::new(None),
+            close: Box::new(move |ticket| {
                 fallback
                     .spawn(async move |cx| {
-                        let _ = handle.update(cx, |host, window, cx| {
-                            with_host(
-                                host,
-                                |host| request(host, window, cx, CloseOrigin::Window),
-                                V::abort_quit,
-                            )
-                        });
+                        let Some(guard) = guard() else { return };
+                        if !guard.queue.current(&ticket) {
+                            return;
+                        }
+                        if !PENDING.get() && !GONE.get() {
+                            let _ = update_or_abort(|| {
+                                handle.update(cx, |host, window, cx| {
+                                    with_host(
+                                        host,
+                                        |host| request(host, window, cx, CloseOrigin::Window),
+                                        V::abort_quit,
+                                    )
+                                })
+                            });
+                        }
+                        if guard.queue.current(&ticket) {
+                            guard.queue.clear();
+                        }
                     })
                     .detach();
             }),
@@ -201,22 +254,26 @@ pub(super) mod mac {
                     |action| {
                         UPDATE_DEPTH.set(UPDATE_DEPTH.get() + 1);
                         let depth = UpdateDepth;
-                        let result = handle.update(&mut ui.clone(), |host, window, cx| {
-                            with_host(
-                                host,
-                                |host| match action {
-                                    Action::Begin => request(host, window, cx, CloseOrigin::Quit),
-                                    Action::Poll(check) if host.poll_quit(check, cx) => {
-                                        CloseProgress::Checking(check)
-                                    }
-                                    Action::Stop(Some(check)) => {
-                                        host.stop_quit(check, cx);
-                                        CloseProgress::Stopped
-                                    }
-                                    _ => CloseProgress::Stopped,
-                                },
-                                V::abort_quit,
-                            )
+                        let result = update_or_abort(|| {
+                            handle.update(&mut ui.clone(), |host, window, cx| {
+                                with_host(
+                                    host,
+                                    |host| match action {
+                                        Action::Begin => {
+                                            request(host, window, cx, CloseOrigin::Quit)
+                                        }
+                                        Action::Poll(check) if host.poll_quit(check, cx) => {
+                                            CloseProgress::Checking(check)
+                                        }
+                                        Action::Stop(Some(check)) => {
+                                            host.stop_quit(check, cx);
+                                            CloseProgress::Stopped
+                                        }
+                                        _ => CloseProgress::Stopped,
+                                    },
+                                    V::abort_quit,
+                                )
+                            })
                         });
                         drop(depth);
                         match result {
@@ -242,9 +299,12 @@ pub(super) mod mac {
         GUARD.set(Some(Rc::new(guard)));
     }
 
-    pub fn closed() -> bool {
+    pub fn closed(quit: LastWindowQuit) -> bool {
         GONE.set(true);
-        if PENDING.get() {
+        if PENDING.get()
+            && let Some(guard) = guard()
+        {
+            guard.last_window.set(Some(quit));
             return true;
         }
         GUARD.take();
@@ -255,9 +315,28 @@ pub(super) mod mac {
         GUARD.with_borrow(Clone::clone)
     }
 
+    extern "C" fn window_close(panel: bool) -> bool {
+        std::panic::catch_unwind(|| {
+            // Normal desktop windows use GPUIWindow. A panel cannot own
+            // this single-window guard, even when its parent is guarded.
+            if panel {
+                return false;
+            }
+            let Some(guard) = guard() else { return false };
+            if !GONE.get()
+                && let Some(ticket) = guard.queue.enqueue()
+            {
+                (guard.close)(ticket);
+            }
+            true
+        })
+        .unwrap_or(true)
+    }
+
     extern "C" fn start() -> i32 {
         std::panic::catch_unwind(|| {
             let Some(guard) = guard() else { return 0 };
+            guard.queue.clear();
             (guard.start)();
             PENDING.set(true);
             1
@@ -268,9 +347,7 @@ pub(super) mod mac {
     extern "C" fn fallback() {
         let _ = std::panic::catch_unwind(|| {
             PENDING.set(false);
-            if let Some(guard) = guard() {
-                (guard.fallback)();
-            }
+            window_close(false);
         });
     }
 
@@ -285,13 +362,25 @@ pub(super) mod mac {
             if GONE.get() {
                 GUARD.take();
             }
-            if result == Reply::Yes {
-                return 1;
-            }
             if let Some(guard) = guard {
+                guard.queue.clear();
+                if result == Reply::Yes {
+                    return 1;
+                }
+                let quit = guard.last_window.take();
                 guard
                     .app
-                    .spawn(async |cx| cx.update(|cx| cx.activate(true)))
+                    .spawn(async move |cx| {
+                        cx.update(|cx| {
+                            if let Some(quit) = quit {
+                                if cx.windows().is_empty() {
+                                    quit(cx);
+                                }
+                            } else {
+                                cx.activate(true);
+                            }
+                        })
+                    })
                     .detach();
             }
             -1
@@ -303,7 +392,7 @@ pub(super) mod mac {
     }
 
     pub fn install() {
-        if let Err(error) = pell_appkit::install_quit(start, tick, fallback) {
+        if let Err(error) = pell_appkit::install_quit(start, tick, fallback, window_close) {
             eprintln!("Could not install the macOS quit guard: {error:?}");
             std::process::exit(1);
         }
@@ -354,6 +443,15 @@ mod tests {
         host.slot.set(Some(Attempt::new(host.now)));
         assert_eq!(host.tick(Live(Stopped)), No);
         assert_eq!(host.actions, [Begin, Begin]);
+    }
+
+    #[test]
+    fn adopted_tab_check_ends_without_another_window_close() {
+        let mut host = Fake::new();
+        assert_eq!(host.tick(Live(Checking(9))), Wait);
+        assert_eq!(host.tick(Live(Stopped)), No);
+        assert_eq!(host.actions, [Begin, Poll(9)]);
+        assert!(host.slot.get().is_none());
     }
 
     #[test]
@@ -450,6 +548,15 @@ mod tests {
     }
 
     #[test]
+    fn failed_removal_confirmation_replies_no_once() {
+        let mut host = Fake::new();
+        host.gone.set(true);
+        assert_eq!(host.tick(Failed), No);
+        assert_eq!(host.tick(Removed), Wait);
+        assert_eq!(host.actions, [ConfirmRemoval]);
+    }
+
+    #[test]
     fn stopped_and_failed_updates_cannot_authorize_quit() {
         // The host gives the same answer for a question, comparison, file
         // work, composition, a submitted cell and a preference write.
@@ -458,11 +565,24 @@ mod tests {
             assert_eq!(host.tick(result), No);
             assert!(host.slot.get().is_none());
         }
+    }
+
+    #[test]
+    fn nested_close_is_coalesced_and_a_stale_task_cannot_consume_a_new_request() {
+        let queue = CloseQueue::default();
+        let stale = queue.enqueue().expect("first");
+        assert!(queue.enqueue().is_none());
+        queue.clear();
+        let current = queue.enqueue().expect("new request");
+        assert!(!queue.current(&stale));
+        assert!(queue.current(&current));
+        assert!(!CloseQueue::default().current(&current));
+    }
+
+    #[test]
+    #[should_panic(expected = "GPUI unwind")]
+    fn outer_update_panic_is_not_a_normal_refusal() {
         let host = Fake::new();
-        assert_eq!(
-            Attempt::tick(&host.slot, host.now, || false, |_| panic!("host")),
-            No
-        );
-        assert!(host.slot.get().is_none());
+        Attempt::tick(&host.slot, host.now, || false, |_| panic!("GPUI unwind"));
     }
 }

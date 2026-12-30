@@ -682,6 +682,9 @@ Follow the [AppKit delegate and timer](../crates/platform/appkit/quit.m)
 through the [quit attempt](../crates/platform/src/quit.rs) to
 [the window close walk](../crates/ui/src/close.rs). Verify that a cancelled
 check cannot restart, and that only removal permits a positive reply.
+Check both native window delegate wrappers, including ordinary close during
+a borrowed update. A detached Open is abandoned by the window close walk.
+An existing tab check keeps its scope and cannot start another walk.
 Run `cargo test --locked -p pell-platform --lib quit::` on any system.
 On macOS run `cargo test --locked -p pell-appkit --lib quit` for the
 stand-ins and `cargo test --locked -p pell-platform --test gpui_quit`

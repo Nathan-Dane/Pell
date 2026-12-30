@@ -70,6 +70,23 @@ int pell_test_focus(void) {
 @implementation PellQuitDelegate
 @end
 
+@interface PellCloseWindow : NSObject
+@property int forwards;
+- (BOOL)windowShouldClose:(id)sender;
+@end
+@implementation PellCloseWindow
+- (BOOL)windowShouldClose:(id)sender { self.forwards++; return sender == self; }
+@end
+@interface PellClosePanel : PellCloseWindow
+@end
+@implementation PellClosePanel
+- (BOOL)windowShouldClose:(id)sender { self.forwards++; return sender != self; }
+@end
+@interface PellInheritedClose : PellCloseWindow
+@end
+@implementation PellInheritedClose
+@end
+
 @interface PellTestGuard : PellQuitGuard
 @property BOOL main;
 @property BOOL fail;
@@ -84,6 +101,12 @@ int pell_test_focus(void) {
 }
 @end
 
+static bool guarded;
+static int closeCalls;
+static bool closeWindow(bool panel) {
+    ++closeCalls;
+    return guarded && !panel;
+}
 static int starts, decision, fallbacks, ticks;
 static PellTestGuard *fixture;
 static NSApplication *sender;
@@ -98,7 +121,7 @@ int pell_test_quit(void) {
     @autoreleasepool {
         @try {
             fixture = [PellTestGuard new];
-            fixture.callbacks = (PellQuitCallbacks){startQuit, tickQuit, fallbackQuit};
+            fixture.callbacks = (PellQuitCallbacks){startQuit, tickQuit, fallbackQuit, closeWindow};
             Class app = PellQuitApp.class, delegate = PellQuitDelegate.class;
             if ([fixture installOn:app delegate:delegate] != PellWrongThread) return 1;
             fixture.main = YES;
@@ -107,6 +130,20 @@ int pell_test_quit(void) {
             if ([fixture installOn:NSObject.class delegate:delegate] != PellAdditionFailed) return 4;
             if ([fixture installOn:app delegate:delegate] != PellInstalled) return 5;
             if ([fixture installOn:app delegate:delegate] != PellAlreadyDefined) return 6;
+            if ([fixture wrapClose:Nil panel:false] != PellMissingClass) return 20;
+            if ([fixture wrapClose:PellInheritedClose.class panel:false] != PellAdditionFailed) return 21;
+            if ([fixture wrapClose:PellCloseWindow.class panel:false] != PellInstalled) return 22;
+            if ([fixture wrapClose:PellClosePanel.class panel:true] != PellInstalled) return 23;
+            if ([fixture wrapClose:PellCloseWindow.class panel:false] != PellAlreadyDefined) return 24;
+            PellCloseWindow *window = [PellCloseWindow new];
+            PellClosePanel *panel = [PellClosePanel new];
+            if (![window windowShouldClose:window] || window.forwards != 1) return 25;
+            guarded = true;
+            if ([window windowShouldClose:window] || window.forwards != 1 || closeCalls != 2) return 26;
+            if (![panel windowShouldClose:window] || panel.forwards != 1) return 27;
+            fixture.main = NO;
+            if ([window windowShouldClose:window] || window.forwards != 1 || closeCalls != 3) return 28;
+            fixture.main = YES;
             PellQuitApp *windowApp = [PellQuitApp new];
             sender = (NSApplication *)(id)windowApp;
             id<NSApplicationDelegate> owner = [PellQuitDelegate new];
@@ -120,6 +157,7 @@ int pell_test_quit(void) {
             fixture.fail = NO;
             if ([owner applicationShouldTerminate:sender] != NSTerminateLater) return 10;
             if ([owner applicationShouldTerminate:sender] != NSTerminateCancel) return 11;
+            if ([window windowShouldClose:window] || window.forwards != 1) return 29;
             [windowApp terminate:nil];
             if (windowApp.forwards) return 12;
             NSTimer *old = fixture.timer;

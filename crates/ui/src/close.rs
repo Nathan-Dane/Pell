@@ -427,18 +427,19 @@ pub(crate) fn checked_close(sessions: &mut WindowSessions, scope: CloseScope) {
     }
 }
 
-pub(super) fn quit_during_open(
-    origin: pell_platform::CloseOrigin,
-    sessions: &WindowSessions,
-) -> bool {
-    origin == pell_platform::CloseOrigin::Quit && sessions.opening()
-}
-
-// A panic can happen after Views starts the check but before its timers
-// and readers have been attached to the host. Retire both independently.
-pub(super) fn abort_quit_check(sessions: &mut WindowSessions, slot: &mut Option<Checking>) {
+// Ready consumes the check before retiring input. Only an admitted first
+// poll can have created a new walk in this update. Leave earlier questions alone.
+pub(super) fn abort_quit_check(
+    sessions: &mut WindowSessions,
+    slot: &mut Option<Checking>,
+    starting: bool,
+) {
     let pending = slot.take();
-    sessions.cancel_close_check();
+    if starting && !sessions.checking_close() {
+        let _ = sessions.cancel_close();
+    } else {
+        sessions.cancel_close_check();
+    }
     drop(pending);
 }
 
@@ -450,7 +451,11 @@ impl pell_platform::QuitHost for Host {
     }
 
     fn abort_quit(&mut self) {
-        abort_quit_check(&mut self.sessions, &mut self.tabs.checking);
+        abort_quit_check(
+            &mut self.sessions,
+            &mut self.tabs.checking,
+            std::mem::take(&mut self.tabs.starting_close),
+        );
         self.file_failure = Some(labels::CLOSE_STOPPED);
     }
 
@@ -507,6 +512,7 @@ impl Host {
                 return;
             }
         };
+        self.tabs.starting_close = true;
         let check = pending.check;
         // Arm both clocks before dispatch. Neither waits for a reader slot.
         pending._wake = Some([pending.notice_at, check.deadline()].map(|at| {
@@ -538,6 +544,7 @@ impl Host {
         self.tabs.checking = Some(pending);
         self.observe_draft_close(cx);
         self.poll_close(check, window, cx);
+        self.tabs.starting_close = false;
     }
 
     pub(super) fn owns_check(&self, check: CloseCheck) -> bool {
@@ -673,22 +680,24 @@ impl Host {
         origin: pell_platform::CloseOrigin,
     ) -> pell_platform::CloseProgress<CloseCheck> {
         use pell_platform::CloseProgress::*;
-        // Opening can outlive its menu. Leave the incoming file's focus
-        // claim intact and show the same busy notice as other file work.
-        if quit_during_open(origin, &self.sessions) {
-            self.hold_file_work(cx);
-            return Stopped;
-        }
         if self.checking_close(cx) {
             return Checking(self.tabs.checking.as_ref().expect("live check").check);
         }
         if let Some(result) = self.dismiss_settings(window, cx, origin) {
+            if matches!(result, Stopped) && origin == pell_platform::CloseOrigin::Quit {
+                self.file_failure = Some(labels::CLOSE_STOPPED);
+                cx.notify();
+            }
             return result;
         }
         if self.commit_before_close(window, cx) {
             return Stopped;
         }
         if self.defer_style_close(origin) {
+            if origin == pell_platform::CloseOrigin::Quit {
+                self.file_failure = Some(labels::CLOSE_STOPPED);
+                cx.notify();
+            }
             return Stopped;
         }
         self.sessions.yield_focus();

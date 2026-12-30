@@ -57,16 +57,19 @@ pub fn run_window<V: Render + 'static, B>(
         materials::install_text_system(cx, text);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
+                let quit: fn(&mut App) = |cx| cx.quit();
                 #[cfg(target_os = "macos")]
-                if quit::mac::closed() {
+                if quit::mac::closed(quit) {
                     return;
                 }
-                cx.quit();
+                quit(cx);
             }
         })
         .detach();
         let bounds = Bounds::centered(None, launch_size(accept_files), cx);
         let options = WindowOptions {
+            // The macOS close bridge distinguishes this class from GPUIPanel.
+            kind: gpui::WindowKind::Normal,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(430.), px(390.))),
             titlebar: Some(TitlebarOptions {
@@ -95,6 +98,7 @@ pub fn guard_close<V: QuitHost>(window: &Window, cx: &Context<V>, request: quit:
     let handle = window.window_handle().downcast::<V>().expect("window root");
     #[cfg(target_os = "macos")]
     quit::mac::register(handle, cx.to_async(), request);
+    #[cfg(not(target_os = "macos"))]
     window.on_window_should_close(cx, move |_, cx| {
         cx.spawn(async move |cx| {
             // A previous close may already have removed this window.

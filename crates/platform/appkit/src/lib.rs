@@ -23,6 +23,7 @@ unsafe extern "C" {
         start: extern "C" fn() -> i32,
         tick: extern "C" fn() -> i32,
         fallback: extern "C" fn(),
+        close: extern "C" fn(bool) -> bool,
     ) -> i32;
     safe fn pell_quit_methods() -> i32;
     safe fn pell_send_test_quit(depth: extern "C" fn() -> u32) -> bool;
@@ -66,8 +67,9 @@ pub fn install_quit(
     start: extern "C" fn() -> i32,
     tick: extern "C" fn() -> i32,
     fallback: extern "C" fn(),
+    close: extern "C" fn(bool) -> bool,
 ) -> Result<(), InstallError> {
-    installed(pell_install_quit(start, tick, fallback))
+    installed(pell_install_quit(start, tick, fallback, close))
 }
 
 #[cfg(target_os = "macos")]

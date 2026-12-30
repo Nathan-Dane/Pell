@@ -18,6 +18,8 @@ static PellInstallResult add_method(Class target, SEL selector, IMP implementati
     return definedHere(target, selector) ? PellAlreadyDefined : PellAdditionFailed;
 }
 
+static char closeGuardKey;
+
 @implementation PellQuitGuard {
     NSTimer *_pending;
     BOOL _ticking;
@@ -72,6 +74,27 @@ static PellInstallResult add_method(Class target, SEL selector, IMP implementati
     return NSTerminateCancel;
 }
 
+// GPUI implements this delegate method on each window class. It can
+// return YES before reaching a registered callback when its app is borrowed.
+- (PellInstallResult)wrapClose:(Class)target panel:(bool)panel {
+    if (![self onMainThread]) return PellWrongThread;
+    if (!target) return PellMissingClass;
+    if (objc_getAssociatedObject(target, &closeGuardKey)) return PellAlreadyDefined;
+    SEL selector = @selector(windowShouldClose:);
+    if (!definedHere(target, selector)) return PellAdditionFailed;
+    Method method = class_getInstanceMethod(target, selector);
+    IMP original = method_getImplementation(method);
+    if (!original) return PellAdditionFailed;
+    IMP wrapper = imp_implementationWithBlock(^BOOL(id window, id sender) {
+        if (![self onMainThread] || self->_callbacks.close(panel)) return NO;
+        return ((BOOL (*)(id, SEL, id))original)(window, selector, sender);
+    });
+    if (!wrapper) return PellAdditionFailed;
+    if (method_setImplementation(method, wrapper) != original) return PellAdditionFailed;
+    objc_setAssociatedObject(target, &closeGuardKey, self, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return PellInstalled;
+}
+
 - (PellInstallResult)installOn:(Class)application delegate:(Class)delegate {
     if (![self onMainThread]) return PellWrongThread;
     if (!application || !delegate) return PellMissingClass;
@@ -106,19 +129,30 @@ static PellInstallResult add_method(Class target, SEL selector, IMP implementati
 int pell_quit_methods(void) {
     Class app = objc_lookUpClass("GPUIApplication");
     Class delegate = objc_lookUpClass("GPUIApplicationDelegate");
-    if (!app || !delegate) return -1;
+    Class window = objc_lookUpClass("GPUIWindow");
+    Class panel = objc_lookUpClass("GPUIPanel");
+    if (!app || !delegate || !window || !panel ||
+        !definedHere(window, @selector(windowShouldClose:)) ||
+        !definedHere(panel, @selector(windowShouldClose:))) return -1;
     return definedHere(delegate, @selector(applicationShouldTerminate:)) |
-           (definedHere(app, @selector(terminate:)) << 1);
+           (definedHere(app, @selector(terminate:)) << 1) |
+           ((objc_getAssociatedObject(window, &closeGuardKey) != nil) << 2) |
+           ((objc_getAssociatedObject(panel, &closeGuardKey) != nil) << 3);
 }
 
-int pell_install_quit(int32_t (*start)(void), int32_t (*tick)(void), void (*fallback)(void)) {
+int pell_install_quit(int32_t (*start)(void), int32_t (*tick)(void), void (*fallback)(void),
+                      bool (*closeWindow)(bool)) {
     @autoreleasepool {
         @try {
             PellQuitGuard *guard = [PellQuitGuard new];
             if (!guard) return PellAdditionFailed;
-            guard.callbacks = (PellQuitCallbacks){start, tick, fallback};
-            return [guard installOn:objc_lookUpClass("GPUIApplication")
+            guard.callbacks = (PellQuitCallbacks){start, tick, fallback, closeWindow};
+            PellInstallResult result = [guard installOn:objc_lookUpClass("GPUIApplication")
                            delegate:objc_lookUpClass("GPUIApplicationDelegate")];
+            if (result != PellInstalled) return result;
+            result = [guard wrapClose:objc_lookUpClass("GPUIWindow") panel:false];
+            if (result != PellInstalled) return result;
+            return [guard wrapClose:objc_lookUpClass("GPUIPanel") panel:true];
         } @catch (NSException *exception) {
             return PellAdditionFailed;
         }

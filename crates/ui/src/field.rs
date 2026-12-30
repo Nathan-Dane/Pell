@@ -17,6 +17,8 @@ mod native;
 pub(crate) mod search;
 use layout::Layout;
 
+type PendingClipboard = (ClipboardCommand, std::sync::Arc<()>, gpui::Task<()>);
+
 /// Use one entity per mounted input session. Keep it across repaints and moves
 /// between presentations. Retire it when its semantic target changes.
 pub(crate) struct TextField {
@@ -28,7 +30,7 @@ pub(crate) struct TextField {
     dragging: bool,
     composing: bool,
     text_size: Pixels,
-    clipboard: Option<(ClipboardCommand, std::sync::Arc<()>, gpui::Task<()>)>,
+    clipboard: Option<PendingClipboard>,
     retired: bool,
     inline: bool,
     armed: bool,
@@ -159,6 +161,12 @@ impl TextField {
         !self.retired && !self.composing()
     }
 
+    pub(crate) fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.accepts_edits() {
+            self.edit(window, cx, select_all_text);
+        }
+    }
+
     /// Empty the committed text. Hosts leave Escape to an active composition.
     pub(crate) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.accepts_edits() {
@@ -213,9 +221,7 @@ impl TextField {
         edit: impl FnOnce(&mut Field, &Target) -> Result<bool, Rejection>,
     ) {
         let before = self.model.projection();
-        self.clipboard = None;
-        let target = self.model.target();
-        if edit(&mut self.model, &target) == Ok(true) {
+        if apply_edit(&mut self.model, &mut self.clipboard, edit) == Ok(true) {
             cx.emit(Event::Change(self.model.value().to_owned()));
         }
         let after = self.model.projection();
@@ -356,7 +362,9 @@ impl TextField {
         }
         window.prevent_default();
         cx.stop_propagation();
-        if let Some(command) = command {
+        if let Some(Command::SelectAll) = command {
+            self.select_all(window, cx);
+        } else if let Some(command) = command {
             self.edit(window, cx, |model, target| model.command(target, command));
         } else if !event.is_held {
             match key {
@@ -583,6 +591,20 @@ fn field_face<E: Styled>(element: E, p: Palette) -> E {
         .text_color(gpui::rgb(p.ink))
 }
 
+fn select_all_text(model: &mut Field, target: &Target) -> Result<bool, Rejection> {
+    model.command(target, Command::SelectAll)
+}
+
+fn apply_edit(
+    model: &mut Field,
+    clipboard: &mut Option<PendingClipboard>,
+    edit: impl FnOnce(&mut Field, &Target) -> Result<bool, Rejection>,
+) -> Result<bool, Rejection> {
+    *clipboard = None;
+    let target = model.target();
+    edit(model, &target)
+}
+
 fn submission_value(
     model: &Field,
     inactive: bool,
@@ -618,6 +640,53 @@ pub(super) fn composing_cell_survives_close_until_unmark_before_x(name: &'static
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_all_retires_clipboard_work_without_changing_text() {
+        use std::sync::Arc;
+
+        for (value, command) in [
+            ("a字🙂", ClipboardCommand::Cut),
+            ("", ClipboardCommand::Paste),
+        ] {
+            let mut model = Field::new(value, 24).expect("query");
+            if !value.is_empty() {
+                model
+                    .select(&model.target(), 0, 1)
+                    .expect("partial selection");
+            }
+            let stale = model.target();
+            let pending = Arc::new(());
+            let ticket = Arc::downgrade(&pending);
+            let mut clipboard = Some((command, pending, gpui::Task::ready(())));
+            assert_eq!(submission_value(&model, false, Some(command)), None);
+            assert_eq!(
+                apply_edit(&mut model, &mut clipboard, select_all_text),
+                Ok(false)
+            );
+            assert!(ticket.upgrade().is_none());
+            assert!(clipboard.is_none());
+            assert_eq!(model.replace(&stale, None, "late"), Err(Rejection::Stale));
+            assert_eq!(model.projection().selected(), 0..value.len());
+            assert_eq!(model.submittable(), Some(value));
+        }
+    }
+
+    #[test]
+    fn select_all_preserves_preedit_and_rejects_stale_targets() {
+        let mut model = Field::new("query", 24).expect("query");
+        let stale = model.target();
+        model.mark(&stale, None, "字", None).expect("preedit");
+        let current = model.target();
+        let before = model.projection();
+        assert_eq!(select_all_text(&mut model, &stale), Err(Rejection::Stale));
+        assert_eq!(select_all_text(&mut model, &current), Ok(false));
+        assert!(model.is_current(&current));
+        let after = model.projection();
+        assert_eq!(after.text, before.text);
+        assert_eq!(after.marked, before.marked);
+        assert_eq!(after.selection, before.selection);
+    }
 
     #[test]
     fn copy_press_during_composition_must_be_refused_before_blur() {

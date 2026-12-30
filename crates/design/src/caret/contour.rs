@@ -26,7 +26,10 @@ struct Side {
     next: Option<usize>,
 }
 
-pub(super) fn trace(lines: &[Line]) -> Vec<Vec<Arc>> {
+pub(super) fn trace(
+    lines: &[Line],
+    joins_outside: impl Fn(usize, usize, &Range<f32>) -> bool,
+) -> Vec<Vec<Arc>> {
     // Orient vertical sides with ink to the right. At each seam, crossing
     // an endpoint toggles whether exactly one of the two rows is selected.
     // Pairing sorted endpoints therefore gives just the exposed horizontals.
@@ -36,11 +39,12 @@ pub(super) fn trace(lines: &[Line]) -> Vec<Vec<Arc>> {
         let height = row.bottom - row.top;
         let inset = 1.5_f32.min(height * 0.5);
         for span in spans {
-            let joined_above =
-                i > 0 && lines[i - 1].0.bottom == row.top && overlaps(&lines[i - 1].1, span);
-            let joined_below = lines
-                .get(i + 1)
-                .is_some_and(|(below, xs)| below.top == row.bottom && overlaps(xs, span));
+            let joined_above = i > 0
+                && lines[i - 1].0.bottom == row.top
+                && (overlaps(&lines[i - 1].1, span) || joins_outside(i, i - 1, span));
+            let joined_below = lines.get(i + 1).is_some_and(|(below, xs)| {
+                below.top == row.bottom && (overlaps(xs, span) || joins_outside(i, i + 1, span))
+            });
             let top = if joined_above {
                 row.top
             } else {
@@ -60,7 +64,7 @@ pub(super) fn trace(lines: &[Line]) -> Vec<Vec<Arc>> {
                     x,
                     from,
                     to,
-                    radius: height * 0.2,
+                    radius: row.radius(),
                     next: None,
                 });
                 ends.push((from, x, id));

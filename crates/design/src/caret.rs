@@ -1,5 +1,7 @@
-//! Geometry in logical pixels of one shaped snapshot. Use a common content
-//! origin for all rows, before scrolling. The host owns viewport transforms.
+//! Geometry in logical pixels of one shaped snapshot. Adapters must subtract a
+//! shared nearby origin on both axes before converting to f32. Use that
+//! frame for rows, stops, spans, hits and clips. Rebase remembered x when
+//! the origin moves. Apply the remaining viewport transform at paint time.
 use std::ops::Range;
 
 mod contour;
@@ -64,6 +66,10 @@ pub struct Caret {
 }
 
 impl Row {
+    fn radius(self) -> f32 {
+        (self.bottom - self.top) * 0.2
+    }
+
     pub fn caret(self, stop: Stop) -> Caret {
         let height = 1.25 * self.font_size;
         Caret {
@@ -93,6 +99,12 @@ pub trait Shaped {
     fn stop(&self, index: usize, position: Position) -> Option<Stop>;
     fn nearest(&self, index: usize, x: f32) -> Option<Stop>;
     fn spans(&self, index: usize, bytes: Range<usize>, clip: Range<f32>) -> Spans;
+
+    /// At a horizontal cut, does the full selected interval reaching x
+    /// overlap a selected interval on the adjacent row beyond the cut?
+    /// Use indexed coverage including line extensions, without enumerating
+    /// offscreen spans. Only needed where no local overlap was found.
+    fn joins_outside(&self, index: usize, adjacent: usize, bytes: Range<usize>, x: f32) -> bool;
 }
 
 /// Keep the returned goal across successive moves, even through short lines.
@@ -108,7 +120,8 @@ pub fn vertical(
 }
 
 /// Return compound fill loops for the visible row range plus at most one
-/// neighbour on each side. Clip the result vertically at paint time.
+/// neighbour on each side. The loops include horizontal overscan. Mask
+/// the fill to the original viewport on both axes at paint time.
 pub fn selection(
     shaped: &impl Shaped,
     row_count: usize,
@@ -120,9 +133,17 @@ pub fn selection(
         return Vec::new();
     }
     let indices = visible.start.saturating_sub(1)..visible.end.saturating_add(1).min(row_count);
-    let lines: Vec<_> = indices
-        .map(|i| {
-            let row = shaped.row(i);
+    let first = indices.start;
+    let rows: Vec<_> = indices.map(|i| shaped.row(i)).collect();
+    // A cut must leave room for both halves of a rounded step. Use one
+    // window across rows so unequal heights cannot introduce a new step.
+    let margin = 2. * rows.iter().map(|row| row.radius()).fold(0., f32::max);
+    let clip = clip.start - margin..clip.end + margin;
+    let lines: Vec<_> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(offset, row)| {
+            let i = first + offset;
             let mut spans = shaped.spans(i, bytes.clone(), clip.clone());
             let outward = match row.direction {
                 Direction::Ltr => 1.,
@@ -151,5 +172,9 @@ pub fn selection(
             (row, intervals)
         })
         .collect();
-    contour::trace(&lines)
+    contour::trace(&lines, |i, adjacent, span| {
+        let joined = |x| shaped.joins_outside(first + i, first + adjacent, bytes.clone(), x);
+        (span.start == clip.start && joined(clip.start))
+            || (span.end == clip.end && joined(clip.end))
+    })
 }

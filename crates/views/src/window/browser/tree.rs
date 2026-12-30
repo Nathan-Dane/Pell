@@ -38,8 +38,6 @@ struct Folder {
     children: Vec<RowKey>,
     expanded: bool,
     listing: Listing,
-    // Loading and failed refreshes can retain the previous sorted rows.
-    arrival_order: bool,
     state: FolderState,
     request: Option<Request>,
 }
@@ -57,7 +55,6 @@ impl Folder {
             children: Vec::new(),
             expanded: true,
             listing: Listing::new(serial),
-            arrival_order: false,
             state: FolderState::Unlisted,
             request: None,
         }
@@ -236,6 +233,20 @@ impl Tree {
         self.folders.get(&folder).is_some_and(|f| f.expanded)
     }
 
+    pub fn folder_path(&self, folder: RowKey) -> Option<&ListedFolder> {
+        self.folders.get(&folder).map(|f| &f.path)
+    }
+
+    /// Only cached listings beneath this location can contribute a conflict.
+    pub fn cached_folder(&self, components: &[&OsStr]) -> Option<RowKey> {
+        components
+            .strip_prefix(self.names().as_slice())?
+            .iter()
+            .try_fold(self.base, |folder, name| {
+                Some(self.named(folder, name)?.key)
+            })
+    }
+
     pub fn listing(&self, folder: RowKey) -> Option<&Listing> {
         self.folders.get(&folder).map(|f| &f.listing)
     }
@@ -244,10 +255,10 @@ impl Tree {
     /// splits that order into two sorted ranges. Never scan an arriving batch
     /// on the input thread. A miss is no guarantee of availability on disk.
     pub fn named(&self, folder: RowKey, name: &OsStr) -> Option<Spot> {
-        if self.folders.get(&folder)?.arrival_order {
+        let listing = self.listing(folder)?;
+        if !listing.is_sorted() {
             return None;
         }
-        let listing = self.listing(folder)?;
         let search = CloseRequest::native_label(name).to_lowercase();
         let mut start = 0;
         // The insertion point from the folder search is also a lower
@@ -514,7 +525,6 @@ impl Tree {
         match step {
             Step::More(rest) => {
                 if previous.is_none() {
-                    folder.arrival_order = true;
                     folder.listing = listing.clone();
                     self.arrange_rows();
                 }
@@ -577,7 +587,6 @@ impl Tree {
             .and_then(|spot| self.row_of(spot));
 
         let folder = self.folders.get_mut(&key)?;
-        folder.arrival_order = false;
         let replaced = mem::replace(&mut folder.listing, listing);
         if !same_rows {
             let Folder {

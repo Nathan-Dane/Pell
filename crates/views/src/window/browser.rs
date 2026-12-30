@@ -5,6 +5,7 @@
 //! each on a worker and pass its reply to [`Browser::deliver`]. Nothing here
 //! reads a disk, sorts or filters on the calling thread.
 mod listing;
+pub mod organize;
 mod place;
 mod tree;
 mod work;
@@ -22,7 +23,10 @@ use crate::presentation::{
 use listing::Item;
 use pell_actions::{
     OpenId,
-    browse::{BrowseFiles, ListedPath},
+    browse::{
+        BrowseFiles, FolderPage, FolderWalk, FolderWalkError, ListedFolder, ListedPath,
+        organize::{MoveEvidence, MoveRequest},
+    },
 };
 use place::PlaceFolder;
 pub use place::{Place, PlaceTarget};
@@ -33,7 +37,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
 };
@@ -75,6 +79,11 @@ pub struct Browser {
     files: BrowseFiles,
     tree: Option<Tree>,
     visit_id: Option<u32>,
+    // Only the browser holds a strong reference. Workers observe retirement
+    // without borrowing the window or extending its lifetime.
+    listing_generation: Arc<()>,
+    // Only listings along active source paths need separate generations.
+    gesture_listings: HashMap<RowKey, Arc<()>>,
     history: Vec<Tree>,
     picker: Option<u32>,
     opening: Option<u32>,
@@ -136,6 +145,85 @@ struct Shown<'a> {
     siblings: usize,
 }
 
+/// Capture on drag start or when opening the rename field or chooser.
+/// Reused row keys are insufficient after a refresh or a return via Back.
+#[derive(Clone)]
+pub struct MoveGesture {
+    visit: u32,
+    source: Target,
+    generations: Vec<Weak<()>>,
+}
+
+impl MoveGesture {
+    pub fn live(&self) -> bool {
+        self.generations
+            .iter()
+            .all(|generation| generation.strong_count() != 0)
+    }
+}
+
+pub struct MovePinWork {
+    gesture: MoveGesture,
+    request: MoveRequest,
+}
+
+pub struct MovePinReply {
+    gesture: MoveGesture,
+    evidence: Result<MoveEvidence, Reason>,
+}
+
+impl MovePinWork {
+    /// Worker only, after checking authority. Recheck on delivery as well.
+    pub fn run(self) -> MovePinReply {
+        let evidence = if self.gesture.live() {
+            self.request.pin()
+        } else {
+            Err(Reason::Stale)
+        };
+        MovePinReply {
+            gesture: self.gesture,
+            evidence,
+        }
+    }
+}
+
+/// One native Move To search. Keep this with its chooser and release it on a
+/// worker when dismissed. It can hold an unfinished directory reader.
+pub struct MoveWalk {
+    visit: u32,
+    source: Target,
+    folders: FolderWalk<Weak<()>>,
+    listing_generation: Weak<()>,
+}
+
+/// Only the issuing browser can expose a worker page after checking its source.
+#[must_use]
+pub struct MovePage {
+    walk: MoveWalk,
+    page: FolderPage,
+}
+
+impl MoveWalk {
+    /// Run on a worker. Cancellation and a retired listing stop further reads.
+    pub fn next_page(mut self, cancelled: impl Fn() -> bool) -> Result<MovePage, FolderWalkError> {
+        let page = self
+            .folders
+            .next_page(|generation| generation.strong_count() != 0, cancelled)?;
+        Ok(MovePage { walk: self, page })
+    }
+
+    fn source<'a>(&self, browser: &'a Browser) -> Result<&'a Item, Reason> {
+        if browser.visit_id != Some(self.visit)
+            || !self
+                .listing_generation
+                .ptr_eq(&Arc::downgrade(&browser.listing_generation))
+        {
+            return Err(Reason::Stale);
+        }
+        browser.checked_item(&self.source)
+    }
+}
+
 impl Default for Browser {
     fn default() -> Self {
         Self::new(BrowseFiles::Native)
@@ -148,6 +236,8 @@ impl Browser {
             files,
             tree: None,
             visit_id: None,
+            listing_generation: Arc::new(()),
+            gesture_listings: HashMap::new(),
             history: Vec::new(),
             picker: None,
             opening: None,
@@ -298,6 +388,7 @@ impl Browser {
         self.retire_choice();
         self.clear_filter();
         tree.set_folders_first(self.folders_first);
+        self.gesture_listings.clear();
         self.visit_id = Some(mint());
         if let Some(mut left) = self.tree.replace(tree) {
             left.stop();
@@ -313,6 +404,7 @@ impl Browser {
     }
 
     fn visit(&mut self, tree: Tree) {
+        self.gesture_listings.clear();
         self.visit_id = Some(mint());
         self.clear_filter();
         let base = tree.base;
@@ -406,6 +498,7 @@ impl Browser {
     /// Cancel every listing here. Rows that were read stay. Use `refresh` to
     /// start again.
     pub fn stop(&mut self) {
+        self.retire_moves();
         self.opening = None;
         if let Some(tree) = &mut self.tree {
             tree.stop();
@@ -455,6 +548,7 @@ impl Browser {
         }
         if let Some(tree) = &mut self.tree {
             tree.collapse(spot.key);
+            self.retire_listing(spot.key);
         }
         true
     }
@@ -462,13 +556,33 @@ impl Browser {
     /// Collapse the saved expansion, including branches hidden by search.
     /// Search still shows the ancestors of its matches until cleared.
     pub fn collapse_all(&mut self) -> bool {
+        self.retire_moves();
         let filtered = self.filter.shown.is_some();
         self.tree
             .as_mut()
             .is_some_and(|tree| tree.collapse_all(filtered))
     }
 
+    // A refresh can retain every row key. Retire walks as soon as a new
+    // listing is requested and again when it replaces the previous rows.
+    fn retire_walks(&mut self) {
+        if Arc::weak_count(&self.listing_generation) != 0 {
+            self.listing_generation = Arc::new(());
+        }
+    }
+
+    fn retire_moves(&mut self) {
+        self.gesture_listings.clear();
+        self.retire_walks();
+    }
+
+    fn retire_listing(&mut self, folder: RowKey) {
+        self.gesture_listings.remove(&folder);
+        self.retire_walks();
+    }
+
     fn request(&mut self, folder: RowKey) {
+        self.retire_listing(folder);
         let serial = mint();
         let Some(tree) = &mut self.tree else {
             return;
@@ -586,6 +700,7 @@ impl Browser {
                 };
                 // A job may predate the change. Choose its order at delivery.
                 reply.listing.folders_first = self.folders_first;
+                let folder = reply.ticket.folder;
                 match tree.deliver(reply) {
                     Delivered::Stale(reply) => {
                         self.garbage.push(Box::new(reply));
@@ -604,6 +719,7 @@ impl Browser {
                     }
                     Delivered::Settled(garbage) => self.garbage.extend(garbage),
                 }
+                self.retire_listing(folder);
                 self.filter.invalidate();
                 true
             }
@@ -621,6 +737,19 @@ impl Browser {
                     self.filter.outdated = true;
                 }
                 let unused = if current {
+                    // Loading a hover destination also recomputes matches.
+                    // Source ancestors have separate guards and delivery still
+                    // checks visibility. Only a new filter replaces the gesture.
+                    if self
+                        .filter
+                        .shown
+                        .as_ref()
+                        .is_some_and(|shown| shown.query == projection.query)
+                    {
+                        self.retire_walks();
+                    } else {
+                        self.retire_moves();
+                    }
                     self.filter.shown.replace(projection)
                 } else {
                     Some(projection)
@@ -648,6 +777,7 @@ impl Browser {
         if query == self.filter.query {
             return;
         }
+        self.retire_moves();
         if query.is_empty() {
             self.clear_filter();
             self.filter.text = text.to_owned();
@@ -673,6 +803,7 @@ impl Browser {
         self.filter.query.clear();
         self.filter.outdated = false;
         if let Some(shown) = self.filter.shown.take() {
+            self.retire_moves();
             self.garbage.push(Box::new(shown));
         }
         if let Some(tree) = &mut self.tree {
@@ -925,6 +1056,7 @@ impl Browser {
     fn destination_folder(&self, at: &Destination<Target>) -> Result<Option<RowKey>, Reason> {
         let tree = self.tree.as_ref().ok_or(Reason::Stale)?;
         match at {
+            Destination::Folder(_) => Err(Reason::Stale),
             Destination::Root if tree.is_below_root() => Ok(None),
             Destination::Root | Destination::Current => Ok(Some(tree.base)),
             Destination::Entry(target) => {
@@ -934,6 +1066,202 @@ impl Browser {
                 Ok(Some(target.key()))
             }
         }
+    }
+
+    /// Hover can reveal a destination without replacing the dragged source.
+    /// Watch only the listings that establish the source and its ancestors.
+    pub fn move_gesture(&mut self, source: Target) -> Result<MoveGesture, Reason> {
+        self.checked_item(&source)?;
+        let tree = self.tree.as_ref().ok_or(Reason::Stale)?;
+        self.gesture_listings
+            .retain(|_, generation| Arc::weak_count(generation) != 0);
+        let mut generations = Vec::new();
+        let mut folder = source.spot.folder;
+        loop {
+            let generation = self.gesture_listings.entry(folder).or_default();
+            generations.push(Arc::downgrade(generation));
+            if folder == tree.base {
+                break;
+            }
+            folder = tree.row_for(folder).ok_or(Reason::Stale)?.folder;
+        }
+        Ok(MoveGesture {
+            source,
+            visit: self.visit_id.ok_or(Reason::Stale)?,
+            generations,
+        })
+    }
+
+    fn accepts_gesture(&self, gesture: &MoveGesture) -> bool {
+        self.visit_id == Some(gesture.visit)
+            && gesture.live()
+            && self.checked_item(&gesture.source).is_ok()
+    }
+
+    /// Keep the gesture alongside the evidence for the final commit check.
+    pub fn deliver_move_pin(
+        &mut self,
+        reply: MovePinReply,
+    ) -> Result<(MoveGesture, MoveEvidence), Reason> {
+        if !self.accepts_gesture(&reply.gesture) {
+            self.release(reply);
+            return Err(Reason::Stale);
+        }
+        Ok((reply.gesture, reply.evidence?))
+    }
+
+    /// Turn a live native drag, chooser selection or rename into a worker
+    /// request. An unchanged operation ends here. This performs no I/O and
+    /// carries no grant. Deliver the worker result through deliver_move_pin.
+    pub fn move_request(
+        &self,
+        gesture: &MoveGesture,
+        operation: &Operation<Target>,
+        walk: Option<&mut MoveWalk>,
+    ) -> Result<Option<MovePinWork>, Reason> {
+        if !self.accepts_gesture(gesture)
+            || !matches!(operation, Operation::Rename{entry,..}|Operation::Move{entry,..} if *entry==gesture.source)
+        {
+            return Err(Reason::Stale);
+        }
+        let work = |request| {
+            // The drop now depends on the destination too. Keep this
+            // generation through worker delivery and the final check.
+            let mut gesture = gesture.clone();
+            gesture
+                .generations
+                .push(Arc::downgrade(&self.listing_generation));
+            Some(MovePinWork { gesture, request })
+        };
+        let (preview, chosen) = match walk {
+            Some(walk) => {
+                let (preview, folder) = self.resolve_move(walk, operation)?;
+                (preview, Some(folder))
+            }
+            None => (self.check(operation)?, None),
+        };
+        if preview == Preview::Unchanged {
+            return Ok(None);
+        }
+        let tree = self.tree.as_ref().ok_or(Reason::Stale)?;
+        match operation {
+            Operation::Rename { entry, name } => {
+                MoveRequest::rename(self.checked_item(entry)?.listed(), name).map(work)
+            }
+            Operation::Move { entry, to } => {
+                let destination = match to {
+                    Destination::Folder(_) => chosen.ok_or(Reason::Stale)?,
+                    Destination::Root => tree.root().folder(),
+                    Destination::Current => {
+                        tree.folder_path(tree.base).ok_or(Reason::Stale)?.clone()
+                    }
+                    Destination::Entry(target) => {
+                        self.checked_item(target)?.folder().ok_or(Reason::Stale)?
+                    }
+                };
+                MoveRequest::move_to(self.checked_item(entry)?.listed(), destination).map(work)
+            }
+            _ => Err(Reason::Unsupported),
+        }
+    }
+
+    /// Native chooser only. A client with a narrower grant must start its
+    /// own authorized subtree walk. Here Now marks the actual source parent.
+    pub fn move_walk(&self, source: Target, query: &str) -> Result<MoveWalk, FolderWalkError> {
+        let visit = self.visit_id.ok_or(FolderWalkError::Stale)?;
+        self.checked_item(&source)
+            .map_err(|_| FolderWalkError::Stale)?;
+        let tree = self.tree.as_ref().ok_or(FolderWalkError::Stale)?;
+        let parent = tree
+            .folder_path(source.spot.folder)
+            .ok_or(FolderWalkError::Stale)?;
+        let listing_generation = Arc::downgrade(&self.listing_generation);
+        let folders = FolderWalk::with_labels(
+            listing_generation.clone(),
+            tree.root().folder(),
+            parent.clone(),
+            query,
+            CloseRequest::native_label,
+        )?;
+        Ok(MoveWalk {
+            visit,
+            source,
+            folders,
+            listing_generation,
+        })
+    }
+
+    pub fn deliver_move_page(
+        &mut self,
+        reply: MovePage,
+    ) -> Result<(MoveWalk, FolderPage), FolderWalkError> {
+        if reply.walk.source(self).is_err() {
+            self.release(reply);
+            return Err(FolderWalkError::Stale);
+        }
+        Ok((reply.walk, reply.page))
+    }
+
+    /// Resolve exactly the source and destination of this native Move To.
+    /// No disk access or write authority. Preparation must still check both
+    /// entries, including conflicts outside the cached listings.
+    pub fn resolve_move(
+        &self,
+        walk: &mut MoveWalk,
+        operation: &Operation<Target>,
+    ) -> Result<(Preview, ListedFolder), Reason> {
+        let Operation::Move {
+            entry,
+            to: Destination::Folder(token),
+        } = operation
+        else {
+            return Err(Reason::Stale);
+        };
+        if *entry != walk.source {
+            return Err(Reason::Stale);
+        }
+        let item = walk.source(self)?;
+        let folder = walk
+            .folders
+            .resolve(*token, |generation| {
+                generation.ptr_eq(&Arc::downgrade(&self.listing_generation))
+            })
+            .map_err(|_| Reason::Stale)?;
+        let tree = self.tree.as_ref().ok_or(Reason::Stale)?;
+        let parent = tree
+            .folder_path(entry.spot.folder)
+            .ok_or(Reason::Stale)?
+            .components();
+        let names = folder.components();
+        if names == parent {
+            return Ok((Preview::Unchanged, folder));
+        }
+        if item.kind() == EntryKind::Folder
+            && names
+                .strip_prefix(parent.as_slice())
+                .and_then(|tail| tail.first())
+                .copied()
+                == Some(item.name())
+        {
+            return Err(Reason::Cycle);
+        }
+        if tree
+            .cached_folder(&names)
+            .and_then(|key| tree.named(key, item.name()))
+            .is_some()
+        {
+            return Err(Reason::Exists);
+        }
+        Ok((Preview::Ready, folder))
+    }
+
+    pub fn check_move(
+        &self,
+        walk: &mut MoveWalk,
+        operation: &Operation<Target>,
+    ) -> Result<Preview, Reason> {
+        self.resolve_move(walk, operation)
+            .map(|(preview, _)| preview)
     }
 
     /// Preview only the constraints known from displayed tokens and loaded
@@ -1002,8 +1330,12 @@ impl Browser {
             Operation::Reveal { item }
             | Operation::CopyPath { item }
             | Operation::CopyRelativePath { item } => {
-                if let Destination::Entry(entry) = item {
-                    self.displayed_item(entry)?;
+                match item {
+                    Destination::Folder(_) => return Err(Reason::Stale),
+                    Destination::Entry(entry) => {
+                        self.displayed_item(entry)?;
+                    }
+                    Destination::Current | Destination::Root => {}
                 }
                 Ok(Preview::Ready)
             }

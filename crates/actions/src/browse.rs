@@ -15,9 +15,10 @@ mod fixture;
 pub use fixture::{FixtureEntry, FixtureFolder};
 mod folder;
 use folder::Folder;
-pub use folder::ListedFolder;
+pub use folder::{FolderPage, FolderRow, FolderToken, FolderWalk, FolderWalkError, ListedFolder};
 pub mod organize;
 mod pinned;
+pub mod prepare;
 pub use pinned::PinnedFile;
 
 /// What a folder reported about an entry. A link is never followed.

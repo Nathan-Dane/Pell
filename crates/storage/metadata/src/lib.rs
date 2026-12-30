@@ -7,7 +7,7 @@ mod unix;
 mod windows;
 
 #[cfg(target_os = "macos")]
-pub use unix::preserve_flags;
+pub use unix::{check_file_inheritance, preserve_flags};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use unix::{check_private, check_unix};
 #[cfg(windows)]

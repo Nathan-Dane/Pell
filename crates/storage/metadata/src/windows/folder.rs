@@ -1,4 +1,4 @@
-//! Read-only folder handles. Child folders and files are opened from the parent
+//! Folder handles. Child folders and files are opened from the parent
 //! handle rather than a path, so a replaced component cannot redirect them.
 
 use std::ffi::{OsStr, OsString};
@@ -14,17 +14,19 @@ use std::ptr;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    NtCreateFile,
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, RtlNtStatusToDosError, UNICODE_STRING,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+    RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo,
-    GetFileInformationByHandleEx, SYNCHRONIZE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FileFullDirectoryInfo, FileStandardInfo, GetDriveTypeW, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, SYNCHRONIZE, VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -33,6 +35,8 @@ use super::identity::{FileIdentity, identity};
 const ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 // Never stop other programs from renaming or deleting what is open.
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+type Creation<T> = io::Result<io::Result<(T, Option<io::Error>)>>;
 
 const BUFFER_LEN: usize = 16 * 1024;
 // The kernel writes FILE_FULL_DIR_INFO records, which need 8-byte alignment.
@@ -43,11 +47,14 @@ const _: () = assert!(align_of::<Buffer>() >= align_of::<FILE_FULL_DIR_INFO>());
 
 /// An open folder. It is always a synchronous handle, so a native call has
 /// finished with its buffers when it returns.
-pub struct Folder(File);
+pub struct Folder {
+    file: File,
+    strict: bool,
+}
 
 impl From<Folder> for File {
     fn from(folder: Folder) -> Self {
-        folder.0
+        folder.file
     }
 }
 
@@ -62,24 +69,99 @@ impl Folder {
         if !file.metadata()?.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
-        Ok(Self(file))
+        Ok(Self {
+            file,
+            strict: false,
+        })
+    }
+
+    /// Walk a local drive path from its volume root, opening only one component
+    /// per handle. A normal browsing handle cannot become a creation parent.
+    pub fn open_strict(path: &Path) -> io::Result<Self> {
+        let (drive, names) = strict_path(path)?;
+        let root: Vec<_> = drive.encode_utf16().chain([0]).collect();
+        // DRIVE_FIXED is in the separate WindowsProgramming feature.
+        const DRIVE_FIXED: u32 = 3;
+        // SAFETY: root is a nul-terminated drive root, live for this call.
+        if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let file = OpenOptions::new()
+            .access_mode(ACCESS)
+            .share_mode(SHARE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(drive)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_dir()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || !volume(&file)?.1
+        {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let mut folder = Self { file, strict: true };
+        for name in names {
+            folder = folder.open_child(OsStr::new(name))?;
+        }
+        folder.identity()?;
+        Ok(folder)
+    }
+
+    /// Duplicate a pin. The handles share the enumeration position.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            strict: self.strict,
+        })
+    }
+
+    pub fn same_volume(&self, other: &Self) -> io::Result<bool> {
+        self.same_file_volume(&other.file)
+    }
+
+    pub fn same_file_volume(&self, file: &File) -> io::Result<bool> {
+        Ok(volume(&self.file)?.0 == volume(file)?.0)
+    }
+
+    /// Require a live regular file with exactly one directory entry.
+    pub fn single_link(file: &File) -> io::Result<bool> {
+        let mut info = FILE_STANDARD_INFO::default();
+        // SAFETY: file stays open and info is writable for the requested class.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileStandardInfo,
+                ptr::from_mut(&mut info).cast(),
+                size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(single_link(&info))
     }
 
     /// Open one direct child folder by its original name, refusing any reparse
     /// point such as a symbolic link or junction.
     pub fn open_child(&self, name: &OsStr) -> io::Result<Self> {
-        let file = self.open_relative(name, ACCESS, FILE_DIRECTORY_FILE)?;
+        let (file, _) =
+            self.open_relative(child_name(name)?, ACCESS, FILE_DIRECTORY_FILE, FILE_OPEN)?;
         // The check uses the opened object, so a later swap cannot affect it.
         if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::ErrorKind::NotADirectory.into());
         }
-        Ok(Self(file))
+        if self.strict && !self.same_file_volume(&file)? {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(Self {
+            file,
+            strict: self.strict,
+        })
     }
 
     /// Open one direct child for reading by its original name. A folder or any
     /// reparse point is [`io::ErrorKind::Unsupported`].
     pub fn open_file(&self, name: &OsStr) -> io::Result<File> {
-        let file = self.open_relative(name, FILE_GENERIC_READ, 0)?;
+        let (file, _) = self.open_relative(child_name(name)?, FILE_GENERIC_READ, 0, FILE_OPEN)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::ErrorKind::Unsupported.into());
@@ -87,10 +169,48 @@ impl Folder {
         Ok(file)
     }
 
-    /// Open one existing child from this handle without following a reparse
-    /// point. The caller checks what was opened.
-    fn open_relative(&self, name: &OsStr, access: u32, options: u32) -> io::Result<File> {
-        let mut units = child_name(name)?;
+    /// Create an empty file once. Outer errors precede the syscall. An inner
+    /// error means creation was attempted and must not be retried. Success
+    /// retains the new handle even when its verification reports a warning.
+    pub fn create_file(&self, name: &OsStr) -> Creation<File> {
+        create_once(self.strict, name, |units| {
+            let (file, information) = self.open_relative(
+                units,
+                FILE_GENERIC_READ,
+                FILE_NON_DIRECTORY_FILE,
+                FILE_CREATE,
+            )?;
+            Ok(postcheck(file, |file| {
+                self.check_created(file, false, information)
+            }))
+        })
+    }
+
+    /// Create one directory with the same error boundary as [Self::create_file].
+    pub fn create_child(&self, name: &OsStr) -> Creation<Self> {
+        create_once(self.strict, name, |units| {
+            let (file, information) =
+                self.open_relative(units, ACCESS, FILE_DIRECTORY_FILE, FILE_CREATE)?;
+            let (file, warning) =
+                postcheck(file, |file| self.check_created(file, true, information));
+            Ok((
+                Self {
+                    file,
+                    strict: warning.is_none(),
+                },
+                warning,
+            ))
+        })
+    }
+
+    fn open_relative(
+        &self,
+        mut units: Vec<u16>,
+        access: u32,
+        options: u32,
+        disposition: u32,
+    ) -> io::Result<(File, usize)> {
+        let create = disposition == FILE_CREATE;
         let length = u16::try_from(units.len() * size_of::<u16>())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let object_name = UNICODE_STRING {
@@ -100,10 +220,16 @@ impl Folder {
         };
         let attributes = OBJECT_ATTRIBUTES {
             Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-            RootDirectory: self.0.as_raw_handle(),
+            RootDirectory: self.file.as_raw_handle(),
             ObjectName: ptr::from_ref(&object_name),
-            // No flags, so the handle is not inheritable. The security
-            // pointers stay null.
+            // Request Windows case matching on create. Reads retain native spelling.
+            Attributes: if create {
+                OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE
+            } else if self.strict {
+                OBJ_DONT_REPARSE
+            } else {
+                0
+            },
             ..Default::default()
         };
         let mut handle = ptr::null_mut();
@@ -122,7 +248,7 @@ impl Folder {
                 ptr::null(),
                 FILE_ATTRIBUTE_NORMAL,
                 SHARE,
-                FILE_OPEN,
+                disposition,
                 options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
                 ptr::null(),
                 0,
@@ -133,14 +259,34 @@ impl Folder {
             let code = unsafe { RtlNtStatusToDosError(status) };
             return Err(io::Error::from_raw_os_error(code as i32));
         }
+        if handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         // SAFETY: The call succeeded, so it returned a new handle that nothing
         // else owns or closes.
-        Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
+        let file = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
+        Ok((file, status_block.Information))
+    }
+
+    fn check_created(&self, file: &File, directory: bool, information: usize) -> io::Result<()> {
+        const FILE_CREATED: usize = 2;
+        let metadata = file.metadata()?;
+        if information != FILE_CREATED
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || metadata.is_dir() != directory
+            || (!directory
+                && (!metadata.is_file() || metadata.len() != 0 || !Self::single_link(file)?))
+            || !self.same_file_volume(file)?
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        identity(file)?;
+        Ok(())
     }
 
     /// Read which folder this handle refers to, as [`identity`] does.
     pub fn identity(&self) -> io::Result<FileIdentity> {
-        identity(&self.0)
+        identity(&self.file)
     }
 
     /// Read the direct children in native order, one bounded buffer at a time.
@@ -193,7 +339,7 @@ impl Folder {
         // writable for the supplied byte count.
         let ok = unsafe {
             GetFileInformationByHandleEx(
-                self.0.as_raw_handle(),
+                self.file.as_raw_handle(),
                 FileFullDirectoryInfo,
                 buffer.0.as_mut_ptr().cast(),
                 BUFFER_LEN as u32,
@@ -210,6 +356,115 @@ impl Folder {
             _ => Err(error),
         }
     }
+}
+
+fn postcheck<T>(held: T, check: impl FnOnce(&T) -> io::Result<()>) -> (T, Option<io::Error>) {
+    let warning = check(&held).err();
+    (held, warning)
+}
+
+fn create_once<T>(
+    strict: bool,
+    name: &OsStr,
+    attempt: impl FnOnce(Vec<u16>) -> io::Result<T>,
+) -> io::Result<io::Result<T>> {
+    if !strict {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    // At most 255 UTF-16 units, so the counted name always fits UNICODE_STRING.
+    strict_name(name.to_str().ok_or(io::ErrorKind::InvalidInput)?)?;
+    Ok(attempt(child_name(name)?))
+}
+
+fn single_link(info: &FILE_STANDARD_INFO) -> bool {
+    !info.Directory && !info.DeletePending && info.NumberOfLinks == 1
+}
+
+// Inspect the raw spelling before Path can normalize dot components or separators.
+fn strict_path(path: &Path) -> io::Result<(&str, impl Iterator<Item = &str>)> {
+    let path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let (drive, tail) = path
+        .split_at_checked(3)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    if !drive.as_bytes()[0].is_ascii_alphabetic() || !drive.ends_with(r":\") {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let names = tail.split_terminator('\\');
+    for name in names.clone() {
+        strict_name(name)?;
+    }
+    Ok((drive, names))
+}
+
+fn strict_name(name: &str) -> io::Result<()> {
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.encode_utf16().count() > 255
+        || name.chars().any(|c| c < ' ' || r#"<>:"/\|?*"#.contains(c))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
+}
+
+// A normalized volume GUID path excludes network shares. Require the drive
+// handle itself to name the volume root, excluding drives mapped to subfolders.
+const VOLUME_LEN: usize = 49;
+fn volume(file: &File) -> io::Result<([u16; VOLUME_LEN], bool)> {
+    let mut name = vec![0u16; 32768];
+    // SAFETY: file stays open and name is writable for this many UTF-16 units.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+            VOLUME_NAME_GUID,
+        )
+    } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= name.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    volume_prefix(&name[..len])
+}
+
+fn volume_prefix(name: &[u16]) -> io::Result<([u16; VOLUME_LEN], bool)> {
+    let (prefix, rest) = name
+        .split_first_chunk::<VOLUME_LEN>()
+        .ok_or(io::ErrorKind::Unsupported)?;
+    if !prefix[..11]
+        .iter()
+        .copied()
+        .eq(r"\\?\Volume{".encode_utf16())
+        || !prefix[47..].iter().copied().eq(r"}\".encode_utf16())
+    {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok((*prefix, rest.is_empty()))
 }
 
 /// One direct child as the folder reported it.

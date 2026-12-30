@@ -3,10 +3,13 @@
 use crate::{file_type::FileType, icon::Icon};
 use pell_actions::OpenId;
 pub use pell_actions::browse::organize::{
-    Destination, Impact, Operation, Origin, Outcome, PlanId, Preview, Reason, Review, Right,
-    validate_name,
+    AffectedTab, BlockedId, Destination, Impact, ImpactId, ImpactList, Operation, Origin, Outcome,
+    PlanId, Preview, Reason, Review, Right, TrashDecision, TrashImpact, validate_name,
 };
-pub use pell_actions::browse::{BrowseError, EntryKind, ListedFile};
+pub use pell_actions::browse::{
+    BrowseError, EntryKind, FolderPage, FolderRow, FolderToken, FolderWalk, FolderWalkError,
+    ListedFile,
+};
 
 pub mod naming;
 

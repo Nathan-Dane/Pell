@@ -151,6 +151,28 @@ fn trash_checks_the_entire_impact_even_after_native_intent() {
 }
 
 #[test]
+fn incomplete_duplicate_cannot_skip_review_or_request_saved_bytes_approval() {
+    let duplicate = Operation::Duplicate {
+        entry: 1,
+        name: "copy".into(),
+    };
+    for origin in [Origin::Client, Origin::Native] {
+        for dirty in [false, true] {
+            let impact = Impact {
+                open: true,
+                dirty,
+                incomplete: true,
+                ..Impact::default()
+            };
+            assert_eq!(
+                duplicate.review(origin, Preview::Ready, impact),
+                Err(Reason::Incomplete)
+            );
+        }
+    }
+}
+
+#[test]
 fn a_foreign_answer_or_revoked_grant_cannot_consume_a_live_review() {
     let mut slot = ReviewSlot::default();
     let mut other = ReviewSlot::default();
@@ -196,4 +218,123 @@ fn stale_reviews_never_dispatch_and_lost_receipts_never_repeat() {
         Outcome::Refused(Reason::Stale)
     );
     assert_eq!(host.effects(), 1);
+}
+
+#[test]
+fn blocked_rows_cannot_approve_or_route_a_new_question() {
+    use pell_actions::{
+        OpenId,
+        browse::organize::{AffectedTab, ImpactId, TrashDecision, TrashImpact},
+    };
+    let ids = [OpenId::new(), OpenId::new()];
+    let snapshot = |generation, dirty| {
+        TrashImpact::new(
+            generation,
+            ids.iter()
+                .enumerate()
+                .map(|(i, id)| AffectedTab {
+                    id: *id,
+                    label: "a.md".into(),
+                    location: format!("folder {i}"),
+                    other_window: i > 0,
+                    state: Impact {
+                        open: true,
+                        dirty: dirty && i > 0,
+                        ..Impact::default()
+                    },
+                })
+                .collect(),
+            Impact::default(),
+        )
+    };
+    let blocked = TrashDecision::prepare("source", snapshot(1, true), Origin::Native)
+        .expect("blocked review");
+    let list = blocked.list();
+    assert!(matches!(list.id(), ImpactId::Blocked(_)));
+    assert_eq!(list.reason(), Some(Reason::Dirty));
+    assert_ne!(list.items()[0].location, list.items()[1].location);
+    assert!(
+        blocked
+            .resolve(list.id(), ids[1], &snapshot(1, true))
+            .expect("other tab")
+            .other_window
+    );
+    assert_eq!(
+        blocked.resolve(list.id(), ids[1], &snapshot(2, true)),
+        Err(Reason::Stale)
+    );
+    let mut clean =
+        TrashDecision::prepare("source", snapshot(2, false), Origin::Native).expect("clean review");
+    assert!(clean.needs_confirmation());
+    assert_eq!(
+        clean.resolve(list.id(), ids[0], &snapshot(2, false)),
+        Err(Reason::Stale)
+    );
+    let ImpactId::Review(plan) = clean.list().id() else {
+        panic!("expected clean confirmation")
+    };
+    clean
+        .approve(plan, &snapshot(2, false))
+        .expect("person accepts");
+    assert_eq!(
+        clean.consume(plan, &snapshot(3, true), |_| panic!("stale impact")),
+        Err(Reason::Stale)
+    );
+}
+
+#[test]
+fn closed_trash_needs_person_approval_only_for_the_client() {
+    use pell_actions::browse::organize::{ImpactId, TrashDecision, TrashImpact};
+    let impact = || TrashImpact::new(1, Vec::new(), Impact::default());
+    for origin in [Origin::Client, Origin::Native] {
+        let decision = TrashDecision::prepare(42, impact(), origin).expect("review");
+        let ImpactId::Review(plan) = decision.list().id() else {
+            panic!("unblocked")
+        };
+        let result = decision.consume(plan, &impact(), |_| Ok(()));
+        assert_eq!(
+            result,
+            if origin == Origin::Native {
+                Ok(42)
+            } else {
+                Err(Reason::ApprovalRequired)
+            }
+        );
+    }
+}
+
+#[test]
+fn relocation_requires_the_same_pick_and_a_real_listed_child() -> std::io::Result<()> {
+    use pell_actions::browse::{BrowseFiles, FolderBatch, organize::MoveRequest};
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().canonicalize()?;
+    std::fs::create_dir(path.join("folder"))?;
+    std::fs::write(path.join("a.md"), b"saved")?;
+    let open = || {
+        BrowseFiles::Native
+            .open(path.clone())
+            .expect("picked folder")
+    };
+    let root = open();
+    let FolderBatch::Complete(entries) = root.folder().list().expect("list").next_batch(|| false)
+    else {
+        panic!("small listing");
+    };
+    let entry = entries.iter().find(|e| e.name() == "a.md").expect("note");
+    let folder = entries.iter().find_map(|e| e.folder()).expect("folder");
+    assert!(matches!(
+        MoveRequest::move_to(entry, open().folder()),
+        Err(Reason::Denied)
+    ));
+    assert!(matches!(
+        MoveRequest::rename(entry, "../escape"),
+        Err(Reason::InvalidName)
+    ));
+    let request = MoveRequest::move_to(entry, folder).expect("same pick");
+    let evidence = request.pin().expect("pin");
+    assert_eq!(evidence.name(), "a.md");
+    evidence.revalidate().expect("still there");
+    assert_eq!(std::fs::read(path.join("a.md"))?, b"saved");
+    assert!(!path.join("folder/a.md").try_exists()?);
+    Ok(())
 }

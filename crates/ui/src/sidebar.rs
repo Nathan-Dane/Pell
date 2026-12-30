@@ -919,7 +919,7 @@ impl Host {
     fn shown_document(&self) -> Option<(OpenId, PathBuf)> {
         let path = self.sessions.active()?.path()?;
         let inside = self.files.is_some() && self.sessions.browser().can_show(&path);
-        Some((self.sessions.active_id()?, path)).filter(|_| inside)
+        inside.then_some((self.sessions.active_id()?, path))
     }
 
     /// Open the folders above the document in front and give its row the focus.

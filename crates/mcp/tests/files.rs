@@ -4,7 +4,7 @@ use pell_actions::{
 };
 use pell_mcp::files::{Client, Grant, Refusal, Request};
 use pell_views::{
-    operations::{ClosePoll, CloseScope, OpenResult, OpenWork, Transition},
+    operations::{ClosePoll, CloseRefusal, CloseScope, OpenResult, OpenWork, Transition},
     presentation::{Presenter, files::Files, sidebar::Target},
     surface::{Builtin, PLAIN_TEXT},
     window::{HostInput, Screen, WindowSessions, browser::Browser},
@@ -294,22 +294,46 @@ fn window_close_abandons_a_listed_read_even_after_cancel() -> io::Result<()> {
     assert_eq!(work.generation(), request.id());
     let reply = execute(work);
     assert!(reply.succeeded());
-    let during_close = start(&mut w, &grant, note);
+    let queued = start(&mut w, &grant, note);
+    let paths = [folder.0.join("note.txt"), folder.0.join("other.txt")];
+    fs::write(&paths[1], "other")?;
+    for path in &paths {
+        assert!(w.queue_system_open(path.clone()));
+    }
     let now = std::time::Instant::now();
     assert!(w.begin_close_check(CloseScope::Tab, now).is_err());
     assert!(matches!(w.finish_close(), CloseStep::Stale));
     let check = w
         .begin_close_check(CloseScope::Window, now)
         .expect("close window");
-    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
-    deliver(&mut w, &during_close);
     assert_eq!(
-        Client::new(&grant, w.files_port()).outcome(&during_close),
+        Client::new(&grant, w.files_port()).outcome(&queued),
         Err(Refusal::Rejected(OpenFailure::Cancelled))
     );
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&request),
+        Ok(None)
+    );
+    assert!(w.take_listed_work().is_none());
+    assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
     assert_eq!(w.count(), 1);
     w.cancel_close();
     assert!(!w.opening());
+    for path in paths {
+        let restored = execute(w.start_system_open().expect("restored path"));
+        assert_eq!(restored.path(), path);
+        assert!(w.stage_system_reply(restored).is_none());
+        assert!(matches!(
+            w.next_system_result(),
+            Some((_, OpenResult::Opened(_, false)))
+        ));
+        settle(&mut w);
+    }
+    assert!(w.start_system_open().is_none());
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&request),
+        Ok(None)
+    );
     assert!(matches!(w.finish_open(reply), OpenResult::Ignore));
     settle(&mut w);
     assert_eq!(
@@ -324,13 +348,93 @@ fn window_close_abandons_a_listed_read_even_after_cancel() -> io::Result<()> {
     deliver(&mut w, &fresh);
     installed(&mut w, &grant, &fresh);
     assert_eq!(
-        Client::new(&grant, w.files_port()).outcome(&during_close),
+        Client::new(&grant, w.files_port()).outcome(&queued),
         Err(Refusal::Rejected(OpenFailure::Cancelled))
     );
     assert_eq!(
         Client::new(&grant, w.files_port()).outcome(&request),
         Err(Refusal::Rejected(OpenFailure::Cancelled))
     );
+    Ok(())
+}
+
+#[test]
+fn queued_reads_free_slots_at_close_but_a_retry_waits_for_delivery() -> io::Result<()> {
+    let folder = Folder::new("slots")?;
+    let mut w = WindowSessions::empty();
+    let grant = folder.browse(&mut w);
+    let note = target(&mut w, &grant, "note.txt");
+    let pending = start(&mut w, &grant, note);
+    let reply = execute(w.take_listed_work().expect("first read"));
+    let owner = start(&mut w, &grant, note);
+    deliver(&mut w, &owner);
+    let OpenResult::Retry(retry) = w.finish_open(reply) else {
+        panic!("new owner")
+    };
+    settle(&mut w);
+    assert_eq!(retry.generation(), pending.id());
+    let now = std::time::Instant::now();
+    let fill_and_cancel = |w: &mut WindowSessions, slots| {
+        let queued: Vec<_> = (0..slots).map(|_| start(w, &grant, note)).collect();
+        assert!(matches!(
+            Client::new(&grant, w.files_port()).open_listed(note),
+            Err(Refusal::Rejected(OpenFailure::Busy))
+        ));
+        w.begin_close_check(CloseScope::Window, now)
+            .expect("preflight");
+        w.cancel_close();
+        assert!(w.take_listed_work().is_none());
+        let client = Client::new(&grant, w.files_port());
+        for request in queued {
+            assert_eq!(
+                client.outcome(&request),
+                Err(Refusal::Rejected(OpenFailure::Cancelled))
+            );
+        }
+    };
+    // A second close reuses all seven queued slots while the retry is still out.
+    fill_and_cancel(&mut w, 7);
+    fill_and_cancel(&mut w, 7);
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&pending),
+        Ok(None)
+    );
+    assert!(matches!(w.finish_open(execute(retry)), OpenResult::Ignore));
+    settle(&mut w);
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&pending),
+        Err(Refusal::Rejected(OpenFailure::Cancelled))
+    );
+    fill_and_cancel(&mut w, 8);
+    assert_eq!(w.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn refused_window_close_leaves_the_listed_read_available() -> io::Result<()> {
+    let folder = Folder::new("composition")?;
+    let mut w = window();
+    let active = w.active_id().expect("editor");
+    let grant = folder.browse(&mut w);
+    let note = target(&mut w, &grant, "note.txt");
+    let queued = start(&mut w, &grant, note);
+    let Some(Screen::Example(p)) = w.active_mut() else {
+        panic!("editor")
+    };
+    p.mark_source(&p.source_capture().expect("source"), None, "日", None)
+        .expect("composition");
+    assert!(matches!(
+        w.begin_close_check(CloseScope::Window, std::time::Instant::now()),
+        Err(CloseRefusal::Composing(id)) if id == active
+    ));
+    assert!(w.opening());
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&queued),
+        Ok(None)
+    );
+    deliver(&mut w, &queued);
+    installed(&mut w, &grant, &queued);
+    assert_eq!(w.active_id(), Some(active));
     Ok(())
 }
 
@@ -438,15 +542,43 @@ fn empty_window_rejects_listed_open_after_close_commit() -> io::Result<()> {
     let mut w = WindowSessions::empty_with_keeper(keeper);
     let grant = folder.browse(&mut w);
     let note = target(&mut w, &grant, "note.txt");
+    let taken = start(&mut w, &grant, note);
+    let late = execute(w.take_listed_work().expect("dispatched read"));
+    assert!(late.succeeded());
+    let queued = start(&mut w, &grant, note);
     let now = std::time::Instant::now();
     let check = w
         .begin_close_check(CloseScope::Window, now)
         .expect("preflight");
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&queued),
+        Err(Refusal::Rejected(OpenFailure::Cancelled))
+    );
     assert_busy(&mut w, &grant, note);
     assert!(matches!(w.poll_close_check(check, now), ClosePoll::Ready));
     assert_busy(&mut w, &grant, note);
+    let arrivals = [folder.0.join("one.txt"), folder.0.join("two.txt")];
+    for path in &arrivals {
+        assert!(w.queue_system_open(path.clone()));
+    }
     assert_eq!(w.finish_close(), CloseStep::Window);
     assert!(w.is_terminal());
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&taken),
+        Ok(None)
+    );
+    assert!(matches!(w.finish_open(late), OpenResult::Ignore));
+    settle(&mut w);
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&taken),
+        Err(Refusal::Rejected(OpenFailure::Cancelled))
+    );
+    assert_eq!(w.take_terminal_paths(), arrivals);
+    assert!(w.take_terminal_paths().is_empty());
+    assert_eq!(
+        Client::new(&grant, w.files_port()).outcome(&queued),
+        Err(Refusal::Rejected(OpenFailure::Cancelled))
+    );
     assert!(matches!(
         Client::new(&grant, w.files_port()).open_listed(note),
         Err(Refusal::Rejected(OpenFailure::Stale))

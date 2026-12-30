@@ -31,6 +31,16 @@ impl WindowSessions {
         self.listed.iter_mut().find_map(|job| job.work.take())
     }
 
+    /// After window close abandons the reads, only dispatched work (including
+    /// ownership retries) still has a worker to release its slot.
+    pub(crate) fn retire_queued_listed_reads(&mut self) {
+        for job in self.listed.extract_if(.., |job| job.work.is_some()) {
+            let retired = self.workspace.resolve_open(job.request.id, false);
+            debug_assert!(retired.is_none());
+            job.request.finish(Err(OpenFailure::Cancelled));
+        }
+    }
+
     /// Keep native replies and retries on their usual host path. A terminal
     /// port result is installed here, so there is no second host action.
     pub(crate) fn route_listed(&mut self, id: u64, result: OpenResult) -> OpenResult {

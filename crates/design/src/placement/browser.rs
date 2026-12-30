@@ -32,6 +32,17 @@ pub const SECTION_GAP: f32 = 8.;
 /// Below the search, where more contrast rules off a scrolled list.
 pub const SCROLL_RULE_TOP: f32 = 3.;
 
+/// The least height of the line of text below the tree. Two lines of text fit.
+pub const LINE_HEIGHT: f32 = 32.;
+pub const LINE_TEXT: f32 = 16.;
+/// Between the tree and that line. More contrast draws its rule at the top.
+pub const LINE_GAP: f32 = 4.;
+/// Beside its text and its action, and between them.
+pub const LINE_START: f32 = 9.;
+pub const LINE_END: f32 = 3.;
+pub const LINE_SPACE: f32 = 7.;
+pub const LINE_ACTION_HEIGHT: f32 = 26.;
+
 /// Between controls that stand side by side.
 const GAP: f32 = 2.;
 const ROW_GAP: f32 = 1.;
@@ -46,6 +57,8 @@ const LOCATION_HEIGHT: f32 = 28.;
 const TOOL_HEIGHT: f32 = 30.;
 const SORT_WIDTH: f32 = 28.;
 const ICON: f32 = 16.;
+/// The dot for unsaved edits, centered where a row's options show.
+const DOT: f32 = 12.;
 /// The width of Back and of a row's options.
 const NARROW_BUTTON: f32 = 26.;
 const INDENT: f32 = 16.;
@@ -507,6 +520,8 @@ pub struct Row {
     /// Row options, revealed by hover or by focus anywhere in the row. The space
     /// is always reserved, so revealing them never moves the name.
     pub context: Area,
+    /// The dot for unsaved edits. The options cover the same space.
+    pub unsaved: Area,
 }
 
 /// Place a row in a tree of this width. Depth starts at zero.
@@ -526,6 +541,12 @@ pub fn row(tree_width: f32, depth: usize, kind: RowKind) -> Row {
         icon,
         label: Area::new(label, icon.top, target.right() - label, icon.height),
         context,
+        unsaved: Area::new(
+            context.left + (NARROW_BUTTON - DOT) / 2.,
+            icon.top,
+            DOT,
+            icon.height,
+        ),
     }
 }
 

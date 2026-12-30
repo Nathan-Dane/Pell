@@ -13,8 +13,8 @@ use super::{
     modal, surfaces,
 };
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, Role, SharedString,
-    Size, Stateful, Window, div, prelude::*, px, rgb,
+    AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Keystroke, Pixels, Role,
+    SharedString, Size, Stateful, Task, Window, accesskit, div, prelude::*, px, rgb,
 };
 use pell_design::{
     appearance::SurfaceRole,
@@ -27,12 +27,21 @@ use pell_design::{
     },
 };
 use pell_views::{
-    presentation::{Intent, files::labels as text, sidebar::Location},
+    operations::OpenId,
+    presentation::{CloseRequest, Intent, files::labels as text, sidebar::Location},
     tool::Tool,
-    window::browser::{Browser, PathTarget},
+    window::{
+        Screen,
+        browser::{Browser, PathTarget, ShowState, ShowToken},
+    },
 };
-use std::sync::{Arc, Weak};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
+mod line;
 mod lines;
 mod popup;
 mod resize;
@@ -46,11 +55,15 @@ const CLEAR: usize = 2;
 const SORT: usize = 3;
 /// Stands where the tree goes until a folder is chosen.
 const CHOOSE: usize = 4;
+/// The action in the line below the tree.
+const LINE: usize = 5;
 /// The resizable edge comes last in the focus order.
-const SPLITTER: usize = 5;
+const SPLITTER: usize = 6;
 /// The items of the open menu.
-const FIRST_ITEM: usize = 6;
+const FIRST_ITEM: usize = 7;
 const CONTROLS: usize = FIRST_ITEM + popup::MAX_ITEMS;
+/// How long a line that only reports stays. One that asks waits for an answer.
+const REPORT_TIME: Duration = Duration::from_secs(6);
 /// The narrowest place for file messages beside a sheet. The default width
 /// leaves more in the smallest window. A wider sheet lists them inside.
 const NOTICE_LANE: f32 = 156.;
@@ -158,6 +171,127 @@ struct ListedFocus {
     row: Option<(u64, pell_views::presentation::sidebar::Target)>,
 }
 
+/// Finding the document in front in the tree. The browser owns the walk. This
+/// ties it to that document and to the focus, and holds what the line says.
+struct Showing {
+    document: OpenId,
+    path: PathBuf,
+    name: String,
+    line: Option<ShowLine>,
+    /// Ends a line that only reports. A timer holds its ticket weakly, so one
+    /// that outlives its line ends nothing.
+    limit: Option<Arc<()>>,
+    timer: Option<Task<()>>,
+}
+
+impl Showing {
+    fn new(document: OpenId, path: PathBuf) -> Self {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        Self {
+            document,
+            name: CloseRequest::native_label(name),
+            path,
+            line: None,
+            limit: None,
+            timer: None,
+        }
+    }
+
+    /// Whether the line waits for an answer.
+    fn asks(&self) -> bool {
+        self.line.as_ref().is_some_and(|line| line.action.is_some())
+    }
+
+    /// Whether the line only reports how the request ended.
+    fn reports(&self) -> bool {
+        self.line.is_some() && !self.asks()
+    }
+
+    /// Change the line. Return the ticket for its time limit if it has one.
+    fn say(&mut self, line: Option<ShowLine>) -> Option<Weak<()>> {
+        self.line = line;
+        self.timer = None;
+        self.limit = self.reports().then(|| Arc::new(()));
+        self.limit.as_ref().map(Arc::downgrade)
+    }
+
+    fn expires(&self, ticket: &Weak<()>) -> bool {
+        self.limit
+            .as_ref()
+            .is_some_and(|limit| std::ptr::eq(Arc::as_ptr(limit), ticket.as_ptr()))
+    }
+
+    /// Whether this key ends the request. Refresh keeps one that has not ended,
+    /// and the line's action keeps the keys that use or leave it.
+    fn ends_with(&self, key: &Keystroke, on_action: bool) -> bool {
+        let refresh = refresh_shortcut(key) && !self.reports();
+        let action = on_action && matches!(key.key.as_str(), "enter" | "space" | "tab");
+        !refresh && !action
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShowLine {
+    text: SharedString,
+    /// What the person can allow, and the request that asked.
+    action: Option<(ShowToken, SharedString)>,
+}
+
+impl ShowLine {
+    fn new(state: &ShowState, name: &str, browser: &Browser) -> Option<Self> {
+        let (text, action) = match state {
+            ShowState::Idle | ShowState::Listed(_) | ShowState::Waiting => return None,
+            ShowState::Filtered(token) => (
+                text::show_filtered(name),
+                Some((*token, text::CLEAR_SEARCH.into())),
+            ),
+            ShowState::Outside(token) => {
+                let places = browser.places();
+                let (picked, current) = (places.first()?, places.last()?);
+                (
+                    text::show_outside(name, &current.location.label),
+                    Some((*token, text::browse_named(&picked.location.label).into())),
+                )
+            }
+            ShowState::Missing(folder) => (text::show_missing(name, folder), None),
+            ShowState::Failed(folder, _) => (text::show_failed(folder), None),
+        };
+        Some(Self {
+            text: text.into(),
+            action,
+        })
+    }
+}
+
+/// The window's shortcut for Show in Files.
+fn show_shortcut(key: &Keystroke) -> bool {
+    let m = key.modifiers;
+    let primary = if cfg!(target_os = "macos") {
+        m.platform && !m.control && !m.function
+    } else {
+        m.control && !m.platform
+    };
+    primary && m.shift && !m.alt && key.key == "j"
+}
+
+/// Whether a key asks for Show in Files. While an input method holds text in the
+/// search, the key belongs to the platform.
+fn show_requested(key: &Keystroke, menu: bool, composing: bool) -> bool {
+    show_shortcut(key) && !menu && !composing
+}
+
+fn refresh_shortcut(key: &Keystroke) -> bool {
+    let m = key.modifiers;
+    if m.shift || m.alt || m.control {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        m.platform && !m.function && key.key == "r"
+    } else {
+        !m.platform && key.key == "f5"
+    }
+}
+
 struct PathCopy {
     target: PathTarget,
     ticket: Arc<()>,
@@ -193,6 +327,7 @@ pub(super) struct Sidebar {
     /// The search and tree, once Files has been opened.
     view: Option<tree::View>,
     popup: Option<popup::Popup>,
+    showing: Option<Showing>,
     /// The system's folder picker is open.
     picking: bool,
     /// Why the last folder choice failed. The next attempt clears it. A folder
@@ -225,6 +360,7 @@ impl Default for Sidebar {
             clicked: None,
             view: None,
             popup: None,
+            showing: None,
             picking: false,
             choice_failure: None,
             path_copy: None,
@@ -342,6 +478,8 @@ impl Sidebar {
         self.held_enter = false;
         self.held_space = false;
         self.cancel_activation();
+        // The browser's part ends in the next frame or before its next reply.
+        self.showing = None;
     }
 
     fn accepts_file_activation(&mut self) -> bool {
@@ -403,6 +541,7 @@ impl Sidebar {
         let changed = mode != before;
         if changed {
             if mode == Mode::Hidden {
+                self.showing = None;
                 self.path_copy = None;
             }
             self.epoch += 1;
@@ -704,6 +843,7 @@ impl Host {
             self.modal_press = None;
         }
         self.settle_popup(window, cx);
+        self.settle_show(window, cx);
         // A different control can take focus before GPUI delivers the return.
         if let Some(view) = &mut self.sidebar.view {
             view.keep_scroll_on_focus &= view.tree.is_focused(window);
@@ -770,6 +910,276 @@ impl Host {
             self.sidebar.close();
             cx.notify();
         }
+    }
+
+    // Show in Files
+
+    /// The document in front, if the picked folder holds its path. Whether it is
+    /// listed there comes later.
+    fn shown_document(&self) -> Option<(OpenId, PathBuf)> {
+        let path = self.sessions.active()?.path()?;
+        let inside = self.files.is_some() && self.sessions.browser().can_show(&path);
+        Some((self.sessions.active_id()?, path)).filter(|_| inside)
+    }
+
+    /// Open the folders above the document in front and give its row the focus.
+    /// Return whether the request was taken.
+    fn show_current_file(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.sidebar_ready() || self.menu_open() || self.search_marked(cx) {
+            return false;
+        }
+        let Some((document, path)) = self.shown_document() else {
+            return false;
+        };
+        // Text that an input method or a cell still holds keeps the focus.
+        let composing = matches!(self.sessions.active(), Some(Screen::Example(p))
+            if p.source_capture().is_some_and(|input| input.is_marked()));
+        if composing || self.commit_table_input(window, cx) {
+            return true;
+        }
+        self.cancel_show(window, cx);
+        self.cancel_listed_focus();
+        self.sessions.yield_focus();
+        self.press = None;
+        self.modal_press = None;
+        self.mount_browser(window, cx);
+        if !self.sidebar.visible() {
+            self.sidebar.show();
+            self.sessions.browser_mut().refresh();
+        }
+        self.end_input(window, cx);
+        self.tab_navigation = window.last_input_was_keyboard();
+        self.sessions.browser_mut().show(&path);
+        self.sidebar.showing = Some(Showing::new(document, path));
+        self.focus_tree_in_place(window, cx);
+        self.follow_show(window, cx);
+        self.browsed(window, cx);
+        true
+    }
+
+    /// Whether an input method holds text in the search, wherever the focus is.
+    fn search_marked(&self, cx: &gpui::App) -> bool {
+        self.sidebar
+            .view
+            .as_ref()
+            .is_some_and(|view| view.search.read(cx).composing())
+    }
+
+    /// Focus the tree without bringing another row into view.
+    fn focus_tree_in_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = &mut self.sidebar.view else {
+            return;
+        };
+        if !view.tree.is_focused(window) {
+            view.keep_scroll_on_focus = true;
+            let tree = view.tree.clone();
+            window.focus(&tree, cx);
+        }
+    }
+
+    /// Take what the browser found: focus the row once, or say what is in the
+    /// way and focus the action that would allow it.
+    fn follow_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(showing) = &mut self.sidebar.showing else {
+            return;
+        };
+        let browser = self.sessions.browser();
+        if let ShowState::Listed(row) = *browser.show_state() {
+            self.cancel_show(window, cx);
+            let browser = self.sessions.browser_mut();
+            if browser.focus(&row)
+                && let Some(row) = browser.focused_row()
+            {
+                self.scroll_tree(row);
+            }
+            self.tab_navigation |= window.last_input_was_keyboard();
+            self.focus_tree_in_place(window, cx);
+            cx.notify();
+            return;
+        }
+        let line = ShowLine::new(browser.show_state(), &showing.name, browser);
+        if showing.line == line {
+            return;
+        }
+        let limit = showing.say(line);
+        let asks = showing.asks();
+        showing.timer = limit.map(|ticket| {
+            let timer = cx.background_executor().timer(REPORT_TIME);
+            cx.spawn_in(window, async move |host, cx| {
+                timer.await;
+                let _ = host.update_in(cx, |host, window, cx| {
+                    let showing = host.sidebar.showing.as_ref();
+                    if showing.is_some_and(|showing| showing.expires(&ticket)) {
+                        host.cancel_show(window, cx);
+                    }
+                });
+            })
+        });
+        if asks {
+            let focus = self.button_focus(control_id(LINE), cx).clone();
+            window.focus(&focus, cx);
+        } else {
+            self.focus_tree_in_place(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Do what the line offers and go on with the same request.
+    fn continue_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Clearing cannot take text from an input method.
+        let composing = self.search_marked(cx);
+        let token = self
+            .sidebar
+            .showing
+            .as_ref()
+            .and_then(|showing| showing.line.as_ref()?.action.as_ref())
+            .map(|(token, _)| *token);
+        let Some(token) = token.filter(|_| !composing) else {
+            return;
+        };
+        let browser = self.sessions.browser_mut();
+        let outside = matches!(browser.show_state(), ShowState::Outside(_));
+        if !browser.continue_show(token) {
+            self.cancel_show(window, cx);
+            return;
+        }
+        if outside {
+            self.sidebar.choice_failure = None;
+            self.scroll_tree(0);
+        }
+        self.follow_show(window, cx);
+        self.browsed(window, cx);
+    }
+
+    /// End the request quietly. Its line leaves with it, and gives the focus
+    /// back to the tree if it had it.
+    fn cancel_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let showing = self.sidebar.showing.take().is_some();
+        if !showing && *self.sessions.browser().show_state() == ShowState::Idle {
+            return;
+        }
+        self.sessions.browser_mut().cancel_show();
+        if self.sidebar.visible() && self.sidebar_control_focused(LINE, window) {
+            self.focus_tree_in_place(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// End a request that no longer belongs to the document in front, or that
+    /// lost the focus it began with.
+    fn settle_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stands = self.sidebar.showing.as_ref().is_some_and(|showing| {
+            let focused = if showing.asks() {
+                self.sidebar_control_focused(LINE, window)
+            } else {
+                self.tree_focus()
+                    .is_some_and(|tree| tree.is_focused(window))
+            };
+            focused
+                && window.is_window_active()
+                && self.sidebar.visible()
+                && self.sidebar_ready()
+                && !self.menu_open()
+                && *self.sessions.browser().show_state() != ShowState::Idle
+                && self.sessions.active_id() == Some(showing.document)
+                && self.sessions.active().and_then(Screen::path).as_ref() == Some(&showing.path)
+        });
+        if !stands {
+            self.cancel_show(window, cx);
+        }
+    }
+
+    /// Most keys in Files end the request. Escape does only that while the line
+    /// shows.
+    fn leave_show(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(showing) = &self.sidebar.showing else {
+            return false;
+        };
+        let shown = showing.line.is_some();
+        let on_action = self.sidebar_control_focused(LINE, window);
+        if !showing.ends_with(&event.keystroke, on_action) {
+            return false;
+        }
+        self.cancel_show(window, cx);
+        shown && modal::Escape::from_event(event).is_some()
+    }
+
+    fn show_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = self.tabs.menu.is_some();
+        if !show_requested(&event.keystroke, menu, self.search_marked(cx)) {
+            return;
+        }
+        let used = if event.is_held {
+            self.shown_document().is_some()
+        } else {
+            self.show_current_file(window, cx)
+        };
+        if used {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    /// Refresh from anywhere in Files. The focus and scroll position stay.
+    fn refresh_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !refresh_shortcut(&event.keystroke) || !self.sidebar_focused(window, cx) {
+            return false;
+        }
+        if !event.is_held && self.sidebar_current(self.sidebar.epoch()) {
+            self.refresh_files(window, cx);
+        }
+        true
+    }
+
+    /// The line below the tree while Show in Files waits for an answer or found
+    /// nothing.
+    fn show_line(
+        &mut self,
+        last: bool,
+        live: bool,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let ShowLine { text, action } = self.sidebar.showing.as_ref()?.line.clone()?;
+        let action = action.map(|(_, label)| {
+            let face = line::action(label, text.clone(), text::FILES, self.tab_navigation, p, cx);
+            self.sidebar_control(face, LINE, live, cx, Self::continue_show)
+        });
+        let hints = self.sidebar.show_hints(live);
+        let line = line::Line { text, last, hints }.face(action, p);
+        Some(line.when(live, |el| {
+            el.on_mouse_down_out(cx.listener(|host, _, window, cx| host.cancel_show(window, cx)))
+        }))
+    }
+
+    /// Using the edge ends the request. A press or a step there leaves the focus
+    /// in the tree, where a late reply could still move it to another row.
+    fn splitter_ends_show(strip: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        let strip = strip.capture_any_mouse_down(
+            cx.listener(|host, _, window, cx| host.cancel_show(window, cx)),
+        );
+        [
+            accesskit::Action::Focus,
+            accesskit::Action::Decrement,
+            accesskit::Action::Increment,
+        ]
+        .into_iter()
+        .fold(strip, |strip, action| {
+            let host = cx.weak_entity();
+            strip.on_a11y_action(action, move |_, window, cx| {
+                let _ = host.update(cx, |host, cx| host.cancel_show(window, cx));
+            })
+        })
     }
 
     fn focus_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -877,11 +1287,17 @@ impl Host {
             }
             return;
         }
+        if self.leave_show(event, window, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         // No key passes an open menu to the controls behind it.
         let used = if self.sidebar.popup.is_some() {
             self.popup_key(event, window, cx)
         } else {
             self.splitter_key(event, window, cx)
+                || self.refresh_key(event, window, cx)
                 || self.escape_sidebar(event, window, cx)
                 || self.tree_key(event, window, cx)
         };
@@ -1193,6 +1609,8 @@ impl Host {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        // The shortcut works from the document too, also while Files is hidden.
+        let root = root.on_key_down(cx.listener(Self::show_key));
         let mode = self.sidebar.mode();
         if mode == Mode::Hidden || self.sidebar.view.is_none() {
             return root;
@@ -1225,7 +1643,8 @@ impl Host {
             p,
             window,
         );
-        let end = if warnings.is_some() {
+        let line = self.show_line(warnings.is_none(), live, p, cx);
+        let end = if warnings.is_some() || line.is_some() {
             ListEnd::Messages
         } else {
             ListEnd::Panel
@@ -1275,6 +1694,7 @@ impl Host {
                     .flex()
                     .flex_col()
                     .child(body)
+                    .children(line)
                     .children(warnings),
             );
         let notices = (notices == NoticePlace::BesideSheet)
@@ -1286,8 +1706,31 @@ impl Host {
             .occlude()
             .role(Role::Navigation)
             .aria_label(text::FILES)
+            .when(self.sidebar.showing.is_some(), |el| {
+                // The line watches for presses itself, because one on it stays.
+                let waiting = self
+                    .sidebar
+                    .showing
+                    .as_ref()
+                    .is_some_and(|s| s.line.is_none());
+                el.when(waiting, |el| {
+                    el.capture_any_mouse_down(
+                        cx.listener(|host, _, window, cx| host.cancel_show(window, cx)),
+                    )
+                })
+                .on_scroll(cx.listener(
+                    |host, event: &gpui::ScrollEvent, window, cx| {
+                        let moved = event.delta.pixel_delta(window.line_height());
+                        if moved.x != px(0.) || moved.y != px(0.) {
+                            host.cancel_show(window, cx);
+                        }
+                    },
+                ))
+            })
             .child(desktop::press_release(cx));
-        let splitter = self.sidebar_splitter(&place, p, window, cx);
+        let splitter = self
+            .sidebar_splitter(&place, p, window, cx)
+            .map(|strip| Self::splitter_ends_show(strip, cx));
         let popup = self.popup_layer(p, window, cx);
         let root = if mode == Mode::Dock {
             let keys = |el: Stateful<Div>| el.capture_key_down(cx.listener(Self::sidebar_key));
@@ -1682,15 +2125,244 @@ mod tests {
     }
 
     #[test]
+    fn show_and_refresh_use_the_exact_platform_keys() {
+        let mac = cfg!(target_os = "macos");
+        for (key, show, refresh) in [
+            ("shift-cmd-j", mac, false),
+            ("ctrl-shift-j", !mac, false),
+            ("cmd-r", false, mac),
+            ("f5", false, !mac),
+            ("cmd-j", false, false),
+            ("ctrl-j", false, false),
+            ("alt-shift-cmd-j", false, false),
+            ("ctrl-alt-shift-j", false, false),
+            ("ctrl-r", false, false),
+            ("alt-cmd-r", false, false),
+            ("shift-cmd-r", false, false),
+            ("shift-f5", false, false),
+            ("ctrl-f5", false, false),
+        ] {
+            let stroke = Keystroke::parse(key).expect("key");
+            assert_eq!(show_shortcut(&stroke), show, "{key}");
+            assert_eq!(refresh_shortcut(&stroke), refresh, "{key}");
+        }
+    }
+
+    #[test]
+    fn the_show_line_names_what_is_in_the_way_and_offers_only_that() -> io::Result<()> {
+        let folder = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-show-line-{}", std::process::id()));
+        fs::create_dir_all(folder.join("Maps"))?;
+        fs::write(folder.join("Harbor.md"), "")?;
+        let picked = folder.file_name().expect("name").to_string_lossy();
+        let settle = |browser: &mut Browser| {
+            while let Some(work) = browser.next_work() {
+                browser.deliver(work.run());
+            }
+        };
+        let line = |browser: &Browser| ShowLine::new(browser.show_state(), "Harbor.md", browser);
+        let action = |line: &ShowLine| line.action.as_ref().map(|(_, label)| label.to_string());
+        let path = folder.join("Harbor.md");
+        let mut browser = Browser::default();
+        let picker = browser.begin_choice();
+        assert!(browser.finish_choice(picker, Some(folder.clone())));
+        settle(&mut browser);
+
+        // A row that is there needs no words.
+        browser.show(&path);
+        assert!(matches!(browser.show_state(), ShowState::Listed(_)));
+        assert_eq!(line(&browser), None);
+
+        browser.set_filter("maps");
+        settle(&mut browser);
+        browser.show(&path);
+        let hidden = line(&browser).expect("the search hides it");
+        assert_eq!(&*hidden.text, "The search hides Harbor.md");
+        assert_eq!(action(&hidden).as_deref(), Some("Clear search"));
+        browser.set_filter("");
+        settle(&mut browser);
+        assert_eq!(line(&browser), None, "another search ends the request");
+
+        let maps = browser
+            .rows(0..browser.count())
+            .find(|row| row.label == "Maps")
+            .expect("Maps")
+            .target;
+        assert!(browser.enter(&maps));
+        settle(&mut browser);
+        browser.show(&path);
+        let outside = line(&browser).expect("another folder is on show");
+        assert_eq!(&*outside.text, "Harbor.md is outside Maps");
+        let browse = format!("Browse {picked}");
+        assert_eq!(action(&outside), Some(browse));
+        let (token, _) = outside.action.expect("a request");
+        assert!(browser.continue_show(token));
+        settle(&mut browser);
+        assert!(matches!(browser.show_state(), ShowState::Listed(_)));
+
+        fs::remove_file(&path)?;
+        browser.refresh();
+        browser.show(&path);
+        settle(&mut browser);
+        let missing = line(&browser).expect("it left the folder");
+        let expected = format!("Harbor.md is not listed in {picked} now.");
+        assert_eq!((&*missing.text, missing.action), (expected.as_str(), None));
+        assert_eq!(
+            text::show_failed("Field notes"),
+            "Pell cannot list Field notes now."
+        );
+        fs::remove_dir_all(folder)
+    }
+
+    fn showing() -> Showing {
+        let document = WindowSessions::new(Screen::Example(Presenter::untitled()))
+            .active_id()
+            .expect("a document");
+        Showing::new(document, "Harbor.md".into())
+    }
+
+    fn deliver_all(browser: &mut Browser) {
+        while let Some(work) = browser.next_work() {
+            browser.deliver(work.run());
+        }
+    }
+
+    #[test]
+    fn show_leaves_marked_search_text_and_open_menus_alone() {
+        let show = if cfg!(target_os = "macos") {
+            "shift-cmd-j"
+        } else {
+            "ctrl-shift-j"
+        };
+        let show = Keystroke::parse(show).expect("key");
+        assert!(show_requested(&show, false, false));
+        assert!(!show_requested(&show, false, true), "marked text");
+        assert!(!show_requested(&show, true, false), "an open menu");
+        let other = Keystroke::parse("j").expect("key");
+        assert!(!show_requested(&other, false, false));
+    }
+
+    #[test]
+    fn refresh_keeps_show_and_only_a_report_has_a_time_limit() -> io::Result<()> {
+        let folder = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-show-refresh-{}", std::process::id()));
+        fs::create_dir_all(folder.join("Maps"))?;
+        fs::write(folder.join("Harbor.md"), "")?;
+        fs::write(folder.join("Maps/Tide.md"), "")?;
+        let key = |key: &str| Keystroke::parse(key).expect("key");
+        let refresh = key(if cfg!(target_os = "macos") {
+            "cmd-r"
+        } else {
+            "f5"
+        });
+        let line = |browser: &Browser| ShowLine::new(browser.show_state(), "Harbor.md", browser);
+        let mut browser = Browser::default();
+        let picker = browser.begin_choice();
+        assert!(browser.finish_choice(picker, Some(folder.clone())));
+        deliver_all(&mut browser);
+
+        // While it waits for a listing.
+        let mut request = showing();
+        browser.show(&folder.join("Maps/Tide.md"));
+        assert_eq!(*browser.show_state(), ShowState::Waiting);
+        assert!(request.say(line(&browser)).is_none());
+        assert!(!request.ends_with(&refresh, false));
+        assert!(request.ends_with(&key("down"), false));
+        assert!(request.ends_with(&key("tab"), false));
+        browser.refresh();
+        assert_eq!(*browser.show_state(), ShowState::Waiting);
+        deliver_all(&mut browser);
+        assert!(matches!(browser.show_state(), ShowState::Listed(_)));
+
+        // While it asks. The same answer still counts afterwards.
+        browser.set_filter("maps");
+        deliver_all(&mut browser);
+        browser.show(&folder.join("Harbor.md"));
+        assert!(request.say(line(&browser)).is_none(), "no time limit");
+        assert!(request.asks() && !request.reports());
+        assert!(!request.ends_with(&refresh, true));
+        assert!(!request.ends_with(&key("enter"), true));
+        assert!(request.ends_with(&key("escape"), true));
+        let asked = browser.show_state().clone();
+        browser.refresh();
+        deliver_all(&mut browser);
+        assert_eq!(*browser.show_state(), asked);
+        browser.set_filter("");
+        deliver_all(&mut browser);
+
+        // A report leaves by itself, or with any key.
+        fs::remove_file(folder.join("Harbor.md"))?;
+        browser.refresh();
+        browser.show(&folder.join("Harbor.md"));
+        deliver_all(&mut browser);
+        assert!(matches!(browser.show_state(), ShowState::Missing(_)));
+        let first = request.say(line(&browser)).expect("a time limit");
+        assert!(request.reports() && request.expires(&first));
+        assert!(request.ends_with(&refresh, false));
+        // A timer that outlives its line ends neither the next one nor a new request.
+        let second = request.say(line(&browser)).expect("a time limit");
+        assert!(!request.expires(&first) && request.expires(&second));
+        assert!(request.say(None).is_none());
+        assert!(!request.expires(&second));
+        assert!(!showing().expires(&second));
+        fs::remove_dir_all(folder)
+    }
+
+    #[test]
+    fn a_late_listing_leaves_the_row_chosen_after_show_ended() -> io::Result<()> {
+        let folder = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-show-late-{}", std::process::id()));
+        fs::create_dir_all(folder.join("Maps"))?;
+        fs::write(folder.join("Maps/Tide.md"), "")?;
+        fs::write(folder.join("Harbor.md"), "")?;
+        let mut browser = Browser::default();
+        let picker = browser.begin_choice();
+        assert!(browser.finish_choice(picker, Some(folder.clone())));
+        deliver_all(&mut browser);
+        browser.show(&folder.join("Maps/Tide.md"));
+        assert_eq!(*browser.show_state(), ShowState::Waiting);
+
+        // Assistive technology moves to another row and the tree keeps the focus.
+        browser.cancel_show();
+        let harbor = browser
+            .rows(0..browser.count())
+            .find(|row| row.label == "Harbor.md")
+            .expect("Harbor.md")
+            .target;
+        assert!(browser.focus(&harbor));
+        deliver_all(&mut browser);
+        assert_eq!(*browser.show_state(), ShowState::Idle);
+        let row = browser.focused_row().and_then(|row| browser.row(row));
+        assert_eq!(row.map(|row| row.target), Some(harbor));
+        fs::remove_dir_all(folder)
+    }
+
+    #[test]
+    fn hiding_files_or_leaving_the_window_ends_show() {
+        let mut sidebar = wide();
+        sidebar.show();
+        sidebar.showing = Some(showing());
+        sidebar.close();
+        assert!(sidebar.showing.is_none());
+        sidebar.show();
+        sidebar.showing = Some(showing());
+        sidebar.deactivate_files();
+        assert!(sidebar.showing.is_none());
+    }
+
+    #[test]
     fn an_open_menu_takes_input_from_every_other_control() {
         let mut sidebar = wide();
         sidebar.show();
         let epoch = sidebar.epoch();
         assert_eq!(
             [
-                BACK, BROWSE, CLEAR, SORT, CHOOSE, SPLITTER, FIRST_ITEM, CONTROLS
+                BACK, BROWSE, CLEAR, SORT, CHOOSE, LINE, SPLITTER, FIRST_ITEM, CONTROLS
             ],
-            [0, 1, 2, 3, 4, 5, 6, 11]
+            [0, 1, 2, 3, 4, 5, 6, 7, 13]
         );
         let behind = [
             None,
@@ -1699,6 +2371,7 @@ mod tests {
             Some(CLEAR),
             Some(SORT),
             Some(CHOOSE),
+            Some(LINE),
             Some(SPLITTER),
         ];
         let items = [Some(FIRST_ITEM), Some(CONTROLS - 1)];

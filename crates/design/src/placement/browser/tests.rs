@@ -575,6 +575,7 @@ fn files_align_with_folders_at_each_depth() {
     assert_eq!(folder.icon, area(22., 6., 16., 16.));
     assert_eq!(folder.label, area(44., 6., 168., 16.));
     assert_eq!(folder.context, area(214., 0., 26., 28.));
+    assert_eq!(folder.unsaved, area(221., 6., 12., 16.));
 
     let file = row(240., 0, RowKind::File);
     assert_eq!(file.disclosure, None);
@@ -592,6 +593,15 @@ fn files_align_with_folders_at_each_depth() {
     assert_eq!((child.icon.left, child.label.left), (38., 60.));
     assert_eq!(child.label.width, 152.);
     assert_eq!(child.context, folder.context);
+    // The dot keeps its place at every depth and never reaches the name.
+    assert_eq!(child.unsaved, folder.unsaved);
+    assert!(child.label.right() < child.unsaved.left);
+}
+
+#[test]
+fn the_line_below_the_tree_holds_two_lines_of_text_and_its_action() {
+    const { assert!(LINE_HEIGHT >= 2. * LINE_TEXT) };
+    const { assert!(LINE_HEIGHT >= LINE_ACTION_HEIGHT) };
 }
 
 #[test]

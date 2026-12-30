@@ -380,6 +380,22 @@ pub mod file {
     }
     pub const CURRENT_FILE: &str = "Current file";
     pub const HOLDS_CURRENT_FILE: &str = "Contains the current file";
+    pub const SHOW_IN_FILES: &str = "Show in Files";
+    pub fn show_filtered(name: &str) -> String {
+        format!("The search hides {name}")
+    }
+    pub fn show_outside(name: &str, location: &str) -> String {
+        format!("{name} is outside {location}")
+    }
+    pub fn browse_named(location: &str) -> String {
+        format!("Browse {location}")
+    }
+    pub fn show_missing(name: &str, location: &str) -> String {
+        format!("{name} is not listed in {location} now.")
+    }
+    pub fn show_failed(location: &str) -> String {
+        format!("Pell cannot list {location} now.")
+    }
     pub const LOADING_FOLDER: &str = "Loading…";
     pub const EMPTY_FOLDER: &str = "Empty folder";
     pub const NO_MATCHES: &str = "No matches";
@@ -393,11 +409,10 @@ pub mod file {
     pub const FOLDER_UNSUPPORTED: &str = "This drive cannot be browsed";
     pub const FOLDER_FAILED: &str = "Could not read this folder";
     pub const PICKER_FAILED: &str = "Could not open the folder picker";
-    pub fn row_description(detail: Option<&str>, current: Option<&str>) -> Option<String> {
-        match (detail, current) {
-            (Some(detail), Some(current)) => Some(format!("{detail}. {current}")),
-            _ => detail.or(current).map(str::to_owned),
-        }
+    /// A problem comes first, then the current file, then unsaved edits.
+    pub fn row_description(parts: [Option<&str>; 3]) -> Option<String> {
+        let parts: Vec<_> = parts.into_iter().flatten().collect();
+        (!parts.is_empty()).then(|| parts.join(". "))
     }
     pub fn listed_items(count: usize) -> String {
         let unit = if count == 1 { "item" } else { "items" };

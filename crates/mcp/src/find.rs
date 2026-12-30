@@ -2,7 +2,7 @@
 use super::{Client, Refusal};
 use pell_actions::{
     Snapshot,
-    command::{FIND_SEARCH, FindPort, FindWork, SearchResult},
+    command::{Definition, FIND_SEARCH, FIND_STEP, FindPort, FindWork, SearchResult},
 };
 use std::sync::Arc;
 
@@ -48,12 +48,33 @@ impl<P: FindPort + ?Sized> Client<'_, P> {
         &self,
         delivery: Search<<P::Work as FindWork>::Delivery>,
     ) -> Result<SearchResult, Refusal> {
+        let delivery = self.authorize_delivery(FIND_SEARCH, delivery)?;
+        self.port.deliver_find(delivery).map_err(Refusal::Rejected)
+    }
+
+    /// Consume a completed scan for one lookup without revealing the match.
+    pub fn find_step(
+        &self,
+        delivery: Search<<P::Work as FindWork>::Delivery>,
+        from: &P::Position,
+        direction: P::Direction,
+        wrap: bool,
+    ) -> Result<Option<P::Step>, Refusal> {
+        let delivery = self.authorize_delivery(FIND_STEP, delivery)?;
+        self.port
+            .find_step(delivery, from, direction, wrap)
+            .map_err(Refusal::Rejected)
+    }
+
+    fn authorize_delivery<T>(
+        &self,
+        command: Definition,
+        delivery: Search<T>,
+    ) -> Result<T, Refusal> {
         if !Arc::ptr_eq(&self.grant.identity, &delivery.owner) {
             return Err(Refusal::Denied);
         }
-        self.authorize(FIND_SEARCH)?;
-        self.port
-            .deliver_find(delivery.inner)
-            .map_err(Refusal::Rejected)
+        self.authorize(command)?;
+        Ok(delivery.inner)
     }
 }

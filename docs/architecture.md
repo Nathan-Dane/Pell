@@ -147,7 +147,11 @@ The [Find client](../crates/mcp/src/find.rs) checks document Read access
 before capturing `find.search` and again before returning hits to the same
 grant. Edit includes Read. Only documents with a session snapshot can use
 this route. The host runs the cancellable scan off the input thread. A
-cancelled scan returns no partial results.
+cancelled scan returns no partial results. `find.step` consumes a completed scan
+once to return the next or previous match from a supplied position, with
+optional wrapping. It rechecks the initiating grant and current view before
+returning the match, its index and whether it wrapped, without moving the
+selection.
 
 [Window sessions](../crates/views/src/window/find.rs) check the named tab,
 content and displayed view on delivery. A filter change can retire a scan

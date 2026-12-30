@@ -53,7 +53,7 @@ staging stops later, there is no `ready` folder. Ignore what it left and
 start again with another new directory.
 The script does not install or register Pell, change defaults or start the app.
 
-The app folder and its archive are named
+By default the app folder and its archive are named
 `Pell-<version>-<system>-<architecture>`. Both hold the app with its
 [license notice](LICENSE) and both license texts. The version is the workspace
 version in `Cargo.toml`, which the script reads through Cargo. Set `CARGO` if
@@ -67,7 +67,7 @@ signs only the staged app with `/usr/bin/codesign`, preserving entitlements.
 It checks the signature with `--verify --strict` on both the staged app and
 a fresh extraction. It compares file names, modes and bytes before promoting
 the package. This local seal uses no signing identity and provides no
-notarization or publisher verification. Keep the package local.
+notarization or publisher verification. Keep the default package local.
 
 Compare the build record's digest with `ready/BUILD-SHA256` on macOS.
 Signing can change the executable, so its entry in `SHA256SUMS` covers the
@@ -96,6 +96,47 @@ Avoid `%` in the Windows staging path because the Shell interprets command
 placeholders. Linux executable paths cannot contain `=` and staging also
 rejects tabs and line breaks there. These limits concern the package path.
 The script does not bundle runtime dependencies or check system discovery.
+
+### Stage an Apple silicon preview
+
+The public layout is opt-in. Staging it does not authorize distribution.
+On Apple silicon, use a clean native arm64 release build from the exact
+reviewed commit. Record the commit, version, Cargo features, offline Metal
+shader provenance and input executable SHA-256. Check for private paths
+in the build before packaging.
+
+```sh
+python3 packaging/stage.py --public target/release/pell-desktop target/pell-preview
+```
+
+This mode accepts only a macOS arm64 executable on macOS. It creates
+`Pell-Preview-<version>-macos-arm64.zip` with a matching folder containing
+`Pell.app` and the license files. Both modes check the extracted app's
+`Info.plist` and ad hoc seal against the expected bundle identifier.
+The preview uses `io.github.nathan-dane.Pell`. It is ad hoc sealed without
+Developer ID signing or Apple notarization.
+
+Keep the staging directory, `BUILD-SHA256` and `SHA256SUMS` private.
+Record the sealed executable and archive digests. Copy just the ZIP and
+its adjacent `.zip.sha256` file to an empty directory and verify there.
+For version 0.0.1, run
+
+```sh
+shasum -a 256 -c Pell-Preview-0.0.1-macos-arm64.zip.sha256
+```
+
+Before distribution, review third-party notices and confirm access to the
+exact corresponding source. Test the same ZIP in a fresh login without
+PellLocal. Download it through Safari from a loopback-only server on the
+test Mac. Confirm quarantine and the archive digest before testing install,
+first launch, Open With, file preservation and offline launch. Leave system
+protections enabled. Document observed steps and tested macOS versions on
+Apple silicon. The declared minimum is a build floor.
+
+After approval of the commit and archive digest, distribute only the
+verified ZIP and its archive checksum as package files. Repeat the digest
+and first-launch checks on the actual download. Rebuilding or resealing
+requires repeating the package checks.
 
 ### Check file delivery
 

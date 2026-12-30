@@ -1,0 +1,259 @@
+use pell_actions::browse::{BrowseFiles, FixtureEntry, FixtureFolder};
+use pell_views::{
+    presentation::sidebar::{BrowseError, EntryKind, FolderState, Target},
+    window::browser::{Browser, ShowState},
+};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+const DEEP: &str = "/root/a/b/note";
+const TOP: &str = "/root/top";
+
+fn entry(name: &str, kind: EntryKind) -> FixtureEntry {
+    FixtureEntry {
+        name: name.into(),
+        kind,
+    }
+}
+
+fn browse() -> (Browser, Arc<AtomicUsize>) {
+    use EntryKind::{File, Folder, Link};
+    let count = Arc::new(AtomicUsize::new(0));
+    let reads = count.clone();
+    let mut browser = Browser::new(BrowseFiles::fixture(move |names| {
+        reads.fetch_add(1, Ordering::Relaxed);
+        let entries = match names {
+            [] => vec![
+                entry("a", Folder),
+                entry("top", File),
+                entry("alias", Link),
+                entry("locked", Folder),
+            ],
+            [a] if a == "a" => vec![entry("b", Folder)],
+            [a, b] if a == "a" && b == "b" => vec![entry("note", File)],
+            [locked] if locked == "locked" => return Err(BrowseError::Denied),
+            _ => panic!("unexpected listing {names:?}"),
+        };
+        Ok(FixtureFolder::new(entries.into_iter().map(Ok)))
+    }));
+    assert!(!browser.can_show(Path::new(TOP)));
+    let pick = browser.begin_choice();
+    assert!(browser.finish_choice(pick, Some("/root".into())));
+    settle(&mut browser);
+    (browser, count)
+}
+
+fn settle(browser: &mut Browser) {
+    for _ in 0..32 {
+        let Some(work) = browser.next_work() else {
+            return;
+        };
+        browser.deliver(work.run());
+    }
+    panic!("listing did not settle");
+}
+
+fn target(browser: &Browser, name: &str) -> Target {
+    browser
+        .rows(0..browser.count())
+        .find(|row| row.label == name)
+        .expect("visible row")
+        .target
+}
+
+#[test]
+fn availability_is_lexical_and_lookup_is_exact() {
+    let (mut browser, reads) = browse();
+    for invalid in ["/root", "/rooted/top", "/root/a/../top", "top"] {
+        assert!(!browser.can_show(Path::new(invalid)));
+        assert_eq!(browser.show(Path::new(invalid)), ShowState::Idle);
+    }
+    assert!(browser.can_show(Path::new(DEEP)));
+    assert!(browser.can_show(Path::new("/root/alias/note")));
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        browser.show(Path::new("/root/alias/note")),
+        ShowState::Missing("root".into())
+    );
+    assert_eq!(browser.show(Path::new("/root/Top")), ShowState::Waiting);
+    settle(&mut browser);
+    assert_eq!(browser.show_state(), &ShowState::Missing("root".into()));
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn expand_only_the_chain_and_reuse_closed_listings_without_moving_focus() {
+    let (mut browser, reads) = browse();
+    let top = target(&browser, "top");
+    assert!(browser.focus(&top));
+    assert!(browser.select(&top));
+    assert_eq!(browser.show(Path::new(DEEP)), ShowState::Waiting);
+    let first = browser.next_work().expect("a");
+    assert!(browser.next_work().is_none());
+    browser.deliver(first.run());
+    assert_eq!(browser.show_state(), &ShowState::Waiting);
+    settle(&mut browser);
+    let note = target(&browser, "note");
+    assert_eq!(browser.show_state(), &ShowState::Listed(note));
+    assert!(browser.collapse_all());
+    assert_eq!(browser.show(Path::new(DEEP)), ShowState::Listed(note));
+    settle(&mut browser);
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
+    for row in [browser.focused_row(), browser.selected_row()] {
+        assert_eq!(
+            browser.row(row.expect("retained")).expect("row").target,
+            top
+        );
+    }
+}
+
+#[test]
+fn pending_ready_rows_cannot_prove_a_match_or_a_miss() {
+    let (mut browser, reads) = browse();
+    browser.refresh();
+    assert_eq!(browser.state(), Some(FolderState::Ready));
+    assert_eq!(browser.show(Path::new(TOP)), ShowState::Waiting);
+    assert_eq!(browser.show(Path::new("/root/gone")), ShowState::Waiting);
+    settle(&mut browser);
+    assert_eq!(browser.show_state(), &ShowState::Missing("root".into()));
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        browser.show(Path::new("/root/locked/file")),
+        ShowState::Waiting
+    );
+    settle(&mut browser);
+    assert_eq!(
+        browser.show_state(),
+        &ShowState::Failed("locked".into(), BrowseError::Denied)
+    );
+}
+
+#[test]
+fn only_the_current_browser_and_prompt_can_clear_search() {
+    let (mut browser, _) = browse();
+    let (mut other, _) = browse();
+    for b in [&mut browser, &mut other] {
+        b.set_filter("top");
+        assert_eq!(b.show(Path::new(TOP)), ShowState::Waiting);
+        settle(b);
+        assert_eq!(b.show_state(), &ShowState::Listed(target(b, "top")));
+    }
+    let ShowState::Filtered(old) = browser.show(Path::new(DEEP)) else {
+        panic!("prompt")
+    };
+    let ShowState::Filtered(current) = browser.show(Path::new(DEEP)) else {
+        panic!("prompt")
+    };
+    assert!(matches!(
+        other.show(Path::new(DEEP)),
+        ShowState::Filtered(_)
+    ));
+    assert!(!other.continue_show(current));
+    assert!(!browser.continue_show(old));
+    assert_eq!(browser.filter(), "top");
+    assert!(browser.continue_show(current));
+    assert!(!browser.continue_show(current));
+    assert_eq!(browser.filter(), "");
+    settle(&mut browser);
+    assert_eq!(
+        browser.show_state(),
+        &ShowState::Listed(target(&browser, "note"))
+    );
+}
+
+#[test]
+fn outside_consent_visits_the_pick_and_back_retires_the_request() {
+    let (mut browser, _) = browse();
+    let a = target(&browser, "a");
+    assert!(browser.enter(&a));
+    settle(&mut browser);
+    browser.set_filter("b");
+    let ShowState::Outside(token) = browser.show(Path::new(TOP)) else {
+        panic!("outside first")
+    };
+    assert!(browser.is_below_picked());
+    assert_eq!(browser.filter(), "b");
+    assert!(browser.continue_show(token));
+    assert!(!browser.is_below_picked());
+    assert!(!browser.continue_show(token));
+    assert!(browser.back());
+    settle(&mut browser);
+    assert!(browser.is_below_picked());
+    assert_eq!(browser.show_state(), &ShowState::Idle);
+}
+
+#[test]
+fn late_replies_cannot_restart_a_cancelled_walk() {
+    for action in 0..7 {
+        let (mut browser, reads) = browse();
+        let a = target(&browser, "a");
+        assert_eq!(browser.show(Path::new(DEEP)), ShowState::Waiting);
+        let late = browser.next_work().expect("a").run();
+        match action {
+            0 => browser.cancel_show(),
+            1 => assert!(browser.toggle(&a)),
+            2 => assert!(browser.collapse_all()),
+            3 => browser.set_filter("top"),
+            4 => {
+                let _picker = browser.begin_choice();
+            }
+            5 => assert!(browser.enter(&a)),
+            _ => assert_eq!(
+                browser.show(Path::new(TOP)),
+                ShowState::Listed(target(&browser, "top"))
+            ),
+        }
+        browser.deliver(late);
+        settle(&mut browser);
+        if action == 6 {
+            assert_eq!(
+                browser.show_state(),
+                &ShowState::Listed(target(&browser, "top"))
+            );
+        } else {
+            assert_eq!(browser.show_state(), &ShowState::Idle);
+        }
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            if action == 5 { 3 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn refresh_replaces_in_flight_work_without_cancelling_show() {
+    let (mut browser, _) = browse();
+    assert_eq!(browser.show(Path::new(DEEP)), ShowState::Waiting);
+    let late = browser.next_work().expect("a").run();
+    browser.refresh();
+    browser.deliver(late);
+    assert_eq!(browser.show_state(), &ShowState::Waiting);
+    settle(&mut browser);
+    assert_eq!(
+        browser.show_state(),
+        &ShowState::Listed(target(&browser, "note"))
+    );
+}
+
+#[test]
+fn a_child_refresh_that_finishes_first_is_still_fresh() {
+    let (mut browser, reads) = browse();
+    let a = target(&browser, "a");
+    assert!(browser.toggle(&a));
+    settle(&mut browser);
+    browser.refresh();
+    assert_eq!(browser.show(Path::new("/root/a/gone")), ShowState::Waiting);
+    let parent = browser.next_work().expect("root");
+    let child = browser.next_work().expect("a");
+    browser.deliver(child.run());
+    assert_eq!(browser.show_state(), &ShowState::Waiting);
+    browser.deliver(parent.run());
+    settle(&mut browser);
+    assert_eq!(browser.show_state(), &ShowState::Missing("a".into()));
+    assert_eq!(reads.load(Ordering::Relaxed), 4);
+}

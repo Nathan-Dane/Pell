@@ -1,4 +1,4 @@
-"""Stage an existing Pell desktop executable as a versioned local package."""
+"""Stage an existing Pell desktop executable as a versioned package."""
 
 import argparse
 import gzip
@@ -22,16 +22,18 @@ ROOT = Path(__file__).resolve().parent.parent
 NOTICES = ("LICENSE", "LICENSES/AGPL-3.0-only.txt", "LICENSES/CC-BY-SA-4.0.txt")
 # GPUI compiles its Metal shaders for this version. It is not a tested claim.
 MACOS_FLOOR = "12.0"
+LOCAL_ID = "io.github.nathan-dane.PellLocal"
+PUBLIC_ID = "io.github.nathan-dane.Pell"
 SEAL = "Contents/_CodeSignature/CodeResources"
 
 
 # Each layout takes the final app directory and returns the executable's
 # relative path, further files for the archive, and a file to keep beside it.
 # Only the last may contain the absolute path, which is wrong after a move.
-def macos(app, version):
+def macos(app, version, identifier=LOCAL_ID):
     executable = "Pell.app/Contents/MacOS/Pell"
     info = {
-        "CFBundleIdentifier": "io.github.nathan-dane.PellLocal",
+        "CFBundleIdentifier": identifier,
         "CFBundleName": "Pell",
         "CFBundleExecutable": "Pell",
         "CFBundlePackageType": "APPL",
@@ -100,7 +102,6 @@ MimeType=text/plain;text/csv;text/tab-separated-values;
     return executable, {}, {entry: desktop.encode("utf-8")}
 
 
-LAYOUTS = {"macos": macos, "windows": windows, "linux": linux}
 HOSTS = {"darwin": "macos", "win32": "windows", "linux": "linux"}
 
 
@@ -241,11 +242,35 @@ def verify(app):
     subprocess.run(["/usr/bin/codesign", "--verify", "--strict", app], check=True)
 
 
-def stage(data, destination, system, arch, version):
+def seal_details(app):
+    return subprocess.run(["/usr/bin/codesign", "--display", "--verbose=2", app],
+                          stderr=subprocess.PIPE, check=True).stderr.splitlines()
+
+
+def check_identity(app, identifier):
+    with (app / "Contents/Info.plist").open("rb") as source:
+        info = plistlib.load(source)
+    if not isinstance(info, dict) or info.get("CFBundleIdentifier") != identifier:
+        raise ValueError(f"expected bundle identifier {identifier}")
+    details = seal_details(app)
+    identifiers = [line for line in details if line.startswith(b"Identifier=")]
+    if identifiers != [f"Identifier={identifier}".encode()] or b"Signature=adhoc" not in details:
+        raise ValueError(f"expected ad hoc seal for {identifier}")
+
+
+def stage(data, destination, system, arch, version, *, public=False):
     """Leave `ready` in a new destination only after every file is checked."""
+    if public and (system, arch) != ("macos", "arm64"):
+        raise ValueError("--public requires a macOS arm64 executable")
     ready = destination.resolve() / "ready"
-    name = f"Pell-{version}-{system}-{arch}"
-    executable, bundled, beside = LAYOUTS[system](ready / name, version)
+    prefix = "Pell-Preview-" if public else "Pell-"
+    name = f"{prefix}{version}-{system}-{arch}"
+    if system == "macos":
+        identifier = PUBLIC_ID if public else LOCAL_ID
+        executable, bundled, beside = macos(ready / name, version, identifier)
+    else:
+        layout = {"windows": windows, "linux": linux}[system]
+        executable, bundled, beside = layout(ready / name, version)
     executable = f"{name}/{executable}"
     files = {executable: data}
     files.update((f"{name}/{path}", content) for path, content in bundled.items())
@@ -281,15 +306,16 @@ def stage(data, destination, system, arch, version):
             del entries
             verify(extracted / app)
             check_tree(extracted, files, executable)
+            check_identity(extracted / app, identifier)
         beside["BUILD-SHA256"] = (hashlib.sha256(data).hexdigest() + "\n").encode()
-        (work / "BUILD-SHA256").write_bytes(beside["BUILD-SHA256"])
-    sums = {archive.name: archive_data, executable: files[executable]}
-    checksums = "".join(
-        f"{hashlib.sha256(content).hexdigest()}  {path}\n"
-        for path, content in sums.items()).encode()
+    archive_sum = f"{hashlib.sha256(archive_data).hexdigest()}  {archive.name}\n".encode()
+    if public:
+        beside[archive.name + ".sha256"] = archive_sum
+    checksums = archive_sum + f"{hashlib.sha256(files[executable]).hexdigest()}  {executable}\n".encode()
     (work / "SHA256SUMS").write_bytes(checksums)
     if system == "macos":
-        for path in (archive, work / "BUILD-SHA256", work / "SHA256SUMS"):
+        write_files(work, ((path, 0o644, content) for path, content in beside.items()))
+        for path in (archive, work / "SHA256SUMS"):
             path.chmod(0o644)
         check_tree(work, {**files, **beside, archive.name: archive_data,
                           "SHA256SUMS": checksums}, executable)
@@ -298,7 +324,9 @@ def stage(data, destination, system, arch, version):
 
 
 def main(arguments=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--public", action="store_true",
+                        help="stage the public Apple silicon bundle and ZIP checksum")
     parser.add_argument("binary", type=Path)
     parser.add_argument("destination", type=Path, help="new directory on this host")
     args = parser.parse_args(arguments)
@@ -310,7 +338,8 @@ def main(arguments=None):
         system, arch = target(data)
         if system != HOSTS.get(sys.platform):
             raise ValueError("stage the executable on the system it was built for")
-        outputs = stage(data, args.destination, system, arch, desktop_version())
+        outputs = stage(data, args.destination, system, arch, desktop_version(),
+                        public=args.public)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     # The package is complete. A narrow console encoding must not fail it now.

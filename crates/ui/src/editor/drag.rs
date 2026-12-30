@@ -21,6 +21,13 @@ impl Drag {
         })
     }
 
+    // Even the final mouse-up at the same byte can replace the live target.
+    // Keep its paint attribution when the drag itself is released.
+    pub(super) fn accepted(&mut self, after: SourceCapture, event: &mut super::PaintEvent) {
+        event.pointer(Some(after.clone()));
+        self.input = after;
+    }
+
     fn placement_input(&self, presenter: &Presenter) -> Option<SourceCapture> {
         // Byte zero is always a boundary. Check the retained target before layout,
         // then read the current viewport, which can change without retiring it.
@@ -127,7 +134,9 @@ impl Host {
         if self.editor.adopt_offset(&layout, metrics) {
             window.invalidate_character_coordinates();
         }
-        drag.input = after;
+        let previous = self.editor.event.pointer;
+        drag.accepted(after, &mut self.editor.event);
+        self.editor.remember_pointer(previous, false);
         drag.pointer = Some(pos);
         if drag.scheduled.is_none()
             && super::layout::clamp_offset(layout.offset + delta, layout.maximum) != layout.offset

@@ -25,6 +25,7 @@ use gpui::{Div, Font, FontFeatures, FontWeight, Role, Stateful, Window, div, pre
 use pell_design::table::{
     Automatic, Bounds, Cell as DisplayCell, Hit, Layout, Movement, Scroll, Viewport,
 };
+use pell_views::presentation::find::{Find, FindReply};
 use pell_views::surface::{
     SurfaceKey,
     table::{
@@ -62,6 +63,20 @@ struct Widths {
     previews: Previews,
     refined: bool,
     dragging: bool,
+}
+
+pub(crate) struct Interaction<'a> {
+    pub focused: bool,
+    pub find: Option<(&'a Find, &'a FindReply)>,
+}
+
+impl From<bool> for Interaction<'_> {
+    fn from(focused: bool) -> Self {
+        Self {
+            focused,
+            find: None,
+        }
+    }
 }
 
 pub(crate) struct Area<'a> {
@@ -538,15 +553,16 @@ impl Renderer {
         self.pins
     }
 
-    pub(crate) fn render(
+    pub(crate) fn render<'a>(
         &mut self,
         grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
         area: Area<'_>,
-        focused: bool,
+        interaction: impl Into<Interaction<'a>>,
         p: Palette,
         window: &Window,
         base: &crate::surfaces::Layer,
     ) -> Stateful<Div> {
+        let interaction = interaction.into();
         let mut font = window.text_style().font();
         font.features = TABULAR.clone();
         let root = div()
@@ -563,7 +579,7 @@ impl Renderer {
             .font(font.clone());
         let frame = Frame::new(grid, &area, window.scale_factor());
         self.widths = Widths::measure(self.widths.take(), grid, &font, &frame, window);
-        let Some((rows, animate)) = self.draw_scene(grid, area, focused, p, frame, base) else {
+        let Some((rows, animate)) = self.draw_scene(grid, area, interaction, p, frame, base) else {
             return root;
         };
         root.child(rows).when(animate, |table| {
@@ -587,14 +603,14 @@ impl Renderer {
         p: Palette,
         frame: Frame,
     ) -> Option<(Div, bool)> {
-        self.draw_scene(grid, area, focused, p, frame, &Default::default())
+        self.draw_scene(grid, area, focused.into(), p, frame, &Default::default())
     }
 
     fn draw_scene(
         &mut self,
         grid: &mut GridState<'_, impl DerefMut<Target = TablePane>>,
         area: Area<'_>,
-        focused: bool,
+        interaction: Interaction<'_>,
         p: Palette,
         frame: Frame,
         base: &crate::surfaces::Layer,
@@ -622,7 +638,7 @@ impl Renderer {
             grid,
             &layout,
             &frame,
-            Some(focused),
+            Some(interaction),
             p,
             &drawing,
             paint::Artwork {

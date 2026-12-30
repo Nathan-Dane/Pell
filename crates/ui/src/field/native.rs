@@ -104,8 +104,8 @@ impl EntityInputHandler for Native {
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.update_field(window, cx, |field, window, cx| {
-            field.composing = false;
-            field.edit(window, cx, Field::unmark);
+            let owned = std::mem::take(&mut field.composing);
+            field.edit_for_paint(window, cx, owned, Field::unmark);
         });
     }
 
@@ -135,8 +135,8 @@ impl EntityInputHandler for Native {
         cx: &mut Context<Self>,
     ) {
         self.update_field(window, cx, |field, window, cx| {
-            field.composing = false;
-            field.edit(window, cx, |model, target| {
+            let owned = std::mem::take(&mut field.composing);
+            field.edit_for_paint(window, cx, owned, |model, target| {
                 // An empty implicit native result cancels IME. An explicit
                 // native deletion range is still a replacement.
                 if text.is_empty() && range.is_none() {

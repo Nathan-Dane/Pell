@@ -3,7 +3,8 @@ use super::{
     line_height,
 };
 use crate::Palette;
-use crate::content::line::{TextRole, paint_line, shape};
+use crate::caret::{animation::Frame, settle::Shifts, visual::Lines};
+use crate::content::line::{MovingLine, TextRole, paint_line, shape};
 use crate::frame::{CLEAR, passive_clearance};
 use crate::surfaces::{Layer, Source};
 use crate::viewport::{self, ButtonFade, visible_rows};
@@ -12,12 +13,14 @@ use gpui::{
     px, rgb, size,
 };
 
+use pell_views::presentation::find::{Find, FindReply, Hits};
 use pell_views::presentation::{
     SourceBinding, SourceRow, files::labels::START_WRITING, source_rows,
 };
 use std::{ops::Range, rc::Rc, sync::Arc};
 
 mod blocks;
+mod caret;
 mod glyphs;
 #[cfg(windows)]
 pub(super) mod retention;
@@ -50,6 +53,9 @@ pub(super) struct Row {
 pub(super) struct RowMetrics {
     blocks: Vec<blocks::Entry>,
     glyphs: glyphs::Cache,
+    // These metrics own exactly one immutable text projection. A splice
+    // starts with fresh metrics even when it retains every visible row.
+    pub(super) accessible: std::cell::OnceCell<gpui::SharedString>,
     len: usize,
     bytes: usize,
     width: Pixels,
@@ -58,11 +64,12 @@ pub(super) struct RowMetrics {
 impl RowMetrics {
     pub fn measure(input: &SourceInput, ink: u32, window: &Window) -> Rc<Self> {
         let shape = row_shaper(input, ink, window);
-        let rows = source_rows(&input.text).map(|source| Row {
-            source,
-            line: shape(&input.text[source.start..source.end]),
+        let rows = source_rows(&input.text).map(|source| {
+            let text = &input.text[source.start..source.end];
+            let line = shape(text);
+            blocks::Kept::new(Row { source, line }, text)
         });
-        Rc::new(Self::from_rows(rows))
+        Rc::new(Self::from_kept(rows))
     }
 
     /// Rows measure the displayed text, so a composition is never blank.
@@ -292,6 +299,7 @@ pub(super) struct Measured {
     pub reading: Anchor,
     pub input: SourceCapture,
     tracking: bool,
+    pace: caret::Pace,
     scale: f32,
     text_system: Rc<gpui::WindowTextSystem>,
 }
@@ -340,6 +348,7 @@ impl Measured {
             reading,
             input,
             tracking: editor.track_caret,
+            pace: caret::Pace::Live,
             scale: window.scale_factor(),
             text_system: window.text_system().clone(),
         }
@@ -394,6 +403,22 @@ fn live_capture(
     }
     (live.viewport() == viewport && live.change_from(painted) == SourceChange::Unchanged)
         .then_some(live)
+}
+
+pub(super) fn find_ranges<'a>(
+    presenter: &Presenter,
+    input: &SourceCapture,
+    find: &Find,
+    reply: &'a FindReply,
+) -> Option<&'a [Range<usize>]> {
+    let capture = input.find_capture().ok()?;
+    // The episode accepts selection changes, but a retired canvas may not
+    // use its old selection to decide which match to underline.
+    presenter.source_utf16_offset(input, 0).ok()?;
+    let Hits::Text(hits) = reply.hits() else {
+        return None;
+    };
+    (!hits.is_empty() && reply.matches(find, &capture)).then_some(hits)
 }
 
 impl Layout {
@@ -459,7 +484,8 @@ impl Layout {
             editor.style,
             rows,
         );
-        let caret = tracked_caret(editor.track_caret, input).map(|byte| layout.position(byte));
+        let caret =
+            tracked_caret(editor.track_caret, input).map(|byte| layout.reveal_position(byte));
         layout.offset = scroll_position(
             layout.offset,
             layout.maximum,
@@ -570,6 +596,21 @@ impl Layout {
                 self.insets.leading + self.insets.side,
                 self.insets.start + self.height * row as f32,
             )
+    }
+
+    // Reveal runs on every frame, including the first after a splice.
+    // Use the immutable paint-order stops before asking the hit cache.
+    fn reveal_position(&self, byte: usize) -> Point<Pixels> {
+        let index = self.row(byte);
+        let row = self.rows.at(index);
+        self.origin(index) + point(self.paint_x(index, &row, byte), px(0.))
+    }
+
+    fn paint_x(&self, index: usize, row: &blocks::RowRef<'_>, byte: usize) -> Pixels {
+        let column = row.source.column(byte);
+        row.visual()
+            .and_then(|v| v.indexed_input(row.line, column))
+            .unwrap_or_else(|| self.rows.glyphs.x_for_index(index, row.line, column))
     }
 
     fn position(&self, byte: usize) -> Point<Pixels> {
@@ -703,14 +744,11 @@ impl Layout {
             if !range.is_empty() && range.end == row.source.start {
                 return None;
             }
-            let start = row.source.column(range.start);
-            let x = self.rows.glyphs.x_for_index(i, row.line, start);
+            let x = self.paint_x(i, &row, range.start);
             let end = if i < last {
                 row.line.width + px(6.)
             } else {
-                self.rows
-                    .glyphs
-                    .x_for_index(i, row.line, row.source.column(range.end))
+                self.paint_x(i, &row, range.end)
             };
             Some(Bounds::new(
                 self.origin(i) + point(x.min(end), px(0.)),
@@ -732,7 +770,8 @@ impl Layout {
     pub fn paint(
         &self,
         input: &SourceCapture,
-        active: bool,
+        motion: Option<&Frame>,
+        find: Option<&[Range<usize>]>,
         layer: &Layer,
         window: &mut Window,
         cx: &mut App,
@@ -744,7 +783,7 @@ impl Layout {
             |window| {
                 let clip = window.content_mask().bounds;
                 let mut source = layer.record(clip, window.scale_factor());
-                self.paint_live(input, active, &mut source, window, cx);
+                self.paint_live(input, motion, find, &mut source, window, cx);
                 source
             },
         )
@@ -753,7 +792,8 @@ impl Layout {
     fn paint_live(
         &self,
         input: &SourceCapture,
-        active: bool,
+        motion: Option<&Frame>,
+        find: Option<&[Range<usize>]>,
         source: &mut Option<Source>,
         window: &mut Window,
         cx: &mut App,
@@ -769,12 +809,90 @@ impl Layout {
                 source.rect(bounds, ink, 1.);
             }
         }
-        if !input.selected().is_empty() {
-            for rect in self.rects(input.selected()) {
-                solid(rect, self.palette.selection, source, window);
+        let rows = caret::Rows::new(self, window.content_mask().bounds.origin);
+        let mut underline = None;
+        if let Some(hits) = find {
+            let clip = window.content_mask().bounds;
+            let ink = self
+                .palette
+                .theme
+                .highlight(pell_design::appearance::HighlightTone::Warm);
+            let selected = input.selected();
+            for index in rows.visible_in(clip) {
+                let row = self.rows.at(index);
+                let first = hits.partition_point(|hit| hit.end <= row.source.start);
+                let end = hits.partition_point(|hit| hit.start < row.source.end);
+                if first >= end {
+                    continue;
+                }
+                let origin = self.origin(index);
+                let matches = glyphs::matches(
+                    &rows,
+                    index,
+                    &hits[first..end],
+                    &selected,
+                    clip.left()..clip.right(),
+                );
+                for span in matches.background {
+                    solid(
+                        Bounds::new(
+                            point(span.start, origin.y),
+                            size(span.end - span.start, self.height),
+                        ),
+                        ink.background.rgb,
+                        source,
+                        window,
+                    );
+                }
+                // The Find field accepts a single line.
+                if !matches.current.is_empty() {
+                    underline = Some((index, matches.current));
+                }
             }
         }
-        self.paint_text(px(0.), source.as_mut(), window, cx);
+        if let Some(frame) = motion {
+            let visible = rows.visible_in(window.content_mask().bounds);
+            rows.painter(source, window)
+                .highlights(frame, &rows, visible, None);
+        } else {
+            rows.paint_selection(input.selected(), false, source, window);
+        }
+        let shifts = motion.and_then(Frame::shifts);
+        self.paint_text(
+            px(0.),
+            shifts.as_ref(),
+            source.as_mut(),
+            window,
+            cx,
+            |index, shifts, source, window| {
+                let Some((_, clusters)) = underline.as_ref().filter(|(row, _)| *row == index)
+                else {
+                    return;
+                };
+                let bottom = self.origin(index).y + self.height;
+                let ink = self.palette.accent;
+                let mut spans = clusters
+                    .iter()
+                    .map(|(byte, span)| (shifts.and_then(|s| s.at(index, *byte)), span.clone()))
+                    .peekable();
+                while let Some((shift, mut span)) = spans.next() {
+                    while let Some((_, next)) = spans.next_if(|(s, next)| {
+                        *s == shift && next.start <= span.end && next.start >= span.start
+                    }) {
+                        span.end = span.end.max(next.end);
+                    }
+                    let (dx, dy, alpha) = shift.map_or((0., 0., 1.), |s| (s.x, s.y, s.opacity));
+                    let bounds = Bounds::new(
+                        point(span.start + px(dx), bottom - px(2.) + px(dy)),
+                        size(span.end - span.start, px(2.)),
+                    );
+                    window.paint_quad(fill(bounds, rgb(ink).opacity(alpha)));
+                    if let Some(source) = source {
+                        source.rect(bounds, ink, alpha);
+                    }
+                }
+            },
+        );
         if let Some(mark) = input.marked() {
             for rect in self.rects(mark) {
                 solid(
@@ -788,13 +906,8 @@ impl Layout {
                 );
             }
         }
-        if active {
-            solid(
-                self.caret(input.selection().head.byte),
-                self.palette.ink,
-                source,
-                window,
-            );
+        if let Some(frame) = motion {
+            rows.painter(source, window).pose(frame, false, None);
         }
         self.paint_scroll_thumb(source.as_mut(), window);
     }
@@ -832,9 +945,11 @@ impl Layout {
     fn paint_text(
         &self,
         clearance: Pixels,
+        shifts: Option<&Shifts<'_>>,
         mut source: Option<&mut Source>,
         window: &mut Window,
         cx: &mut App,
+        mut after_row: impl FnMut(usize, Option<&Shifts<'_>>, &mut Option<&mut Source>, &mut Window),
     ) {
         let shift = point(px(0.), clearance);
         let fade = ButtonFade::current(window);
@@ -861,11 +976,34 @@ impl Layout {
                 break;
             }
             let row = self.rows.at(i);
+            let slice = row.visual().and_then(|v| {
+                v.paint_slice(row.line, origin.x, window.content_mask().bounds, window)
+            });
+            let line = slice.as_ref().unwrap_or(row.line);
+            if let Some(shifts) = shifts.filter(|s| {
+                s.affects(i)
+                    && (line.len < crate::caret::visual::LONG || slice.is_some())
+                    && self.line(i).is_some_and(|l| l.safe())
+            }) {
+                MovingLine {
+                    line,
+                    row: i,
+                    start: row.source.start,
+                    origin,
+                    height: self.height,
+                    palette: self.palette,
+                    fade,
+                }
+                .paint(shifts, source.as_deref_mut(), window)
+                .expect("paint shifted source row");
+                after_row(i, Some(shifts), &mut source, window);
+                continue;
+            }
             if let Some(source) = source.as_deref_mut() {
-                source.line(origin, self.height, row.line, self.palette.ink);
+                source.line(origin, self.height, line, self.palette.ink);
             }
             paint_line(
-                row.line,
+                line,
                 origin,
                 self.height,
                 self.palette.ink,
@@ -874,6 +1012,7 @@ impl Layout {
                 cx,
             )
             .expect("paint measured source row");
+            after_row(i, None, &mut source, window);
         }
     }
 
@@ -885,7 +1024,14 @@ impl Layout {
         let bounds = self.bounds.intersect(&shifted);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let mut source = layer.record(window.content_mask().bounds, window.scale_factor());
-            self.paint_text(self.paint_clearance, source.as_mut(), window, cx);
+            self.paint_text(
+                self.paint_clearance,
+                None,
+                source.as_mut(),
+                window,
+                cx,
+                |_, _, _, _| {},
+            );
             self.paint_scroll_thumb(source.as_mut(), window);
             if let Some(source) = source {
                 layer.publish(source);
@@ -917,6 +1063,46 @@ mod tests {
             maximum: Point::default(),
             paint_clearance: px(0.),
             hint: None,
+        }
+    }
+
+    #[test]
+    fn fresh_and_repeated_reveal_visit_only_logarithmic_stops() {
+        let n = 1_000_000;
+        let mut layout = newline_layout("", Bounds::new(Point::default(), size(px(640.), px(80.))));
+        layout.offset.x = px(199_900.);
+        let points: Vec<_> = (0..n).map(|i| (i, i as f32)).collect();
+        let line = crate::caret::visual::tests::shape(n, n as f32, &[&points]);
+        layout.rows = Rc::new(RowMetrics::new(Box::new([Row {
+            source: SourceRow {
+                start: 0,
+                end: n,
+                next: n,
+            },
+            line: Arc::new(line),
+        }])));
+        let index = layout
+            .rows
+            .at(0)
+            .visual()
+            .expect("million-byte row is indexed");
+        let line = layout.rows.at(0).line;
+        let x = line.x_for_index(200_000);
+        let end = line.x_for_index(200_001);
+        let expected = Bounds::new(
+            layout.origin(0) + point(x, px(0.)),
+            size((end - x).max(px(2.)), layout.height),
+        );
+        for _ in 0..4 {
+            let marked = layout
+                .rects(200_000..200_001)
+                .next()
+                .expect("visible preedit");
+            assert_eq!(marked, expected);
+            assert!((2..=44).contains(&index.take_visits()));
+            let at = layout.reveal_position(200_000);
+            assert_eq!(at.x, layout.origin(0).x + px(200_000.));
+            assert!((1..=22).contains(&index.take_visits()));
         }
     }
 
@@ -1176,6 +1362,13 @@ mod tests {
         );
         assert!(Rc::ptr_eq(&active, &rows));
         assert_eq!(value.as_deref(), Some("a\nb"));
+        let (_, again) = super::super::frame_content(
+            Some(active),
+            true,
+            || panic!("a tick cannot project the same document again"),
+            |_| panic!("unexpected measurement"),
+        );
+        assert_eq!(again, value);
     }
 
     #[test]

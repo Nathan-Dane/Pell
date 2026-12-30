@@ -108,8 +108,7 @@ impl Scene {
         let (Some(x), Some(y)) = (layout.column(cell.column), layout.row(cell.row)) else {
             // Keep the native client mounted while the user extends a range
             // beyond its anchor. Actual input requests a reveal on the next draw.
-            let input =
-                TextField::element(&edit.input, "table-cell-input", EDIT_CELL, p, false, cx);
+            let input = TextField::hidden_input(&edit.input, "table-cell-input", EDIT_CELL, p, cx);
             return Some(
                 div()
                     .absolute()
@@ -170,7 +169,7 @@ impl Scene {
                     },
                     |d| d.occlude(),
                 )
-                .bg(rgb(p.selected))
+                .bg(rgb(if field.armed() { p.selected } else { p.paper }))
                 .rounded(px(radius))
                 .border(px(1.25))
                 .border_color(rgb(p.focus))

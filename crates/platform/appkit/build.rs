@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=quit.h");
     println!("cargo:rerun-if-changed=quit.m");
     println!("cargo:rerun-if-changed=tests.m");
+    println!("cargo:rerun-if-changed=preferences.m");
     // The test fixture is a separate archive member referenced only by checks.
     let mut build = cc::Build::new();
     if cfg!(feature = "native-checks") {
@@ -14,7 +15,8 @@ fn main() {
     }
     build
         .flag("-fobjc-arc")
-        .files(["focus.m", "quit.m", "tests.m"])
+        .files(["focus.m", "quit.m", "preferences.m", "tests.m"])
         .compile("pell_appkit");
     println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=Accessibility");
 }

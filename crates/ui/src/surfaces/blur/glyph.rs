@@ -9,38 +9,83 @@ use gpui::{
 
 mod cache;
 
-pub(super) struct Budget {
+// These counters depend on the sampled geometry and shaped rows. Queries,
+// misses and raster pixels instead depend on current mask residency.
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(in crate::surfaces) struct Work {
     islands: usize,
     primitives: usize,
     filter: usize,
     paint: usize,
-    queries: usize,
-    pinned: HashSet<RenderGlyphParams>,
-    pinned_bytes: usize,
     runs: usize,
     scan: usize,
     visits: usize,
+}
+
+impl Work {
+    pub(in crate::surfaces) fn checked_sub(self, other: Self) -> Option<Self> {
+        Some(Self {
+            islands: self.islands.checked_sub(other.islands)?,
+            primitives: self.primitives.checked_sub(other.primitives)?,
+            filter: self.filter.checked_sub(other.filter)?,
+            paint: self.paint.checked_sub(other.paint)?,
+            runs: self.runs.checked_sub(other.runs)?,
+            scan: self.scan.checked_sub(other.scan)?,
+            visits: self.visits.checked_sub(other.visits)?,
+        })
+    }
+
+    pub(super) fn add_line(&mut self, line: Self) {
+        self.runs += line.runs;
+        self.scan += line.scan;
+        self.visits += line.visits;
+    }
+
+    pub(super) fn visited(self) -> bool {
+        self.visits != 0
+    }
+}
+
+pub(super) struct Budget {
+    pub(super) remaining: Work,
+    pub(super) dependencies: HashSet<RenderGlyphParams>,
+    queries: usize,
+    pinned: HashSet<RenderGlyphParams>,
+    pinned_bytes: usize,
     misses: usize,
     pixels: usize,
 }
 
 impl Budget {
+    #[cfg(test)]
+    pub(super) fn assert_same_admission(&self, other: &Self) {
+        assert_eq!(self.remaining, other.remaining);
+        assert_eq!(self.pinned, other.pinned);
+        assert_eq!(self.pinned_bytes, other.pinned_bytes);
+        assert_eq!(self.queries, other.queries);
+        assert_eq!(self.misses, other.misses);
+        assert_eq!(self.pixels, other.pixels);
+    }
+
     pub(super) fn new() -> Self {
         Self {
-            islands: 8,
-            primitives: 1024,
-            filter: 3_000_000,
-            paint: 96_000,
+            remaining: Work {
+                islands: 8,
+                primitives: 1024,
+                filter: 3_000_000,
+                paint: 96_000,
+                // Emoji and mixed scripts split one row into many short runs.
+                runs: 4096,
+                // Unwrapped rows can extend far beyond the window. Only
+                // glyphs near a surface count as visits.
+                scan: 4 * 1024 * 1024,
+                visits: 16_384,
+            },
+            dependencies: HashSet::new(),
             queries: 256,
             pinned: HashSet::new(),
             pinned_bytes: 0,
-            // Emoji and mixed scripts split one row into many short runs.
-            runs: 4096,
-            // The editor does not wrap, so a paragraph is one long row that
-            // mostly lies outside the window. Passing over a glyph costs about
-            // a nanosecond. Only those near a surface count as visits.
-            scan: 4 * 1024 * 1024,
-            visits: 16_384,
             // Admission is all or nothing, so text with more distinct glyphs
             // than this never warms the cache and its island stays opaque.
             // Varied prose under a wide tab strip needs about 130.
@@ -50,11 +95,27 @@ impl Budget {
     }
 
     pub(super) fn take_island(&mut self) -> bool {
-        if self.islands == 0 {
+        if self.remaining.islands == 0 {
             return false;
         }
-        self.islands -= 1;
+        self.remaining.islands -= 1;
         true
+    }
+
+    pub(super) fn allowance(&self, mut cost: Work, primitives: usize) -> Option<Work> {
+        cost.primitives = primitives;
+        self.remaining.checked_sub(cost)
+    }
+
+    pub(super) fn reserve(
+        &mut self,
+        cache: &Cache,
+        remaining: Work,
+        keys: &HashSet<RenderGlyphParams>,
+    ) -> Option<()> {
+        cache.masks.pin_resident(self, keys)?;
+        self.remaining = remaining;
+        Some(())
     }
 }
 
@@ -83,7 +144,8 @@ impl Cache {
         scale: f32,
         source: impl IntoIterator<Item = Primitive<'a>>,
     ) -> Option<()> {
-        budget.filter = budget
+        budget.remaining.filter = budget
+            .remaining
             .filter
             .checked_sub(grid.pixels.len() * 2 * grid.weights.len())?;
         let mut draws = Vec::new();
@@ -96,7 +158,7 @@ impl Cache {
             if i >= 512 {
                 return None;
             }
-            budget.primitives = budget.primitives.checked_sub(1)?;
+            budget.remaining.primitives = budget.remaining.primitives.checked_sub(1)?;
             match primitive {
                 Primitive::Clip(clip, raw) => {
                     glyph_mask = raw;
@@ -114,9 +176,21 @@ impl Cache {
                     height,
                     layout,
                     ink,
-                } => self.line(
-                    grid, budget, scale, origin, height, layout, ink, glyph_mask, &mut draws,
-                )?,
+                } => {
+                    let before = budget.remaining;
+                    self.line(
+                        &grid.clips,
+                        &mut budget.remaining,
+                        scale,
+                        origin,
+                        height,
+                        layout,
+                        ink,
+                        glyph_mask,
+                        &mut draws,
+                    )?;
+                    grid.lines.push(before.checked_sub(budget.remaining)?);
+                }
             }
         }
         let text = &self.text;
@@ -155,6 +229,8 @@ impl Cache {
                             scale,
                         )
                     })?;
+                    // Earlier stacks may already have pinned this glyph.
+                    budget.dependencies.insert(key);
                 }
             }
         }
@@ -162,11 +238,50 @@ impl Cache {
         Some(())
     }
 
+    // A zero visit allowance stops at the first possible sprite, before
+    // quantization, mask lookup or rasterization. Even a clipped sprite would
+    // need admission and pinning, so only a completely empty draw list is safe.
+    pub(super) fn skipped(
+        &self,
+        groups: &[Vec<Bounds<f32>>],
+        remaining: &mut Work,
+        scale: f32,
+        primitive: Primitive<'_>,
+        mask: Option<Bounds<Pixels>>,
+    ) -> Option<Work> {
+        let Primitive::Line {
+            origin,
+            height,
+            layout,
+            ink,
+        } = primitive
+        else {
+            return None;
+        };
+        let before = *remaining;
+        remaining.visits = 0;
+        for clips in groups {
+            self.line(
+                clips,
+                remaining,
+                scale,
+                origin,
+                height,
+                layout,
+                ink,
+                mask,
+                &mut Vec::new(),
+            )?;
+        }
+        remaining.visits = before.visits;
+        before.checked_sub(*remaining)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn line(
         &self,
-        grid: &Grid,
-        budget: &mut Budget,
+        clips: &[Bounds<f32>],
+        remaining: &mut Work,
         scale: f32,
         origin: Point<Pixels>,
         height: Pixels,
@@ -184,8 +299,7 @@ impl Cache {
         // Leave out rows that cannot reach this one before charging for them.
         // Allow a line of vertical offset within the row, plus the glyph itself.
         let line = f32::from(height.max(layout.ascent + layout.descent)).max(em);
-        let distance = grid
-            .clips
+        let distance = clips
             .iter()
             .filter(|clip| !clip.is_empty())
             .map(|clip| {
@@ -200,11 +314,11 @@ impl Cache {
         }
         // Unwrapped rows can extend far beyond the last surface. Reject
         // distant glyphs once before testing the individual padded clips.
-        let (left, right) = horizontal_extent(&grid.clips);
+        let (left, right) = horizontal_extent(clips);
         let dilation = self.text.glyph_dilation_for_color(super::super::color(ink));
         // Paint order need not be monotonic, so look at each position instead of
         // searching. Reject oversized runs in constant time before the scan.
-        budget.runs = budget.runs.checked_sub(layout.runs.len())?;
+        remaining.runs = remaining.runs.checked_sub(layout.runs.len())?;
         for run in &layout.runs {
             let bbox = self
                 .text
@@ -214,7 +328,7 @@ impl Cache {
             if distance > reach.height {
                 continue;
             }
-            budget.scan = budget.scan.checked_sub(run.glyphs.len())?;
+            remaining.scan = remaining.scan.checked_sub(run.glyphs.len())?;
             for glyph in &run.glyphs {
                 let left_edge = origin.x + glyph.position.x;
                 // GPUI paint_line tests the run's maximum box before applying
@@ -229,7 +343,7 @@ impl Cache {
                     continue;
                 }
                 let y = f32::from(baseline + glyph.position.y);
-                if !grid.clips.iter().any(|clip| {
+                if !clips.iter().any(|clip| {
                     !clip.is_empty()
                         && x + reach.width >= clip.left()
                         && x - reach.width <= clip.right()
@@ -238,7 +352,7 @@ impl Cache {
                 }) {
                     continue;
                 }
-                budget.visits = budget.visits.checked_sub(1)?;
+                remaining.visits = remaining.visits.checked_sub(1)?;
                 let emoji = glyph.is_emoji;
                 let (x, sx) = quantize(x * scale, if emoji { 1 } else { SUBPIXEL_VARIANTS_X });
                 let (y, sy) = quantize(y * scale, if emoji { 1 } else { SUBPIXEL_VARIANTS_Y });
@@ -357,6 +471,69 @@ impl Mask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hits_charge_warm_work_and_repin_shared_glyphs_atomically() {
+        use super::super::{
+            Blur, Sampling,
+            tests::{Blocks, dense_row},
+        };
+        use gpui::px;
+
+        let mut blur = Blur::new(Arc::<Blocks>::default());
+        let row = dense_row(0, 1);
+        let view = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(80.)));
+        let record = |blur: &mut Blur| {
+            let mut sampling = Sampling::start(blur);
+            let line = Primitive::Line {
+                origin: point(px(0.), px(0.)),
+                height: px(24.),
+                layout: &row,
+                ink: Color { rgb: 0, alpha: 1. },
+            };
+            let filtered = blur
+                .filter(&[view], view, 2., 0xffffff, 14., [line])
+                .expect("admitted");
+            sampling.include(&filtered);
+            sampling.finish(blur);
+            sampling
+        };
+        let cold = record(&mut blur);
+        assert!(!cold.keys.is_empty());
+        let shared = record(&mut blur);
+        assert_eq!(shared.keys, cold.keys);
+        assert_eq!(shared.work, cold.work);
+        assert!(shared.work.runs > 0 && shared.work.scan > 0 && shared.work.visits > 0);
+
+        blur.begin_frame();
+        record(&mut blur);
+        let warm = blur.budget.remaining;
+        let bytes = blur.budget.pinned_bytes;
+        blur.begin_frame();
+        let initial = blur.budget.remaining;
+        for sampling in [&cold, &shared] {
+            blur.begin_frame();
+            let remaining = sampling.allowance(&blur, 1).expect("fits");
+            sampling.reserve(&mut blur, remaining).expect("warm hit");
+            assert_eq!(blur.budget.remaining, warm);
+            assert_eq!(blur.budget.pinned, cold.keys);
+            assert_eq!(blur.budget.pinned_bytes, bytes);
+            let fresh = Budget::new();
+            assert_eq!(blur.budget.queries, fresh.queries);
+            assert_eq!(blur.budget.pixels, fresh.pixels);
+            assert_eq!(blur.budget.misses, fresh.misses);
+        }
+
+        blur.begin_frame();
+        blur.glyphs.masks = cache::Masks::default();
+        let remaining = shared.allowance(&blur, 1).expect("fits");
+        assert!(shared.reserve(&mut blur, remaining).is_none());
+        assert_eq!(blur.budget.remaining, initial);
+        assert!(blur.budget.pinned.is_empty());
+        assert_eq!(blur.budget.pinned_bytes, 0);
+        record(&mut blur);
+        assert_eq!(blur.budget.remaining, warm);
+    }
 
     #[test]
     fn horizontal_extent_includes_disjoint_halos_in_any_paint_order() {

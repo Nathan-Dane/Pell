@@ -15,6 +15,7 @@ use gpui::{
 use layout::{Layout, Measured, RowMetrics};
 use native::Native;
 use pell_views::preferences::LineSpacing;
+use pell_views::presentation::find::{Find, FindReply, Hits};
 use pell_views::presentation::{
     Affinity, Anchor, Direction, Presenter, Selection, SourceCapture, SourceChange, SourceCommand,
     SourceInput, Zoom, source_rows,
@@ -34,7 +35,72 @@ struct SourceStyle {
     spacing: LineSpacing,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Placement {
+    #[default]
+    Programmatic,
+    Keyboard,
+    Pointer,
+}
+
+#[derive(Default)]
+struct PaintEvent {
+    capture: Option<SourceCapture>,
+    deletion: Option<SourceCapture>,
+    pointer: Option<crate::caret::settle::Pointer>,
+    composing: bool,
+    placement: Placement,
+}
+
+impl PaintEvent {
+    fn retire(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observe(&mut self, input: &SourceCapture, after: &SourceCapture) {
+        if after.change_from(input) != SourceChange::Unchanged {
+            self.pointer = None;
+            self.deletion = None;
+            self.composing |= input.is_marked() || after.is_marked();
+            self.capture = Some(after.clone());
+            self.placement = Placement::Programmatic;
+        }
+    }
+
+    fn keyboard(&mut self, input: &SourceCapture, delete: bool) {
+        self.pointer = None;
+        self.placement = Placement::Keyboard;
+        self.deletion = (delete
+            && !self.composing
+            && !input.is_marked()
+            && !input.selected().is_empty()
+            && self.capture.as_ref().is_some_and(|after| {
+                after.change_from(input) == SourceChange::Text
+                    && after.selected() == (input.selected().start..input.selected().start)
+            }))
+        .then(|| input.clone());
+    }
+
+    fn press(&mut self, capture: Option<SourceCapture>) -> Option<drag::Drag> {
+        self.pointer(capture.clone());
+        capture.and_then(drag::Drag::new)
+    }
+
+    fn pointer(&mut self, capture: Option<SourceCapture>) {
+        self.deletion = None;
+        self.capture = capture;
+        self.placement = Placement::Pointer;
+    }
+}
+
+// Borrow the host's current episode at canvas paint, even while the field owns focus.
+type FindInput = fn(&Host) -> Option<(&Find, &Rc<FindReply>)>;
+
 pub(super) struct Editor {
+    pub(crate) find: Option<FindInput>,
+    pub(crate) slot: crate::caret::animation::Slot,
+    animation: crate::caret::animation::Animation,
+    event: PaintEvent,
     style: SourceStyle,
     focus: FocusHandle,
     handler: Option<gpui::Entity<Native>>,
@@ -72,6 +138,29 @@ fn line_height(zoom: Zoom, spacing: LineSpacing) -> Pixels {
     px(base * zoom.factor())
 }
 
+// A selection count changes the bottom reveal margin without moving text.
+// View still carries the resulting scroll, bounds and clip into motion.
+fn motion_insets_changed(before: Insets, after: Insets) -> bool {
+    Insets {
+        below: after.below,
+        ..before
+    } != after
+}
+
+fn cancel_motion(eligible: bool, before: Insets, after: Insets) -> bool {
+    !eligible || motion_insets_changed(before, after)
+}
+
+fn place_selection(p: &mut Presenter, input: &SourceCapture, byte: usize, extend: bool) {
+    let head = at(byte);
+    let anchor = if extend {
+        input.selection().anchor
+    } else {
+        head
+    };
+    let _ = p.select_source(input, Selection { anchor, head });
+}
+
 // Return whether to reveal even if nothing moved, as for a stationary Home or End.
 fn dispatch_key_command(
     presenter: &mut Presenter,
@@ -91,6 +180,10 @@ impl Editor {
     fn set_measured(&mut self, frame: Option<Measured>) {
         #[cfg(windows)]
         layout::retention::update(&mut self.displaced, self.measured.as_ref(), frame.as_ref());
+        if frame.is_none() {
+            self.animation.cancel();
+        }
+        self.event.retire();
         self.measured = frame;
     }
 
@@ -116,6 +209,10 @@ impl Editor {
         })
         .detach();
         Self {
+            find: None,
+            slot: crate::caret::animation::Slot::observe(window),
+            animation: Default::default(),
+            event: PaintEvent::default(),
             style: SourceStyle {
                 palette: crate::window_palette(window),
                 spacing: LineSpacing::default(),
@@ -169,6 +266,10 @@ impl Editor {
     }
 
     pub(super) fn reveal(&mut self) {
+        self.animation.cancel();
+        self.event.capture = None;
+        self.event.deletion = None;
+        self.event.pointer = None;
         self.track_caret = true;
     }
 
@@ -202,12 +303,16 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Host>,
     ) -> Stateful<Div> {
+        let previous = self.insets;
         let moved = self.insets != insets;
         self.insets = insets;
         let entity = cx.entity();
         let eligible = !inert && self.active(window);
+        if cancel_motion(eligible, previous, insets) {
+            self.animation.cancel();
+        }
         let registered = native::registration(&mut self.handler, eligible, || {
-            cx.new(|_| Native(entity.downgrade()))
+            cx.new(|_| Native::new(entity.downgrade()))
         })
         .map(|handler| handler.entity_id());
         let focus = self.focus.clone();
@@ -222,6 +327,7 @@ impl Editor {
             .and_then(|frame| {
                 frame.reusable_rows(presenter, &input, self.style.palette.ink, window)
             });
+        let retained_rows = reused.is_some();
         let (rows, value) = frame_content(
             reused,
             !inert && window.is_a11y_active(),
@@ -250,7 +356,7 @@ impl Editor {
                 }
                 (frame, entity, scroll)
             },
-            move |bounds, (frame, entity, scroll), window, cx| {
+            move |bounds, (mut frame, entity, scroll), window, cx| {
                 if !inert {
                     drag::listen(&entity, window);
                 }
@@ -271,19 +377,52 @@ impl Editor {
                 ) {
                     window.invalidate_character_coordinates();
                 }
-                let source = layout.paint(&frame.input, active, &layer, window, cx);
+                // Native registration below can replace a retired handler. Do
+                // not let that make a superseded projection a motion target.
+                let current = source_frame.is_current(host, scroll, window)
+                    && source_frame.scale == window.scale_factor()
+                    && layout.height
+                        == line_height(frame.input.viewport().zoom, editor.style.spacing);
+                let motion = host
+                    .input_presenter(window)
+                    .filter(|_| active && current && !host.sessions.is_terminal())
+                    .and_then(|presenter| {
+                        frame.sample(editor, presenter, retained_rows, window, cx)
+                    });
+                let find_reply = editor.find.and_then(|read| {
+                    if !current || inert || host.sessions.is_terminal() {
+                        return None;
+                    }
+                    let (find, reply) = read(host)?;
+                    let Screen::Example(presenter) = host.sessions.active()? else {
+                        return None;
+                    };
+                    layout::find_ranges(presenter, &frame.input, find, reply)?;
+                    Some(Rc::clone(reply))
+                });
+                // Paint needs mutable app access, so borrow only from the validated reply.
+                let find = find_reply.as_ref().and_then(|reply| match reply.hits() {
+                    Hits::Text(ranges) => Some(ranges.as_slice()),
+                    Hits::Cells(_) => None,
+                });
+                let source =
+                    frame
+                        .layout
+                        .paint(&frame.input, motion.as_ref(), find, &layer, window, cx);
+                drop(find_reply);
                 entity.update(cx, |host, cx| {
                     // A tab switch can retain focus while retiring this frame's handler.
                     // Queue the live adapter, but keep the render identity for geometry.
                     if let Some(handler) =
                         native::registration(&mut host.editor.handler, active, || {
-                            cx.new(|_| Native(entity.downgrade()))
+                            cx.new(|_| Native::new(entity.downgrade()))
                         })
                         .cloned()
                     {
                         window.handle_input(&focus, ElementInputHandler::new(bounds, handler), cx);
                     }
-                    if !source_frame.is_current(host, scroll, window)
+                    if !current
+                        || !source_frame.is_current(host, scroll, window)
                         || frame.layout.height
                             != line_height(frame.input.viewport().zoom, host.editor.style.spacing)
                     {
@@ -347,6 +486,7 @@ impl Editor {
         caption_mask: Option<Bounds<Pixels>>,
         layer: crate::surfaces::Layer,
     ) -> Div {
+        self.animation.cancel();
         let offset = self.displayed_offset;
         let metrics = self.offset_metrics;
         let style = self.style;
@@ -371,7 +511,11 @@ fn frame_content(
 ) -> (Rc<RowMetrics>, Option<gpui::SharedString>) {
     let full = LazyCell::new(project);
     let rows = reused.unwrap_or_else(|| measure(&full));
-    let value = accessible.then(|| gpui::SharedString::from(accessible_text(&full.text)));
+    let value = accessible.then(|| {
+        rows.accessible
+            .get_or_init(|| gpui::SharedString::from(accessible_text(&full.text)))
+            .clone()
+    });
     (rows, value)
 }
 
@@ -543,6 +687,7 @@ impl Host {
         self.editor.preferred_x = None;
         self.press = None;
         if let Some(after) = self.capture(window) {
+            self.editor.event.observe(input, &after);
             match self.editor.reveal_change(input, &after) {
                 SourceChange::Text => window.notify_text_input_changed(&self.editor.focus),
                 SourceChange::Selection => window.notify_text_selection_changed(&self.editor.focus),
@@ -614,14 +759,20 @@ impl Host {
         self.press = None;
         self.editor.drag = None;
         self.focus_control(&self.editor.focus, window, cx);
-        let Some(byte) = self.input_presenter(window).and_then(|presenter| {
+        let Some((byte, previous)) = self.input_presenter(window).and_then(|presenter| {
             let input = presenter.source_capture()?;
-            Layout::for_interaction(presenter, &input, &self.editor, window)?.hit(event.position)
+            let byte = Layout::for_interaction(presenter, &input, &self.editor, window)?
+                .hit(event.position)?;
+            Some((byte, self.editor.event.live_pointer(presenter)))
         }) else {
             return;
         };
         self.move_to(byte, event.modifiers.shift, window, cx);
-        self.editor.drag = self.capture(window).and_then(drag::Drag::new);
+        // A quick release can clear the drag before the next paint.
+        let capture = self.capture(window);
+        self.editor.drag = self.editor.event.press(capture);
+        self.editor
+            .remember_pointer(previous, !event.modifiers.shift);
         // Keep the pressed row under the pointer until this becomes
         // either a completed click or an intentional drag.
         if self.editor.drag.is_some() {
@@ -631,13 +782,7 @@ impl Host {
 
     fn move_to(&mut self, byte: usize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.update_input(window, cx, |p, input| {
-            let head = at(byte);
-            let anchor = if extend {
-                input.selection().anchor
-            } else {
-                head
-            };
-            let _ = p.select_source(input, Selection { anchor, head });
+            place_selection(p, input, byte, extend);
         });
     }
 
@@ -737,7 +882,9 @@ impl Host {
                         matches!(key.key.as_str(), "pageup" | "pagedown"),
                         self.editor.preferred_x,
                     );
+                    let previous = self.editor.event.live_pointer(presenter);
                     self.move_to(byte, mods.shift, window, cx);
+                    self.editor.event.vertical(&input, mods.shift, previous);
                     if let Some(y) = page_y {
                         layout.offset.y = y;
                         let (metrics, _) = layout.reading_position(input.binding());
@@ -759,8 +906,10 @@ impl Host {
         let Some(Screen::Example(presenter)) = self.sessions.active_mut() else {
             return;
         };
+        let delete = matches!(command, Delete(_));
         let reveal = dispatch_key_command(presenter, &input, command);
         self.notify_input(&input, window, cx);
+        self.editor.event.keyboard(&input, delete);
         self.editor.track_caret |= reveal;
         window.prevent_default();
         cx.stop_propagation();
@@ -784,6 +933,49 @@ pub(super) fn composing_source_survives_close_until_unmark_before_x(name: &'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_keeps_motion_for_bottom_clearance_only_while_active() {
+        let idle = Insets {
+            below: px(64.),
+            end: px(132.),
+            ..Default::default()
+        };
+        let selected = Insets {
+            below: px(79.),
+            ..idle
+        };
+        assert!(idle != selected);
+        assert!(!cancel_motion(true, idle, selected));
+        assert!(!cancel_motion(true, selected, idle));
+        assert!(cancel_motion(false, idle, selected));
+        assert!(cancel_motion(false, idle, idle));
+        for other in [
+            Insets {
+                leading: px(1.),
+                ..selected
+            },
+            Insets {
+                side: px(1.),
+                ..selected
+            },
+            Insets {
+                start: px(1.),
+                ..selected
+            },
+            Insets {
+                end: px(133.),
+                ..selected
+            },
+            Insets {
+                above: px(1.),
+                ..selected
+            },
+        ] {
+            assert!(cancel_motion(true, idle, other));
+            assert!(cancel_motion(true, selected, other));
+        }
+    }
 
     #[test]
     fn traversal_back_to_editor_refreshes_even_a_retained_handler() {

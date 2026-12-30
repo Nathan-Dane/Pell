@@ -1,4 +1,4 @@
-//! Install native focus forwarding and quit handling before the application starts.
+//! Native focus forwarding, quit handling and accessibility preferences.
 #[derive(Clone, Copy, Debug)]
 pub enum WindowClass {
     Window,
@@ -19,6 +19,7 @@ pub enum InstallError {
     reason = "Only scalar values and process-lifetime C functions cross this ABI."
 )]
 unsafe extern "C" {
+    safe fn pell_prefers_non_blinking_caret() -> i32;
     safe fn pell_install_quit(
         start: extern "C" fn() -> i32,
         tick: extern "C" fn() -> i32,
@@ -37,6 +38,16 @@ unsafe extern "C" {
     safe fn pell_install_focus(panel: bool) -> i32;
     #[cfg(test)]
     safe fn pell_test_focus() -> i32;
+}
+
+/// Whether macOS requests a steady insertion indicator, if available.
+#[cfg(target_os = "macos")]
+pub fn prefers_non_blinking_caret() -> Option<bool> {
+    match pell_prefers_non_blinking_caret() {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
 }
 
 #[cfg(target_os = "macos")]

@@ -1,5 +1,11 @@
 use super::*;
 
+impl Blur {
+    pub(in crate::surfaces) fn assert_same_admission(&self, other: &Self) {
+        self.budget.assert_same_admission(&other.budget);
+    }
+}
+
 const BLACK: Color = Color { rgb: 0, alpha: 1. };
 /// All local faces share the same kernel.
 const RADIUS: f32 = 24.;
@@ -266,11 +272,14 @@ impl PlatformTextSystem for Blocks {
     }
     fn rasterize_glyph(
         &self,
-        _: &gpui::RenderGlyphParams,
+        key: &gpui::RenderGlyphParams,
         bounds: Bounds<gpui::DevicePixels>,
     ) -> gpui::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
-        let area = bounds.size.width.0 * bounds.size.height.0;
-        Ok((bounds.size, vec![90; area as usize]))
+        let mut size = bounds.size;
+        size.width.0 += i32::from(key.subpixel_variant.x != 0);
+        size.height.0 += i32::from(key.subpixel_variant.y != 0);
+        let area = size.width.0 * size.height.0;
+        Ok((size, vec![90; area as usize]))
     }
     fn layout_line(&self, text: &str, size: Pixels, runs: &[gpui::FontRun]) -> LineLayout {
         gpui::NoopTextSystem.layout_line(text, size, runs)
@@ -614,5 +623,22 @@ fn fractional_overlapping_faces_match_independent_window_aligned_samples() {
     let shared = filter(&areas);
     for (i, area) in areas.into_iter().enumerate() {
         assert!(pixels(&shared, i) == pixels(&filter(&[area]), 0));
+    }
+}
+
+#[test]
+fn remembered_cells_match_admission_at_the_selected_fractional_step() {
+    let viewport = rect(0., 0., 1800., 300.);
+    let face = rect(100.25, 100.5, 1300., 24.);
+    let grid = Grid::new(face, viewport, 0xffffff, 6.5).expect("coarser grid");
+    assert_eq!(grid.step, 6.5 / 2.5);
+    let mut sampling = Sampling::default();
+    sampling.include(&grid.filter());
+    let grid = Grid::new(face, viewport, 0xffffff, 6.5).expect("same grid");
+    for edge in [grid.clips[0].left(), grid.clips[0].right()] {
+        for offset in [-1., -0.5, -0.001, 0., 0.001, 0.5] {
+            let mark = rect(edge + offset, 110., 0.5, 10.);
+            assert_eq!(sampling.overlaps(mark), grid.cost(mark) > 0);
+        }
     }
 }

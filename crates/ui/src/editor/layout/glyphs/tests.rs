@@ -152,3 +152,107 @@ fn nonfinite_origin_in_last_group_discards_the_whole_index() {
     let entry = layout.rows.glyphs.0.borrow();
     assert!(entry.groups.as_ref().expect("remember fallback").is_empty());
 }
+
+fn find_layout(text: &str, line: LineLayout) -> Layout {
+    let source = source_rows(text).next().expect("single row");
+    let row = Row {
+        source,
+        line: Arc::new(line),
+    };
+    let mut layout = layout(Vec::new());
+    layout.rows = Rc::new(RowMetrics::from_kept(std::iter::once(blocks::Kept::new(
+        row, text,
+    ))));
+    layout.offset = layout.bounds.origin;
+    layout
+}
+
+#[test]
+fn dense_find_merges_the_visible_slice_and_retains_absolute_bytes() {
+    use crate::caret::visual::tests::mono;
+    let len = 128 * 1024;
+    let mut layout = find_layout(&"x".repeat(len), mono(len));
+    let first = len - 12;
+    let origin = 8. * first as f32;
+    layout.offset.x += px(origin);
+    let hits: Vec<_> = (0..len).map(|i| i..i + 1).collect();
+    let rows = caret::Rows::new(&layout, Point::default());
+    let found = super::matches(&rows, 0, &hits, &hits[first + 1], px(1.)..px(23.));
+    assert_eq!(found.background, [px(0.)..px(24.)]);
+    assert_eq!(found.current, [(first + 1, px(8.)..px(16.))]);
+}
+
+#[test]
+fn mixed_direction_find_keeps_disjoint_ink_and_requires_an_exact_selection() {
+    use crate::caret::visual::tests::shape;
+    let line = shape(6, 40., &[&[(0, 0.), (3, 10.), (1, 20.), (5, 30.)]]);
+    let layout = find_layout("aאבb", line);
+    let rows = caret::Rows::new(&layout, Point::default());
+    let hits = [0..3, 5..6];
+    let found = super::matches(&rows, 0, &hits, &(0..1), px(0.)..px(40.));
+    assert_eq!(found.background, [px(0.)..px(10.), px(20.)..px(40.)]);
+    assert!(found.current.is_empty());
+}
+
+#[test]
+fn finding_only_a_combining_mark_covers_its_measured_letter() {
+    use crate::caret::visual::tests::shape;
+    let line = shape(4, 21., &[&[(0, 0.), (1, 4.), (3, 10.5)]]);
+    let layout = find_layout("e\u{301}x", line);
+    let rows = caret::Rows::new(&layout, Point::default());
+    let hits = [1..3, 3..4];
+    let found = super::matches(&rows, 0, &hits, &hits[0], px(0.)..px(10.));
+    assert_eq!(found.background, [px(0.)..px(10.5)]);
+    assert_eq!(found.current, [(0, px(0.)..px(10.5))]);
+}
+
+#[test]
+fn coincident_zero_width_space_does_not_borrow_the_next_underline() {
+    use crate::caret::visual::tests::shape;
+    let line = shape(5, 16., &[&[(0, 0.), (1, 8.), (4, 8.)]]);
+    let layout = find_layout("a\u{200b}x", line);
+    let rows = caret::Rows::new(&layout, Point::default());
+    let selected = 4..5;
+    let found = super::matches(
+        &rows,
+        0,
+        std::slice::from_ref(&selected),
+        &selected,
+        px(0.)..px(16.),
+    );
+    // Only byte 4 may supply a shift, even when byte 1 moves differently.
+    assert_eq!(found.current, [(4, px(8.)..px(16.))]);
+    assert_eq!(found.background, [px(8.)..px(16.)]);
+}
+
+#[test]
+fn find_drops_empty_retired_marked_and_superseded_source_results() {
+    use pell_views::presentation::find::Mode;
+    let mut p = Presenter::untitled();
+    let empty = p.source_capture().expect("source");
+    let mut find = Find::open("x").expect("query");
+    let scan = |p: &Presenter, find: &mut Find| {
+        p.find_request(find, Mode::Query)
+            .expect("request")
+            .run(|| false)
+            .expect("scan")
+            .expect("reply")
+    };
+    let none = scan(&p, &mut find);
+    assert!(find_ranges(&p, &empty, &find, &none).is_none());
+    p.insert_source(&empty, None, "x").expect("insert");
+    let input = p.source_capture().expect("inserted");
+    let reply = scan(&p, &mut find);
+    assert!(find_ranges(&p, &input, &find, &reply).is_some());
+    p.select_source_utf16(&input, 0..1).expect("select");
+    let selected = p.source_capture().expect("selected");
+    assert!(find_ranges(&p, &input, &find, &reply).is_none());
+    assert!(find_ranges(&p, &selected, &find, &reply).is_some());
+    p.mark_source(&selected, None, "y", None).expect("preedit");
+    let marked = p.source_capture().expect("marked");
+    assert!(find_ranges(&p, &marked, &find, &reply).is_none());
+    p.cancel_source(&marked).expect("cancel");
+    let live = p.source_capture().expect("restored");
+    find.dismiss();
+    assert!(find_ranges(&p, &live, &find, &reply).is_none());
+}

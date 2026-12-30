@@ -2251,7 +2251,7 @@ mod tests {
         fs::create_dir_all(folder.join("Maps"))?;
         fs::write(folder.join("Harbor.md"), "")?;
         fs::write(folder.join("Maps/Tide.md"), "")?;
-        let key = |key: &str| Keystroke::parse(key).expect("key");
+        let key = |key: &'static str| Keystroke::parse(key).expect("key");
         let refresh = key(if cfg!(target_os = "macos") {
             "cmd-r"
         } else {

@@ -557,4 +557,210 @@ mod apfs {
             "everyone deny read,file_inherit,only_inherit",
         )
     }
+
+    #[test]
+    #[ignore = "requires an isolated private APFS fixture and explicit new-file ACL test clearance"]
+    fn new_file_checks_inherited_access_before_dispatch() -> io::Result<()> {
+        const CONTROL: &str = "everyone deny delete";
+        const BLOCKED: &str = "everyone allow read,file_inherit,only_inherit";
+
+        let entries = |path: &Path, expected: &[&str]| -> io::Result<()> {
+            let mut names = fs::read_dir(path)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            names.sort_unstable();
+            let mut expected = expected
+                .iter()
+                .copied()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            expected.sort_unstable();
+            assert_eq!(names, expected, "contents of {}", path.display());
+            Ok(())
+        };
+        let base =
+            PathBuf::from(std::env::var_os("PELL_APFS_FIXTURE").expect("private fixture root"));
+        let uid = output(Command::new("/usr/bin/id").arg("-u"))?
+            .trim()
+            .parse::<u32>()
+            .expect("uid");
+        assert_ne!(uid, 0);
+        let base_identity = private(&base, uid)?;
+        let device = base_identity.0;
+        entries(&base, &[])?;
+        let disk = output(Command::new("/bin/df").arg("-P").arg(&base))?;
+        let volume = disk
+            .lines()
+            .nth(1)
+            .and_then(|line| line.split_whitespace().next())
+            .expect("volume");
+        assert!(volume.starts_with("/dev/disk"));
+        let mounts = output(&mut Command::new("/sbin/mount"))?;
+        assert!(mounts.lines().any(|line| {
+            line.starts_with(&format!("{volume} on "))
+                && line.contains(" (apfs,")
+                && line
+                    .split(", ")
+                    .any(|flag| flag.trim_end_matches(')') == "local")
+        }));
+        let outer = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(&base)?;
+        let root = outer.path().to_owned();
+        let identity = private(&root, uid)?;
+        assert_eq!(identity.0, device);
+        let control = root.join("control");
+        let blocked = root.join("blocked");
+        let control_probe = root.join("control-probe");
+        let blocked_probe = root.join("blocked-probe");
+        let directories = [&control, &blocked, &control_probe, &blocked_probe];
+        for path in directories {
+            fs::DirBuilder::new().mode(0o700).create(path)?;
+            assert_eq!(private(path, uid)?.0, device);
+            entries(path, &[])?;
+        }
+        let outer_entries = ["blocked", "blocked-probe", "control", "control-probe"];
+        entries(&root, &outer_entries)?;
+
+        let prepare = |request: CreationRequest, name: &str| {
+            let pin = request.pin(|| true)?.named(name, || true)?;
+            CreationDecision::prepare(pin, 7, Origin::Native, Impact::default())
+        };
+        let new_file =
+            |path: &Path, name: &str| prepare(CreationRequest::new_file(folder(path)), name);
+        let dispatch = |decision: CreationDecision<u64>, right, expected_authorizations| {
+            let checks = Cell::new(0);
+            let authorizations = Cell::new(0);
+            let id = decision.id();
+            let receipt = decision.commit(
+                id,
+                &7,
+                Impact::default(),
+                |scope, actual| {
+                    assert_eq!((*scope, actual), (7, right));
+                    checks.set(checks.get() + 1);
+                    Ok(())
+                },
+                |scope, actual| {
+                    assert_eq!((*scope, actual), (7, right));
+                    assert_eq!(checks.get(), 1);
+                    authorizations.set(authorizations.get() + 1);
+                    Ok(())
+                },
+                |_, _| panic!("creation does not copy bytes"),
+            );
+            assert_eq!(checks.get(), 1);
+            assert_eq!(authorizations.get(), expected_authorizations);
+            receipt
+        };
+
+        // Drop the installed rules in reverse order before checking and removing the fixture,
+        // including when a test assertion unwinds.
+        let result = std::panic::catch_unwind(|| -> io::Result<()> {
+            let _control_rule = install(&control, CONTROL)?;
+            let _control_probe_rule = install(&control_probe, CONTROL)?;
+            let _blocked_probe_rule = install(&blocked_probe, BLOCKED)?;
+            witness(&control_probe, uid, device, "")?;
+            entries(&control_probe, &["empty"])?;
+            witness(
+                &blocked_probe,
+                uid,
+                device,
+                " 0: group:everyone inherited allow read\n",
+            )?;
+            entries(&blocked_probe, &["empty"])?;
+            assert_eq!(private(&root, uid)?, identity);
+
+            let pending = new_file(&blocked, "late").expect("prepare before inheritance");
+            entries(&blocked, &[])?;
+            let _blocked_rule = install(&blocked, BLOCKED)?;
+
+            let receipt = dispatch(
+                new_file(&control, "new").expect("noninheriting control"),
+                Right::NewFile,
+                1,
+            );
+            assert_eq!(receipt.outcome(), Outcome::Applied);
+            let path = control.join("new");
+            let meta = path.symlink_metadata()?;
+            assert!(meta.is_file());
+            assert_eq!(
+                (
+                    meta.uid(),
+                    meta.dev(),
+                    meta.mode() & 0o7777,
+                    meta.nlink(),
+                    meta.len()
+                ),
+                (uid, device, 0o600, 1, 0)
+            );
+            assert!(acl(&path)?.is_empty());
+            let created = receipt.open_created(|| true).expect("open created file");
+            let FolderBatch::Complete(listed) =
+                folder(&control).list().expect("list").next_batch(|| false)
+            else {
+                panic!("small listing");
+            };
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].name(), OsStr::new("new"));
+            let opened = listed[0].file().expect("listed file").open().expect("open");
+            assert!(created.same_file(&opened));
+            entries(&control, &["new"])?;
+
+            let taken = control.join("taken");
+            let mut original = fs::File::options()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&taken)?;
+            original.write_all(SAVED)?;
+            let original_meta = original.metadata()?;
+            entries(&control, &["new", "taken"])?;
+            let receipt = run(new_file(&control, "taken").expect("prepare occupied name"));
+            assert_eq!(receipt.outcome(), Outcome::Refused(Reason::Exists));
+            let current = taken.symlink_metadata()?;
+            assert!(current.is_file());
+            assert_eq!(
+                (current.dev(), current.ino()),
+                (original_meta.dev(), original_meta.ino())
+            );
+            assert_eq!(fs::read(&taken)?, SAVED);
+            entries(&control, &["new", "taken"])?;
+
+            let request = CreationRequest::new_folder(folder(&control));
+            let receipt = dispatch(
+                prepare(request, "child").expect("prepare new folder"),
+                Right::NewFolder,
+                1,
+            );
+            assert_eq!(receipt.outcome(), Outcome::Applied);
+            let child = control.join("child");
+            assert!(child.symlink_metadata()?.is_dir());
+            entries(&child, &[])?;
+            entries(&control, &["child", "new", "taken"])?;
+
+            assert!(matches!(
+                new_file(&blocked, "fresh"),
+                Err(Reason::CopyAccess)
+            ));
+            entries(&blocked, &[])?;
+            let receipt = dispatch(pending, Right::NewFile, 0);
+            assert_eq!(receipt.outcome(), Outcome::Refused(Reason::CopyAccess));
+            entries(&blocked, &[])?;
+            entries(&root, &outer_entries)?;
+            Ok(())
+        });
+        for path in directories {
+            assert_eq!(private(path, uid)?.0, device);
+        }
+        assert_eq!(private(&root, uid)?, identity);
+        outer.close()?;
+        assert!(!root.try_exists()?);
+        assert_eq!(private(&base, uid)?, base_identity);
+        entries(&base, &[])?;
+        match result {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
 }

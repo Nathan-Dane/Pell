@@ -527,11 +527,15 @@ the staged bytes and destination before rename. A writer that ignores the
 lock can still change the file between that check and rename. This does
 not guarantee directory durability on power loss.
 
-Storage rejects extended attributes on Linux. On macOS, bounded extended
-attributes must match the captured snapshot and survive staging exactly.
-Storage alone calls the file-metadata bridge. On Windows it rejects extra
-streams and unsupported attributes and compares the owner, group and DACL
-with the empty sibling before writing any document data. The bridge also opens
+Storage keeps extended attributes exactly on macOS and Linux. It refuses
+more than 256 names or more than 1 MiB including names. Linux accepts only
+names starting with `user.` and refuses all others, including access lists,
+SELinux labels and capabilities. macOS still refuses extended access lists.
+Windows requires the default stream and allows one `Zone.Identifier` stream
+of up to 16 KiB. Storage copies its bytes exactly through open file handles.
+It refuses other streams and unsupported attributes. It compares the owner,
+group and DACL with the empty sibling before writing any document data.
+Storage alone calls the file-metadata bridge. The bridge also opens
 Windows folders for listing and the files listed in them, read-only and relative
 to a parent handle, which the stable standard library can only do by path. It
 denies unsafe code outside its platform modules.

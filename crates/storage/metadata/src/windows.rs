@@ -2,7 +2,7 @@ pub mod folder;
 pub mod identity;
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
 use std::ptr;
 
@@ -17,8 +17,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 const ORDINARY_ATTRIBUTES: u32 = FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL;
-const DEFAULT_STREAM: &[u8] = b":\0:\0$\0D\0A\0T\0A\0";
-// This fits the 24-byte header and the unnamed stream. An overflow is a refusal.
+const ZONE: &str = ":Zone.Identifier:$DATA";
+const ZONE_LIMIT: usize = 16 * 1024;
+// Two 24-byte headers and both counted UTF-16 names fit. Overflow refuses.
 #[repr(C, align(8))]
 struct StreamBuffer([u8; 128]);
 
@@ -39,6 +40,13 @@ pub fn metadata(file: &File) -> io::Result<Vec<u8>> {
 /// Require ordinary disk file attributes and only the default data stream
 /// without depending on access to the security descriptor.
 pub fn check_default_stream(file: &File) -> io::Result<()> {
+    if streams(file)?.is_some() {
+        return Err(unsupported("unexpected Windows download mark"));
+    }
+    Ok(())
+}
+
+fn streams(file: &File) -> io::Result<Option<usize>> {
     let handle = file.as_raw_handle();
     // SAFETY: The borrowed File keeps this handle live throughout the call.
     if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
@@ -50,10 +58,6 @@ pub fn check_default_stream(file: &File) -> io::Result<()> {
         return Err(unsupported("unsupported Windows file attributes"));
     }
 
-    require_default_stream(handle)
-}
-
-fn require_default_stream(handle: HANDLE) -> io::Result<()> {
     let mut buffer = StreamBuffer([0; 128]);
     // SAFETY: The caller holds the borrowed File. The initialized buffer is
     // aligned for FILE_STREAM_INFO and writable for the supplied byte count.
@@ -75,14 +79,148 @@ fn require_default_stream(handle: HANDLE) -> io::Result<()> {
         };
     }
 
-    // A single record ends the list, and its name is a counted UTF-16 string.
-    let end_of_list = buffer.0[..4] == 0_u32.to_le_bytes();
-    let expected_length = buffer.0[4..8] == (DEFAULT_STREAM.len() as u32).to_le_bytes();
-    let expected_name = &buffer.0[24..24 + DEFAULT_STREAM.len()] == DEFAULT_STREAM;
-    if !end_of_list || !expected_length || !expected_name {
-        return Err(unsupported("unsupported Windows file streams"));
+    parse_streams(&buffer.0).ok_or_else(|| unsupported("unsupported Windows file streams"))
+}
+
+// Require the unnamed stream exactly once, in either enumeration order.
+fn parse_streams(mut record: &[u8]) -> Option<Option<usize>> {
+    let mut default = false;
+    let mut zone = None;
+    for _ in 0..2 {
+        let next = u32::from_le_bytes(record.get(..4)?.try_into().ok()?) as usize;
+        let length = u32::from_le_bytes(record.get(4..8)?.try_into().ok()?) as usize;
+        let end = 24usize.checked_add(length)?;
+        let name = record.get(24..end)?;
+        let matches = |s: &str| {
+            name.iter()
+                .copied()
+                .eq(s.encode_utf16().flat_map(u16::to_le_bytes))
+        };
+        if !default && matches("::$DATA") {
+            default = true;
+        } else if zone.is_none() && matches(ZONE) {
+            let size = u64::from_le_bytes(record.get(8..16)?.try_into().ok()?);
+            if size > ZONE_LIMIT as u64 {
+                return None;
+            }
+            zone = Some(size as usize);
+        } else {
+            return None;
+        }
+        if next == 0 {
+            return default.then_some(zone);
+        }
+        if next < end || !next.is_multiple_of(8) {
+            return None;
+        }
+        record = record.get(next..)?;
     }
-    Ok(())
+    None
+}
+
+#[derive(Debug)]
+pub struct DocumentMetadata {
+    pub security: Vec<u8>,
+    pub zone: Option<Vec<u8>>,
+}
+
+/// Capture the descriptor and optional opaque download mark of a document.
+pub fn document_metadata(file: &File) -> io::Result<DocumentMetadata> {
+    let zone = if let Some(size) = streams(file)? {
+        let stream = zone_stream(file, false)?;
+        let mut bytes = Vec::with_capacity(size + 1);
+        stream.take((size + 1) as u64).read_to_end(&mut bytes)?;
+        if bytes.len() != size {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+    Ok(DocumentMetadata {
+        security: security_descriptor(file.as_raw_handle())?,
+        zone,
+    })
+}
+
+/// Create once on the held stage. Never replace an existing stream.
+pub fn create_zone(file: &File) -> io::Result<File> {
+    zone_stream(file, true)
+}
+
+fn zone_stream(file: &File, create: bool) -> io::Result<File> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    };
+    use windows_sys::Win32::Foundation::{
+        INVALID_HANDLE_VALUE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    // FILE_OBJECT.RelatedFileObject permits an alternate stream relative to
+    // the open primary stream. No directory entry participates in this open.
+    let base = identity::identity(file)?;
+    let mut units: Vec<_> = ZONE.encode_utf16().collect();
+    let length = std::mem::size_of_val(units.as_slice()) as u16;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: units.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: file.as_raw_handle(),
+        ObjectName: ptr::from_ref(&name),
+        Attributes: OBJ_DONT_REPARSE,
+        ..Default::default()
+    };
+    let mut handle = ptr::null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: file pins the primary stream. The attributes and fixed counted
+    // name stay live for the synchronous call. The outputs are independent
+    // writable values. No allocation size or extended attributes are supplied.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            if create {
+                FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES
+            } else {
+                FILE_GENERIC_READ
+            },
+            &attributes,
+            &mut status_block,
+            ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_DELETE | if create { 0 } else { FILE_SHARE_WRITE },
+            if create { FILE_CREATE } else { FILE_OPEN },
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        // SAFETY: converts one status value without accessing any pointers.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // SAFETY: success transferred sole ownership of a new synchronous handle.
+    let stream = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
+    if identity::identity(&stream)? != base
+        || stream.metadata()?.file_attributes() & !ORDINARY_ATTRIBUTES != 0
+    {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    Ok(stream)
 }
 
 fn security_descriptor(handle: HANDLE) -> io::Result<Vec<u8>> {

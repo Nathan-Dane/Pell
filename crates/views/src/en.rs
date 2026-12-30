@@ -280,6 +280,8 @@ pub mod file {
     pub const BACK: &str = "Back";
     /// The title of a window without a document.
     pub const EMPTY_WINDOW: &str = super::TITLE;
+    pub const RESOURCES_FAILED: &str = "Pell couldn’t prepare the editor. Try starting Pell again.";
+    pub const WINDOW_FAILED: &str = "Pell couldn’t open its window. Try starting Pell again.";
     pub const NEW: &str = NEW_NOTE;
     pub const OPEN: &str = "Open…";
     pub const OPEN_TABS: &str = "Open tabs";

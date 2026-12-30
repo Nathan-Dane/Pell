@@ -34,11 +34,8 @@ fn open_desktop() -> Result<(), pell_ui::WindowOpenFailed> {
 
 #[cfg(any(windows, test))]
 mod windows_startup {
-    use pell_views::presentation::files::labels::EMPTY_WINDOW;
+    use pell_views::presentation::files::labels::{EMPTY_WINDOW, RESOURCES_FAILED, WINDOW_FAILED};
     use std::{io, process::ExitCode};
-
-    const RESOURCES_FAILED: &str = "Pell couldn’t prepare the editor. Try starting Pell again.";
-    const WINDOW_FAILED: &str = "Pell couldn’t open its window. Try starting Pell again.";
 
     pub(super) fn run<R>(
         resources: io::Result<R>,

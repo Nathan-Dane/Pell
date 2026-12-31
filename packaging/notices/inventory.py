@@ -9,7 +9,11 @@ toolchain, target directory and feature selection, using an explicit TARGET:
 
 Pass the independently recorded SHA-256 of that build's unmodified executable
 with --artifact-sha256. The digest and capture provenance are caller assertions.
-Use standard Cargo output directories without a separate build directory.
+Use standard Cargo layout. Supply the absolute --build-directory recorded
+for this build if separate and absent from metadata. The final executable
+always uses target_directory. Paths are checked lexically without filesystem
+access. Cargo uses different hashes for script compilation and execution,
+so preserve the complete single-build stream as provenance.
 Keep raw records private. Only crates.io and local workspace members are
 supported. Metadata can include extra dependencies and unified features.
 Review gaps against the original capture. Exit 1 indicates gaps, 2 invalid input.
@@ -59,29 +63,84 @@ def identity(package):
 
 
 def path(value):
-    return PurePosixPath(value.replace("\\", "/"))
+    require(isinstance(value, str), "missing Cargo path")
+    result = PurePosixPath(value.replace("\\", "/"))
+    require((result.is_absolute() or re.match(r"^[A-Za-z]:/", str(result)))
+            and ".." not in result.parts and "\0" not in value, "invalid Cargo path")
+    return result
 
 
-def classify(record, directory, target):
+HOST = "host-build"
+TARGET = "possible-shipped"
+
+
+def script_role(filename, package, releases):
+    folder = filename.parent
+    name, _, suffix = folder.name.rpartition("-")
+    require(name == package["name"] and re.fullmatch("[0-9a-f]+", suffix),
+            "wrong build script package")
+    for role, release in releases.items():
+        if folder.parent == release / "build":
+            return role
+    raise ValueError("unexpected build script location")
+
+
+def classify(record, package, releases, executable):
     kind = record["target"]["kind"]
     files = [path(name) for name in record["filenames"]]
     require(files and record["profile"]["test"] is False, "missing or test artifact")
+    if record["executable"] is not None:
+        require(path(record["executable"]) in files, "unlisted executable")
+    if kind == ["bin"]:
+        require(path(record["executable"]) == executable and
+                all(f.parent == executable.parent for f in files), "unexpected executable")
+        return TARGET
     if kind == ["custom-build"]:
-        require(all(f.is_relative_to(directory / "release/build") for f in files),
+        require(all(script_role(f, package, releases) == HOST for f in files),
                 "unexpected build script location")
-        return "host-build"
-    if all(f.is_relative_to(directory / "release/deps") for f in files):
-        return "host-build"
-    require(kind != ["proc-macro"] and
-            all(f.is_relative_to(directory / target / "release") for f in files),
-            "unexpected target or profile")
-    return "possible-shipped"
+        return HOST
+    require(record["executable"] is None, "unexpected executable")
+    for role, release in releases.items():
+        if all(f.parent == release / "deps" for f in files):
+            require(role == HOST or kind != ["proc-macro"], "unexpected proc-macro target")
+            return role
+    raise ValueError("unexpected target or profile")
 
 
-def inventory(metadata, messages, lock, target, artifact_sha256):
+def required_roles(root, packages, nodes):
+    # A dependency may be needed on both sides. Once on the host, even
+    # ordinary dependencies of a build tool or proc macro stay on the host.
+    required = {}
+    pending = [(root, TARGET)]
+    while pending:
+        key, role = pending.pop()
+        roles = required.setdefault(key, set())
+        if role in roles:
+            continue
+        roles.add(role)
+        for dep in nodes[key]["deps"]:
+            child = dep["pkg"]
+            require(dep["dep_kinds"], "missing dependency kind")
+            for edge in dep["dep_kinds"]:
+                kind = edge["kind"]
+                if kind == "dev":
+                    continue
+                require(kind in (None, "build"), "unknown dependency kind")
+                macro = any(t["kind"] == ["proc-macro"] for t in packages[child]["targets"])
+                pending.append((child, HOST if kind == "build" or macro else role))
+    return required
+
+
+def inventory(metadata, messages, lock, target, artifact_sha256, build_directory=None):
     token(target)
     digest(artifact_sha256)
     directory = path(metadata["target_directory"])
+    build = path(build_directory) if build_directory is not None else directory
+    if "build_directory" in metadata:
+        recorded = path(metadata["build_directory"])
+        require(build_directory is None or recorded == build, "conflicting build directories")
+        build = recorded
+    releases = {HOST: build / "release", TARGET: build / target / "release"}
     packages = index(metadata["packages"], lambda p: p["id"])
     nodes = index(metadata["resolve"]["nodes"], lambda n: n["id"])
     locked = index(lock["package"], identity)
@@ -95,7 +154,7 @@ def inventory(metadata, messages, lock, target, artifact_sha256):
     expected = directory / target / "release" / executable
     gaps = set()
     units = {}
-    scripts = set()
+    scripts = {}
     finished = False
     binary = None
     for message in messages:
@@ -106,8 +165,11 @@ def inventory(metadata, messages, lock, target, artifact_sha256):
             finished = True
             continue
         if reason == "build-script-executed":
-            require(message["package_id"] in packages, "unknown build script package")
-            scripts.add(message["package_id"])
+            key = message["package_id"]
+            require(key in packages and key in nodes, "unknown build script package")
+            output = path(message.get("out_dir"))
+            require(output.name == "out", "unexpected build script output")
+            scripts.setdefault(key, set()).add(script_role(output, packages[key], releases))
             continue
         if reason == "compiler-message":
             continue
@@ -118,17 +180,16 @@ def inventory(metadata, messages, lock, target, artifact_sha256):
         require(isinstance(unit["kind"], list) and unit["kind"] and
                 any(t["name"] == unit["name"] and t["kind"] == unit["kind"]
                     for t in packages[key]["targets"]), "unknown package target")
-        role = classify(message, directory, target)
+        role = classify(message, packages[key], releases, expected)
         features = message["features"]
         require(isinstance(features, list), "missing artifact features")
         enabled = tuple(sorted(token(f) for f in features))
         require(isinstance(nodes[key]["features"], list), "missing resolved features")
         if not set(enabled).issubset(nodes[key]["features"]):
             gaps.add("artifact features absent from metadata")
-        if message["executable"] is not None and unit["kind"] != ["custom-build"]:
-            require(binary is None and key == root and unit["kind"] == ["bin"]
-                    and unit["name"] == DESKTOP and path(message["executable"]) == expected
-                    and expected in map(path, message["filenames"]), "unexpected executable")
+        if unit["kind"] == ["bin"]:
+            require(binary is None and key == root and unit["name"] == DESKTOP,
+                    "unexpected executable")
             binary = enabled
         units.setdefault(key, set()).add((role, token(unit["name"]),
                                           tuple(map(token, unit["kind"])), enabled))
@@ -136,29 +197,26 @@ def inventory(metadata, messages, lock, target, artifact_sha256):
 
     # Filter out other workspace roots and dev edges. Even this graph can
     # overestimate the selected build, so missing observations need review.
-    reachable = set()
-    pending = [root]
-    while pending:
-        key = pending.pop()
-        if key in reachable:
-            continue
-        reachable.add(key)
-        for dep in nodes[key]["deps"]:
-            if any(k["kind"] != "dev" for k in dep["dep_kinds"]):
-                pending.append(dep["pkg"])
-    observed = units.keys() | scripts
-    if observed - reachable:
+    required = required_roles(root, packages, nodes)
+    if units.keys() - required.keys():
         gaps.add("artifact outside desktop dependency graph")
 
     rows = []
-    for key in sorted(reachable | observed):
+    for key in sorted(required.keys() | units.keys() | scripts.keys()):
         package = packages[key]
         name, version, source = identity(package)
-        kinds_seen = {kinds for _, _, kinds, _ in units.get(key, ())}
-        if key in scripts and ("custom-build",) not in kinds_seen:
-            gaps.add("missing build script artifact")
-        if not kinds_seen - {("custom-build",)}:
+        artifacts = units.get(key, ())
+        roles = {role for role, _, kinds, _ in artifacts if kinds != ("custom-build",)}
+        if not roles:
             gaps.add("missing compiler artifact")
+        elif required.get(key, set()) - roles:
+            gaps.add("missing compiler artifact for required role")
+        declared = any(t["kind"] == ["custom-build"] for t in package["targets"])
+        if declared or key in scripts:
+            compiled = {f for _, _, kinds, f in artifacts if kinds == ("custom-build",)}
+            needed = {f for _, _, kinds, f in artifacts if kinds != ("custom-build",)}
+            require(declared and roles and compiled == needed and scripts.get(key) == roles,
+                    "missing or stale build script evidence")
         if source is None and key in members:
             continue
         if source != REGISTRY:
@@ -202,6 +260,7 @@ def main():
     parser.add_argument("build", type=Path)
     parser.add_argument("lock", type=Path)
     parser.add_argument("--target", required=True)
+    parser.add_argument("--build-directory")
     parser.add_argument("--artifact-sha256", required=True)
     args = parser.parse_args()
     try:
@@ -209,7 +268,7 @@ def main():
         lock = tomllib.loads(args.lock.read_text(encoding="utf-8"))
         with args.build.open(encoding="utf-8") as stream:
             report = inventory(metadata, map(json.loads, stream), lock,
-                               args.target, args.artifact_sha256)
+                               args.target, args.artifact_sha256, args.build_directory)
     except (OSError, KeyError, TypeError, AttributeError, ValueError, RecursionError):
         print("Invalid or inconsistent Cargo evidence. Check capture assumptions.", file=sys.stderr)
         return 2

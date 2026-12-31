@@ -173,6 +173,8 @@ class InventoryTests(unittest.TestCase):
 
     def test_missing_evidence(self):
         self.messages.pop(0)
+        self.metadata["packages"][2]["targets"].append(
+            {"name": "build-script-build", "kind": ["custom-build"]})
         self.metadata["packages"][1]["license"] = "/private/example/license"
         self.metadata["resolve"]["nodes"][1]["features"] = []
         report = self.report()

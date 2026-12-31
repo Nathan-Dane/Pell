@@ -212,7 +212,7 @@ def inventory(metadata, messages, lock, target, artifact_sha256, build_directory
         elif required.get(key, set()) - roles:
             gaps.add("missing compiler artifact for required role")
         declared = any(t["kind"] == ["custom-build"] for t in package["targets"])
-        if declared or key in scripts:
+        if (declared and artifacts) or key in scripts:
             compiled = {f for _, _, kinds, f in artifacts if kinds == ("custom-build",)}
             needed = {f for _, _, kinds, f in artifacts if kinds != ("custom-build",)}
             require(declared and roles and compiled == needed and scripts.get(key) == roles,

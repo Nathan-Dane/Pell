@@ -189,7 +189,6 @@ fn windows_cycle_changes_redraw_each_live_window_and_stop_after_drop() {
     }
     drop(first);
     assert!(!sample_if_live(&a, |_| panic!("read after teardown")));
-    assert!(sample_if_live(&b, |window| window.update_preferences(
-        Preferences::windows(0, Some(false))
-    )));
+    assert!(sample_if_live(&b, |window| window
+        .update_preferences(Preferences::windows(0, Some(false)))));
 }

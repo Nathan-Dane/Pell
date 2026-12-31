@@ -1,10 +1,12 @@
 //! One window episode, independent of the native state parked with each tab.
 use super::{Host, Screen, WindowSessions};
-use gpui::{Context, prelude::*};
+use crate::field::{Event, TextField};
+use gpui::{Context, Entity, KeyDownEvent, Window, prelude::*};
 use pell_views::{
+    commands::find as labels,
     presentation::{
         Direction, Rejection,
-        find::{Capture, Find, FindReply, Mode, Step},
+        find::{Capture, Find, FindReply, Hit, Mode, Step},
     },
     surface::{Display, SurfaceKey, table::IndexKey},
     window::find::{Delivery, Work},
@@ -13,6 +15,10 @@ use std::{
     rc::Rc,
     sync::{Arc, Weak},
 };
+
+mod row;
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Target {
@@ -27,13 +33,18 @@ impl Target {
         }
         let open = sessions.active_id()?;
         let screen = sessions.active()?;
-        let surface = match screen {
-            Screen::Example(p) => p.surface_key(open)?,
-            Screen::Inspection(i) => i.surface_key(open)?,
-        };
+        let surface = labels::target(screen, open)?;
         let index = match surface.display {
             Display::Table => Some(screen.table(open)?.index_key()),
-            Display::Text => None,
+            Display::Text => {
+                let Screen::Example(p) = screen else {
+                    return None;
+                };
+                if p.source_capture()?.is_marked() {
+                    return None;
+                }
+                None
+            }
             Display::Bytes => return None,
         };
         Some(Self { surface, index })
@@ -58,11 +69,13 @@ pub(super) struct State {
     // Even dismissal cannot free the slot until the worker actually returns.
     running: Option<Weak<()>>,
     terminal: bool,
+    row: Option<Box<row::Row>>,
 }
 
 struct Episode {
     find: Find,
     scan: Option<Scan>,
+    observed: Option<Target>,
 }
 
 struct Scan {
@@ -90,6 +103,7 @@ impl Job {
 
 impl State {
     pub(super) fn dismiss(&mut self) {
+        self.row = None;
         self.episode = None;
     }
 
@@ -129,6 +143,7 @@ impl State {
             slot @ None => slot.insert(Box::new(Episode {
                 find: Find::open(query)?,
                 scan: None,
+                observed: None,
             })),
         };
         episode.request(sessions, Mode::Query)
@@ -195,12 +210,29 @@ impl State {
 }
 
 impl Episode {
+    /// A delayed field transfer or a replacement outside the tab mount path
+    /// invalidates the displayed result immediately, even under a sheet.
+    fn reconcile(&mut self, sessions: &WindowSessions, value: &str) -> bool {
+        let target = Target::active(sessions);
+        if self.find.query() == value && self.observed == target {
+            return false;
+        }
+        if self.find.query() != value {
+            self.find.set_query(value).expect("validated query field");
+        }
+        self.observed = target;
+        self.find.interrupt();
+        self.scan = None;
+        true
+    }
+
     fn request(&mut self, sessions: &WindowSessions, mode: Mode) -> Result<(), Rejection> {
         self.scan = None;
+        self.observed = Target::active(sessions);
         if self.find.query().is_empty() {
             return Ok(());
         }
-        let target = Target::active(sessions).ok_or(Rejection::Unavailable)?;
+        let target = self.observed.ok_or(Rejection::Unavailable)?;
         let surface = target.surface;
         let work = sessions.find_scan(surface.open, surface.content, &mut self.find, mode)?;
         self.scan = Some(Scan {
@@ -228,195 +260,375 @@ impl Episode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Action {
+    Open,
+    Step(Direction),
+    Close,
+}
+
+fn shortcut(key: &gpui::Keystroke, query: bool, mac: bool) -> Option<Action> {
+    let m = key.modifiers;
+    if m.alt || m.function {
+        return None;
+    }
+    let primary = if mac {
+        m.platform && !m.control
+    } else {
+        m.control && !m.platform
+    };
+    let plain = !m.control && !m.platform;
+    let direction = if m.shift {
+        Direction::Previous
+    } else {
+        Direction::Next
+    };
+    match key.key.as_str() {
+        "f" if primary && !m.shift => Some(Action::Open),
+        "g" if mac && primary => Some(Action::Step(direction)),
+        "f3" if !mac && plain => Some(Action::Step(direction)),
+        "enter" if query && plain => Some(Action::Step(direction)),
+        "escape" if query && plain && !m.shift => Some(Action::Close),
+        _ => None,
+    }
+}
+
+impl super::Tabs {
+    pub(crate) fn table_find(
+        &self,
+        sessions: &WindowSessions,
+        cx: &gpui::App,
+    ) -> Option<(&Find, &FindReply)> {
+        if self.find.row.as_ref()?.field.read(cx).composing() {
+            return None;
+        }
+        let (find, reply) = self.find.current(sessions)?;
+        Some((find, reply))
+    }
+
+    pub(crate) fn table_find_cover(&self) -> Option<pell_design::placement::browser::Area> {
+        self.find.row.as_ref()?.table_cover
+    }
+}
+
 impl Host {
-    pub(super) fn drive_find(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn interrupt_find(&mut self) {
+        self.tabs.find.interrupt();
+    }
+
+    pub(crate) fn find_blocked(&self) -> bool {
+        self.table_blocked() || self.find_unavailable()
+    }
+
+    // The More menu itself is dismissed only after checking its command.
+    pub(super) fn find_unavailable(&self) -> bool {
+        self.files.is_none()
+            || self.sessions.active_id().is_none()
+            || self.sessions.is_terminal()
+            || self.tabs.find.terminal
+            || self.sessions.checking_close()
+            || self.sessions.close_origin().is_some()
+            || self.tabs.starting_close.is_some()
+            || self.tabs.checking.is_some()
+            || self.sheet_open()
+            || self.dialog.is_some()
+            || self.sidebar_menu_open()
+            || self.file_lifecycle.review().is_some()
+            || self.file_locked()
+            || self.file_lifecycle.decision().is_some()
+            || self.style_open()
+            || self.sidebar_picking()
+            || self.table.as_ref().is_some_and(|s| s.find_menu_open())
+    }
+
+    fn source_marked(&self) -> bool {
+        matches!(self.sessions.active(), Some(Screen::Example(p))
+            if p.source_capture().is_some_and(|input| input.is_marked()))
+    }
+
+    fn find_composing(&self, cx: &Context<Self>) -> bool {
+        self.cell_composing(cx)
+            || self.source_marked()
+            || self
+                .tabs
+                .find
+                .row
+                .as_ref()
+                .is_some_and(|row| row.field.read(cx).composing())
+    }
+
+    fn ready_query(&self, cx: &gpui::App) -> bool {
+        let state = &self.tabs.find;
+        state
+            .row
+            .as_ref()
+            .zip(state.episode.as_ref())
+            .is_some_and(|(row, episode)| {
+                row.field.read(cx).submittable() == Some(episode.find.query())
+            })
+    }
+
+    pub(crate) fn find_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.tabs
+            .find
+            .row
+            .as_ref()
+            .is_some_and(|row| row.field.read(cx).focus().is_focused(window))
+    }
+
+    pub(crate) fn find_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let focused = self.find_focused(window, cx);
+        let Some(action) = shortcut(&event.keystroke, focused, cfg!(target_os = "macos")) else {
+            return false;
+        };
+        if self.find_blocked()
+            || !window.is_window_active()
+            // The docked tree can yield to Find. Leave keystrokes in its
+            // search client alone, including any uncommitted composition.
+            || (self.sidebar_focused(window, cx)
+                && (action != Action::Open || self.sidebar_fallback(window, cx)
+                    .is_none_or(|search| search.is_focused(window))))
+            || self.find_composing(cx)
+            || (action != Action::Open && self.tabs.find.row.is_none())
+        {
+            return false;
+        }
+        if !event.is_held {
+            match action {
+                Action::Open => self.open_find(window, cx),
+                Action::Step(direction) => self.step_find(direction, window, cx),
+                Action::Close => self.close_find(window, cx),
+            }
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        true
+    }
+
+    pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_blocked() || !window.is_window_active() || self.find_composing(cx) {
+            return;
+        }
+        if self
+            .sessions
+            .active()
+            .zip(self.sessions.active_id())
+            .and_then(|(screen, open)| labels::target(screen, open))
+            .is_none()
+        {
+            self.file_failure = Some(labels::UNAVAILABLE);
+            cx.notify();
+            return;
+        }
+        if self.find_placement(None, window).is_none() {
+            self.file_failure = Some(labels::TOO_SMALL);
+            cx.notify();
+            return;
+        }
+        self.sessions.browser_mut().cancel_show();
+        self.cancel_listed_focus();
+        if self.commit_for_find(window, cx) {
+            return;
+        }
+        self.focus_find(window, cx);
+    }
+
+    fn claim_find_focus(&mut self) {
+        self.sessions.browser_mut().cancel_show();
+        self.cancel_listed_focus();
+        self.sessions.yield_focus();
+    }
+
+    pub(crate) fn focus_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_blocked() || !window.is_window_active() || self.find_composing(cx) {
+            return;
+        }
+        self.claim_find_focus();
+        self.end_input(window, cx);
+        self.press = None;
+        self.modal_press = None;
+        if self.tabs.find.row.is_none() {
+            if self.tabs.find.submit(&self.sessions, "").is_err() {
+                return;
+            }
+            self.tabs.find.row = Some(Box::new(row::Row::new(window, cx)));
+        }
+        let row = self.tabs.find.row.as_ref().expect("mounted query");
+        let focus = row.field.read(cx).focus().clone();
+        self.focus_control(&focus, window, cx);
+        row.field
+            .update(cx, |field, cx| field.select_all(window, cx));
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_find(!self.find_cell_active(), window, cx);
+    }
+
+    fn dismiss_find(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(row) = self.tabs.find.row.take() {
+            row.field.update(cx, |field, cx| field.retire(window, cx));
+            self.tabs.find.dismiss();
+            self.modal_press = None;
+            if restore {
+                self.focus_screen(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn find_event(
+        &mut self,
+        field: &Entity<TextField>,
+        event: &Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .tabs
+            .find
+            .row
+            .as_ref()
+            .is_none_or(|row| row.field != *field)
+        {
+            return;
+        }
+        match event {
+            Event::Change(query) => {
+                if field.read(cx).value() != query {
+                    return;
+                }
+                if !self.find_blocked()
+                    && self.find_focused(window, cx)
+                    && window.is_window_active()
+                    && !self.find_grid_busy()
+                {
+                    self.sessions.yield_focus();
+                    let _ = self.tabs.find.submit(&self.sessions, query);
+                    self.drive_find(window, cx);
+                }
+                // A background commit takes the passive reconciliation route.
+                cx.notify();
+            }
+            Event::Submit(_) | Event::Escape => {
+                // Capture handles the keyboard, including Shift+Enter.
+            }
+        }
+    }
+
+    fn step_find(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_blocked() || self.find_composing(cx) || !window.is_window_active() {
+            return;
+        }
+        if !self.ready_query(cx) {
+            return;
+        }
+        self.interrupt_find();
+        if self.settle_find_step(window, cx) {
+            return;
+        }
+        if self.table_surface().is_some() && self.tabs.find.current(&self.sessions).is_some() {
+            // A held sweep can roll the selection back. Step from that live position.
+            self.retire_grid_gestures();
+        }
+        if let Some(step) = self.tabs.find.manual(&self.sessions, direction) {
+            self.reveal_find(step, window, cx);
+        }
+    }
+
+    fn reveal_find(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
+        // Gesture cancellation may have restored a selection or changed the
+        // layout. Revalidate the ticket and projection before naming a hit.
+        let Some((_, reply)) = self.tabs.find.current(&self.sessions) else {
+            return;
+        };
+        let Some(open) = self.sessions.active_id() else {
+            return;
+        };
+        let Ok(hit) = self.sessions.find_reveal(open, reply.content(), step.hit) else {
+            return;
+        };
+        if matches!(hit, Hit::Text(_)) {
+            self.reveal_find_source(window);
+        }
+        self.sessions.yield_focus();
+        self.press = None;
+        cx.notify();
+    }
+
+    pub(crate) fn find_paint(&self) -> Option<(&Find, &Rc<FindReply>)> {
+        if self.find_blocked() {
+            return None;
+        }
+        self.tabs.find.current(&self.sessions)
+    }
+
+    pub(super) fn drive_find(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(job) = self.tabs.find.begin(&self.sessions) else {
             return;
         };
         let pending = cx.background_spawn(async move { job.run() });
-        cx.spawn(async move |host, cx| {
+        cx.spawn_in(window, async move |host, cx| {
             let delivery = pending.await;
-            let _ = host.update(cx, |host, cx| {
-                if host.tabs.find.finish(&host.sessions, delivery).is_some() {
+            let _ = host.update_in(cx, |host, window, cx| {
+                let jump = window.is_window_active()
+                    && host.find_focused(window, cx)
+                    && host.ready_query(cx)
+                    && !host.find_blocked()
+                    && !host.find_composing(cx)
+                    && !host.find_grid_busy();
+                if let Some(episode) = host.tabs.find.finish(&host.sessions, delivery) {
+                    if jump {
+                        if let Some(step) = episode.automatic(&host.sessions) {
+                            if matches!(step.hit, Hit::Cell(..)) {
+                                host.retire_grid_gestures();
+                            }
+                            host.reveal_find(step, window, cx);
+                        }
+                    } else {
+                        episode.find.interrupt();
+                    }
                     cx.notify();
                 }
-                host.drive_find(cx);
+                host.drive_find(window, cx);
             });
         })
         .detach();
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pell_views::{
-        CloseStep,
-        operations::CloseScope,
-        presentation::{Presenter, find::Hit, gallery_table::small_session},
-    };
-
-    fn note() -> Screen {
-        let mut p = Presenter::untitled();
-        p.replace_source(&p.source_capture().expect("source"), "ab ab")
-            .expect("insert");
-        Screen::Example(p)
-    }
-
-    fn start(state: &mut State, sessions: &WindowSessions, query: &str) -> Job {
-        state.submit(sessions, query).expect("query");
-        state.begin(sessions).expect("worker")
-    }
-
-    #[test]
-    fn only_latest_submission_can_publish_or_spend_the_guard() {
-        let sessions = WindowSessions::new(note());
-        let mut state = State::default();
-        let late = start(&mut state, &sessions, "ab").run().expect("scan");
-        for query in ["a", "missing", "ab"] {
-            state.submit(&sessions, query).expect("replacement");
-            assert!(state.begin(&sessions).is_none());
-        }
-        assert!(state.finish(&sessions, Some(late)).is_none());
-        assert!(state.current(&sessions).is_none());
-        let latest = state.begin(&sessions).expect("latest").run();
-        let episode = state.finish(&sessions, latest).expect("accepted");
-        assert_eq!(
-            episode.automatic(&sessions).expect("jump").hit,
-            Hit::Text(0..2)
-        );
-        assert!(episode.automatic(&sessions).is_none());
-        assert!(state.begin(&sessions).is_none());
-        assert_eq!(state.current(&sessions).expect("ready").0.query(), "ab");
-    }
-
-    #[test]
-    fn dismissal_cancels_but_reopening_waits_for_the_actual_worker() {
-        let sessions = WindowSessions::new(note());
-        let mut state = State::default();
-        state.rescan(&sessions);
-        assert!(state.episode.is_none());
-        let old = start(&mut state, &sessions, "a");
-        state.submit(&sessions, "b").expect("pending");
-        state.dismiss();
-        assert_eq!(old.generation.strong_count(), 0);
-        state.submit(&sessions, "a").expect("reopen");
-        assert!(state.begin(&sessions).is_none());
-        assert!(old.run().is_none());
-        assert!(state.finish(&sessions, None).is_none());
-        let running = state.begin(&sessions).expect("reopened");
-        state.submit(&sessions, "").expect("clear");
-        assert!(running.run().is_none());
-        assert!(state.finish(&sessions, None).is_none());
-        assert!(state.begin(&sessions).is_none());
-        assert!(state.current(&sessions).is_none());
-    }
-
-    #[test]
-    fn returning_to_the_same_mount_requires_a_fresh_passive_scan() {
-        let mut sessions = WindowSessions::new(note());
-        let a = sessions.active_id().expect("first");
-        let b = sessions.add_background(note());
-        let mut state = State::default();
-        let old = start(&mut state, &sessions, "ab").run();
-        for id in [b, a] {
-            assert!(sessions.activate(id));
-            state.rescan(&sessions);
-            assert!(state.begin(&sessions).is_none());
-        }
-        assert!(state.finish(&sessions, old).is_none());
-        let fresh = state.begin(&sessions).expect("return").run();
-        let episode = state.finish(&sessions, fresh).expect("passive");
-        assert!(episode.automatic(&sessions).is_none());
-        assert_eq!(
-            state
-                .manual(&sessions, Direction::Previous)
-                .expect("step")
-                .hit,
-            Hit::Text(3..5)
-        );
-    }
-
-    #[test]
-    fn pending_query_samples_selection_before_the_worker_slot_opens() {
-        let mut sessions = WindowSessions::new(note());
-        let mut state = State::default();
-        let old = start(&mut state, &sessions, "a");
-        state.submit(&sessions, "ab").expect("pending");
-        let Some(Screen::Example(p)) = sessions.active_mut() else {
-            panic!("editor")
+    /// Check only cheap identities during render. Capture a replacement in a
+    /// separate update, after the document and its rebuilt grid have settled.
+    pub(crate) fn sync_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.tabs.find;
+        let (Some(row), Some(episode)) = (&state.row, &mut state.episode) else {
+            return;
         };
-        p.select_source_utf16(&p.source_capture().expect("source"), 2..2)
-            .expect("move caret");
-        assert!(state.finish(&sessions, old.run()).is_none());
-        let latest = state.begin(&sessions).expect("latest").run();
-        let episode = state.finish(&sessions, latest).expect("hits");
-        assert!(episode.automatic(&sessions).is_none());
-        assert_eq!(
-            state.manual(&sessions, Direction::Next).expect("step").hit,
-            Hit::Text(3..5)
-        );
-    }
-
-    #[test]
-    fn manual_input_spends_a_pending_jump_and_edits_retire_hits() {
-        let mut sessions = WindowSessions::new(note());
-        let mut state = State::default();
-        let job = start(&mut state, &sessions, "a");
-        assert!(state.manual(&sessions, Direction::Next).is_none());
-        let episode = state.finish(&sessions, job.run()).expect("accepted");
-        assert!(episode.automatic(&sessions).is_none());
-        assert!(state.current(&sessions).is_some());
-        let Some(Screen::Example(p)) = sessions.active_mut() else {
-            panic!("editor")
-        };
-        p.replace_source(&p.source_capture().expect("source"), "a")
-            .expect("edit");
-        assert!(state.current(&sessions).is_none());
-        state.rescan(&sessions);
-        let fresh = state.begin(&sessions).expect("edited input").run();
-        let episode = state.finish(&sessions, fresh).expect("updated");
-        assert!(episode.automatic(&sessions).is_none());
-    }
-
-    #[test]
-    fn replacement_and_changed_projection_hide_completed_hits() {
-        let mut sessions = WindowSessions::new(note());
-        let mut state = State::default();
-        let complete = start(&mut state, &sessions, "a").run();
-        assert!(state.finish(&sessions, complete).is_some());
-        sessions.replace_active(note());
-        assert!(state.current(&sessions).is_none());
-        assert!(state.manual(&sessions, Direction::Next).is_none());
-
-        let mut table = small_session();
-        let late = start(&mut state, &table, "a").run();
-        table.active_table_mut().expect("grid").set_compact(true);
-        assert!(state.finish(&table, late).is_none());
-        state.rescan(&table);
-        let fresh = state.begin(&table).expect("new projection").run();
-        assert!(state.finish(&table, fresh).is_some());
-        table.active_table_mut().expect("grid").set_compact(false);
-        assert!(state.current(&table).is_none());
-    }
-
-    #[test]
-    fn last_tab_and_window_commit_both_retire_pending_and_in_flight_work() {
-        for scope in [CloseScope::Tab, CloseScope::Window] {
-            let mut sessions = WindowSessions::new(Screen::Example(Presenter::untitled()));
-            let mut state = State::default();
-            let late = start(&mut state, &sessions, "a").run();
-            state.submit(&sessions, "b").expect("pending");
-            crate::close::checked_close(&mut sessions, scope);
-            match sessions.finish_close() {
-                CloseStep::Window => state.close_window(),
-                CloseStep::Removed(_) => state.rescan(&sessions),
-                _ => panic!("expected committed close"),
-            }
-            assert!(state.episode.is_none());
-            assert!(state.finish(&sessions, late).is_none());
-            assert!(state.begin(&sessions).is_none());
-            assert!(state.submit(&sessions, "c").is_err());
+        if self.sessions.is_terminal() || self.sessions.active_id().is_none() {
+            self.tabs.find.dismiss();
+            return;
+        }
+        if episode.reconcile(&self.sessions, row.field.read(cx).value()) {
+            cx.defer_in(window, |host, window, cx| {
+                if host
+                    .tabs
+                    .find
+                    .episode
+                    .as_ref()
+                    .is_some_and(|e| e.scan.is_none())
+                {
+                    host.tabs.find.rescan(&host.sessions);
+                    host.drive_find(window, cx);
+                    cx.notify();
+                }
+            });
+        }
+        if self.find_blocked() || self.find_grid_busy() {
+            self.interrupt_find();
         }
     }
 }

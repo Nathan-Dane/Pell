@@ -67,6 +67,7 @@ struct Widths {
 
 pub(crate) struct Interaction<'a> {
     pub focused: bool,
+    pub exclusion: Option<Bounds>,
     pub find: Option<(&'a Find, &'a FindReply)>,
 }
 
@@ -75,6 +76,7 @@ impl From<bool> for Interaction<'_> {
         Self {
             focused,
             find: None,
+            exclusion: None,
         }
     }
 }
@@ -632,6 +634,32 @@ impl Renderer {
             && let Some(scroll) = selected(grid).and_then(|cell| layout.reveal(cell))
         {
             layout = frame.layout(&widths.columns, scroll);
+            if let Some(cover) = interaction.exclusion
+                && let Some(cell) = selected(grid)
+                && !(frame.view.header && cell.row == 0)
+                && let Some(x) = layout.column(cell.column)
+                && let Some(y) = layout.row(cell.row)
+                && x.start < cover.right
+                && x.end > cover.left
+                && y.start < cover.bottom
+                && y.end > cover.top
+                && cover.bottom + layout.row_height() <= frame.usable.bottom
+            {
+                let above = shifted(
+                    layout.scroll(),
+                    usize::from(frame.view.header),
+                    layout.row_height(),
+                    0.,
+                    y.start - cover.bottom,
+                );
+                let candidate = frame.layout(&widths.columns, above);
+                if candidate
+                    .row(cell.row)
+                    .is_some_and(|row| row.start >= cover.bottom)
+                {
+                    layout = candidate;
+                }
+            }
         }
         let drawing = motion.sample(&layout, frame.view, !movable || grid.moves_locked());
         let rows = paint::rows(

@@ -295,11 +295,14 @@ fn build_host_with_drafts(
         cx.on_focus_lost(window, Host::restore_focus).detach();
         if scene == Some(GalleryScene::Table) || files.is_some() {
             cx.on_blur(&grid_focus, window, Host::grid_blurred).detach();
+            cx.on_focus(&grid_focus, window, |host, _, _| host.interrupt_find())
+                .detach();
             cx.observe_window_bounds(window, |host, _, cx| host.cancel_table_move(cx))
                 .detach();
         }
         cx.observe_window_activation(window, |host, window, cx| {
             if !window.is_window_active() {
+                host.interrupt_find();
                 host.sidebar.deactivate_files();
                 #[cfg(target_os = "macos")]
                 host.tabs.record_move(None);
@@ -1184,6 +1187,9 @@ impl Render for Host {
                 if host.check_key_activity(event, window, cx) {
                     return;
                 }
+                if host.find_key(event, window, cx) {
+                    return;
+                }
                 host.settings_key(event, window, cx);
                 if let Some(request) = &mut host.opening {
                     request.key_down();
@@ -1226,6 +1232,7 @@ impl Render for Host {
                             .values()
                             .any(|button| button.is_focused(window))
                         || host.tab_focused(window)
+                        || host.find_button_focused(window)
                         || host.tab_row_focused(window))
                 {
                     cx.stop_propagation();
@@ -1312,6 +1319,8 @@ impl Host {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Stateful<Div>, Palette) {
         let p = self.apply_appearance(window);
         self.prepare_table(window, cx);
+        self.sync_find(window, cx);
+        let find = self.prepare_find(window, cx);
         if self.table_gallery {
             return (self.gallery_table(p, window, cx), p);
         }
@@ -1338,6 +1347,7 @@ impl Host {
             };
             return (body, p);
         };
+        let body = body.children(self.find_row(find, p, window, cx));
         // Decisions keep the header, and with it the title.
         let body = if self.files.is_some() {
             let body = self.sidebar_backdrop(body, cx);

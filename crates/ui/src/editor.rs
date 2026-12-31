@@ -98,6 +98,8 @@ type FindInput = fn(&Host) -> Option<(&Find, &Rc<FindReply>)>;
 
 pub(super) struct Editor {
     pub(crate) find: Option<FindInput>,
+    pub(crate) find_cover: Option<pell_design::placement::browser::Area>,
+    pub(crate) find_hit: Option<pell_design::placement::browser::Area>,
     pub(crate) slot: crate::caret::animation::Slot,
     animation: crate::caret::animation::Animation,
     event: PaintEvent,
@@ -200,6 +202,8 @@ impl Editor {
     pub fn new(window: &mut Window, cx: &mut Context<Host>) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         cx.on_blur(&focus, window, Host::end_input).detach();
+        cx.on_focus(&focus, window, |host, _, _| host.interrupt_find())
+            .detach();
         cx.observe_window_activation(window, |host, window, cx| {
             if !window.is_window_active() {
                 host.end_input(window, cx);
@@ -210,6 +214,8 @@ impl Editor {
         .detach();
         Self {
             find: None,
+            find_cover: None,
+            find_hit: None,
             slot: crate::caret::animation::Slot::observe(window),
             animation: Default::default(),
             event: PaintEvent::default(),
@@ -334,6 +340,20 @@ impl Editor {
             || presenter.source_input().expect("active source"),
             |full| RowMetrics::measure(full, self.style.palette.ink, window),
         );
+        // The source canvas fills the client, including the area behind a dock.
+        // Reuse its rows to place the island in the same frame as the reveal.
+        if self.find_cover.is_some() {
+            let bounds = Bounds::new(Point::default(), window.viewport_size());
+            self.find_hit = Layout::for_editor(&input, bounds, self, rows.clone())
+                .visible_rects(input.selected())
+                .next()
+                .map(|hit| pell_design::placement::browser::Area {
+                    left: hit.left().as_f32(),
+                    top: hit.top().as_f32(),
+                    width: hit.size.width.as_f32(),
+                    height: hit.size.height.as_f32(),
+                });
+        }
         let blank = rows.is_blank(&input);
         // The parent publishes synthetic children after canvas prepaint.
         let measured = value.as_ref().map(|_| Rc::new(std::cell::OnceCell::new()));
@@ -451,7 +471,9 @@ impl Editor {
             layout,
             selection,
         });
-        source_frame.mount(&self.focus, label, blank, readback, surface, cx)
+        source_frame
+            .mount(&self.focus, label, blank, readback, surface, cx)
+            .capture_any_mouse_down(cx.listener(|host, _, _, _| host.interrupt_find()))
     }
 
     pub(super) fn handler_id(&self) -> Option<gpui::EntityId> {
@@ -630,6 +652,16 @@ impl Host {
         self.focus_control(cover.as_ref().unwrap_or(focus), window, cx);
     }
 
+    pub(crate) fn reveal_find_source(&mut self, window: &mut Window) {
+        self.editor.clipboard = None;
+        self.editor.drag = None;
+        self.editor.preferred_x = None;
+        self.editor.reveal();
+        if self.editor.active(window) {
+            window.notify_text_selection_changed(&self.editor.focus);
+        }
+    }
+
     pub(super) fn end_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_table(window, cx);
         self.editor.set_measured(None);
@@ -681,6 +713,7 @@ impl Host {
     }
 
     fn notify_input(&mut self, input: &SourceCapture, window: &mut Window, cx: &mut Context<Self>) {
+        self.interrupt_find();
         // A caret move or the start of a drag also claims focus, even
         // when the document revision stays the same.
         self.sessions.yield_focus();

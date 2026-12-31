@@ -13,6 +13,12 @@ use pell_views::{
 };
 use std::sync::Arc;
 
+impl Scene {
+    pub(crate) fn find_menu_open(&self) -> bool {
+        self.structure.menu.is_some() || self.open.is_some() || self.choosing
+    }
+}
+
 struct Plan {
     write: Option<String>,
     change: Option<Paste>,

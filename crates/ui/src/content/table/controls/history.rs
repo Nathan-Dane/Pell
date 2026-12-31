@@ -350,7 +350,9 @@ impl Host {
                             }
                         } else if !matches!(
                             next,
-                            edit::Landing::Stay | edit::Landing::Rectangle(..)
+                            edit::Landing::Stay
+                                | edit::Landing::Find
+                                | edit::Landing::Rectangle(..)
                         ) && self.grid_focus.is_focused(window)
                         {
                             if matches!(next, edit::Landing::Added)
@@ -448,6 +450,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.interrupt_find();
         let owner = self.table.as_ref().map(|s| s.input.entity_id());
         let job = cx.background_spawn(async move { work.run(|| false) });
         cx.spawn_in(window, async move |host, cx| {

@@ -3729,6 +3729,7 @@ dependencies = [
  "pell-windows-caption",
  "raw-window-handle",
  "url",
+ "zbus 5.19.0",
 ]
 
 [[package]]

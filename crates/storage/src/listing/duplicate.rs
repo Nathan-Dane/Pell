@@ -4,7 +4,9 @@
 //! Checking the resulting occupant cannot establish
 //! provenance against a concurrent exchange with an indistinguishable file.
 //! Windows writes a named sibling, flushes and verifies it before renaming
-//! by handle. A crash can leave the .pell-save- file, which may be hidden.
+//! by handle. A crash can leave a file whose name starts with .pell-save-.
+//! Windows cannot flush the folder. There, true means the published file
+//! was flushed after rename and its identity and evidence were confirmed.
 //! Never return a binding, remove a destination occupant or retry publication.
 
 use super::{CreateResult, SourcePin};
@@ -123,13 +125,15 @@ mod windows {
         source: SourcePin,
         name: OsString,
         stamp: Stamp,
+        // Windows may update the stage's write time late, even at flush.
+        // Only the source has a reviewed modification time.
+        modified: SystemTime,
     }
 
     #[derive(PartialEq, Eq)]
     struct Stamp {
         id: FileIdentity,
         len: u64,
-        modified: SystemTime,
         security: Vec<u8>,
         zone: Option<Vec<u8>>,
     }
@@ -152,7 +156,6 @@ mod windows {
         Ok(Stamp {
             id: identity(file)?,
             len: info.len(),
-            modified: info.modified()?,
             security: document.security,
             zone: document.zone,
         })
@@ -254,15 +257,12 @@ mod windows {
                     self.expected.len += count as u64;
                     left = &left[count..];
                 }
-                self.expected.modified = self.file.metadata()?.modified()?;
             }
             if let Some(zone) = &plan.stamp.zone {
                 let mut stream = metadata::create_zone(&self.file)?;
                 stream.write_all(zone)?;
                 self.expected.zone = Some(zone.clone());
                 stream.sync_all()?;
-                drop(stream);
-                self.expected.modified = self.file.metadata()?.modified()?;
             }
             Ok(())
         }
@@ -311,11 +311,13 @@ mod windows {
             }
             source.parent().held_folder().check_creation_name(name)?;
             source.revalidate()?;
+            let modified = source.held_file().metadata()?.modified()?;
             let stamp = stamp(source.held_file())?;
             let plan = Self {
                 source,
                 name: name.into(),
                 stamp,
+                modified,
             };
             plan.revalidate()?;
             Ok(plan)
@@ -329,7 +331,8 @@ mod windows {
             self.source.revalidate()?;
             let actual = stamp(self.source.held_file())?;
             check_access(Ok(&self.stamp.security), Ok(&actual.security))?;
-            require(actual == self.stamp)
+            let modified = self.source.held_file().metadata()?.modified()?;
+            require(actual == self.stamp && modified == self.modified)
         }
 
         pub fn revalidate(&self) -> io::Result<()> {
@@ -345,7 +348,7 @@ mod windows {
             authorize: impl FnOnce() -> io::Result<()>,
             progress: impl FnMut(u64, u64) -> bool,
         ) -> CreateResult<bool> {
-            self.commit_with(authorize, progress, File::sync_all)
+            self.commit_with(authorize, progress, File::sync_all, File::sync_all)
         }
 
         fn commit_with(
@@ -353,6 +356,7 @@ mod windows {
             authorize: impl FnOnce() -> io::Result<()>,
             progress: impl FnMut(u64, u64) -> bool,
             flush: impl FnOnce(&File) -> io::Result<()>,
+            flush_published: impl FnOnce(&File) -> io::Result<()>,
         ) -> CreateResult<bool> {
             let parent = self.parent();
             let mut stage = match guarded(|| {
@@ -392,17 +396,18 @@ mod windows {
                 };
             }
 
-            // Windows cannot flush the parent. Still flush the file and
-            // report a completed rename even if either observation failed.
-            let _ = guarded(|| stage.file.sync_all());
+            // Neither a failed flush nor an uncertain binding undoes the rename.
+            let flushed = guarded(|| flush_published(&stage.file)).is_ok();
+            let location_unconfirmed = guarded(|| {
+                require(published && old?.is_none())?;
+                require(occupant(parent, &self.name)? == Some(id))?;
+                require(stamp(&stage.file)? == stage.expected)?;
+                self.verify_source()
+            })
+            .err();
             CreateResult::Applied {
-                result: false,
-                location_unconfirmed: guarded(|| {
-                    require(published && old?.is_none())?;
-                    require(stamp(&stage.file)? == stage.expected)?;
-                    self.verify_source()
-                })
-                .err(),
+                result: flushed && location_unconfirmed.is_none(),
+                location_unconfirmed,
             }
         }
     }
@@ -465,6 +470,7 @@ mod windows {
                     .open(&path)?
                     .set_modified(SystemTime::UNIX_EPOCH)?;
                 let before = stamp(source.held_file())?;
+                let modified = source.held_file().metadata()?.modified()?;
                 assert_eq!(before.zone.as_deref(), Some(&b"mark\0\xff"[..]));
                 let mut offsets = Vec::new();
                 let result = plan(source)?.commit(
@@ -477,7 +483,7 @@ mod windows {
                 assert!(matches!(
                     result,
                     CreateResult::Applied {
-                        result: false,
+                        result: true,
                         location_unconfirmed: None
                     }
                 ));
@@ -486,7 +492,7 @@ mod windows {
                 let copy = dir.join("copy");
                 let after = stamp(&File::open(&copy)?)?;
                 assert_ne!(before.id, after.id);
-                assert_ne!(before.modified, after.modified);
+                assert_ne!(modified, fs::metadata(&copy)?.modified()?);
                 assert_eq!(before.security, after.security);
                 assert_eq!(before.zone, after.zone);
                 assert_eq!(fs::read(path)?, fs::read(copy)?);
@@ -612,6 +618,76 @@ mod windows {
         }
 
         #[test]
+        fn renamed_stage_is_left_alone_without_authorization() -> io::Result<()> {
+            fixture(|dir, source| {
+                let mut expected = entries(dir)?;
+                let original = fs::read(dir.join("source"))?;
+                let mut moved = None;
+                let mut authorized = false;
+                let result = plan(source)?.commit(
+                    || {
+                        authorized = true;
+                        Ok(())
+                    },
+                    |offset, _| {
+                        if offset == CHUNK as u64 {
+                            let (name, id) = entries(dir)
+                                .expect("during copy")
+                                .into_iter()
+                                .find(|(name, _)| name.to_string_lossy().starts_with(".pell-save-"))
+                                .expect("named stage");
+                            fs::rename(dir.join(name), dir.join("moved")).expect("rename stage");
+                            moved = Some(id);
+                        }
+                        true
+                    },
+                );
+                assert!(!authorized);
+                assert!(matches!(
+                    result,
+                    CreateResult::Refused(e) if e.to_string().contains("temporary duplicate file may remain")
+                ));
+                expected.insert("moved".into(), moved.expect("stage was moved"));
+                assert_eq!(entries(dir)?, expected);
+                assert_eq!(fs::read(dir.join("source"))?, original);
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn failed_flush_after_rename_keeps_the_verified_copy() -> io::Result<()> {
+            fixture(|dir, source| {
+                let original = fs::read(dir.join("source"))?;
+                let mut published = false;
+                let result = plan(source)?.commit_with(
+                    || Ok(()),
+                    |_, _| true,
+                    |file| {
+                        // Model a late write-time update during the first flush.
+                        file.set_modified(SystemTime::UNIX_EPOCH)?;
+                        file.sync_all()
+                    },
+                    |file| {
+                        published = identity(&File::open(dir.join("copy"))?)? == identity(file)?;
+                        Err(ErrorKind::WriteZero.into())
+                    },
+                );
+                assert!(published);
+                assert!(matches!(
+                    result,
+                    CreateResult::Applied {
+                        result: false,
+                        location_unconfirmed: None
+                    }
+                ));
+                assert_eq!(entries(dir)?.len(), 2);
+                assert_eq!(fs::read(dir.join("source"))?, original);
+                assert_eq!(fs::read(dir.join("copy"))?, original);
+                Ok(())
+            })
+        }
+
+        #[test]
         fn failed_flush_and_denied_permission_leave_no_copy() -> io::Result<()> {
             fixture(|dir, source| {
                 let before = entries(dir)?;
@@ -632,6 +708,7 @@ mod windows {
                                 Err(ErrorKind::WriteZero.into())
                             }
                         },
+                        File::sync_all,
                     );
                     assert!(flushed.get());
                     assert_eq!(authorized, deny);

@@ -1,5 +1,12 @@
 //! Windows caption and startup dialog boundaries.
 //! Caption arguments cross by value. Zero leaves the native frame in charge.
+#[cfg(windows)]
+mod session;
+#[cfg(windows)]
+pub use session::{
+    SessionAnswer, SessionHost, SessionInstallError, clear_session_reason, install_session_guard,
+};
+
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct Metrics {

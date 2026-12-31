@@ -70,6 +70,24 @@ class Archives(unittest.TestCase):
             for path in sorted(paths)
         ])
 
+    def test_license_paths_are_redacted_even_with_a_license_file(self):
+        def archive(expression):
+            manifest = MANIFEST.replace(b'"MIT"', json.dumps(expression).encode())
+            return crate([(f"{ROOT}/Cargo.toml", manifest), (f"{ROOT}/LICENSE", b"text")])
+
+        for expression in ["MIT OR /Users/private/terms", "MIT/private", "MIT/Apache-2.0/private"]:
+            with self.subTest(expression=expression):
+                row = self.inspect(archive(expression))
+                self.assertEqual(row["status"], "invalid")
+                self.assertEqual(row["reason"], "unsupported license metadata")
+                self.assertNotIn("private", str(row))
+                self.assertNotIn("metadata", row)
+
+        for expression in ["MIT/Apache-2.0", "Apache-2.0/MIT", "(MIT OR Apache-2.0) AND BSD-3-Clause"]:
+            with self.subTest(expression=expression):
+                row = self.inspect(archive(expression), 0)
+                self.assertEqual(row["metadata"]["license"], expression)
+
     def test_only_exact_source_version_and_checksum_join(self):
         data = crate([(f"{ROOT}/Cargo.toml", MANIFEST)])
         self.archive.write_bytes(data)

@@ -119,10 +119,11 @@ def inspect(data, name, version):
     gaps = []
     license_id = package.get("license")
     if "license" in package:
-        # Permit legacy slash-separated alternatives without echoing paths.
-        if (not isinstance(license_id, str) or len(license_id) > 512
-                or not all(re.fullmatch(r"[A-Za-z0-9(][A-Za-z0-9.+() -]*", part.strip())
-                           for part in license_id.split("/"))):
+        if not isinstance(license_id, str) or len(license_id) > 512:
+            raise Invalid("unsupported license metadata")
+        # A slash can introduce a private path even after an SPDX operator.
+        if (license_id not in ("MIT/Apache-2.0", "Apache-2.0/MIT")
+                and not re.fullmatch(r"[A-Za-z0-9(][A-Za-z0-9.+() -]*", license_id.strip())):
             raise Invalid("unsupported license metadata")
     declared = None
     if "license-file" in package and "license_file" in package:

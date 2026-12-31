@@ -1,10 +1,11 @@
 //! Same-frame, window-local backdrop. Only raster coverage survives a paint.
-use std::{ops::Range, sync::Arc};
+use std::{collections::HashSet, ops::Range, sync::Arc};
 
 use gpui::{Bounds, LineLayout, Pixels, PlatformTextSystem, Point, point, size};
 use pell_design::appearance::{Backdrop, Color};
 
 mod glyph;
+pub(super) use glyph::Work;
 
 pub(crate) enum Primitive<'a> {
     Clip(Bounds<Pixels>, Option<Bounds<Pixels>>),
@@ -74,7 +75,7 @@ impl Blur {
         }
         let areas: Vec<_> = areas.iter().map(|area| area.map(f32::from)).collect();
         let mut grid = Grid::union(&areas, viewport.map(f32::from), paper, sigma)?;
-        if grid.clips.iter().any(|clip| !clip.is_empty()) {
+        if visits_ink(&grid.clips) {
             self.glyphs
                 .paint(&mut grid, &mut self.budget, scale, source)?;
         }
@@ -215,6 +216,43 @@ struct Span {
     offset: usize,
 }
 
+fn cell_ranges(bounds: Bounds<f32>, step: f32) -> (Range<i32>, Range<i32>) {
+    let x = (bounds.left() / step).floor() as i32..(bounds.right() / step).ceil() as i32;
+    let y = (bounds.top() / step).floor() as i32..(bounds.bottom() / step).ceil() as i32;
+    (x, y)
+}
+
+// Keep the chosen padded input in cell coordinates. Converting an edge back
+// to logical pixels can round differently from Plane::cells at fractional steps.
+struct Region {
+    step: f32,
+    x: Range<i32>,
+    y: Range<i32>,
+}
+
+impl Region {
+    fn padded(tile: &Tile, step: f32, pad: i32) -> Self {
+        Self {
+            step,
+            x: tile.x.cells.start - pad..tile.x.cells.end + pad,
+            y: tile.y.cells.start - pad..tile.y.cells.end + pad,
+        }
+    }
+
+    fn bounds(&self) -> Bounds<f32> {
+        let corner = |x, y| point(x as f32 * self.step, y as f32 * self.step);
+        Bounds::from_corners(
+            corner(self.x.start, self.y.start),
+            corner(self.x.end, self.y.end),
+        )
+    }
+
+    fn overlaps(&self, bounds: Bounds<f32>) -> bool {
+        let (x, y) = cell_ranges(bounds, self.step);
+        x.start < self.x.end && self.x.start < x.end && y.start < self.y.end && self.y.start < y.end
+    }
+}
+
 // Packed scanlines. Generate three exact unions: padded input, vertically
 // padded horizontal results, and output. No storage or work between spans.
 struct Plane {
@@ -228,8 +266,7 @@ impl Plane {
         bounds: Bounds<f32>,
         step: f32,
     ) -> impl Iterator<Item = (i32, Range<i32>, usize)> + '_ {
-        let x = (bounds.left() / step).floor() as i32..(bounds.right() / step).ceil() as i32;
-        let y = (bounds.top() / step).floor() as i32..(bounds.bottom() / step).ceil() as i32;
+        let (x, y) = cell_ranges(bounds, step);
         self.rows(y).iter().filter_map(move |span| {
             let xs = x.start.max(span.x.start)..x.end.min(span.x.end);
             if xs.is_empty() {
@@ -288,6 +325,7 @@ impl Plane {
 }
 
 struct Grid {
+    lines: Vec<Work>,
     tiles: Vec<Tile>,
     step: f32,
     weights: Vec<f32>,
@@ -351,16 +389,13 @@ impl Grid {
         let clips = tiles
             .iter()
             .map(|tile| {
-                let x = &tile.x.cells;
-                let y = &tile.y.cells;
-                Bounds::from_corners(
-                    point((x.start - pad) as f32 * step, (y.start - pad) as f32 * step),
-                    point((x.end + pad) as f32 * step, (y.end + pad) as f32 * step),
-                )
-                .intersect(&viewport)
+                Region::padded(tile, step, pad)
+                    .bounds()
+                    .intersect(&viewport)
             })
             .collect();
         Some(Self {
+            lines: Vec::new(),
             viewport,
             tiles,
             step,
@@ -486,6 +521,7 @@ impl Grid {
             })
             .collect();
         let mut output = Filtered {
+            lines: self.lines,
             step: self.step,
             pad,
             clips: self.clips,
@@ -543,6 +579,7 @@ fn convolve(
 }
 
 pub(super) struct Filtered {
+    lines: Vec<Work>,
     step: f32,
     pad: i32,
     clips: Vec<Bounds<f32>>,
@@ -551,6 +588,99 @@ pub(super) struct Filtered {
     paper: Rgb,
     plane: Plane,
     pixels: Vec<Rgb>,
+}
+
+fn visits_ink(clips: &[Bounds<f32>]) -> bool {
+    clips.iter().any(|clip| !clip.is_empty())
+}
+
+#[derive(Default)]
+pub(super) struct Sampling {
+    regions: Vec<Region>,
+    groups: Vec<Vec<Bounds<f32>>>,
+    lines: Vec<Work>,
+    work: glyph::Work,
+    keys: HashSet<gpui::RenderGlyphParams>,
+}
+
+impl Sampling {
+    pub(super) fn start(blur: &mut Blur) -> Self {
+        blur.budget.dependencies.clear();
+        Self {
+            work: blur.budget.remaining,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn finish(&mut self, blur: &mut Blur) {
+        self.work = self
+            .work
+            .checked_sub(blur.budget.remaining)
+            .expect("frame counters only decrease during filtering");
+        self.keys = std::mem::take(&mut blur.budget.dependencies);
+    }
+
+    pub(super) fn include(&mut self, filtered: &Filtered) {
+        if !visits_ink(&filtered.clips) {
+            return;
+        }
+        // Every traversed group sees the same lines in source order.
+        if self.groups.is_empty() {
+            self.lines.clone_from(&filtered.lines);
+        } else {
+            assert_eq!(self.lines.len(), filtered.lines.len());
+            for (total, line) in self.lines.iter_mut().zip(&filtered.lines) {
+                total.add_line(*line);
+            }
+        }
+        self.groups.push(filtered.clips.clone());
+        let regions = filtered
+            .tiles
+            .iter()
+            .map(|tile| Region::padded(tile, filtered.step, filtered.pad));
+        self.regions.extend(regions);
+    }
+
+    pub(super) fn overlaps(&self, bounds: Bounds<f32>) -> bool {
+        !bounds.is_empty() && self.regions.iter().any(|region| region.overlaps(bounds))
+    }
+
+    // Keep every visited line in the fixed cost and ordered identity. Charge
+    // the others separately since their run and scan costs can change on a hit.
+    pub(super) fn take_lines(&mut self) -> impl Iterator<Item = Option<Work>> + use<> {
+        let lines = std::mem::take(&mut self.lines);
+        for line in &lines {
+            if !line.visited() {
+                self.work = self.work.checked_sub(*line).expect("recorded line cost");
+            }
+        }
+        lines
+            .into_iter()
+            .map(|line| (!line.visited()).then_some(line))
+    }
+
+    pub(super) fn allowance(&self, blur: &Blur, marks: usize) -> Option<Work> {
+        let primitives = marks.checked_mul(self.groups.len())?;
+        blur.budget.allowance(self.work, primitives)
+    }
+
+    pub(super) fn skipped(
+        &self,
+        blur: &Blur,
+        remaining: &mut Work,
+        scale: f32,
+        line: Primitive<'_>,
+        mask: Option<Bounds<Pixels>>,
+    ) -> Option<Work> {
+        blur.glyphs
+            .skipped(&self.groups, remaining, scale, line, mask)
+    }
+
+    // Commit once, after all current lines fit. On refusal the ordinary
+    // filter admits groups one at a time with the original budget and pins.
+    pub(super) fn reserve(&self, blur: &mut Blur, remaining: Work) -> Option<()> {
+        blur.budget.reserve(&blur.glyphs, remaining, &self.keys)
+    }
 }
 
 impl Filtered {

@@ -12,6 +12,7 @@ mod sort;
 use super::motion::{Drawing, Row};
 use super::{Cells, GridState, Hit, Layout, Palette, TableError, Viewport};
 use gpui::{Div, FontWeight, Role, Stateful, div, prelude::*, px, rgb};
+use pell_views::presentation::find::{FindReply, Position};
 use pell_views::surface::table::Direction;
 use pell_views::surface::table::Selection as Ranges;
 use pell_views::surface::table::{Cell, CellKind, MAX_CELLS};
@@ -113,7 +114,7 @@ pub(super) fn rows(
     grid: &GridState<'_, impl super::Deref<Target = super::TablePane>>,
     layout: &Layout<'_>,
     frame: &super::Frame,
-    focused: Option<bool>,
+    interaction: Option<super::Interaction<'_>>,
     p: Palette,
     drawing: &Drawing,
     artwork: Artwork<'_>,
@@ -138,6 +139,11 @@ pub(super) fn rows(
     skin.transition(layers);
     let mut art = Art::default();
     // The style stage borrows the live records, never the active selection.
+    let focused = interaction.as_ref().map(|input| input.focused);
+    let find = interaction.and_then(|input| {
+        let (find, reply) = input.find?;
+        reply.matches(find, &grid.find_capture()).then_some(reply)
+    });
     let interactive = focused.is_some();
     let ranges = if interactive {
         grid.selection()
@@ -182,7 +188,15 @@ pub(super) fn rows(
         Ok::<_, TableError>([read(pinned.clone())?, read(moving.clone())?])
     };
     let heading = request(0..usize::from(view.header))?;
-    let title = row(layout, &skin, &heading, None, selection, Some(&mut art), 0.);
+    let title = row(
+        layout,
+        &skin,
+        &heading,
+        None,
+        (selection, find),
+        Some(&mut art),
+        0.,
+    );
     plane = plane.child(art.layer(&skin, layout, view.width));
     let mut art = Art::default();
     if view.header {
@@ -325,7 +339,7 @@ pub(super) fn rows(
                     &skin,
                     &windows,
                     Some(index),
-                    line,
+                    (line, find),
                     Some(&mut art),
                     0.,
                 ));
@@ -396,7 +410,7 @@ pub(super) fn rows(
                             &skin,
                             &windows,
                             Some(source),
-                            line,
+                            (line, find),
                             None,
                             slope,
                         ))
@@ -491,12 +505,65 @@ fn grip(layout: &Layout<'_>, record: usize, opacity: f32, p: Palette, base: &Lay
     }))
 }
 
+// The reply indexes display rows. Generated headings have no record, and
+// clipped or formatted previews never participate in matching.
+fn matched(reply: &FindReply, row: Option<usize>, column: usize) -> bool {
+    row.is_some_and(|row| {
+        matches!(
+            reply.current(&Position::Cell(Some((row, column)))),
+            Ok(Some(_))
+        )
+    })
+}
+
+fn find_wash(
+    paint: &mut ts::CellPaint<'_>,
+    selection: Selection<'_>,
+    row: usize,
+    col: usize,
+    p: Palette,
+    lifted: bool,
+) -> ts::Paint {
+    let warm = p
+        .theme
+        .highlight(pell_design::appearance::HighlightTone::Warm);
+    let wash = ts::Paint {
+        rgb: warm.background.rgb,
+        alpha: if contrast(p) { 0.65 } else { 0.45 },
+    };
+    if lifted {
+        paint.ink = paint.ink.readable(wash.over(p.card));
+        return wash;
+    }
+    let base = [paint.face, paint.band, paint.accent]
+        .into_iter()
+        .flatten()
+        .fold(p.paper, |bg, layer| layer.over(bg));
+    let (layers, count) = range::overlays(selection, p, row, col);
+    let mut overlays = [wash; 4];
+    overlays[..count].copy_from_slice(&layers[..count]);
+    let overlays = &overlays[..=count];
+    paint.ink = match &mut paint.decoration {
+        Some(ts::Decoration::Bar { paint: bar, .. }) => paint.ink.readable_bar(base, bar, overlays),
+        other => {
+            let base = match other {
+                Some(ts::Decoration::Heat(heat)) => heat.over(base),
+                _ => base,
+            };
+            paint
+                .ink
+                .readable(overlays.iter().fold(base, |bg, layer| layer.over(bg)))
+        }
+    };
+    wash
+}
+
 fn row(
     layout: &Layout<'_>,
     skin: &Skin<'_>,
     windows: &[Cells; 2],
     index: Option<usize>,
-    selection: Selection<'_>,
+    (selection, find): (Selection<'_>, Option<&FindReply>),
     mut art: Option<&mut Art>,
     slope: f32,
 ) -> Stateful<Div> {
@@ -547,6 +614,7 @@ fn row(
             let mut align = ts::Align::Left;
             let mut ink_color = p.quiet;
             let mut arrow_ink = None;
+            let mut highlight = None;
             let (mut cell, value) = if index.is_none() && !view.header {
                 let label = &data.labels[col - data.columns.start];
                 let cell = cell
@@ -564,6 +632,13 @@ fn row(
                 let value = data.cell(i, col).expect("complete window");
                 let name = data.accessible_name(i, col).expect("visible cell");
                 let mut paint = skin.cell(index, col, &value.value, selection);
+                if find.is_some_and(|reply| matched(reply, record_row, col)) {
+                    let current = selection
+                        .cell
+                        .is_some_and(|c| (c.row, c.column) == (i, col));
+                    let wash = find_wash(&mut paint, selection, i, col, p, art.is_none());
+                    highlight = Some((wash, current));
+                }
                 if let Some(art) = art.as_mut() {
                     let top = selection.top;
                     art.add(
@@ -574,12 +649,16 @@ fn row(
                         &paint,
                         layout,
                     );
-                } else {
+                } else if highlight.is_none() {
                     // A lifted row sits on the floating material, without its fills.
                     paint.ink = paint.ink.readable(p.card);
                 }
                 if index.is_none() {
-                    arrow_ink = Some(skin.arrow_ink(&paint, col, selection));
+                    arrow_ink = Some(if highlight.is_some() {
+                        paint.ink.rgb
+                    } else {
+                        skin.arrow_ink(&paint, col, selection)
+                    });
                 }
                 align = paint.align;
                 ink_color = paint.ink.rgb;
@@ -597,6 +676,27 @@ fn row(
                 (cell, Some((value, shown, paint.text.tracking_em())))
             };
             let width = x.end - x.start;
+            if let Some((wash, current)) = highlight {
+                // Inset the wash to leave the selection outline and grid rules intact.
+                let inset = if selected { 2. } else { 1. };
+                let extent = inset..width - inset;
+                let bottom = height - inset;
+                let fill = |x, y, color: ts::Paint| {
+                    rect(x, y)
+                        .bg(style::color(color))
+                        .when(skin.base.enabled(), |d| {
+                            d.child(rounded_fill(&skin.base, color.rgb, color.alpha, 0.))
+                        })
+                };
+                cell = cell.child(fill(extent.clone(), inset..bottom, wash));
+                if current {
+                    let ink = ts::Paint {
+                        rgb: ink_color,
+                        alpha: 1.,
+                    };
+                    cell = cell.child(fill(extent, bottom - 2. * zoom..bottom, ink));
+                }
+            }
             let heading = index.is_none();
             let near = heading && sort::hovered(selection.hover, view.header, col);
             let direction = selection.sort.filter(|(i, _)| *i == col).map(|(_, d)| d);
@@ -858,4 +958,52 @@ fn resting_hover_is_lighter_than_selection_in_both_schemes() {
         assert!(row_tint(p, false).a > normal);
         assert!(row_tint(p, false).a < row_tint(p, true).a);
     }
+}
+
+#[test]
+fn find_uses_the_retained_header_and_sorted_filtered_display_rows() {
+    use pell_views::presentation::{
+        find::{Find, Mode},
+        gallery_table::{COMMA, synthetic},
+    };
+    use pell_views::surface::table::Order;
+    let data = format!("x,group\n{}x,keep\nCx,omit\nA,keep", "B".repeat(512));
+    let mut grid = synthetic(data.as_bytes(), COMMA).expect("table");
+    grid.set_header(true);
+    let mut find = Find::open("x").expect("query");
+    let before = grid
+        .find_request(&mut find, Mode::Query)
+        .expect("request")
+        .run(|| false)
+        .expect("scan")
+        .expect("reply");
+    let preview = grid
+        .visible(grid.surface_key(), 1..2, 0..1)
+        .expect("preview");
+    let cell = preview.cell(1, 0).expect("cell");
+    assert!(cell.clipped() && !cell.preview().contains('x'));
+    assert!(!matched(&before, None, 0));
+    assert!(matched(&before, Some(0), 0));
+    assert!(matched(&before, Some(1), 0));
+    let sorted = grid
+        .start_order(Order {
+            sort: Some((0, Direction::Ascending)),
+            filter: Some((1, "keep".into())),
+        })
+        .expect("order")
+        .run(|| false)
+        .expect("sorted");
+    grid.accept_order(sorted).expect("accept");
+    assert!(!before.matches(&find, &grid.find_capture()));
+    let after = grid
+        .find_request(&mut find, Mode::Passive)
+        .expect("refresh")
+        .run(|| false)
+        .expect("scan")
+        .expect("reply");
+    assert!(matched(&after, Some(0), 0));
+    assert!(!matched(&after, Some(1), 0));
+    assert!(matched(&after, Some(2), 0));
+    assert!(!matched(&after, Some(2), 1));
+    assert!(!matched(&after, Some(3), 0));
 }

@@ -8,7 +8,54 @@ use std::{ops::Range, rc::Rc};
 
 // The platform may retain a handler after focus changes. Its entity identity
 // lasts for one focus interval, independently of frames and pane revisions.
-pub(super) struct Native(pub WeakEntity<Host>);
+pub(super) struct Native {
+    host: WeakEntity<Host>,
+    rejected: RejectedMark,
+}
+
+// A rejected first preedit can leave no projected mark. Only its native
+// handler can carry that paint attribution, and only for the same target.
+#[derive(Default)]
+struct RejectedMark(Option<SourceCapture>);
+
+impl RejectedMark {
+    fn mark(
+        &mut self,
+        p: &mut Presenter,
+        input: &SourceCapture,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+    ) {
+        let rejected = p.mark_source(input, range, text, selected).is_err();
+        self.0 = (rejected && !text.is_empty() && !input.is_marked()).then(|| input.clone());
+    }
+
+    fn insert(
+        &mut self,
+        p: &mut Presenter,
+        input: &SourceCapture,
+        range: Option<Range<usize>>,
+        text: &str,
+    ) -> bool {
+        let owned = self
+            .0
+            .take()
+            .is_some_and(|mark| p.source_utf16_offset(&mark, 0).is_ok());
+        let accepted = p.insert_source(input, range, text).is_ok();
+        owned
+            && accepted
+            && !text.is_empty()
+            && p.source_capture().is_some_and(|after| {
+                after.change_from(input) != pell_views::presentation::SourceChange::Unchanged
+            })
+    }
+
+    fn unmark(&mut self, p: &mut Presenter, input: &SourceCapture) {
+        self.0 = None;
+        let _ = p.unmark_source(input);
+    }
+}
 
 pub(super) fn registration<T>(
     handler: &mut Option<T>,
@@ -74,8 +121,15 @@ fn endpoints(
 }
 
 impl Native {
+    pub(super) fn new(host: WeakEntity<Host>) -> Self {
+        Self {
+            host,
+            rejected: RejectedMark::default(),
+        }
+    }
+
     fn host<'a>(&self, window: &Window, cx: &'a Context<Self>) -> Option<&'a Host> {
-        let host = self.0.upgrade()?.read(cx);
+        let host = self.host.upgrade()?.read(cx);
         let registered = host
             .editor
             .handler
@@ -92,15 +146,20 @@ impl Native {
     }
 
     fn update_input(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        change: impl FnOnce(&mut Presenter, &SourceCapture),
+        change: impl FnOnce(&mut Presenter, &SourceCapture, &mut RejectedMark) -> bool,
     ) {
         if self.host(window, cx).is_some() {
-            let _ = self
-                .0
-                .update(cx, |host, cx| host.update_input(window, cx, change));
+            let rejected = &mut self.rejected;
+            let _ = self.host.update(cx, |host, cx| {
+                let mut ime_commit = false;
+                host.update_input(window, cx, |p, input| {
+                    ime_commit = change(p, input, rejected);
+                });
+                host.editor.event.composing |= ime_commit;
+            });
         }
     }
 
@@ -175,8 +234,9 @@ impl EntityInputHandler for Native {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.update_input(window, cx, |p, input| {
+        self.update_input(window, cx, |p, input, _| {
             let _ = p.select_source_utf16(input, range);
+            false
         });
     }
 
@@ -189,8 +249,9 @@ impl EntityInputHandler for Native {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.update_input(window, cx, |p, input| {
-            let _ = p.unmark_source(input);
+        self.update_input(window, cx, |p, input, rejected| {
+            rejected.unmark(p, input);
+            false
         });
     }
 
@@ -201,8 +262,8 @@ impl EntityInputHandler for Native {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.update_input(window, cx, |p, input| {
-            let _ = p.insert_source(input, range, text);
+        self.update_input(window, cx, |p, input, rejected| {
+            rejected.insert(p, input, range, text)
         });
     }
 
@@ -214,8 +275,9 @@ impl EntityInputHandler for Native {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.update_input(window, cx, |p, input| {
-            let _ = p.mark_source(input, range, text, selected);
+        self.update_input(window, cx, |p, input, rejected| {
+            rejected.mark(p, input, range, text, selected);
+            false
         });
     }
 
@@ -288,6 +350,59 @@ impl EntityInputHandler for Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rejected_emoji() -> (Presenter, RejectedMark) {
+        let mut p = Presenter::untitled();
+        let initial = p.source_capture().expect("active note");
+        p.insert_source(&initial, None, "old").expect("seed text");
+        let typed = p.source_capture().expect("seeded note");
+        p.select_source_utf16(&typed, 0..3)
+            .expect("select old text");
+        let input = p.source_capture().expect("selection");
+        let mut rejected = RejectedMark::default();
+        rejected.mark(&mut p, &input, None, "🌱", Some(1..1));
+        let current = p.source_capture().expect("unchanged target");
+        assert!(!current.is_marked());
+        assert_eq!(current.selected(), 0..3);
+        assert!(rejected.0.is_some());
+        (p, rejected)
+    }
+
+    #[test]
+    fn rejected_note_preedit_attributes_only_its_live_commit_across_paints() {
+        for paint in [false, true] {
+            let (mut p, mut rejected) = rejected_emoji();
+            if paint {
+                let frame = p.source_capture().expect("unmarked projection");
+                p.adopt_source_frame(&frame, frame.viewport().reading)
+                    .expect("paint");
+            }
+            let input = p.source_capture().expect("commit target");
+            assert!(rejected.insert(&mut p, &input, None, "ab"));
+            let after = p.source_input().expect("committed projection");
+            assert_eq!(after.text, "ab");
+            assert!(!rejected.insert(&mut p, &after, None, "cd"));
+            assert_eq!(p.source_input().expect("ordinary typing").text, "abcd");
+        }
+    }
+
+    #[test]
+    fn cancelled_or_retired_note_preedit_does_not_claim_later_typing() {
+        for end in 0..4 {
+            let (mut p, mut rejected) = rejected_emoji();
+            let input = p.source_capture().expect("cancel target");
+            match end {
+                0 => rejected.unmark(&mut p, &input),
+                1 => assert!(!rejected.insert(&mut p, &input, None, "")),
+                2 => rejected.mark(&mut p, &input, None, "", None),
+                _ => p.select_source_utf16(&input, 3..3).expect("retire target"),
+            }
+            let current = p.source_capture().expect("live typing target");
+            assert!(!rejected.insert(&mut p, &current, None, "ab"));
+            assert!(p.source_input().expect("typed").text.ends_with("ab"));
+            assert!(rejected.0.is_none());
+        }
+    }
 
     #[test]
     fn native_endpoints_match_projected_ranges_and_reject_retired_marks() {

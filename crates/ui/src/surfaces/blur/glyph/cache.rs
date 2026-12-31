@@ -18,6 +18,27 @@ impl Masks {
         self.entries.get(key)
     }
 
+    // A hit can only stand in for warm admission. Check every dependency
+    // before changing pins so a missing mask leaves normal admission intact.
+    pub(super) fn pin_resident(
+        &self,
+        budget: &mut Budget,
+        keys: &HashSet<RenderGlyphParams>,
+    ) -> Option<()> {
+        let mut bytes = budget.pinned_bytes;
+        let mut count = budget.pinned.len();
+        for key in keys.difference(&budget.pinned) {
+            bytes += self.get(key)?.bytes();
+            count += 1;
+            if bytes > MAX_BYTES || count > MAX_KEYS {
+                return None;
+            }
+        }
+        budget.pinned.extend(keys.iter().cloned());
+        budget.pinned_bytes = bytes;
+        Some(())
+    }
+
     pub(super) fn prepare(
         &mut self,
         grid: &Grid,
@@ -80,12 +101,12 @@ impl Masks {
                 }
             };
             paint += grid.cost(bounds);
-            if paint > grid.remaining || paint > budget.paint {
+            if paint > grid.remaining || paint > budget.remaining.paint {
                 return None;
             }
         }
 
-        budget.paint -= paint;
+        budget.remaining.paint -= paint;
         budget.pixels -= pixels;
         budget.misses -= misses;
         // Make room only after admission. Include staged masks in the byte cap.
@@ -330,7 +351,7 @@ mod tests {
             );
         }
         let mut budget = Budget::new();
-        budget.paint = 1;
+        budget.remaining.paint = 1;
         assert!(
             masks
                 .prepare(

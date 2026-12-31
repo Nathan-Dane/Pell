@@ -16,6 +16,7 @@
 //! ```compile_fail
 //! use pell_ui::Palette;
 //! ```
+mod caret;
 mod chrome;
 mod close;
 mod content;

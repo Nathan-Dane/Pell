@@ -527,3 +527,30 @@ fn glyph_admission_can_change_inside_one_device_clip() {
         assert_eq!(cache.blur.passes, passes);
     }
 }
+
+#[test]
+fn offscreen_growth_cannot_skip_primitive_admission_across_groups() {
+    let mut cache = cache();
+    let mut source = source();
+    let requests = [0xffffff, 0xeeeeee, 0xdddddd].map(|paper| Request {
+        paper,
+        ..request(16., 16.)
+    });
+    for _ in 0..340 {
+        source.rect(area(700., 700.), 0, 1.);
+    }
+    for passes in [3, 0] {
+        cache.blur.begin_frame();
+        cache.images.used = 0;
+        let faces = render(&mut cache, 0, &source, &requests);
+        assert!(faces.iter().all(|face| matches!(face, Face::Image { .. })));
+        assert_eq!(cache.blur.passes, passes);
+    }
+    source.rect(area(700., 700.), 0, 1.);
+    cache.blur.begin_frame();
+    cache.images.used = 0;
+    let faces = render(&mut cache, 0, &source, &requests);
+    assert!(matches!(faces[2], Face::Opaque));
+    assert_eq!(cache.blur.passes, 2);
+    assert!(cache.reuse[0].is_empty());
+}

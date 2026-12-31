@@ -1,4 +1,4 @@
-use super::super::{Presenter, source_rows};
+use super::super::{Presenter, caret::LONG, source_rows};
 use super::*;
 use gpui::px;
 
@@ -112,4 +112,119 @@ fn repeated_growth_and_deletion_rebalance_interior_and_terminal_blocks() {
     }
     check(&rows, &text);
     check(&original, &text);
+}
+
+fn ids(rows: &RowMetrics) -> Vec<u64> {
+    (0..rows.len()).map(|i| rows.at(i).kept.id).collect()
+}
+
+#[test]
+fn equal_rows_keep_their_identity_across_edits_above_and_repacking() {
+    let (mut p, rows) = seed(&"same\n".repeat(3 * MAX));
+    let start = ids(&rows);
+    let mut unique = start.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), start.len());
+
+    // A row above is new. Every equal row below is still itself.
+    let grown = edit(&mut p, &rows, 0..0, "\n");
+    assert_eq!(ids(&grown)[1..], start);
+    assert!(!start.contains(&ids(&grown)[0]));
+    let back = edit(&mut p, &grown, 0..1, "");
+    assert_eq!(ids(&back), start);
+
+    // Remove enough rows to repack the blocks around them.
+    let short = edit(&mut p, &back, 5 * 10..5 * (2 * MAX + 20), "");
+    assert_eq!(ids(&short)[..10], start[..10]);
+    assert_eq!(ids(&short)[10..], start[2 * MAX + 20..]);
+}
+
+#[test]
+fn an_edited_row_keeps_its_identity_and_a_split_adds_one() {
+    let (mut p, rows) = seed("one\ntwo\nthree");
+    let start = ids(&rows);
+    let typed = edit(&mut p, &rows, 5..5, "x");
+    assert_eq!(ids(&typed), start);
+    let split = edit(&mut p, &typed, 6..6, "\n");
+    let after = ids(&split);
+    assert_eq!(
+        [after[0], after[1], after[3]],
+        [start[0], start[1], start[2]]
+    );
+    assert!(!start.contains(&after[2]));
+    let joined = edit(&mut p, &split, 6..7, "");
+    assert_eq!(ids(&joined), start);
+    // Joining keeps the row that still has its beginning.
+    let merged = edit(&mut p, &joined, 3..4, "");
+    assert_eq!(ids(&merged), [start[0], start[2]]);
+}
+
+#[test]
+fn blank_and_crlf_rows_keep_the_identity_of_surviving_text() {
+    // Each case names the old row that every new row continues.
+    type Case = (
+        &'static str,
+        Range<usize>,
+        &'static str,
+        &'static [Option<usize>],
+    );
+    let cases: [Case; 13] = [
+        // Deleting blank rows at the start leaves the rows below.
+        ("\n\nZ", 0..1, "", &[Some(1), Some(2)]),
+        ("\r\n\r\nZ", 0..2, "", &[Some(1), Some(2)]),
+        ("\n\n\nZ", 0..2, "", &[Some(2), Some(3)]),
+        ("\n\nZ", 0..2, "", &[Some(2)]),
+        ("a\n\n\nZ", 2..3, "", &[Some(0), Some(2), Some(3)]),
+        // A row put before the first one is new.
+        ("\nZ", 0..0, "\n", &[None, Some(0), Some(1)]),
+        // Typing in a blank first row, or emptying it, keeps the row.
+        ("\nZ", 0..0, "x", &[Some(0), Some(1)]),
+        ("x\nZ", 0..1, "", &[Some(0), Some(1)]),
+        ("\r\nZ", 0..1, "", &[Some(0), Some(1)]),
+        // Splitting a break leaves the row before it and adds one.
+        ("\r\nZ", 1..1, "x", &[Some(0), None, Some(1)]),
+        ("a\r\nZ", 2..2, "x", &[Some(0), None, Some(1)]),
+        ("a\nb\r\nZ", 4..4, "x", &[Some(0), Some(1), None, Some(2)]),
+        ("one\nZ", 3..3, "\n", &[Some(0), None, Some(1)]),
+    ];
+    for (text, range, value, expected) in cases {
+        let (mut p, rows) = seed(text);
+        let old = ids(&rows);
+        let new = ids(&edit(&mut p, &rows, range.clone(), value));
+        let from: Vec<_> = new
+            .iter()
+            .map(|id| old.iter().position(|old| old == id))
+            .collect();
+        assert_eq!(from, expected, "{text:?} {range:?} {value:?}");
+        let mut unique = new.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), new.len());
+    }
+}
+
+#[test]
+fn an_edit_elsewhere_does_not_index_a_long_line_again() {
+    let long = |text: &str| {
+        Arc::new(LineLayout {
+            len: text.len(),
+            ..Default::default()
+        })
+    };
+    let text = format!("a\n{}\nb", "x".repeat(2 * LONG));
+    let mut p = Presenter::untitled();
+    let empty = p.source_capture().expect("empty");
+    p.replace_source(&empty, &text).expect("seed");
+    let rows = RowMetrics::from_rows(source_rows(&text).map(|source| Row {
+        source,
+        line: long(&text[source.start..source.end]),
+    }));
+    assert!(rows.at(0).visual().is_none());
+    let before = p.source_input().expect("source");
+    p.insert_source(&before, Some(0..0), "new\n").expect("edit");
+    let current = p.source_input().expect("edited");
+    let moved = rows.splice(&p, &before, &current, long).expect("splice");
+    let index = |rows: &RowMetrics, i| rows.at(i).visual().cloned().expect("long");
+    assert!(Rc::ptr_eq(&index(&rows, 1), &index(&moved, 2)));
 }

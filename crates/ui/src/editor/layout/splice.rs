@@ -1,3 +1,4 @@
+use super::blocks::Kept;
 use super::{
     Arc, LineLayout, Presenter, Rc, Row, RowMetrics, SourceCapture, SourceRow, source_rows,
 };
@@ -29,6 +30,12 @@ impl RowMetrics {
         let first = owner.saturating_sub(1);
         let last = self.owner(delta.old.end);
         let previous = self.get(first)?;
+        // The text before the edit keeps its row's identity. So does the text
+        // after it, unless both came from one row that is now split.
+        let edited = self.get(owner)?;
+        let head = (edited.source.start < delta.old.start).then_some(edited.kept.id);
+        let tail = self.get(last)?.kept.id;
+        let mut taken = None;
         let start = if owner == 0 { 0 } else { previous.source.end };
         let stop = self.get(last)?.source.next;
         let end = delta
@@ -57,16 +64,32 @@ impl RowMetrics {
         let rows = source_rows(&section.text).take(local_count).map(|local| {
             let mut source = shift(local, 0, start)?;
             // A change to the preceding break leaves its glyphs intact.
-            let line = if local.start == 0
+            let intact = local.start == 0
                 && source.end == previous.source.end
-                && source.end <= delta.old.start
-            {
+                && source.end <= delta.old.start;
+            let mut kept = if intact {
                 source.start = previous.source.start;
-                previous.line.clone()
+                previous.kept.again(source)
             } else {
-                shape(&section.text[local.start..local.end])
+                let text = &section.text[local.start..local.end];
+                let line = shape(text);
+                Kept::new(Row { source, line }, text)
             };
-            Some(Row { source, line })
+            let id = if intact && owner != 0 {
+                Some(previous.kept.id)
+            } else {
+                // The first row has no predecessor. Its glyphs can stay while
+                // the row itself is deleted or pushed down.
+                let owns = |byte: usize| source.start <= byte && !source.precedes(byte);
+                let free = |id: &u64| taken != Some(*id);
+                head.filter(|_| source.start == edited.source.start)
+                    .or(Some(tail).filter(|id| owns(delta.new.end) && free(id)))
+            };
+            if let Some(id) = id {
+                kept.id = id;
+                taken = Some(id);
+            }
+            Some(kept)
         });
         self.replace(first..last + 1, local_count, rows, section.total_bytes)
             .map(Rc::new)

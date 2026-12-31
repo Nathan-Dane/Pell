@@ -583,8 +583,9 @@ totals and rows hidden by a filter are skipped. The count shows how many
 rows the filter hides. A partial index limits the search to indexed records.
 
 The query takes one line of up to 1,024 UTF-8 bytes, with no tabs or other
-control characters. Find ignores case using simple Unicode folding. It does
-not normalize text, so a single `é` differs from `e` followed by a combining
+control characters. Find uses simple Unicode case folding. **Filter rows**
+lowercases text, so the two can differ for some characters. Find does not
+normalize text, so a single `é` differs from `e` followed by a combining
 accent, and `ss` does not match `ß`. A match may cover part of a displayed
 character. Find has no regular expressions, whole-word option, replacement
 or cross-file results. Paged read-only text and byte views, including files

@@ -396,7 +396,7 @@ impl Host {
             .is_some_and(|row| row.field.read(cx).focus().is_focused(window))
     }
 
-    pub(crate) fn find_key(
+    pub(crate) fn desktop_find_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,

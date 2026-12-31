@@ -649,7 +649,11 @@ cargo run --locked -p pell-ui --features native-checks --example native-checks -
   that Find leaves marked text alone. Try Tab and Shift+Tab in the marked
   query, then Enter and Escape. Check focus and the final committed text.
   Delay a paste across a sheet and check that the count follows the field
-  without a jump. Hold a launch key through a file open on X11.
+  without a jump.
+- On X11, press Ctrl+F while a file is opening. Release all keys before
+  choosing **Continue**. Check that Find stays closed until you press
+  Ctrl+F again. The native regression seeds the held key directly to test
+  repeat suppression. It skips the file launch and **Continue** prompt.
 - With VoiceOver and a screen reader on Windows or Linux, check the query
   name and activate Previous, Next and Close. Listen for one polite count
   change and no repeat on repaint. Press Previous, move to Document details

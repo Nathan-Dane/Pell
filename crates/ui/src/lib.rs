@@ -1201,7 +1201,7 @@ impl Render for Host {
                     cx.stop_propagation();
                     return;
                 }
-                host.find_key(event, window, cx);
+                host.desktop_find_key(event, window, cx);
             }))
             .capture_key_up(cx.listener(|host, event: &gpui::KeyUpEvent, window, cx| {
                 host.launch_keys.release(&event.keystroke.key);

@@ -234,7 +234,14 @@ fn duplicate_is_a_separate_saved_bytes_right() -> io::Result<()> {
         };
         let pin = match request.pin(|| true).expect("pin").named("copy", || true) {
             Ok(pin) => pin,
-            Err(Reason::Unsupported) => return Ok(()),
+            Err(Reason::Unsupported) => {
+                #[cfg(target_os = "linux")]
+                assert!(
+                    std::env::var_os("GITHUB_ACTIONS").is_none(),
+                    "Linux Duplicate must be supported in CI"
+                );
+                return Ok(());
+            }
             Err(error) => panic!("pin: {error:?}"),
         };
         let pending = CreationDecision::prepare(pin, 7, Origin::Client, impact).expect("prepare");

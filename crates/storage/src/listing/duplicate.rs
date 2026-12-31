@@ -533,6 +533,11 @@ mod unix {
                 let parent = Root::open(&base)?.pin()?.directory(Path::new("nested"))?;
                 match local(parent.held_folder()) {
                     Err(e) if e.kind() == ErrorKind::Unsupported => {
+                        assert!(
+                            std::env::var_os("GITHUB_ACTIONS").is_none(),
+                            "Linux Duplicate requires a supported filesystem in CI, got {:#x}",
+                            fstatfs(parent.held_folder())?.f_type as u32
+                        );
                         eprintln!("Skipping Linux Duplicate on unsupported volume at {dir:?}");
                         return Ok(());
                     }

@@ -3443,9 +3443,10 @@ mod tests {
     #[test]
     fn an_open_menu_follows_changes_in_both_directions_and_keeps_focus_targets() {
         let screen = untitled();
-        let wide = || more_actions(&screen, Pending::Nothing, true, true);
-        let narrow = || more_actions(&screen, Pending::Nothing, false, false);
-        let saving = || more_actions(&screen, Pending::Save, false, false);
+        let open = OpenId::new();
+        let wide = || super::more_actions(&screen, Pending::Nothing, true, true, open);
+        let narrow = || super::more_actions(&screen, Pending::Nothing, false, false, open);
+        let saving = || super::more_actions(&screen, Pending::Save, false, false, open);
         let steps = [narrow(), saving(), narrow(), wide()];
 
         let mut slot = 0;
@@ -3455,6 +3456,13 @@ mod tests {
         };
         let mut rows = carry_rows(Vec::new(), wide(), &mut fresh);
         assert!(same_commands(&rows, &wide()));
+        let mut other = wide();
+        let target = other.iter_mut().find_map(|(_, action)| match action {
+            Action::Find(key) => Some(key),
+            _ => None,
+        });
+        target.expect("Find in wide menu").open = OpenId::new();
+        assert!(!same_commands(&rows, &other));
         let slot_of = |rows: &[MenuRow<i32>], tool| {
             let row = rows.iter().find(|row| row.entry == Entry::Tool(tool));
             row.map(|row| row.focus)

@@ -3,7 +3,9 @@
 //! before verification begins. The macOS clone returns no descriptor.
 //! Checking the resulting occupant cannot establish
 //! provenance against a concurrent exchange with an indistinguishable file.
-//! Never return a binding, remove an occupant or retry the operation.
+//! Windows writes a named sibling, flushes and verifies it before renaming
+//! by handle. A crash can leave the .pell-save- file, which may be hidden.
+//! Never return a binding, remove a destination occupant or retry publication.
 
 use super::{CreateResult, SourcePin};
 use std::ffi::OsStr;
@@ -12,12 +14,15 @@ use std::io;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use unix::Duplicate;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+pub use windows::Duplicate;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub struct Duplicate {
     _private: (),
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 impl Duplicate {
     pub fn prepare(_: SourcePin, _: &OsStr) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
@@ -36,7 +41,7 @@ impl Duplicate {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 use super::organize::guarded;
 
 #[derive(Debug)]
@@ -53,7 +58,7 @@ pub fn access_mismatch(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<InheritedAccess>())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 fn check_access<T: PartialEq>(source: io::Result<T>, inherited: io::Result<T>) -> io::Result<()> {
     if matches!((source, inherited), (Ok(a), Ok(b)) if a == b) {
         Ok(())
@@ -98,6 +103,549 @@ fn dispatch<T>(
     CreateResult::Applied {
         result: file_synced && parent_synced,
         location_unconfirmed: copy.and_then(|file| guarded(|| verify(&file))).err(),
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use crate::listing::Kind;
+    use pell_file_metadata::{self as metadata, FileIdentity, Folder, identity};
+    use std::ffi::OsString;
+    use std::fs::File;
+    use std::io::{ErrorKind, Write};
+    use std::os::windows::fs::FileExt;
+    use std::time::SystemTime;
+
+    const CHUNK: usize = 16 * 1024;
+
+    pub struct Duplicate {
+        source: SourcePin,
+        name: OsString,
+        stamp: Stamp,
+    }
+
+    #[derive(PartialEq, Eq)]
+    struct Stamp {
+        id: FileIdentity,
+        len: u64,
+        modified: SystemTime,
+        security: Vec<u8>,
+        zone: Option<Vec<u8>>,
+    }
+
+    fn require(ok: bool) -> io::Result<()> {
+        if ok {
+            Ok(())
+        } else {
+            Err(io::Error::other("duplicate evidence changed"))
+        }
+    }
+
+    fn stamp(file: &File) -> io::Result<Stamp> {
+        let info = file.metadata()?;
+        if !info.is_file() || !Folder::single_link(file)? {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        check_access(Ok(false), Ok(info.permissions().readonly()))?;
+        let document = metadata::document_metadata(file)?;
+        Ok(Stamp {
+            id: identity(file)?,
+            len: info.len(),
+            modified: info.modified()?,
+            security: document.security,
+            zone: document.zone,
+        })
+    }
+
+    fn occupant(parent: &Folder, name: &OsStr) -> io::Result<Option<FileIdentity>> {
+        match parent.open_file(name) {
+            Ok(file) => {
+                require(parent.same_file_volume(&file)?)?;
+                identity(&file).map(Some)
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            let count = file.seek_read(buf, offset)?;
+            if count == 0 {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            offset += count as u64;
+            buf = &mut buf[count..];
+        }
+        Ok(())
+    }
+
+    struct Stage {
+        name: OsString,
+        file: File,
+        expected: Stamp,
+    }
+
+    fn remaining(error: io::Error) -> io::Error {
+        io::Error::other(format!("a temporary duplicate file may remain: {error}"))
+    }
+
+    impl Stage {
+        fn create(parent: &Folder) -> io::Result<Self> {
+            let mut random = [0; 16];
+            getrandom::fill(&mut random).map_err(|_| ErrorKind::Other)?;
+            let name = OsString::from(format!(".pell-save-{:032x}", u128::from_ne_bytes(random)));
+            let (file, warning) = parent.create_stage(&name)??;
+            if let Some(error) = warning {
+                return Err(remaining(error));
+            }
+            let expected = match stamp(&file) {
+                Ok(expected) => expected,
+                Err(error) => {
+                    // Like Save, allow disposal before the security baseline
+                    // only while the original empty default stream is proven.
+                    let cleanup = guarded(|| {
+                        require(occupant(parent, &name)? == Some(identity(&file)?))?;
+                        require(Folder::single_link(&file)? && file.metadata()?.len() == 0)?;
+                        metadata::check_default_stream(&file)?;
+                        metadata::delete_stage(&file)
+                    });
+                    return Err(match cleanup {
+                        Ok(()) => error,
+                        Err(failure) => remaining(failure),
+                    });
+                }
+            };
+            require(expected.len == 0 && expected.zone.is_none()).map_err(remaining)?;
+            Ok(Self {
+                name,
+                file,
+                expected,
+            })
+        }
+
+        // The exclusive writer denies other data writers throughout. Advance
+        // the cleanup baseline only for bytes and streams we actually wrote.
+        fn fill(
+            &mut self,
+            plan: &Duplicate,
+            mut progress: impl FnMut(u64, u64) -> bool,
+        ) -> io::Result<()> {
+            let source = plan.source.held_file();
+            let len = plan.stamp.len;
+            let mut buf = [0; CHUNK];
+            loop {
+                let offset = self.expected.len;
+                if !progress(offset, len) {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                if offset == len {
+                    break;
+                }
+                let size = (len - offset).min(CHUNK as u64) as usize;
+                read(source, offset, &mut buf[..size])?;
+                let mut left = &buf[..size];
+                while !left.is_empty() {
+                    let count = self.file.write(left)?;
+                    if count == 0 {
+                        return Err(ErrorKind::WriteZero.into());
+                    }
+                    self.expected.len += count as u64;
+                    left = &left[count..];
+                }
+                self.expected.modified = self.file.metadata()?.modified()?;
+            }
+            if let Some(zone) = &plan.stamp.zone {
+                let mut stream = metadata::create_zone(&self.file)?;
+                stream.write_all(zone)?;
+                self.expected.zone = Some(zone.clone());
+                stream.sync_all()?;
+                drop(stream);
+                self.expected.modified = self.file.metadata()?.modified()?;
+            }
+            Ok(())
+        }
+
+        fn compare(&self, source: &File) -> io::Result<()> {
+            let mut left = [0; CHUNK];
+            let mut right = [0; CHUNK];
+            let mut offset = 0;
+            let len = self.expected.len;
+            while offset < len {
+                let size = (len - offset).min(CHUNK as u64) as usize;
+                read(source, offset, &mut left[..size])?;
+                read(&self.file, offset, &mut right[..size])?;
+                require(left[..size] == right[..size])?;
+                offset += size as u64;
+            }
+            require(
+                source.seek_read(&mut left[..1], len)? == 0
+                    && self.file.seek_read(&mut right[..1], len)? == 0,
+            )
+        }
+
+        fn verify(&self, parent: &Folder) -> io::Result<()> {
+            require(occupant(parent, &self.name)? == Some(self.expected.id))?;
+            let actual = stamp(&self.file)?;
+            check_access(Ok(&self.expected.security), Ok(&actual.security))?;
+            require(actual == self.expected)
+        }
+
+        fn refuse(&self, parent: &Folder, error: io::Error) -> CreateResult<bool> {
+            let cleanup = guarded(|| {
+                self.verify(parent)?;
+                metadata::delete_stage(&self.file)
+            });
+            CreateResult::Refused(match cleanup {
+                Ok(()) => error,
+                Err(failure) => remaining(failure),
+            })
+        }
+    }
+
+    impl Duplicate {
+        pub fn prepare(source: SourcePin, name: &OsStr) -> io::Result<Self> {
+            if source.kind() != Kind::File {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            source.parent().held_folder().check_creation_name(name)?;
+            source.revalidate()?;
+            let stamp = stamp(source.held_file())?;
+            let plan = Self {
+                source,
+                name: name.into(),
+                stamp,
+            };
+            plan.revalidate()?;
+            Ok(plan)
+        }
+
+        fn parent(&self) -> &Folder {
+            self.source.parent().held_folder()
+        }
+
+        fn verify_source(&self) -> io::Result<()> {
+            self.source.revalidate()?;
+            let actual = stamp(self.source.held_file())?;
+            check_access(Ok(&self.stamp.security), Ok(&actual.security))?;
+            require(actual == self.stamp)
+        }
+
+        pub fn revalidate(&self) -> io::Result<()> {
+            self.verify_source()?;
+            if occupant(self.parent(), &self.name)?.is_some() {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            Ok(())
+        }
+
+        pub fn commit(
+            self,
+            authorize: impl FnOnce() -> io::Result<()>,
+            progress: impl FnMut(u64, u64) -> bool,
+        ) -> CreateResult<bool> {
+            self.commit_with(authorize, progress, File::sync_all)
+        }
+
+        fn commit_with(
+            self,
+            authorize: impl FnOnce() -> io::Result<()>,
+            progress: impl FnMut(u64, u64) -> bool,
+            flush: impl FnOnce(&File) -> io::Result<()>,
+        ) -> CreateResult<bool> {
+            let parent = self.parent();
+            let mut stage = match guarded(|| {
+                self.revalidate()?;
+                Stage::create(parent)
+            }) {
+                Ok(stage) => stage,
+                Err(error) => return CreateResult::Refused(error),
+            };
+            let attempt = guarded(|| {
+                stage.verify(parent)?;
+                require(stage.expected.id != self.stamp.id)?;
+                check_access(Ok(&self.stamp.security), Ok(&stage.expected.security))?;
+                stage.fill(&self, progress)?;
+                flush(&stage.file)?;
+                stage.compare(self.source.held_file())?;
+                stage.verify(parent)?;
+                self.revalidate()?;
+                parent.publish_stage(&stage.file, &stage.name, &self.name, authorize)
+            });
+            let result = match attempt {
+                Ok(result) => result,
+                Err(error) => return stage.refuse(parent, error),
+            };
+
+            let old = guarded(|| occupant(parent, &stage.name));
+            let new = guarded(|| occupant(parent, &self.name));
+            let id = stage.expected.id;
+            let published = matches!(&new, Ok(Some(found)) if *found == id);
+            if let Err(error) = result
+                && !published
+            {
+                return if matches!(old, Ok(Some(found)) if found == id) {
+                    stage.refuse(parent, error)
+                } else {
+                    CreateResult::OutcomeUnknown(remaining(error))
+                };
+            }
+
+            // Windows cannot flush the parent. Still flush the file and
+            // report a completed rename even if either observation failed.
+            let _ = guarded(|| stage.file.sync_all());
+            CreateResult::Applied {
+                result: false,
+                location_unconfirmed: guarded(|| {
+                    require(published && old?.is_none())?;
+                    require(stamp(&stage.file)? == stage.expected)?;
+                    self.verify_source()
+                })
+                .err(),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::listing::Root;
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::path::Path;
+
+        fn entries(dir: &Path) -> io::Result<BTreeMap<OsString, FileIdentity>> {
+            fs::read_dir(dir)?
+                .map(|entry| {
+                    let entry = entry?;
+                    Ok((entry.file_name(), identity(&File::open(entry.path())?)?))
+                })
+                .collect()
+        }
+
+        fn fixture(run: impl FnOnce(&Path, SourcePin) -> io::Result<()>) -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let base = temp.path().canonicalize()?;
+            let dir = base.join("nested");
+            fs::create_dir(&dir)?;
+            let mut bytes = vec![0xff; CHUNK + 3];
+            bytes[..6].copy_from_slice(b"\xef\xbb\xbf\0\r\n");
+            fs::write(dir.join("source"), bytes)?;
+            let pin = || {
+                Root::open(&base)?
+                    .pin()?
+                    .directory(Path::new("nested"))?
+                    .source(OsStr::new("source"), Kind::File)
+            };
+            match pin() {
+                Err(error) if error.kind() == ErrorKind::Unsupported => {
+                    assert!(
+                        std::env::var_os("GITHUB_ACTIONS").is_none(),
+                        "Windows Duplicate requires a supported volume in CI"
+                    );
+                    eprintln!("Skipping Windows Duplicate on unsupported volume at {dir:?}");
+                    Ok(())
+                }
+                other => run(&dir, other?),
+            }
+        }
+
+        fn plan(source: SourcePin) -> io::Result<Duplicate> {
+            Duplicate::prepare(source, OsStr::new("copy"))
+        }
+
+        #[test]
+        fn separate_copy_preserves_saved_bytes_access_and_mark() -> io::Result<()> {
+            fixture(|dir, source| {
+                let path = dir.join("source");
+                fs::write(dir.join("source:Zone.Identifier"), b"mark\0\xff")?;
+                File::options()
+                    .write(true)
+                    .open(&path)?
+                    .set_modified(SystemTime::UNIX_EPOCH)?;
+                let before = stamp(source.held_file())?;
+                assert_eq!(before.zone.as_deref(), Some(&b"mark\0\xff"[..]));
+                let mut offsets = Vec::new();
+                let result = plan(source)?.commit(
+                    || Ok(()),
+                    |offset, _| {
+                        offsets.push(offset);
+                        true
+                    },
+                );
+                assert!(matches!(
+                    result,
+                    CreateResult::Applied {
+                        result: false,
+                        location_unconfirmed: None
+                    }
+                ));
+                assert_eq!(offsets, [0, CHUNK as u64, before.len]);
+                assert_eq!(entries(dir)?.len(), 2);
+                let copy = dir.join("copy");
+                let after = stamp(&File::open(&copy)?)?;
+                assert_ne!(before.id, after.id);
+                assert_ne!(before.modified, after.modified);
+                assert_eq!(before.security, after.security);
+                assert_eq!(before.zone, after.zone);
+                assert_eq!(fs::read(path)?, fs::read(copy)?);
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn invalid_or_occupied_name_never_replaces_an_entry() -> io::Result<()> {
+            fixture(|dir, source| {
+                let before = entries(dir)?;
+                for name in ["x:stream", "NUL.txt", "a.", "a ", "../escape", "a\\b"] {
+                    assert!(matches!(
+                        Duplicate::prepare(source.clone(), OsStr::new(name)),
+                        Err(e) if e.kind() == ErrorKind::InvalidInput
+                    ));
+                    assert_eq!(entries(dir)?, before);
+                }
+                let mut occupied = None;
+                let result = plan(source.clone())?.commit(
+                    || {
+                        fs::write(dir.join("copy"), b"keep")?;
+                        occupied = Some(entries(dir)?[OsStr::new("copy")]);
+                        Ok(())
+                    },
+                    |_, _| true,
+                );
+                assert!(
+                    matches!(result, CreateResult::Refused(e) if e.kind() == ErrorKind::AlreadyExists)
+                );
+                let mut expected = before;
+                expected.insert("copy".into(), occupied.expect("late collision"));
+                assert_eq!(entries(dir)?, expected);
+                assert_eq!(fs::read(dir.join("copy"))?, b"keep");
+                assert!(matches!(plan(source), Err(e) if e.kind() == ErrorKind::AlreadyExists));
+                assert_eq!(entries(dir)?, expected);
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn refuses_hard_links_and_unrecognized_streams() -> io::Result<()> {
+            for link in [true, false] {
+                fixture(|dir, source| {
+                    if link {
+                        fs::hard_link(dir.join("source"), dir.join("alias"))?;
+                    } else {
+                        fs::write(dir.join("source:extra"), b"private")?;
+                    }
+                    let before = entries(dir)?;
+                    assert!(matches!(plan(source), Err(e) if e.kind() == ErrorKind::Unsupported));
+                    assert_eq!(entries(dir)?, before);
+                    if !link {
+                        assert_eq!(fs::read(dir.join("source:extra"))?, b"private");
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn read_only_and_changed_security_are_access_refusals() -> io::Result<()> {
+            fixture(|dir, source| {
+                let before = entries(dir)?;
+                let mut changed = plan(source.clone())?;
+                changed.stamp.security.push(0);
+                let result = changed.commit(|| Ok(()), |_, _| true);
+                assert!(matches!(result, CreateResult::Refused(e) if access_mismatch(&e)));
+                assert_eq!(entries(dir)?, before);
+
+                let path = dir.join("source");
+                let original = fs::metadata(&path)?.permissions();
+                let mut read_only = original.clone();
+                read_only.set_readonly(true);
+                fs::set_permissions(&path, read_only)?;
+                let result = plan(source);
+                fs::set_permissions(path, original)?;
+                assert!(matches!(result, Err(e) if access_mismatch(&e)));
+                assert_eq!(entries(dir)?, before);
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn stopped_or_changed_copy_removes_only_the_stage() -> io::Result<()> {
+            for stop in [true, false] {
+                fixture(|dir, source| {
+                    let before = entries(dir)?;
+                    let modified = source.held_file().metadata()?.modified()?;
+                    let mut reached = false;
+                    let mut authorized = false;
+                    let result = plan(source)?.commit(
+                        || {
+                            authorized = true;
+                            Ok(())
+                        },
+                        |offset, _| {
+                            if offset == CHUNK as u64 {
+                                if !stop {
+                                    File::options()
+                                        .write(true)
+                                        .open(dir.join("source"))
+                                        .and_then(|mut file| {
+                                            file.write_all(b"changed")?;
+                                            file.set_modified(modified)
+                                        })
+                                        .expect("change first chunk");
+                                }
+                                reached = true;
+                                return !stop;
+                            }
+                            true
+                        },
+                    );
+                    assert!(reached && !authorized);
+                    assert!(matches!(result, CreateResult::Refused(_)));
+                    assert_eq!(entries(dir)?, before);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn failed_flush_and_denied_permission_leave_no_copy() -> io::Result<()> {
+            fixture(|dir, source| {
+                let before = entries(dir)?;
+                for deny in [false, true] {
+                    let flushed = std::cell::Cell::new(false);
+                    let mut authorized = false;
+                    let result = plan(source.clone())?.commit_with(
+                        || {
+                            authorized = flushed.get();
+                            Err(ErrorKind::PermissionDenied.into())
+                        },
+                        |_, _| true,
+                        |file| {
+                            flushed.set(true);
+                            if deny {
+                                file.sync_all()
+                            } else {
+                                Err(ErrorKind::WriteZero.into())
+                            }
+                        },
+                    );
+                    assert!(flushed.get());
+                    assert_eq!(authorized, deny);
+                    let kind = if deny {
+                        ErrorKind::PermissionDenied
+                    } else {
+                        ErrorKind::WriteZero
+                    };
+                    assert!(matches!(result, CreateResult::Refused(e) if e.kind() == kind));
+                    assert_eq!(entries(dir)?, before);
+                }
+                Ok(())
+            })
+        }
     }
 }
 

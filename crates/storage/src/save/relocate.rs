@@ -45,7 +45,8 @@ pub enum Relocation {
     },
 }
 
-/// Run on local APFS under the application's reservation of all affected tabs.
+/// Run on local APFS or a supported local Linux volume under the application's
+/// reservation of all affected tabs.
 /// The caller supplies every affected version, including folder descendants.
 /// After validation, under the save lock, `authorize` must check the live
 /// grant and expiry and consume the plan without blocking or reentering Save.
@@ -56,22 +57,27 @@ pub fn relocate(
     held: &[&Version],
     authorize: impl FnOnce() -> io::Result<()>,
 ) -> Relocation {
-    #[cfg(target_os = "macos")]
-    return macos::run(source, destination, name, held, authorize);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    return unix::run(source, destination, name, held, authorize);
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (source, destination, name, held, authorize);
         Relocation::Refused(ErrorKind::Unsupported.into())
     }
 }
 
-#[cfg(target_os = "macos")]
-mod macos {
-    use super::super::{Handle, Stamp, catch_save, check_file, lock::Document, serialize, stamp};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod unix {
+    use super::super::{
+        Handle, Stamp, catch_save, check_document, extended_attributes, lock::Document, serialize,
+        stamp,
+    };
     use super::*;
     use crate::listing::Kind;
-    use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, fstatfs, renameat_with, statat};
+    #[cfg(target_os = "macos")]
+    use rustix::fs::{AtFlags, fstatfs, statat};
+    use rustix::fs::{Mode, OFlags, RenameFlags, renameat_with};
     use std::collections::HashSet;
     use std::fs::File;
     use std::os::unix::{
@@ -89,6 +95,15 @@ mod macos {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn local(file: &File) -> io::Result<()> {
+        if !super::super::lock::document_volume(file)? {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
     fn local(file: &File) -> io::Result<()> {
         let fs = fstatfs(file)?;
         // A matching device number alone does not establish a local APFS volume.
@@ -106,10 +121,28 @@ mod macos {
         Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
     }
 
+    #[cfg(target_os = "linux")]
+    fn open_child(parent: &File, name: &OsStr, flags: OFlags) -> rustix::io::Result<File> {
+        use rustix::fs::{ResolveFlags, openat2};
+        // Match the pins' refusal of bind mounts even on the same device.
+        openat2(
+            parent,
+            name,
+            flags | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )
+        .map(File::from)
+    }
+
     fn open(parent: &File, name: &OsStr, flags: OFlags) -> io::Result<File> {
-        let flags = flags | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-        let fd = rustix::fs::openat(parent, name, flags, Mode::empty())?;
-        let file = File::from(fd);
+        #[cfg(target_os = "linux")]
+        let file = open_child(parent, name, flags | OFlags::NONBLOCK)?;
+        #[cfg(target_os = "macos")]
+        let file = {
+            let flags = flags | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+            File::from(rustix::fs::openat(parent, name, flags, Mode::empty())?)
+        };
         if file.metadata()?.dev() != parent.metadata()?.dev() {
             return Err(ErrorKind::CrossesDevices.into());
         }
@@ -134,6 +167,18 @@ mod macos {
         Other,
     }
 
+    #[cfg(target_os = "linux")]
+    fn lookup(parent: &File, name: &OsStr, held: &File) -> io::Result<Entry> {
+        // PATH with NOFOLLOW identifies even a dangling link as occupied.
+        match open_child(parent, name, OFlags::PATH) {
+            Err(rustix::io::Errno::NOENT) => Ok(Entry::Missing),
+            Err(error) => Err(error.into()),
+            Ok(file) if same(&file, held)? => Ok(Entry::Held),
+            Ok(_) => Ok(Entry::Other),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn lookup(parent: &File, name: &OsStr, held: &File) -> io::Result<Entry> {
         let stat = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
             Err(rustix::io::Errno::NOENT) => return Ok(Entry::Missing),
@@ -283,8 +328,17 @@ mod macos {
             self.source.revalidate()
         }
 
-        fn dispatch(&self) -> io::Result<()> {
-            renameat_with(
+        fn dispatch<'b>(
+            &'b self,
+            rename: impl FnOnce(
+                &'b File,
+                &'b OsStr,
+                &'b File,
+                &'b OsStr,
+                RenameFlags,
+            ) -> rustix::io::Result<()>,
+        ) -> io::Result<()> {
+            rename(
                 self.origin(),
                 self.from,
                 self.target(),
@@ -364,12 +418,12 @@ mod macos {
             if self.suffix.as_os_str().is_empty() {
                 require(same(file, plan.source.held_file())?)?;
             }
-            let before = stamp(&check_file(file)?)?;
+            let before = stamp(&check_document(file)?)?;
             require(
                 before.access == self.original.access
                     && before.len == self.original.text.len() as u64,
             )?;
-            require(super::super::mac_attributes(file)? == *self.original.attributes)?;
+            require(extended_attributes(file)? == *self.original.attributes)?;
             let mut buffer = [0; 16 * 1024];
             let mut offset = 0;
             for chunk in self.original.text.as_bytes().chunks(buffer.len()) {
@@ -378,7 +432,7 @@ mod macos {
                 offset += chunk.len() as u64;
             }
             require(file.read_at(&mut buffer[..1], offset)? == 0)?;
-            require(stamp(&check_file(file)?)? == before)?;
+            require(stamp(&check_document(file)?)? == before)?;
             let path = if !moved {
                 self.original.path.clone()
             } else if self.suffix.as_os_str().is_empty() {
@@ -602,7 +656,7 @@ mod macos {
             Err(refusal) => return refusal,
         };
         let (_documents, _save, plan, bindings) = &prepared;
-        let effect = once(|| plan.dispatch(), || plan.observe());
+        let effect = once(|| plan.dispatch(renameat_with), || plan.observe());
         finish(
             effect,
             plan.old.clone(),
@@ -618,6 +672,28 @@ mod macos {
         use super::*;
         use crate::{listing::Root, save::probe};
         use std::fs;
+
+        fn fixture() -> io::Result<Option<(tempfile::TempDir, PathBuf)>> {
+            use std::os::unix::fs::PermissionsExt;
+            let temp = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()?;
+            let base = temp.path().canonicalize()?;
+            #[cfg(target_os = "linux")]
+            {
+                let folder = File::open(&base)?;
+                if !crate::save::lock::document_volume(&folder)? {
+                    let kind = rustix::fs::fstatfs(&folder)?.f_type;
+                    assert!(
+                        std::env::var_os("GITHUB_ACTIONS").is_none(),
+                        "cannot run relocation test on filesystem type {kind:#x} in GitHub Actions"
+                    );
+                    eprintln!("skipping relocation test on filesystem type {kind:#x}");
+                    return Ok(None);
+                }
+            }
+            Ok(Some((temp, base)))
+        }
 
         #[test]
         fn dispatch_and_observation_are_single_shot() {
@@ -683,8 +759,9 @@ mod macos {
         #[test]
         fn regular_source_is_locked_before_authorization_even_without_a_binding() -> io::Result<()>
         {
-            let temp = tempfile::tempdir()?;
-            let base = temp.path().canonicalize()?;
+            let Some((_temp, base)) = fixture()? else {
+                return Ok(());
+            };
             let path = base.join("note");
             fs::write(&path, b"saved")?;
             let root = Root::open(&base)?.pin()?;
@@ -726,8 +803,9 @@ mod macos {
 
         #[test]
         fn folder_locks_each_held_identity_once_and_releases_on_refusal() -> io::Result<()> {
-            let temp = tempfile::tempdir()?;
-            let base = temp.path().canonicalize()?;
+            let Some((_temp, base)) = fixture()? else {
+                return Ok(());
+            };
             fs::create_dir(base.join("notes"))?;
             let first_path = base.join("notes/first");
             let second_path = base.join("notes/second");
@@ -785,8 +863,9 @@ mod macos {
 
         #[test]
         fn mismatch_after_locks_refuses_before_authorization_and_releases_them() -> io::Result<()> {
-            let temp = tempfile::tempdir()?;
-            let base = temp.path().canonicalize()?;
+            let Some((_temp, base)) = fixture()? else {
+                return Ok(());
+            };
             fs::create_dir(base.join("notes"))?;
             let path = base.join("notes/note");
             let other = base.join("notes/other");
@@ -913,8 +992,9 @@ mod macos {
 
         #[test]
         fn checked_descent_rejects_stale_evidence_and_unrelated_paths() -> io::Result<()> {
-            let temp = tempfile::tempdir()?;
-            let base = temp.path().canonicalize()?;
+            let Some((_temp, base)) = fixture()? else {
+                return Ok(());
+            };
             fs::create_dir_all(base.join("notes/sub"))?;
             let path = base.join("notes/sub/a");
             let sibling = base.join("notes/sub/b");
@@ -966,8 +1046,9 @@ mod macos {
         #[test]
         fn scripted_arrival_rebinds_only_proven_descendants() -> io::Result<()> {
             use std::io::{Seek, SeekFrom};
-            let temp = tempfile::tempdir()?;
-            let base = temp.path().canonicalize()?;
+            let Some((_temp, base)) = fixture()? else {
+                return Ok(());
+            };
             fs::create_dir_all(base.join("archive/sub"))?;
             let path = base.join("archive/sub/note");
             fs::write(&path, b"\xef\xbb\xbftext\r\n")?;
@@ -1036,8 +1117,9 @@ mod macos {
 
         #[test]
         fn case_collision_requires_the_held_object() -> io::Result<()> {
-            let temp = tempfile::tempdir()?;
-            let base = temp.path().canonicalize()?;
+            let Some((_temp, base)) = fixture()? else {
+                return Ok(());
+            };
             fs::write(base.join("note"), b"one")?;
             let root = Root::open(&base)?.pin()?;
             let parent = root.directory(Path::new(""))?;
@@ -1078,6 +1160,226 @@ mod macos {
             Ok(())
         }
 
+        #[cfg(target_os = "linux")]
+        mod linux {
+            use super::*;
+            use rustix::fs::{XattrFlags, fsetxattr};
+
+            fn applied(receipt: Relocation, from: &Path, to: &Path) -> Vec<Option<Version>> {
+                let Relocation::Applied {
+                    old,
+                    new,
+                    rebound,
+                    location_unconfirmed: false,
+                    synced: true,
+                } = receipt
+                else {
+                    panic!("expected confirmed, synced move, got {receipt:?}");
+                };
+                assert_eq!(old, from);
+                assert_eq!(new, to);
+                rebound
+            }
+
+            fn refused_before_permission(
+                source: &SourcePin,
+                target: &DirectoryPin,
+                name: &str,
+                versions: &[&Version],
+            ) -> io::Error {
+                let mut authorized = false;
+                let result = relocate(source, target, OsStr::new(name), versions, || {
+                    authorized = true;
+                    Ok(())
+                });
+                assert!(!authorized);
+                let Relocation::Refused(error) = result else {
+                    panic!("expected refusal, got {result:?}");
+                };
+                error
+            }
+
+            #[test]
+            fn closed_file_keeps_its_identity_and_mark_on_rename() -> io::Result<()> {
+                let Some((_temp, base)) = fixture()? else {
+                    return Ok(());
+                };
+                let old = base.join("note");
+                fs::write(&old, b"saved")?;
+                let key = "user.xdg.origin.url";
+                fsetxattr(File::open(&old)?, key, b"origin", XattrFlags::CREATE)?;
+                let parent = Root::open(&base)?.pin()?.directory(Path::new(""))?;
+                let source = parent.source(OsStr::new("note"), Kind::File)?;
+                let name = if base.join("NOTE").try_exists()? {
+                    "renamed"
+                } else {
+                    "NOTE"
+                };
+                let new = base.join(name);
+                let mut authorized = false;
+                let result = relocate(&source, &parent, OsStr::new(name), &[], || {
+                    authorized = true;
+                    Ok(())
+                });
+                assert!(authorized);
+                assert!(applied(result, &old, &new).is_empty());
+                assert!(!old.try_exists()?);
+                let file = File::open(&new)?;
+                assert!(same(&file, source.held_file())?);
+                assert_eq!(fs::read(new)?, b"saved");
+                let mut mark = [0; 7];
+                assert_eq!(rustix::fs::fgetxattr(file, key, &mut mark[..])?, 6);
+                assert_eq!(&mark[..6], b"origin");
+                Ok(())
+            }
+
+            #[test]
+            fn moving_open_file_checks_mark_and_rebinds_parent() -> io::Result<()> {
+                let Some((_temp, base)) = fixture()? else {
+                    return Ok(());
+                };
+                let old = base.join("note");
+                fs::write(&old, b"saved")?;
+                fs::create_dir(base.join("dest"))?;
+                let root = Root::open(&base)?.pin()?;
+                let parent = root.directory(Path::new(""))?;
+                let dest = root.directory(Path::new("dest"))?;
+                let source = parent.source(OsStr::new("note"), Kind::File)?;
+                let file = File::open(&old)?;
+                let key = "user.xdg.origin.url";
+                fsetxattr(&file, key, b"first", XattrFlags::CREATE)?;
+                let stale = probe(&old)?;
+                fsetxattr(&file, key, b"other", XattrFlags::REPLACE)?;
+                refused_before_permission(&source, &dest, "new", &[&stale]);
+                let version = probe(&old)?;
+                let new = base.join("dest/new");
+                let result = relocate(&source, &dest, OsStr::new("new"), &[&version], || Ok(()));
+                let rebound = applied(result, &old, &new);
+                let [Some(moved)] = rebound.as_slice() else {
+                    panic!("missing rebound file");
+                };
+                assert!(!old.try_exists()?);
+                assert_eq!(moved.captured_path(), new);
+                assert!(moved.same_held(&version)? && moved.same_object(&new)?);
+                assert!(same(moved.parent.as_file(), dest.held_folder())?);
+                moved.parent.as_file().sync_all()?;
+                assert_eq!(extended_attributes(&file)?, *version.attributes);
+                Ok(())
+            }
+
+            #[test]
+            fn moving_folder_rebinds_open_descendant() -> io::Result<()> {
+                let Some((_temp, base)) = fixture()? else {
+                    return Ok(());
+                };
+                fs::create_dir_all(base.join("notes/sub"))?;
+                let path = base.join("notes/sub/note");
+                fs::write(&path, b"saved")?;
+                let version = probe(&path)?;
+                let root = Root::open(&base)?.pin()?;
+                let parent = root.directory(Path::new(""))?;
+                let source = parent.source(OsStr::new("notes"), Kind::Directory)?;
+                let sub = root.directory(Path::new("notes/sub"))?;
+                refused_before_permission(&source, &sub, "archive", &[&version]);
+                let result = relocate(&source, &parent, OsStr::new("archive"), &[&version], || {
+                    Ok(())
+                });
+                let rebound = applied(result, &base.join("notes"), &base.join("archive"));
+                let [Some(moved)] = rebound.as_slice() else {
+                    panic!("missing rebound descendant");
+                };
+                let new = base.join("archive/sub/note");
+                assert!(!path.try_exists()?);
+                assert_eq!(moved.captured_path(), new);
+                assert!(moved.same_held(&version)? && moved.same_object(&new)?);
+                assert!(!moved.is_settled());
+                assert_eq!(fs::read(new)?, b"saved");
+                Ok(())
+            }
+
+            #[test]
+            fn occupied_names_and_late_collision_keep_both_entries() -> io::Result<()> {
+                let Some((_temp, base)) = fixture()? else {
+                    return Ok(());
+                };
+                fs::write(base.join("note"), b"saved")?;
+                fs::write(base.join("taken"), b"keep")?;
+                std::os::unix::fs::symlink("missing", base.join("link"))?;
+                let parent = Root::open(&base)?.pin()?.directory(Path::new(""))?;
+                let source = parent.source(OsStr::new("note"), Kind::File)?;
+                for name in ["taken", "link"] {
+                    let error = refused_before_permission(&source, &parent, name, &[]);
+                    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+                }
+                assert_eq!(fs::read_link(base.join("link"))?, Path::new("missing"));
+                assert_eq!(fs::read(base.join("taken"))?, b"keep");
+                let result = relocate(&source, &parent, OsStr::new("late"), &[], || {
+                    fs::write(base.join("late"), b"late arrival")
+                });
+                assert!(
+                    matches!(result, Relocation::Refused(e) if e.kind() == ErrorKind::AlreadyExists)
+                );
+                assert_eq!(fs::read(base.join("note"))?, b"saved");
+                assert_eq!(fs::read(base.join("late"))?, b"late arrival");
+                Ok(())
+            }
+
+            #[test]
+            fn replaced_source_or_destination_refuses_before_permission() -> io::Result<()> {
+                let Some((_temp, base)) = fixture()? else {
+                    return Ok(());
+                };
+                let path = base.join("note");
+                fs::write(&path, b"saved")?;
+                fs::create_dir(base.join("dest"))?;
+                let root = Root::open(&base)?.pin()?;
+                let parent = root.directory(Path::new(""))?;
+                let dest = root.directory(Path::new("dest"))?;
+                let source = parent.source(OsStr::new("note"), Kind::File)?;
+                fs::rename(&path, base.join("original"))?;
+                fs::write(&path, b"saved")?;
+                refused_before_permission(&source, &dest, "new", &[]);
+                let fresh = parent.source(OsStr::new("note"), Kind::File)?;
+                fs::rename(base.join("dest"), base.join("old"))?;
+                fs::create_dir(base.join("dest"))?;
+                refused_before_permission(&fresh, &dest, "new", &[]);
+                assert_eq!(fs::read(path)?, b"saved");
+                assert!(!base.join("dest/new").try_exists()?);
+                assert!(!base.join("old/new").try_exists()?);
+                Ok(())
+            }
+
+            #[test]
+            fn unsupported_exclusive_rename_has_no_fallback() -> io::Result<()> {
+                let Some((_temp, base)) = fixture()? else {
+                    return Ok(());
+                };
+                fs::write(base.join("note"), b"saved")?;
+                let parent = Root::open(&base)?.pin()?.directory(Path::new(""))?;
+                let source = parent.source(OsStr::new("note"), Kind::File)?;
+                let plan = Plan::prepare(&source, &parent, OsStr::new("new"))?;
+                for code in [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP] {
+                    let mut attempts = 0;
+                    let effect = once(
+                        || {
+                            plan.dispatch(|_, _, _, _, flags| {
+                                attempts += 1;
+                                assert_eq!(flags, RenameFlags::NOREPLACE);
+                                Err(rustix::io::Errno::from_raw_os_error(code))
+                            })
+                        },
+                        || plan.observe(),
+                    );
+                    assert_eq!(attempts, 1);
+                    assert!(matches!(effect, Effect::Refused(e) if e.raw_os_error() == Some(code)));
+                    source.revalidate()?;
+                    assert!(!base.join("new").try_exists()?);
+                }
+                Ok(())
+            }
+        }
+
+        #[cfg(target_os = "macos")]
         #[test]
         #[ignore = "requires an isolated private local APFS fixture and explicit relocation clearance"]
         fn relocate_checked_entries_on_private_apfs() -> io::Result<()> {

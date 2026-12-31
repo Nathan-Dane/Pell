@@ -1,5 +1,7 @@
-//! Single-use, worker-side duplication of reviewed disk bytes. The clone
-//! returns no descriptor. Checking the resulting occupant cannot establish
+//! Single-use, worker-side duplication of reviewed disk bytes. Linux verifies
+//! and flushes an unnamed copy before publication. On macOS the copy exists
+//! before verification begins. The macOS clone returns no descriptor.
+//! Checking the resulting occupant cannot establish
 //! provenance against a concurrent exchange with an indistinguishable file.
 //! Never return a binding, remove an occupant or retry the operation.
 
@@ -7,15 +9,15 @@ use super::{CreateResult, SourcePin};
 use std::ffi::OsStr;
 use std::io;
 
-#[cfg(target_os = "macos")]
-pub use apfs::Duplicate;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use unix::Duplicate;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub struct Duplicate {
     _private: (),
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl Duplicate {
     pub fn prepare(_: SourcePin, _: &OsStr) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
@@ -34,7 +36,7 @@ impl Duplicate {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use super::organize::guarded;
 
 #[derive(Debug)]
@@ -51,9 +53,9 @@ pub fn access_mismatch(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<InheritedAccess>())
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn check_access(source: io::Result<u32>, parent: io::Result<u32>) -> io::Result<()> {
-    if matches!((source,parent),(Ok(a),Ok(b)) if a==b) {
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn check_access<T: PartialEq>(source: io::Result<T>, inherited: io::Result<T>) -> io::Result<()> {
+    if matches!((source, inherited), (Ok(a), Ok(b)) if a == b) {
         Ok(())
     } else {
         Err(io::Error::new(
@@ -63,7 +65,7 @@ fn check_access(source: io::Result<u32>, parent: io::Result<u32>) -> io::Result<
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn dispatch<T>(
     revalidate: impl FnOnce() -> io::Result<()>,
     attempt: impl FnOnce() -> io::Result<io::Result<()>>,
@@ -99,15 +101,17 @@ fn dispatch<T>(
     }
 }
 
-#[cfg(target_os = "macos")]
-mod apfs {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod unix {
     use super::*;
     use crate::listing::{Kind, not_child_names};
+    #[cfg(target_os = "macos")]
     use crate::save::check_file;
     use rustix::fs::{
-        AtFlags, CloneFlags, fclonefileat, fgetxattr, fgetxattr_query, flistxattr,
-        flistxattr_query, fstatfs, statat,
+        AtFlags, fgetxattr, fgetxattr_query, flistxattr, flistxattr_query, fstatfs, statat,
     };
+    #[cfg(target_os = "macos")]
+    use rustix::fs::{CloneFlags, fclonefileat};
     use std::ffi::{CStr, CString};
     use std::fs::File;
     use std::io::ErrorKind;
@@ -121,6 +125,8 @@ mod apfs {
 
     pub struct Duplicate {
         source: SourcePin,
+        #[cfg(target_os = "linux")]
+        readable: File,
         name: CString,
         stamp: Stamp,
     }
@@ -146,16 +152,19 @@ mod apfs {
 
     // A clone inherits its parent's group and file-inheritable ACL entries.
     // The source itself must belong to this user and carry no extended ACL.
+    #[cfg(target_os = "macos")]
     fn parent_group(file: &File) -> io::Result<u32> {
         pell_file_metadata::check_file_inheritance(file)?;
         Ok(file.metadata()?.gid())
     }
 
+    #[cfg(target_os = "macos")]
     fn private_group(file: &File) -> io::Result<u32> {
         pell_file_metadata::check_private(file)?;
         Ok(file.metadata()?.gid())
     }
 
+    #[cfg(target_os = "macos")]
     fn local(file: &File) -> io::Result<()> {
         let fs = fstatfs(file)?;
         if fs.f_flags & libc::MNT_LOCAL as u32 == 0
@@ -181,6 +190,10 @@ mod apfs {
             if name.is_empty() || result.len() >= 256 {
                 return Err(ErrorKind::Unsupported.into());
             }
+            #[cfg(target_os = "linux")]
+            if !name.to_bytes().starts_with(b"user.") {
+                return Err(ErrorKind::Unsupported.into());
+            }
             let len = fgetxattr_query(file, name)?;
             left = left.checked_sub(len).ok_or(ErrorKind::Unsupported)?;
             let mut value = vec![0; len.max(1)];
@@ -193,8 +206,7 @@ mod apfs {
         Ok(result)
     }
 
-    fn stamp(file: &File) -> io::Result<Stamp> {
-        let m = check_file(file)?;
+    fn evidence(file: &File, m: std::fs::Metadata) -> io::Result<Stamp> {
         Ok(Stamp {
             device: m.dev(),
             inode: m.ino(),
@@ -205,14 +217,22 @@ mod apfs {
                 m.mode(),
                 m.uid(),
                 m.gid(),
+                #[cfg(target_os = "macos")]
                 std::os::macos::fs::MetadataExt::st_flags(&m),
+                #[cfg(target_os = "linux")]
+                0,
             ),
             attributes: attributes(file)?,
         })
     }
 
-    // Compare the held files in fixed space. The source stamp spans review,
-    // dispatch and the entire comparison. No source bytes enter a review.
+    #[cfg(target_os = "macos")]
+    fn stamp(file: &File) -> io::Result<Stamp> {
+        evidence(file, check_file(file)?)
+    }
+
+    // Linux fills the unnamed file one chunk ahead of verification. macOS
+    // reads the published clone. Progress counts the same checked bytes.
     fn compare(
         original: &File,
         copy: &File,
@@ -231,6 +251,8 @@ mod apfs {
             }
             let size = (len - offset).min(CHUNK as u64) as usize;
             original.read_exact_at(&mut left[..size], offset)?;
+            #[cfg(target_os = "linux")]
+            copy.write_all_at(&left[..size], offset)?;
             copy.read_exact_at(&mut right[..size], offset)?;
             require(left[..size] == right[..size])?;
             offset += size as u64;
@@ -242,8 +264,7 @@ mod apfs {
     }
 
     impl Duplicate {
-        /// Accept one sibling component and a regular local APFS file.
-        pub fn prepare(source: SourcePin, name: &OsStr) -> io::Result<Self> {
+        fn destination(source: &SourcePin, name: &OsStr) -> io::Result<CString> {
             if name.is_empty() || name == "." || name == ".." || name.as_bytes().contains(&b'/') {
                 return Err(not_child_names());
             }
@@ -251,6 +272,13 @@ mod apfs {
             if source.kind() != Kind::File {
                 return Err(ErrorKind::Unsupported.into());
             }
+            Ok(name)
+        }
+
+        #[cfg(target_os = "macos")]
+        /// Accept one sibling component and a regular local APFS file.
+        pub fn prepare(source: SourcePin, name: &OsStr) -> io::Result<Self> {
+            let name = Self::destination(&source, name)?;
             let file = source.held_file();
             local(source.parent().held_folder())?;
             local(file)?;
@@ -285,7 +313,459 @@ mod apfs {
                 Ok(_) => Err(ErrorKind::AlreadyExists.into()),
             }
         }
+    }
 
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::*;
+        use crate::listing::native;
+        use rustix::fs::{Mode, OFlags, XattrFlags, fsetxattr, linkat, open, openat};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{PermissionsExt, fchown};
+
+        // Keep in step with save::lock::document_volume, including XFS on musl.
+        fn local(file: &File) -> io::Result<()> {
+            const XFS: u32 = 0x5846_5342;
+            let kind = fstatfs(file)?.f_type as u32;
+            if ![
+                libc::EXT4_SUPER_MAGIC as u32,
+                XFS,
+                libc::BTRFS_SUPER_MAGIC as u32,
+                libc::F2FS_SUPER_MAGIC as u32,
+                libc::TMPFS_MAGIC as u32,
+            ]
+            .contains(&kind)
+            {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            Ok(())
+        }
+
+        fn stamp(file: &File, links: u64) -> io::Result<Stamp> {
+            let m = file.metadata()?;
+            if !m.is_file() || m.nlink() != links || m.mode() & 0o7000 != 0 {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            pell_file_metadata::check_unix(file)?;
+            evidence(file, m)
+        }
+
+        fn unnamed(parent: &File) -> io::Result<File> {
+            Ok(openat(
+                parent,
+                ".",
+                OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?
+            .into())
+        }
+
+        impl Duplicate {
+            pub fn prepare(source: SourcePin, name: &OsStr) -> io::Result<Self> {
+                let name = Self::destination(&source, name)?;
+                source.revalidate()?;
+                let parent = source.parent().held_folder();
+                local(parent)?;
+                let leaf = source.relative().file_name().ok_or_else(not_child_names)?;
+                let (readable, identity) = native::open_file(parent, leaf)?;
+                require(identity == native::identity(source.held_file())?)?;
+                local(&readable)?;
+                let stamp = stamp(&readable, 1)?;
+                source.revalidate()?;
+                let plan = Self {
+                    source,
+                    readable,
+                    name,
+                    stamp,
+                };
+                plan.vacant()?;
+                Ok(plan)
+            }
+
+            fn verify_source(&self) -> io::Result<()> {
+                self.source.revalidate()?;
+                require(stamp(&self.readable, 1)? == self.stamp)
+            }
+
+            pub fn revalidate(&self) -> io::Result<()> {
+                local(self.parent())?;
+                local(&self.readable)?;
+                self.verify_source()?;
+                self.vacant()
+            }
+
+            fn preserve(&self, copy: &File) -> io::Result<()> {
+                let (mode, uid, gid, _) = self.stamp.access;
+                let m = copy.metadata()?;
+                let owner = (m.uid() != uid).then_some(uid);
+                let group = (m.gid() != gid).then_some(gid);
+                if owner.is_some() || group.is_some() {
+                    fchown(copy, owner, group)?;
+                }
+                for (name, value) in &self.stamp.attributes {
+                    fsetxattr(copy, name.as_c_str(), value, XattrFlags::CREATE)?;
+                }
+                copy.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+            }
+
+            fn verify_copy(&self, copy: &File, links: u64) -> io::Result<Stamp> {
+                let actual = stamp(copy, links)?;
+                let expected = &self.stamp;
+                check_access(Ok(expected.access), Ok(actual.access))?;
+                require(
+                    actual.device == expected.device
+                        && actual.inode != expected.inode
+                        && actual.len == expected.len
+                        && actual.attributes == expected.attributes,
+                )?;
+                Ok(actual)
+            }
+
+            /// Progress counts verified bytes. Stopping verification drops the
+            /// unnamed file. Authorization must be nonblocking.
+            pub fn commit(
+                self,
+                authorize: impl FnOnce() -> io::Result<()>,
+                progress: impl FnMut(u64, u64) -> bool,
+            ) -> CreateResult<bool> {
+                self.commit_with(authorize, progress, unnamed, File::sync_all)
+            }
+
+            fn commit_with(
+                self,
+                authorize: impl FnOnce() -> io::Result<()>,
+                progress: impl FnMut(u64, u64) -> bool,
+                create: impl FnOnce(&File) -> io::Result<File>,
+                flush: impl FnOnce(&File) -> io::Result<()>,
+            ) -> CreateResult<bool> {
+                let staged = guarded(|| {
+                    self.revalidate()?;
+                    let copy = create(self.parent())?;
+                    // Reject inherited ACLs before chmod can alter their mask.
+                    stamp(&copy, 0)?;
+                    compare(&self.readable, &copy, self.stamp.len, progress)?;
+                    self.preserve(&copy)?;
+                    let checked = self.verify_copy(&copy, 0)?;
+                    flush(&copy)?;
+
+                    // Pin procfs and check that following the descriptor reaches
+                    // our unnamed inode before consuming the final permission.
+                    let proc = open(
+                        "/proc/self/fd",
+                        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )?;
+                    require(fstatfs(&proc)?.f_type as u32 == libc::PROC_SUPER_MAGIC as u32)?;
+                    let fd = CString::new(copy.as_raw_fd().to_string())?;
+                    let reached: File = openat(
+                        &proc,
+                        fd.as_c_str(),
+                        OFlags::PATH | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )?
+                    .into();
+                    require(native::identity(&reached)? == native::identity(&copy)?)?;
+                    Ok((copy, checked, proc, fd))
+                });
+                let (copy, checked, proc, fd) = match staged {
+                    Ok(staged) => staged,
+                    Err(error) => return CreateResult::Refused(error),
+                };
+                let parent = self.parent();
+                let name = self.name.as_c_str();
+                let descriptor = fd.as_c_str();
+                dispatch(
+                    || {
+                        require(stamp(&copy, 0)? == checked)?;
+                        self.revalidate()
+                    },
+                    || {
+                        guarded(authorize)?;
+                        Ok(guarded(|| {
+                            linkat(&proc, descriptor, parent, name, AtFlags::SYMLINK_FOLLOW)
+                                .map_err(io::Error::from)
+                        }))
+                    },
+                    || Ok(&copy),
+                    |file| file.sync_all(),
+                    // A nested DirectoryPin can hold only an O_PATH descriptor.
+                    || native::open_child(parent, OsStr::new("."))?.sync_all(),
+                    |file| {
+                        self.verify_source()?;
+                        let after = self.verify_copy(file, 1)?;
+                        // Linking changes ctime but must leave mtime intact.
+                        require(after.modified == checked.modified)?;
+                        let pin = self
+                            .source
+                            .parent()
+                            .source(OsStr::from_bytes(name.to_bytes()), Kind::File)?;
+                        require(native::identity(pin.held_file())? == native::identity(file)?)
+                    },
+                )
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+            use crate::listing::Root;
+            use std::collections::BTreeMap;
+            use std::ffi::OsString;
+            use std::fs;
+            use std::os::unix::fs::symlink;
+            use std::path::Path;
+
+            fn entries(dir: &Path) -> io::Result<BTreeMap<OsString, u64>> {
+                fs::read_dir(dir)?
+                    .map(|entry| {
+                        let entry = entry?;
+                        Ok((entry.file_name(), entry.metadata()?.ino()))
+                    })
+                    .collect()
+            }
+
+            fn fixture(run: impl FnOnce(&Path, SourcePin) -> io::Result<()>) -> io::Result<()> {
+                let temp = tempfile::tempdir()?;
+                let base = temp.path().canonicalize()?;
+                fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?;
+                let dir = base.join("nested");
+                fs::create_dir(&dir)?;
+                let parent = Root::open(&base)?.pin()?.directory(Path::new("nested"))?;
+                match local(parent.held_folder()) {
+                    Err(e) if e.kind() == ErrorKind::Unsupported => {
+                        assert!(
+                            std::env::var_os("GITHUB_ACTIONS").is_none(),
+                            "Linux Duplicate requires a supported filesystem in CI, got {:#x}",
+                            fstatfs(parent.held_folder())?.f_type as u32
+                        );
+                        eprintln!("Skipping Linux Duplicate on unsupported volume at {dir:?}");
+                        return Ok(());
+                    }
+                    other => other?,
+                }
+                let mut bytes = vec![0xff; CHUNK + 3];
+                bytes[..6].copy_from_slice(b"\xef\xbb\xbf\0\r\n");
+                fs::write(dir.join("source"), bytes)?;
+                run(&dir, parent.source(OsStr::new("source"), Kind::File)?)
+            }
+
+            fn plan(source: SourcePin) -> io::Result<Duplicate> {
+                Duplicate::prepare(source, OsStr::new("copy"))
+            }
+
+            #[test]
+            fn separate_copy_preserves_saved_bytes_access_and_marks() -> io::Result<()> {
+                fixture(|dir, source| {
+                    let original = File::open(dir.join("source"))?;
+                    fsetxattr(&original, "user.sample", b"a\0b", XattrFlags::CREATE)?;
+                    fsetxattr(&original, "user.empty", b"", XattrFlags::CREATE)?;
+                    original.set_permissions(fs::Permissions::from_mode(0o540))?;
+                    let bytes = fs::read(dir.join("source"))?;
+                    let mut offsets = Vec::new();
+                    let result = plan(source)?.commit(
+                        || Ok(()),
+                        |offset, len| {
+                            offsets.push((offset, len));
+                            true
+                        },
+                    );
+                    assert!(matches!(
+                        result,
+                        CreateResult::Applied {
+                            result: true,
+                            location_unconfirmed: None
+                        }
+                    ));
+                    let len = bytes.len() as u64;
+                    assert_eq!(offsets, [(0, len), (CHUNK as u64, len), (len, len)]);
+                    let copy = File::open(dir.join("copy"))?;
+                    assert_eq!(entries(dir)?.len(), 2);
+                    assert_eq!(fs::read(dir.join("source"))?, bytes);
+                    assert_eq!(fs::read(dir.join("copy"))?, bytes);
+                    let a = original.metadata()?;
+                    let b = copy.metadata()?;
+                    assert_ne!(a.ino(), b.ino());
+                    assert_eq!((a.uid(), a.gid(), a.mode()), (b.uid(), b.gid(), b.mode()));
+                    for file in [&original, &copy] {
+                        let mut value = [0; 3];
+                        assert_eq!(fgetxattr(file, "user.sample", &mut value[..])?, 3);
+                        assert_eq!(&value, b"a\0b");
+                        assert_eq!(fgetxattr_query(file, "user.empty")?, 0);
+                    }
+                    Ok(())
+                })
+            }
+
+            #[test]
+            fn occupied_and_dangling_names_survive_even_a_late_collision() -> io::Result<()> {
+                fixture(|dir, source| {
+                    for name in ["occupied", "dangling"] {
+                        let path = dir.join(name);
+                        let mut before = None;
+                        let result = Duplicate::prepare(source.clone(), OsStr::new(name))?.commit(
+                            || {
+                                if name == "occupied" {
+                                    fs::write(&path, b"keep")?;
+                                } else {
+                                    symlink("missing", &path)?;
+                                }
+                                before = Some(entries(dir)?);
+                                Ok(())
+                            },
+                            |_, _| true,
+                        );
+                        assert!(matches!(
+                            result,
+                            CreateResult::Refused(e) if e.kind() == ErrorKind::AlreadyExists
+                        ));
+                        assert_eq!(Some(entries(dir)?), before);
+                        assert!(matches!(
+                            Duplicate::prepare(source.clone(), OsStr::new(name)),
+                            Err(e) if e.kind() == ErrorKind::AlreadyExists
+                        ));
+                        assert_eq!(Some(entries(dir)?), before);
+                    }
+                    assert_eq!(fs::read(dir.join("occupied"))?, b"keep");
+                    assert_eq!(fs::read_link(dir.join("dangling"))?, Path::new("missing"));
+                    Ok(())
+                })
+            }
+
+            #[test]
+            fn hard_link_after_selection_prevents_review() -> io::Result<()> {
+                fixture(|dir, source| {
+                    fs::hard_link(dir.join("source"), dir.join("alias"))?;
+                    let before = entries(dir)?;
+                    assert!(plan(source).is_err());
+                    assert_eq!(entries(dir)?, before);
+                    Ok(())
+                })
+            }
+
+            #[test]
+            fn changed_source_or_stopped_progress_leaves_no_name() -> io::Result<()> {
+                fixture(|dir, source| {
+                    let before = entries(dir)?;
+                    for stop in [true, false] {
+                        let writer = File::options().write(true).open(dir.join("source"))?;
+                        let mut reached = false;
+                        let mut authorized = false;
+                        let result = plan(source.clone())?.commit(
+                            || {
+                                authorized = true;
+                                Ok(())
+                            },
+                            |offset, _| {
+                                if offset == CHUNK as u64 {
+                                    assert_eq!(entries(dir).expect("during copy"), before);
+                                    if !stop {
+                                        writer.write_all_at(b"changed", 0).expect("change bytes");
+                                        // Also change access on coarse timestamp filesystems.
+                                        writer
+                                            .set_permissions(fs::Permissions::from_mode(0o400))
+                                            .expect("change source access");
+                                    }
+                                    reached = true;
+                                    return !stop;
+                                }
+                                true
+                            },
+                        );
+                        assert!(reached && !authorized);
+                        assert!(matches!(result, CreateResult::Refused(_)));
+                        assert_eq!(entries(dir)?, before);
+                    }
+                    Ok(())
+                })
+            }
+
+            #[test]
+            fn unsupported_unnamed_file_or_failed_flush_has_no_fallback() -> io::Result<()> {
+                fixture(|dir, source| {
+                    let before = entries(dir)?;
+                    for unsupported in [true, false] {
+                        let mut authorized = false;
+                        let mut flushed = false;
+                        let result = plan(source.clone())?.commit_with(
+                            || {
+                                authorized = true;
+                                Ok(())
+                            },
+                            |_, _| true,
+                            |parent| {
+                                if unsupported {
+                                    Err(ErrorKind::Unsupported.into())
+                                } else {
+                                    unnamed(parent)
+                                }
+                            },
+                            |_| {
+                                flushed = true;
+                                Err(ErrorKind::WriteZero.into())
+                            },
+                        );
+                        assert!(!authorized);
+                        assert_eq!(flushed, !unsupported);
+                        let expected = if unsupported {
+                            ErrorKind::Unsupported
+                        } else {
+                            ErrorKind::WriteZero
+                        };
+                        assert!(matches!(result, CreateResult::Refused(e) if e.kind() == expected));
+                        assert_eq!(entries(dir)?, before);
+                    }
+                    Ok(())
+                })
+            }
+
+            #[test]
+            fn denial_after_verification_leaves_only_the_original() -> io::Result<()> {
+                fixture(|dir, source| {
+                    let before = entries(dir)?;
+                    let complete = std::cell::Cell::new(false);
+                    let mut authorized = false;
+                    let result = plan(source)?.commit(
+                        || {
+                            authorized = complete.get() && entries(dir)? == before;
+                            Err(ErrorKind::PermissionDenied.into())
+                        },
+                        |offset, len| {
+                            complete.set(offset == len);
+                            true
+                        },
+                    );
+                    assert!(authorized);
+                    assert!(matches!(
+                        result,
+                        CreateResult::Refused(e) if e.kind() == ErrorKind::PermissionDenied
+                    ));
+                    assert_eq!(entries(dir)?, before);
+                    Ok(())
+                })
+            }
+
+            #[test]
+            fn source_change_at_publication_keeps_copy_with_warning() -> io::Result<()> {
+                fixture(|dir, source| {
+                    let bytes = fs::read(dir.join("source"))?;
+                    let result = plan(source)?
+                        .commit(|| fs::write(dir.join("source"), b"changed"), |_, _| true);
+                    assert!(matches!(
+                        result,
+                        CreateResult::Applied {
+                            result: true,
+                            location_unconfirmed: Some(_)
+                        }
+                    ));
+                    assert_eq!(fs::read(dir.join("copy"))?, bytes);
+                    Ok(())
+                })
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Duplicate {
         fn verify_source(&self) -> io::Result<()> {
             let file = self.source.held_file();
             check_access(private_group(file), parent_group(self.parent()))?;
@@ -359,7 +839,7 @@ mod apfs {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     mod tests {
         use super::*;
         use crate::listing::Root;

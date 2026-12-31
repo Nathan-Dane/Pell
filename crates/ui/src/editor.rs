@@ -644,9 +644,13 @@ impl Host {
         });
     }
 
-    /// Whether a menu, sheet or decision keeps input from the text.
+    pub(super) fn editor_transfer_pending(&self) -> bool {
+        self.editor.clipboard.is_some()
+    }
+
+    /// Whether a session pause, menu, sheet or decision keeps input from the text.
     pub(super) fn input_blocked(&self) -> bool {
-        self.modal_open() || self.dialog.is_some()
+        self.session_pause.blocks_input() || self.modal_open() || self.dialog.is_some()
     }
 
     pub(super) fn input_presenter(&self, window: &Window) -> Option<&Presenter> {

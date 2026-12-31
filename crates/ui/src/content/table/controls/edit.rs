@@ -40,6 +40,34 @@ fn disposable_input(armed: bool, value: Option<&str>, original: &str) -> bool {
     armed && value == Some(original)
 }
 
+fn unfinished(pending: bool, held: bool, transfer: bool, cell: impl FnOnce() -> bool) -> bool {
+    pending || held || transfer || cell()
+}
+
+fn unfinished_cell(composing: bool, transfer: bool, value: &str, original: &str) -> bool {
+    composing || transfer || value != original
+}
+
+#[test]
+fn session_end_waits_for_table_work_and_changed_or_unsettled_fields_only() {
+    for (pending, held, transfer) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        assert!(unfinished(pending, held, transfer, || unreachable!()));
+    }
+    let check = |composing, transfer, value| {
+        unfinished(false, false, false, || {
+            unfinished_cell(composing, transfer, value, "original")
+        })
+    };
+    assert!(!check(false, false, "original"));
+    assert!(check(true, false, "original"));
+    assert!(check(false, true, "original"));
+    assert!(check(false, false, "changed"));
+}
+
 #[test]
 fn loss_of_access_only_retires_unchanged_armed_input() {
     assert!(disposable_input(true, Some("old"), "old"));
@@ -244,6 +272,9 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(edit) = self.session_pause.admit(edit) else {
+            return;
+        };
         if self.sessions.table_edit_authority(key).is_err() {
             return;
         }
@@ -336,6 +367,36 @@ impl Host {
         self.finish_cell(Landing::Select(next), window, cx)
     }
 
+    pub(crate) fn unfinished_table_input(&self, cx: &Context<Self>) -> bool {
+        self.table.as_ref().is_some_and(|scene| {
+            unfinished(
+                scene.moves.pending,
+                scene.moves.held.is_some(),
+                scene.structure.clip.is_some(),
+                || {
+                    scene.cell.as_ref().is_some_and(|cell| {
+                        let field = cell.input.read(cx);
+                        unfinished_cell(
+                            field.composing(),
+                            field.clipboard_pending(),
+                            field.value(),
+                            &cell.original,
+                        )
+                    })
+                },
+            )
+        })
+    }
+
+    pub(crate) fn pause_cell_if_needed(&self, cx: &mut Context<Self>) {
+        if let Some(ticket) = self.session_pause.ticket()
+            && let Some(cell) = self.table.as_ref().and_then(|scene| scene.cell.as_ref())
+        {
+            cell.input
+                .update(cx, |field, _| field.pause_until_released(ticket));
+        }
+    }
+
     // A delayed Open may install a background tab, but must never unmount
     // an editor or redirect a checked reply to a different document.
     pub(crate) fn table_holds_focus(&self) -> bool {
@@ -412,6 +473,9 @@ impl Host {
     }
 
     fn finish_cell(&mut self, next: Landing, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.session_pause.blocks_input() {
+            return true;
+        }
         let Some(scene) = self.table.as_mut() else {
             return false;
         };

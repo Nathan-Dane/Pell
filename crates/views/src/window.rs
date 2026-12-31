@@ -18,6 +18,9 @@ use std::{
 };
 
 pub mod browser;
+pub use crate::en::session;
+#[cfg(feature = "test-support")]
+pub use pell_actions::EDITABLE_LIMIT;
 mod edit;
 mod files;
 pub mod find;
@@ -97,6 +100,7 @@ pub enum SessionEndBlocker {
     Writing,
     Closing,
     SaveReview,
+    Composing,
     NeedsConfirmation,
 }
 
@@ -180,7 +184,7 @@ impl WindowSessions {
     }
 
     /// Checks this window's documents without starting a close. This may compare
-    /// text once per changed tab. The interface owns composition, pending paste,
+    /// text once per changed tab. The interface owns clipboard transfers,
     /// unfinished table cell input and unsaved panel settings, so `None` alone
     /// does not grant permission to end the session.
     pub fn session_end_blocker(&self) -> Option<SessionEndBlocker> {
@@ -200,6 +204,12 @@ impl WindowSessions {
         }
         if self.pending_review().is_some() {
             return Some(SessionEndBlocker::SaveReview);
+        }
+        if self
+            .items()
+            .any(|(_, screen)| matches!(screen, Screen::Example(p) if p.has_composition()))
+        {
+            return Some(SessionEndBlocker::Composing);
         }
         self.items()
             .any(|(_, screen)| screen.needs_confirmation())

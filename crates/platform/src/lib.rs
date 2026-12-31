@@ -4,6 +4,8 @@ mod accessibility;
 mod linux_files;
 mod materials;
 mod quit;
+#[cfg(windows)]
+mod session;
 #[cfg(all(target_os = "macos", feature = "native-checks"))]
 #[doc(hidden)]
 pub use pell_appkit::test_quit_refused;
@@ -11,6 +13,8 @@ pub use pell_appkit::test_quit_refused;
 #[doc(hidden)]
 pub use quit::mac::send_test_quit;
 pub use quit::{CloseOrigin, CloseProgress, QuitHost};
+#[cfg(windows)]
+pub use session::clear_session_reason;
 mod urls;
 #[cfg(target_os = "linux")]
 pub use linux_files::{RevealOutcome, RevealTarget, reveal_in_file_manager};
@@ -144,6 +148,8 @@ fn window_options_forward_the_supplied_app_id_only_on_linux() {
 /// callback, against the live root of this window, even for a clean close.
 pub fn guard_close<V: QuitHost>(window: &Window, cx: &Context<V>, request: quit::Request<V>) {
     let handle = window.window_handle().downcast::<V>().expect("window root");
+    #[cfg(windows)]
+    session::guard(window, handle, cx.to_async());
     #[cfg(target_os = "macos")]
     quit::mac::register(handle, cx.to_async(), request);
     #[cfg(not(target_os = "macos"))]

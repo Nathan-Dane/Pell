@@ -661,10 +661,18 @@ A successful write can update the baseline even when a pending close is stale.
    `cargo test --locked -p pell-views --test save_lifecycle recheck`,
    `cargo test --locked -p pell-storage --lib standing` and
    `cargo test --locked -p pell-desktop recheck`.
-6. [WindowSessions::session_end_blocker](../crates/views/src/window.rs)
-   checks documents only. The interface owns composition, pending paste,
-   unfinished table cell input and unsaved panel settings. Nothing calls this
-   check yet. Run `cargo test -p pell-views --test session_end`.
+6. Follow `WM_QUERYENDSESSION` from the [Windows guard](../crates/platform/windows/src/session.rs)
+   through the [GPUI bridge](../crates/platform/src/session.rs) to
+   [the host decision and pause](../crates/ui/src/close.rs).
+   [WindowSessions::session_end_blocker](../crates/views/src/window.rs)
+   includes input method text on every tab. Check the host for file work,
+   table fields, transfers and settings or style writes. Run
+   `cargo test --locked -p pell-views --test session_end` and
+   `cargo test --locked -p pell-ui --lib session_`. On Windows run
+   `cargo test --locked -p pell-platform --lib session::` and
+   `cargo test --locked --release -p pell-ui --lib session_end_time -- --ignored --nocapture`.
+   Real sign-out has not been verified yet. A critical shutdown, forced
+   termination and a power cut are outside this path.
 
 Check [busy retry](../crates/views/tests/save_busy.rs) and
 [close](../crates/views/tests/close.rs).

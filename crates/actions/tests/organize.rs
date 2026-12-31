@@ -390,3 +390,268 @@ fn relocation_requires_the_same_pick_and_a_real_listed_child() -> std::io::Resul
     assert!(!path.join("folder/a.md").try_exists()?);
     Ok(())
 }
+
+mod permanent {
+    use pell_actions::{
+        OpenId,
+        browse::{
+            EntryKind,
+            organize::{AffectedTab, Impact, Reason, permanent::*},
+        },
+    };
+
+    fn snapshot() -> Evidence {
+        let tabs = [false, true]
+            .into_iter()
+            .map(|other_window| Tab {
+                row: AffectedTab {
+                    id: OpenId::new(),
+                    label: "a.md".into(),
+                    location: "notes".into(),
+                    other_window,
+                    state: Impact {
+                        open: true,
+                        ..Impact::default()
+                    },
+                },
+                saved_version: Some(7),
+            })
+            .collect();
+        Evidence {
+            selection: vec![File {
+                object: 1,
+                parent: 2,
+                name: "a.md".into(),
+                kind: EntryKind::File,
+                size: 3,
+                modified_ns: 4,
+                changed_ns: 5,
+                links: 1,
+                version: 7,
+            }],
+            generation: 6,
+            tabs,
+            additional: Impact::default(),
+        }
+    }
+
+    #[derive(Default)]
+    struct Host {
+        question: Option<Decision>,
+        approval: Option<Approval>,
+        calls: usize,
+    }
+
+    impl Host {
+        fn ask(&mut self, current: &Evidence) -> Result<DecisionId, Reason> {
+            self.dismiss();
+            let question = Decision::prepare(current.clone())?;
+            assert_eq!(question.evidence(), current);
+            let id = question.id();
+            self.question = Some(question);
+            Ok(id)
+        }
+
+        fn dismiss(&mut self) {
+            self.question = None;
+            self.approval = None;
+        }
+
+        fn accept(&mut self, id: DecisionId, current: &Evidence) -> Result<(), Reason> {
+            let question = self.question.take().ok_or(Reason::Stale)?;
+            self.approval = Some(question.approve(id, current)?);
+            Ok(())
+        }
+
+        fn commit(
+            &mut self,
+            current: &Evidence,
+            check: impl FnOnce() -> Result<(), Reason>,
+            result: Result<(), Failure>,
+        ) -> Result<Outcome, Reason> {
+            let approval = self.approval.take().ok_or(Reason::ApprovalRequired)?;
+            let plan = approval.consume(current, check)?;
+            assert_eq!(plan.evidence(), current);
+            Ok(self.record(plan, result))
+        }
+
+        fn record(&mut self, plan: ConsumedPlan, result: Result<(), Failure>) -> Outcome {
+            self.calls += 1;
+            plan.finish(result)
+        }
+
+        fn no_entry(&mut self, current: &Evidence, calls: usize) {
+            assert_eq!(
+                self.commit(current, || panic!("no approval"), Ok(())),
+                Err(Reason::ApprovalRequired)
+            );
+            assert_eq!(self.calls, calls);
+        }
+    }
+
+    #[test]
+    fn only_one_regular_single_link_file_with_complete_clean_impact_can_be_asked_about() {
+        let mut host = Host::default();
+        let mut reject = |change: fn(&mut Evidence)| {
+            let mut current = snapshot();
+            change(&mut current);
+            assert!(host.ask(&current).is_err());
+            assert!(host.question.is_none());
+            host.no_entry(&current, 0);
+        };
+        reject(|e| e.selection.clear());
+        reject(|e| e.selection.push(e.selection[0].clone()));
+        reject(|e| e.selection[0].kind = EntryKind::Folder);
+        reject(|e| e.selection[0].kind = EntryKind::Link);
+        reject(|e| e.selection[0].kind = EntryKind::Unavailable);
+        reject(|e| e.selection[0].links = 0);
+        reject(|e| e.selection[0].links = 2);
+        reject(|e| e.selection[0].name = "../a.md".into());
+        reject(|e| e.tabs[1].row.id = e.tabs[0].row.id);
+        reject(|e| e.tabs[1].saved_version = None);
+        reject(|e| e.tabs[1].saved_version = Some(8));
+        reject(|e| e.tabs[1].row.state.open = false);
+        reject(|e| e.tabs[1].row.state.dirty = true);
+        reject(|e| e.tabs[1].row.state.busy = true);
+        reject(|e| e.tabs[1].row.state.incomplete = true);
+        reject(|e| e.tabs[1].row.state.unresolved = true);
+        reject(|e| e.additional.open = true);
+        reject(|e| e.additional.dirty = true);
+        reject(|e| e.additional.busy = true);
+        reject(|e| e.additional.incomplete = true);
+        reject(|e| e.additional.unresolved = true);
+    }
+
+    #[test]
+    fn each_changed_fact_spends_the_question_or_approval_before_any_extra_check() {
+        let current = snapshot();
+        let changed = |change: fn(&mut Evidence)| {
+            let mut other = current.clone();
+            change(&mut other);
+            let mut host = Host::default();
+            let id = host.ask(&current).expect("question");
+            assert_eq!(host.accept(id, &other), Err(Reason::Stale));
+            assert_eq!(host.accept(id, &current), Err(Reason::Stale));
+            host.no_entry(&current, 0);
+
+            let fresh = host.ask(&current).expect("new question");
+            host.accept(fresh, &current).expect("accept");
+            assert_eq!(
+                host.commit(&other, || panic!("policy must reject"), Ok(())),
+                Err(Reason::Stale)
+            );
+            host.no_entry(&current, 0);
+        };
+        changed(|e| e.selection.clear());
+        changed(|e| e.selection[0].object += 1);
+        changed(|e| e.selection[0].parent += 1);
+        changed(|e| e.selection[0].name = "A.md".into());
+        changed(|e| e.selection[0].kind = EntryKind::Folder);
+        changed(|e| e.selection[0].size += 1);
+        changed(|e| e.selection[0].modified_ns += 1);
+        changed(|e| e.selection[0].changed_ns += 1);
+        changed(|e| e.selection[0].links += 1);
+        changed(|e| e.selection[0].version += 1);
+        changed(|e| e.generation += 1);
+        changed(|e| e.tabs.truncate(1));
+        changed(|e| e.tabs[1].saved_version = Some(8));
+        changed(|e| e.tabs[1].row.id = OpenId::new());
+        changed(|e| e.tabs[1].row.label.push('x'));
+        changed(|e| e.tabs[1].row.location.push('x'));
+        changed(|e| e.tabs[1].row.other_window = false);
+        changed(|e| e.tabs[1].row.state.open = false);
+        changed(|e| e.tabs[1].row.state.busy = true);
+        changed(|e| e.tabs[1].row.state.dirty = true);
+        changed(|e| e.tabs[1].row.state.incomplete = true);
+        changed(|e| e.tabs[1].row.state.unresolved = true);
+        changed(|e| e.additional.open = true);
+        changed(|e| e.additional.dirty = true);
+        changed(|e| e.additional.busy = true);
+        changed(|e| e.additional.incomplete = true);
+        changed(|e| e.additional.unresolved = true);
+    }
+
+    #[test]
+    fn foreign_and_replaced_answers_and_failed_checks_leave_no_authority() {
+        let current = snapshot();
+        let mut host = Host::default();
+        let foreign = Host::default().ask(&current).expect("other host");
+        let replaced = host.ask(&current).expect("old question");
+        for wrong in [replaced, foreign] {
+            let id = host.ask(&current).expect("replacement");
+            assert_ne!(id, wrong);
+            assert_eq!(host.accept(wrong, &current), Err(Reason::Stale));
+            assert_eq!(host.accept(id, &current), Err(Reason::Stale));
+            host.no_entry(&current, 0);
+        }
+        let id = host.ask(&current).expect("new question");
+        host.accept(id, &current).expect("approve");
+        assert_eq!(
+            host.commit(&current, || Err(Reason::Denied), Ok(())),
+            Err(Reason::Denied)
+        );
+        assert_eq!(host.accept(id, &current), Err(Reason::Stale));
+        host.no_entry(&current, 0);
+    }
+
+    #[test]
+    fn dismissal_or_supersession_discards_even_an_unspent_approval() {
+        let current = snapshot();
+        let mut host = Host::default();
+        // These native exits all mean disposal. No UI events are generated.
+        for exit in [
+            "cancel",
+            "escape",
+            "popup close",
+            "window close",
+            "quit",
+            "drop",
+            "replace",
+        ] {
+            for approved in [false, true] {
+                let id = host.ask(&current).expect("question");
+                if approved {
+                    host.accept(id, &current).expect("approve");
+                }
+                match exit {
+                    "replace" => {
+                        let fresh = host.ask(&current).expect("replacement");
+                        assert_ne!(fresh, id);
+                    }
+                    "drop" => {
+                        drop(host.question.take());
+                        drop(host.approval.take());
+                    }
+                    _ => host.dismiss(),
+                }
+                assert_eq!(host.accept(id, &current), Err(Reason::Stale), "{exit}");
+                host.no_entry(&current, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn count_entry_once_even_when_the_result_is_lost_or_verified_unchanged() {
+        for (result, expected) in [
+            (Err(Failure::VerifiedUnchanged), Outcome::RefusedUnchanged),
+            (Err(Failure::Unverified), Outcome::Unknown),
+            (Ok(()), Outcome::Done),
+        ] {
+            for open in [true, false] {
+                let mut current = snapshot();
+                if !open {
+                    current.tabs.clear();
+                }
+                let mut host = Host::default();
+                let id = host.ask(&current).expect("eligible");
+                host.no_entry(&current, 0);
+                host.accept(id, &current).expect("approve");
+                assert_eq!(host.accept(id, &current), Err(Reason::Stale));
+                assert_eq!(host.calls, 0);
+                assert_eq!(host.commit(&current, || Ok(()), result), Ok(expected));
+                assert_eq!(host.accept(id, &current), Err(Reason::Stale));
+                host.no_entry(&current, 1);
+            }
+        }
+    }
+}

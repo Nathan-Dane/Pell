@@ -3721,6 +3721,7 @@ dependencies = [
 name = "pell-platform"
 version = "0.0.1"
 dependencies = [
+ "futures-lite",
  "gpui",
  "gpui_platform",
  "objc2-app-kit 0.3.2",

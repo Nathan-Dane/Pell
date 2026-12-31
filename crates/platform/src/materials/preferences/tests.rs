@@ -8,7 +8,7 @@ fn sample(window: &Applied, reading: Preferences) -> bool {
     })
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 #[test]
 fn unsupported_hosts_leave_all_caret_preferences_unknown() {
     let host = WindowMaterials {};
@@ -191,4 +191,110 @@ fn windows_cycle_changes_redraw_each_live_window_and_stop_after_drop() {
     assert!(!sample_if_live(&a, |_| panic!("read after teardown")));
     assert!(sample_if_live(&b, |window| window
         .update_preferences(Preferences::windows(0, Some(false)))));
+}
+
+#[test]
+fn linux_unknown_then_full_cycle_and_zero_cutoff_preserve_blink_choice() {
+    use linux::{LinuxMotion, Reading, Setting::*};
+
+    let mut motion = LinuxMotion::default();
+    let window = Applied::default();
+    let mut update = |key, value| {
+        let mut reading = Reading::default();
+        assert!(reading.record("org.gnome.desktop.interface", key, value));
+        window.update_preferences(reading.sample(&mut motion))
+    };
+    assert!(window.preferences.get() == Preferences::default());
+    assert!(update("cursor-blink-time", Integer(1200)));
+    let timing = window.preferences.get();
+    assert_eq!(timing.cycle, Some(Duration::from_millis(1200)));
+    assert_eq!(timing.enabled(), None);
+    assert_eq!(timing.timeout, None);
+    assert_eq!(timing.reduce_motion, None);
+    assert!(update("cursor-blink", Boolean(false)));
+    assert!(update("cursor-blink-timeout", Integer(0)));
+    assert!(!update("cursor-blink", Boolean(true)));
+    assert_eq!(window.preferences.get().enabled(), Some(false));
+    assert!(update("cursor-blink-timeout", Integer(4)));
+    let current = window.preferences.get();
+    assert_eq!(current.enabled(), Some(true));
+    assert_eq!(current.timeout, Some(Duration::from_secs(4)));
+    assert_eq!(current.cycle, timing.cycle);
+}
+
+#[test]
+fn linux_rejects_wrong_namespace_type_range_and_unit_without_erasing_good_values() {
+    use linux::{LinuxMotion, Reading, Setting::*};
+
+    let gnome = "org.gnome.desktop.interface";
+    let portal = "org.freedesktop.appearance";
+    let mut reading = Reading::default();
+    assert!(reading.record(gnome, "cursor-blink", Boolean(false)));
+    assert!(reading.record(gnome, "cursor-blink-time", Integer(900)));
+    assert!(reading.record(gnome, "cursor-blink-timeout", Integer(6)));
+    assert!(reading.record(portal, "reduced-motion", Unsigned(1)));
+    for (namespace, key, value) in [
+        (portal, "cursor-blink", Boolean(true)),
+        (gnome, "cursor-blink", Integer(1)),
+        (gnome, "cursor-blink-time", Integer(0)),
+        (gnome, "cursor-blink-time", Integer(-1)),
+        (gnome, "cursor-blink-timeout", Integer(-1)),
+        (gnome, "cursor-blink-timeout", Boolean(false)),
+        (gnome, "enable-animations", Unsigned(1)),
+        (gnome, "reduced-motion", Unsigned(0)),
+        (portal, "reduced-motion", Unsigned(2)),
+        (portal, "reduced-motion", Boolean(false)),
+        (portal, "color-scheme", Unsigned(0)),
+    ] {
+        assert!(!reading.record(namespace, key, value));
+    }
+    let mut motion = LinuxMotion::default();
+    let window = Applied::default();
+    assert!(window.update_preferences(reading.sample(&mut motion)));
+    assert!(!window.update_preferences(Reading::default().sample(&mut motion)));
+    let current = window.preferences.get();
+    assert_eq!(current.enabled(), Some(false));
+    assert_eq!(current.cycle, Some(Duration::from_millis(900)));
+    assert_eq!(current.timeout, Some(Duration::from_secs(6)));
+    assert_eq!(current.reduce_motion, Some(true));
+}
+
+#[test]
+fn linux_motion_sources_survive_partial_changes_and_only_redraw_live_windows() {
+    use linux::{LinuxMotion, Reading, Setting::*};
+
+    let first = Rc::new(Applied::default());
+    let second = Rc::new(Applied::default());
+    let mut windows = [
+        (Rc::downgrade(&first), LinuxMotion::default()),
+        (Rc::downgrade(&second), LinuxMotion::default()),
+    ];
+    let gnome = "org.gnome.desktop.interface";
+    let portal = "org.freedesktop.appearance";
+    for (namespace, key, value, reduced, redraw) in [
+        (gnome, "enable-animations", Boolean(false), true, true),
+        (portal, "reduced-motion", Unsigned(0), true, false),
+        (portal, "reduced-motion", Unsigned(1), true, false),
+        (gnome, "enable-animations", Boolean(true), true, false),
+        (portal, "reduced-motion", Unsigned(0), false, true),
+        (portal, "reduced-motion", Unsigned(0), false, false),
+    ] {
+        let mut change = Reading::default();
+        assert!(change.record(namespace, key, value));
+        for (state, motion) in &mut windows {
+            let changed = sample_if_live(state, |window| {
+                let changed = window.update_preferences(change.sample(motion));
+                assert_eq!(window.preferences.get().reduce_motion, Some(reduced));
+                changed
+            });
+            assert_eq!(changed, redraw);
+        }
+    }
+    drop(first);
+    assert!(!sample_if_live(&windows[0].0, |_| panic!("late signal")));
+    let mut change = Reading::default();
+    assert!(change.record(portal, "reduced-motion", Unsigned(1)));
+    let (state, motion) = &mut windows[1];
+    assert!(sample_if_live(state, |window| window
+        .update_preferences(change.sample(motion))));
 }

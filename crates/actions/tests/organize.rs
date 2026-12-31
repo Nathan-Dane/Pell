@@ -80,23 +80,17 @@ fn trash_checks_the_entire_impact_even_after_native_intent() {
             );
         }
     }
-    assert_eq!(
-        trash.review(Origin::Native, Preview::Ready, clean),
-        Ok(Review::None)
-    );
-    assert_eq!(
-        trash.review(Origin::Client, Preview::Ready, clean),
-        Ok(Review::Trash)
-    );
     let open = Impact {
         open: true,
         ..clean
     };
     for origin in [Origin::Client, Origin::Native] {
-        assert_eq!(
-            trash.review(origin, Preview::Ready, open),
-            Ok(Review::Trash)
-        );
+        for impact in [clean, open] {
+            assert_eq!(
+                trash.review(origin, Preview::Ready, impact),
+                Ok(Review::Trash)
+            );
+        }
         for (impact, reason) in [
             (
                 Impact {
@@ -192,6 +186,7 @@ fn a_foreign_answer_or_revoked_grant_cannot_consume_a_live_review() {
 #[test]
 fn stale_reviews_never_dispatch_and_lost_receipts_never_repeat() {
     use pell_actions::browse::organize::{Outcome, ReviewHost};
+    let stale = Outcome::Refused(Reason::Stale);
     let mut host = ReviewHost::default();
     for change in [false, true] {
         let id = host.prepare(Review::Trash).expect("fresh plan");
@@ -201,23 +196,59 @@ fn stale_reviews_never_dispatch_and_lost_receipts_never_repeat() {
         } else {
             host.expire_approval(id);
         }
+        assert_eq!(host.commit(id, Outcome::Applied), stale);
+        assert_eq!(host.approve(id), Err(Reason::Stale));
+        assert_eq!(host.commit(id, Outcome::Applied), stale);
+        assert_eq!(host.calls(), 0);
+    }
+    assert_eq!(host.effects(), 0);
+
+    for (outcome, effects) in [
+        (Outcome::FailedBeforeEffect(Reason::NoTrash), 0),
+        (Outcome::OutcomeUnknown, 1),
+        (Outcome::AppliedWithWarning(Reason::RefreshFailed), 1),
+    ] {
+        let mut host = ReviewHost::default();
+        let id = host.prepare(Review::Trash).expect("fresh plan");
+        host.approve(id).expect("person accepts");
+        assert_eq!(host.commit(id, outcome), outcome);
+        assert_eq!(host.calls(), 1);
+        assert_eq!(host.commit(id, Outcome::Applied), stale);
+        assert_eq!(host.calls(), 1);
+        assert_eq!(host.effects(), effects);
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn only_the_current_trash_approval_dispatches_once() {
+    use pell_actions::browse::organize::{Outcome, ReviewHost};
+    let trash = Operation::Trash { entry: 1 };
+    for origin in [Origin::Client, Origin::Native] {
+        let review = trash
+            .review(origin, Preview::Ready, Impact::default())
+            .expect("eligible");
+        let mut host = ReviewHost::default();
+        let id = host.prepare(review).expect("fresh plan");
+        let mut other = ReviewHost::default();
+        let foreign = other.prepare(review).expect("another plan");
+        assert_eq!(host.approve(foreign), Err(Reason::Stale));
+        assert_eq!(
+            host.commit(id, Outcome::Applied),
+            Outcome::Refused(Reason::ApprovalRequired)
+        );
+        assert_eq!(host.calls(), 0);
+        host.approve(id).expect("person accepts");
+        assert_eq!(host.approve(id), Err(Reason::Stale));
+        assert_eq!(host.calls(), 0);
+        assert_eq!(host.commit(id, Outcome::Applied), Outcome::Applied);
         assert_eq!(
             host.commit(id, Outcome::Applied),
             Outcome::Refused(Reason::Stale)
         );
+        assert_eq!(host.calls(), 1);
+        assert_eq!(host.effects(), 1);
     }
-    assert_eq!(host.effects(), 0);
-    let id = host.prepare(Review::Trash).expect("fresh plan");
-    host.approve(id).expect("fresh plan");
-    assert_eq!(
-        host.commit(id, Outcome::OutcomeUnknown),
-        Outcome::OutcomeUnknown
-    );
-    assert_eq!(
-        host.commit(id, Outcome::Applied),
-        Outcome::Refused(Reason::Stale)
-    );
-    assert_eq!(host.effects(), 1);
 }
 
 #[test]
@@ -283,23 +314,44 @@ fn blocked_rows_cannot_approve_or_route_a_new_question() {
 }
 
 #[test]
-fn closed_trash_needs_person_approval_only_for_the_client() {
+fn closed_trash_needs_fresh_person_approval_for_both_origins() {
     use pell_actions::browse::organize::{ImpactId, TrashDecision, TrashImpact};
-    let impact = || TrashImpact::new(1, Vec::new(), Impact::default());
+    let impact = |generation| TrashImpact::new(generation, Vec::new(), Impact::default());
     for origin in [Origin::Client, Origin::Native] {
-        let decision = TrashDecision::prepare(42, impact(), origin).expect("review");
-        let ImpactId::Review(plan) = decision.list().id() else {
-            panic!("unblocked")
+        let calls = std::cell::Cell::new(0);
+        let prepare = || {
+            let plan = || calls.set(calls.get() + 1);
+            let decision = TrashDecision::prepare(plan, impact(1), origin).expect("review");
+            assert!(decision.needs_confirmation());
+            let ImpactId::Review(id) = decision.list().id() else {
+                panic!("unblocked")
+            };
+            (decision, id)
         };
-        let result = decision.consume(plan, &impact(), |_| Ok(()));
-        assert_eq!(
-            result,
-            if origin == Origin::Native {
-                Ok(42)
-            } else {
-                Err(Reason::ApprovalRequired)
-            }
-        );
+        let (mut changed, id) = prepare();
+        assert_eq!(changed.approve(id, &impact(2)), Err(Reason::Stale));
+        assert!(matches!(
+            changed.consume(id, &impact(1), |_| panic!("unapproved")),
+            Err(Reason::ApprovalRequired)
+        ));
+        assert_eq!(calls.get(), 0);
+
+        let old = {
+            let (mut cancelled, id) = prepare();
+            cancelled.approve(id, &impact(1)).expect("person accepts");
+            id
+        };
+        assert_eq!(calls.get(), 0);
+
+        let (mut decision, fresh) = prepare();
+        assert_ne!(old, fresh);
+        assert_eq!(decision.approve(old, &impact(1)), Err(Reason::Stale));
+        decision.approve(fresh, &impact(1)).expect("person accepts");
+        let dispatch = decision
+            .consume(fresh, &impact(1), |_| Ok(()))
+            .expect("approved plan");
+        dispatch();
+        assert_eq!(calls.get(), 1);
     }
 }
 

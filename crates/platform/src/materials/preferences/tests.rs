@@ -8,7 +8,7 @@ fn sample(window: &Applied, reading: Preferences) -> bool {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 #[test]
 fn unsupported_hosts_leave_all_caret_preferences_unknown() {
     let host = WindowMaterials {};
@@ -128,4 +128,67 @@ fn each_live_window_redraws_once_per_change_and_queued_reads_stop_at_teardown() 
             ..Default::default()
         }
     )));
+}
+
+#[test]
+fn windows_inversion_intervals_double_without_overflow_or_timeout() {
+    for (ms, cycle) in [(1, 2), (530, 1060), (u32::MAX - 1, 8_589_934_588)] {
+        let reading = Preferences::windows(ms, None);
+        assert_eq!(reading.enabled(), Some(true));
+        assert_eq!(reading.cycle, Some(Duration::from_millis(cycle)));
+        assert_eq!(reading.timeout, None);
+        assert_eq!(reading.reduce_motion, None);
+    }
+    for (ms, enabled) in [(0, None), (u32::MAX, Some(false))] {
+        let reading = Preferences::windows(ms, Some(false));
+        assert_eq!(reading.enabled(), enabled);
+        assert_eq!(reading.cycle, None);
+        assert_eq!(reading.timeout, None);
+        assert_eq!(reading.reduce_motion, Some(true));
+    }
+}
+
+#[test]
+fn windows_failed_queries_preserve_independent_signals_across_disable_and_reenable() {
+    let window = Applied::default();
+    let update = |ms, animation| window.update_preferences(Preferences::windows(ms, animation));
+    assert!(!update(0, None));
+    assert!(update(500, Some(true)));
+    assert!(!update(0, None));
+    assert!(update(0, Some(false)));
+    let current = window.preferences.get();
+    assert_eq!(current.enabled(), Some(true));
+    assert_eq!(current.cycle, Some(Duration::from_secs(1)));
+    assert_eq!(current.reduce_motion, Some(true));
+
+    assert!(update(u32::MAX, None));
+    assert!(!update(0, None));
+    assert_eq!(window.preferences.get().enabled(), Some(false));
+    assert_eq!(window.preferences.get().reduce_motion, Some(true));
+    assert!(update(0, Some(true)));
+    assert_eq!(window.preferences.get().enabled(), Some(false));
+    assert!(update(300, None));
+    let current = window.preferences.get();
+    assert_eq!(current.enabled(), Some(true));
+    assert_eq!(current.cycle, Some(Duration::from_millis(600)));
+    assert_eq!(current.reduce_motion, Some(false));
+}
+
+#[test]
+fn windows_cycle_changes_redraw_each_live_window_and_stop_after_drop() {
+    let first = Rc::new(Applied::default());
+    let second = Rc::new(Applied::default());
+    let a = Rc::downgrade(&first);
+    let b = Rc::downgrade(&second);
+    for ms in [500, 300] {
+        let read = |window: &Applied| window.update_preferences(Preferences::windows(ms, None));
+        for state in [&a, &b] {
+            assert!(sample_if_live(state, read));
+            assert!(!sample_if_live(state, read));
+        }
+    }
+    drop(first);
+    assert!(!sample_if_live(&a, |_| panic!("read after teardown")));
+    assert!(sample_if_live(&b, |window| window
+        .update_preferences(Preferences::windows(0, Some(false)))));
 }

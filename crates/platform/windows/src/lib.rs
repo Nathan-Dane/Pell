@@ -1,5 +1,12 @@
-//! Windows caption and startup dialog boundaries.
+//! Windows caption, startup dialog and accessibility boundaries.
 //! Caption arguments cross by value. Zero leaves the native frame in charge.
+#[cfg(windows)]
+mod session;
+#[cfg(windows)]
+pub use session::{
+    SessionAnswer, SessionHost, SessionInstallError, clear_session_reason, install_session_guard,
+};
+
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct Metrics {
@@ -104,4 +111,52 @@ fn startup_dialog_passes_complete_utf16_once_and_checks_display() {
     for (title, message) in [("A\0B", "C"), ("A", "B\0C")] {
         assert!(!show_with(title, message, |_, _| panic!("invalid text")));
     }
+}
+
+/// Raw inversion interval in milliseconds, including the zero and INFINITE sentinels.
+#[cfg(windows)]
+pub fn caret_blink_time() -> u32 {
+    #[expect(
+        unsafe_code,
+        reason = "GetCaretBlinkTime takes no arguments and returns a scalar without retaining state"
+    )]
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime()
+    }
+}
+
+/// A failed query says nothing about whether animations are enabled.
+#[cfg(windows)]
+pub fn client_area_animation() -> Option<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+
+    let mut enabled: windows_sys::core::BOOL = 0;
+    #[expect(
+        unsafe_code,
+        reason = "SPI_GETCLIENTAREAANIMATION synchronously writes one BOOL into the live output slot"
+    )]
+    let success = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            std::ptr::from_mut(&mut enabled).cast(),
+            0,
+        )
+    };
+    animation_result(success, enabled)
+}
+
+#[cfg(any(windows, test))]
+fn animation_result(success: i32, enabled: i32) -> Option<bool> {
+    (success != 0).then_some(enabled != 0)
+}
+
+#[test]
+fn client_animation_requires_success_and_accepts_nonzero_bool() {
+    assert_eq!(animation_result(0, 0), None);
+    assert_eq!(animation_result(0, 1), None);
+    assert_eq!(animation_result(1, 0), Some(false));
+    assert_eq!(animation_result(-1, -1), Some(true));
 }

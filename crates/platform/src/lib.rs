@@ -1,5 +1,7 @@
 //! Shared native window lifecycle for the desktop and component gallery.
 mod accessibility;
+#[cfg(target_os = "linux")]
+mod linux_files;
 mod materials;
 mod quit;
 #[cfg(all(target_os = "macos", feature = "native-checks"))]
@@ -10,6 +12,8 @@ pub use pell_appkit::test_quit_refused;
 pub use quit::mac::send_test_quit;
 pub use quit::{CloseOrigin, CloseProgress, QuitHost};
 mod urls;
+#[cfg(target_os = "linux")]
+pub use linux_files::{RevealOutcome, RevealTarget, reveal_in_file_manager};
 pub use materials::{MaterialCapabilities, WindowMaterials, increased_contrast, reduced_motion};
 #[cfg(windows)]
 pub use pell_windows_caption::show_startup_error;

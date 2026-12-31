@@ -5,7 +5,7 @@ use gpui::WindowBackgroundAppearance;
 use gpui::{App, Window};
 
 mod preferences;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 use preferences::Preferences;
 
 #[cfg(target_os = "macos")]
@@ -67,20 +67,33 @@ pub fn reduced_motion() -> bool {
 }
 
 /// What one window last applied.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Default)]
 struct Applied {
     /// Whether this window may ever blur.
+    #[cfg(any(target_os = "macos", test))]
     translucent: bool,
+    #[cfg(any(target_os = "macos", test))]
     force_opaque: std::cell::Cell<bool>,
+    #[cfg(any(target_os = "macos", test))]
     capabilities: std::cell::Cell<MaterialCapabilities>,
+    #[cfg(any(target_os = "macos", test))]
     increased_contrast: std::cell::Cell<bool>,
+    #[cfg(any(target_os = "macos", test))]
     reduced_transparency: std::cell::Cell<bool>,
     preferences: std::cell::Cell<Preferences>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 impl Applied {
+    fn update_preferences(&self, sample: Preferences) -> bool {
+        let previous = self.preferences.get();
+        let next = previous.merge(sample);
+        self.preferences.set(next);
+        next.changed_from(previous)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
     /// Whether the window needs another frame. Contrast and motion changes
     /// also redraw windows that are already opaque.
     fn update(
@@ -92,12 +105,11 @@ impl Applied {
     ) -> bool {
         self.reduced_transparency.set(reduce_transparency);
         let contrast = self.increased_contrast.replace(increase_contrast) != increase_contrast;
-        let previous = self.preferences.get();
-        let next = previous.merge(sample);
-        self.preferences.set(next);
-        self.apply_surfaces(set_mode) || contrast || next.changed_from(previous)
+        let preferences = self.update_preferences(sample);
+        self.apply_surfaces(set_mode) || contrast || preferences
     }
 
+    #[cfg(any(target_os = "macos", test))]
     fn apply_surfaces(&self, set_mode: impl FnOnce(WindowBackgroundAppearance)) -> bool {
         let next = if self.translucent && !self.force_opaque.get() {
             MaterialCapabilities::macos(
@@ -113,23 +125,26 @@ impl Applied {
 
 /// Keep on the window root. Dropping the root cancels preference monitoring.
 pub struct WindowMaterials {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     current: std::rc::Rc<Applied>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     _monitor: gpui::Task<()>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     _activation: gpui::Subscription,
 }
 
 impl WindowMaterials {
     /// Attach once during construction, before the first frame. A window that is
     /// not `translucent` stays opaque and still follows contrast and motion settings.
-    #[cfg(target_os = "macos")]
-    pub fn new<T: 'static>(translucent: bool, window: &mut Window, cx: &gpui::Context<T>) -> Self {
+    #[cfg(any(target_os = "macos", windows))]
+    pub fn new<T: 'static>(_translucent: bool, window: &mut Window, cx: &gpui::Context<T>) -> Self {
         use std::{rc::Rc, time::Duration};
 
+        #[cfg(windows)]
+        let current = Rc::new(Applied::default());
+        #[cfg(target_os = "macos")]
         let current = Rc::new(Applied {
-            translucent,
+            translucent: _translucent,
             ..Applied::default()
         });
         apply(window, &current);
@@ -157,7 +172,7 @@ impl WindowMaterials {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub fn new(_translucent: bool, _window: &Window, _cx: &App) -> Self {
         Self {}
     }
@@ -198,23 +213,31 @@ impl WindowMaterials {
 
 // A busy GPUI app borrow can fail a window update. Only the owning task's
 // cancellation ends observation; every attempt waits for its own timer.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 async fn observe_preferences<E>(mut tick: impl AsyncFnMut() -> Result<(), E>) {
     loop {
         let _ = tick().await;
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn sample_if_live(state: &std::rc::Weak<Applied>, sample: impl FnOnce(&Applied) -> bool) -> bool {
     state.upgrade().is_some_and(|current| sample(&current))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn refresh(window: &mut Window, state: &std::rc::Weak<Applied>) {
     if sample_if_live(state, |current| apply(window, current)) {
         window.refresh();
     }
+}
+
+#[cfg(windows)]
+fn apply(_window: &Window, applied: &Applied) -> bool {
+    applied.update_preferences(Preferences::windows(
+        pell_windows_caption::caret_blink_time(),
+        pell_windows_caption::client_area_animation(),
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -273,7 +296,14 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn only_macos_offers_window_or_local_blur() {
+        #[cfg(not(windows))]
         let materials = WindowMaterials {};
+        #[cfg(windows)]
+        let materials = WindowMaterials {
+            current: Default::default(),
+            _monitor: gpui::Task::ready(()),
+            _activation: gpui::Subscription::new(|| {}),
+        };
         assert_eq!(materials.capabilities(), MaterialCapabilities::default());
         assert!(!increased_contrast());
         assert!(!reduced_motion());

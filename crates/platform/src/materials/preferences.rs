@@ -12,6 +12,21 @@ pub(super) struct Preferences {
 }
 
 impl Preferences {
+    #[cfg(any(windows, test))]
+    pub(super) fn windows(inversion_ms: u32, client_animation: Option<bool>) -> Self {
+        let (blink, cycle) = match inversion_ms {
+            0 => (None, None),
+            u32::MAX => (Some(false), None), // INFINITE
+            ms => (Some(true), Some(Duration::from_millis(u64::from(ms) * 2))),
+        };
+        Self {
+            blink,
+            cycle,
+            timeout: None,
+            reduce_motion: client_animation.map(|enabled| !enabled),
+        }
+    }
+
     #[cfg(any(target_os = "macos", test))]
     pub(super) fn macos(reduce_motion: bool, non_blinking: Option<bool>) -> Self {
         Self {
@@ -21,7 +36,7 @@ impl Preferences {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     pub(super) fn merge(self, sample: Self) -> Self {
         Self {
             blink: sample.blink.or(self.blink),
@@ -31,7 +46,7 @@ impl Preferences {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     pub(super) fn changed_from(self, previous: Self) -> bool {
         self.enabled() != previous.enabled()
             || self.cycle != previous.cycle
@@ -50,11 +65,11 @@ impl Preferences {
 
 impl WindowMaterials {
     fn preferences(&self) -> Preferences {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             self.current.preferences.get()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             Preferences::default()
         }

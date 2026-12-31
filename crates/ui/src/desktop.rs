@@ -40,6 +40,7 @@ use std::{
 use tab_list::Section;
 
 mod details;
+mod find;
 mod outline;
 mod overview;
 mod reorder;
@@ -94,6 +95,7 @@ pub(super) struct Tabs {
     focus: HashMap<OpenId, FocusHandle>,
     gesture: reorder::Gesture,
     scans: outline::Scans,
+    find: find::State,
     /// Where the last moved tab went, for screen readers.
     moved: Option<gpui::SharedString>,
     #[cfg(target_os = "macos")]
@@ -199,6 +201,8 @@ impl Host {
         }
         self.file_failure = None;
         self.file_notice.mounted(&self.sessions, reason);
+        self.tabs.find.rescan(&self.sessions);
+        self.drive_find(cx);
         self.remember_current();
         self.recheck_file(cx);
         self.focus_screen(window, cx);
@@ -350,6 +354,7 @@ impl Host {
         self.end_input(window, cx);
         match self.sessions.finish_close() {
             CloseStep::Window => {
+                self.tabs.find.close_window();
                 self.drafts = None;
                 pell_platform::close(window);
             }

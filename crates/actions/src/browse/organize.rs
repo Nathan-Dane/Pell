@@ -212,7 +212,7 @@ impl<T> Operation<T> {
     /// decision here cannot authorize disk access or stand in for consent.
     pub fn review(
         &self,
-        origin: Origin,
+        _origin: Origin,
         preview: Preview,
         impact: Impact,
     ) -> Result<Review, Reason> {
@@ -239,10 +239,17 @@ impl<T> Operation<T> {
             Self::Trash { .. } | Self::Duplicate { .. } if impact.incomplete => {
                 Err(Reason::Incomplete)
             }
-            Self::Trash { .. } if impact.open || origin == Origin::Client => Ok(Review::Trash),
+            Self::Trash { .. } => Ok(Review::Trash),
             Self::Rename { .. } if preview == Preview::ExtensionChange => Ok(Review::Extension),
             Self::Duplicate { .. } if impact.dirty => Ok(Review::SavedBytes),
-            _ => Ok(Review::None),
+            Self::NewFile { .. }
+            | Self::NewFolder { .. }
+            | Self::Rename { .. }
+            | Self::Move { .. }
+            | Self::Duplicate { .. }
+            | Self::Reveal { .. }
+            | Self::CopyPath { .. }
+            | Self::CopyRelativePath { .. } => Ok(Review::None),
         }
     }
 }
@@ -326,6 +333,7 @@ impl<T> ReviewSlot<T> {
 pub struct ReviewHost {
     slot: ReviewSlot<u64>,
     generation: u64,
+    calls: usize,
     effects: usize,
 }
 
@@ -343,6 +351,10 @@ impl ReviewHost {
     pub fn change_impact(&mut self) {
         self.generation += 1;
     }
+    /// Dispatch entries, including calls that fail before any effect.
+    pub fn calls(&self) -> usize {
+        self.calls
+    }
     pub fn effects(&self) -> usize {
         self.effects
     }
@@ -357,6 +369,7 @@ impl ReviewHost {
         }) {
             return Outcome::Refused(reason);
         }
+        self.calls += 1;
         if matches!(
             result,
             Outcome::Applied | Outcome::AppliedWithWarning(_) | Outcome::OutcomeUnknown
@@ -445,30 +458,29 @@ pub struct TrashDecision<T> {
     slot: ReviewSlot<T>,
     id: ImpactId,
     refusal: Option<Reason>,
-    confirmation: bool,
 }
 
 impl<T> TrashDecision<T> {
     pub fn prepare(plan: T, impact: TrashImpact, origin: Origin) -> Result<Self, Reason> {
         let mut slot = ReviewSlot::default();
         let review = Operation::Trash { entry: () }.review(origin, Preview::Ready, impact.state);
-        let id = match review {
-            Ok(required) => ImpactId::Review(slot.prepare(plan, required)?),
-            Err(_) => {
+        let (id, refusal) = match review {
+            Ok(Review::Trash) => (ImpactId::Review(slot.prepare(plan, Review::Trash)?), None),
+            other => {
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 let serial = NEXT
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     .map_err(|_| Reason::Busy)?;
-                ImpactId::Blocked(BlockedId(serial))
+                let reason = other.err().unwrap_or(Reason::Unverified);
+                (ImpactId::Blocked(BlockedId(serial)), Some(reason))
             }
         };
         Ok(Self {
             impact,
             slot,
             id,
-            refusal: review.err(),
-            confirmation: review == Ok(Review::Trash),
+            refusal,
         })
     }
 
@@ -481,7 +493,7 @@ impl<T> TrashDecision<T> {
     }
 
     pub fn needs_confirmation(&self) -> bool {
-        self.confirmation
+        matches!(self.id, ImpactId::Review(_))
     }
 
     /// Check the current host decision before routing a row action. A dialog

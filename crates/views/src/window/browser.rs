@@ -165,6 +165,41 @@ impl MoveGesture {
     }
 }
 
+/// A fresh pointer hit in Files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragHit {
+    /// Folder header or empty list space, even below the picked root.
+    Current,
+    Row(Target),
+}
+
+/// Display identity only. A non-folder row resolves to its container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragReceiver {
+    Current,
+    Folder(RowKey),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragVerdict {
+    /// Only this verdict can highlight the receiver.
+    NoKnownConflict,
+    Unchanged,
+    Refused(Reason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragPreview {
+    /// End the drag.
+    StaleSource,
+    /// Clear feedback and continue tracking the original gesture.
+    StaleHit,
+    Resolved {
+        receiver: DragReceiver,
+        verdict: DragVerdict,
+    },
+}
+
 pub struct MovePinWork {
     gesture: MoveGesture,
     request: MoveRequest,
@@ -1119,6 +1154,43 @@ impl Browser {
         self.visit_id == Some(gesture.visit)
             && gesture.live()
             && self.checked_item(&gesture.source).is_ok()
+    }
+
+    /// Recompute with a fresh hit after every delivery, expansion, scroll,
+    /// filter, refresh, location or pointer change. Loaded names alone cannot
+    /// establish full name or case availability, permission, platform support,
+    /// same-volume placement or tab safety.
+    ///
+    /// Hover expansion separately follows the actual closed folder under the
+    /// pointer, even for refused or unchanged moves. On release hit-test again,
+    /// remap the destination and call `move_request`. Never reuse this preview.
+    pub fn drag_preview(&self, gesture: &MoveGesture, hit: DragHit) -> DragPreview {
+        if !self.accepts_gesture(gesture) {
+            return DragPreview::StaleSource;
+        }
+        let to = match hit {
+            DragHit::Current => Destination::Current,
+            DragHit::Row(target) => match self.drop_destination(&target) {
+                Some(to) => to,
+                None => return DragPreview::StaleHit,
+            },
+        };
+        let receiver = match &to {
+            Destination::Current => DragReceiver::Current,
+            Destination::Entry(folder) => DragReceiver::Folder(folder.key()),
+            Destination::Root | Destination::Folder(_) => return DragPreview::StaleHit,
+        };
+        let verdict = match self.check(&Operation::Move {
+            entry: gesture.source,
+            to,
+        }) {
+            Ok(Preview::Ready) => DragVerdict::NoKnownConflict,
+            Ok(Preview::Unchanged) => DragVerdict::Unchanged,
+            Ok(Preview::ExtensionChange) => DragVerdict::Refused(Reason::Unsupported),
+            Err(Reason::Stale) => return DragPreview::StaleHit,
+            Err(reason) => DragVerdict::Refused(reason),
+        };
+        DragPreview::Resolved { receiver, verdict }
     }
 
     /// Keep the gesture alongside the evidence for the final commit check.

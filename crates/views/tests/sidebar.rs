@@ -2331,3 +2331,144 @@ fn filtered_hover_preserves_the_visible_source_until_the_query_changes() {
         Err(Reason::Stale)
     ));
 }
+
+mod drag_preview {
+    use super::{
+        Browser, EntryKind, FILE, FOLDER, FolderState, Reason, engadin, enter, row, settle, target,
+        toggle,
+    };
+    use pell_views::window::browser::{
+        DragHit::{Current, Row},
+        DragPreview::{Resolved, StaleHit, StaleSource},
+        DragReceiver,
+        DragVerdict::{NoKnownConflict, Refused, Unchanged},
+    };
+
+    #[test]
+    fn current_means_the_displayed_folder_at_any_depth() {
+        fn check(browser: &mut Browser, source: &str, sibling: &str) {
+            let gesture = browser.move_gesture(target(browser, source)).expect("drag");
+            for hit in [Current, Row(target(browser, sibling))] {
+                assert_eq!(
+                    browser.drag_preview(&gesture, hit),
+                    Resolved {
+                        receiver: DragReceiver::Current,
+                        verdict: Unchanged,
+                    }
+                );
+            }
+        }
+
+        let (_, mut browser) = engadin();
+        check(&mut browser, "lake.md", "Huts.csv");
+        enter(&mut browser, "Transport");
+        check(&mut browser, "Route", "Timetable.csv");
+    }
+
+    #[test]
+    fn non_folder_hits_identify_only_the_parent_even_for_a_cycle() {
+        let (disk, mut browser) = engadin();
+        disk.put(
+            &["Transport"],
+            &[
+                ("note", FILE),
+                ("alias", EntryKind::Link),
+                ("unknown", EntryKind::Unavailable),
+            ],
+        );
+        toggle(&mut browser, "Transport");
+        settle(&mut browser);
+        let folder = target(&browser, "Transport");
+        let receiver = DragReceiver::Folder(folder.key());
+        let lake = browser
+            .move_gesture(target(&browser, "lake.md"))
+            .expect("drag");
+        let note = browser
+            .move_gesture(target(&browser, "note"))
+            .expect("drag");
+        let transport = browser.move_gesture(folder).expect("drag");
+        for label in ["note", "alias", "unknown"] {
+            let hit = Row(target(&browser, label));
+            for (gesture, verdict) in [
+                (&lake, NoKnownConflict),
+                (&note, Unchanged),
+                (&transport, Refused(Reason::Cycle)),
+            ] {
+                assert_eq!(
+                    browser.drag_preview(gesture, hit),
+                    Resolved { receiver, verdict }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expansion_and_refresh_recheck_loaded_names_for_the_original_drag() {
+        let (disk, mut browser) = engadin();
+        disk.put(
+            &["Transport"],
+            &[
+                ("lake.md", FILE),
+                ("Route", FOLDER),
+                ("Timetable.csv", FILE),
+            ],
+        );
+        let lake = target(&browser, "lake.md");
+        let gesture = browser.move_gesture(lake).expect("drag");
+        let folder = target(&browser, "Transport");
+        let preview = |browser: &Browser, hit| browser.drag_preview(&gesture, Row(hit));
+        let transport = |verdict| Resolved {
+            receiver: DragReceiver::Folder(folder.key()),
+            verdict,
+        };
+        assert_eq!(preview(&browser, folder), transport(NoKnownConflict));
+        assert_eq!(
+            row(&browser, "Transport").state,
+            Some(FolderState::Unlisted)
+        );
+        assert!(browser.next_work().is_none());
+
+        toggle(&mut browser, "Transport");
+        settle(&mut browser);
+        let file = target(&browser, "Timetable.csv");
+        let route = target(&browser, "Route");
+        for hit in [folder, file] {
+            assert_eq!(preview(&browser, hit), transport(Refused(Reason::Exists)));
+        }
+        assert_eq!(
+            preview(&browser, route),
+            Resolved {
+                receiver: DragReceiver::Folder(route.key()),
+                verdict: NoKnownConflict,
+            }
+        );
+
+        disk.put(&["Transport"], &[("Timetable.csv", FILE)]);
+        assert!(browser.retry(&folder));
+        settle(&mut browser);
+        assert_eq!(preview(&browser, route), StaleHit);
+        assert_eq!(preview(&browser, file), transport(NoKnownConflict));
+        toggle(&mut browser, "Transport");
+        assert_eq!(preview(&browser, file), StaleHit);
+        assert_eq!(preview(&browser, folder), transport(NoKnownConflict));
+
+        browser.refresh();
+        settle(&mut browser);
+        assert_eq!(target(&browser, "lake.md"), lake);
+        assert_eq!(preview(&browser, folder), StaleSource);
+        assert_eq!(preview(&browser, file), StaleSource);
+    }
+
+    #[test]
+    fn a_live_gesture_belongs_to_one_browser() {
+        let (_, mut browser) = engadin();
+        let (_, other) = engadin();
+        let lake = target(&browser, "lake.md");
+        let gesture = browser.move_gesture(lake).expect("drag");
+        assert!(gesture.live());
+        assert_eq!(
+            other.drag_preview(&gesture, Row(target(&other, "Transport"))),
+            StaleSource
+        );
+    }
+}

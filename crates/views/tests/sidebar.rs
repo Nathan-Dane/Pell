@@ -2383,7 +2383,9 @@ mod drag_preview {
         let lake = browser
             .move_gesture(target(&browser, "lake.md"))
             .expect("drag");
-        let note = browser.move_gesture(target(&browser, "note")).expect("drag");
+        let note = browser
+            .move_gesture(target(&browser, "note"))
+            .expect("drag");
         let transport = browser.move_gesture(folder).expect("drag");
         for label in ["note", "alias", "unknown"] {
             let hit = Row(target(&browser, label));
@@ -2405,7 +2407,11 @@ mod drag_preview {
         let (disk, mut browser) = engadin();
         disk.put(
             &["Transport"],
-            &[("lake.md", FILE), ("Route", FOLDER), ("Timetable.csv", FILE)],
+            &[
+                ("lake.md", FILE),
+                ("Route", FOLDER),
+                ("Timetable.csv", FILE),
+            ],
         );
         let lake = target(&browser, "lake.md");
         let gesture = browser.move_gesture(lake).expect("drag");
@@ -2416,7 +2422,10 @@ mod drag_preview {
             verdict,
         };
         assert_eq!(preview(&browser, folder), transport(NoKnownConflict));
-        assert_eq!(row(&browser, "Transport").state, Some(FolderState::Unlisted));
+        assert_eq!(
+            row(&browser, "Transport").state,
+            Some(FolderState::Unlisted)
+        );
         assert!(browser.next_work().is_none());
 
         toggle(&mut browser, "Transport");

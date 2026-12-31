@@ -234,13 +234,24 @@ mod windows {
             &mut self,
             plan: &Duplicate,
             mut progress: impl FnMut(u64, u64) -> bool,
+            create_zone: impl FnOnce(&File) -> io::Result<File>,
         ) -> io::Result<()> {
+            // A moved stage can outlive cleanup. Give it the complete download
+            // mark before exposing any of the source's content.
+            if let Some(zone) = &plan.stamp.zone {
+                let mut stream = create_zone(&self.file)?;
+                stream.write_all(zone)?;
+                self.expected.zone = Some(zone.clone());
+                stream.sync_all()?;
+            }
             let source = plan.source.held_file();
             let len = plan.stamp.len;
             let mut buf = [0; CHUNK];
             loop {
                 let offset = self.expected.len;
-                if !progress(offset, len) {
+                let proceed = progress(offset, len);
+                self.verify(plan.parent())?;
+                if !proceed {
                     return Err(ErrorKind::Interrupted.into());
                 }
                 if offset == len {
@@ -257,12 +268,6 @@ mod windows {
                     self.expected.len += count as u64;
                     left = &left[count..];
                 }
-            }
-            if let Some(zone) = &plan.stamp.zone {
-                let mut stream = metadata::create_zone(&self.file)?;
-                stream.write_all(zone)?;
-                self.expected.zone = Some(zone.clone());
-                stream.sync_all()?;
             }
             Ok(())
         }
@@ -348,13 +353,20 @@ mod windows {
             authorize: impl FnOnce() -> io::Result<()>,
             progress: impl FnMut(u64, u64) -> bool,
         ) -> CreateResult<bool> {
-            self.commit_with(authorize, progress, File::sync_all, File::sync_all)
+            self.commit_with(
+                authorize,
+                progress,
+                metadata::create_zone,
+                File::sync_all,
+                File::sync_all,
+            )
         }
 
         fn commit_with(
             self,
             authorize: impl FnOnce() -> io::Result<()>,
             progress: impl FnMut(u64, u64) -> bool,
+            create_zone: impl FnOnce(&File) -> io::Result<File>,
             flush: impl FnOnce(&File) -> io::Result<()>,
             flush_published: impl FnOnce(&File) -> io::Result<()>,
         ) -> CreateResult<bool> {
@@ -370,7 +382,7 @@ mod windows {
                 stage.verify(parent)?;
                 require(stage.expected.id != self.stamp.id)?;
                 check_access(Ok(&self.stamp.security), Ok(&stage.expected.security))?;
-                stage.fill(&self, progress)?;
+                stage.fill(&self, progress, create_zone)?;
                 flush(&stage.file)?;
                 stage.compare(self.source.held_file())?;
                 stage.verify(parent)?;
@@ -619,9 +631,17 @@ mod windows {
 
         #[test]
         fn renamed_stage_is_left_alone_without_authorization() -> io::Result<()> {
+            move_stage(false)?;
+            move_stage(true)
+        }
+
+        fn move_stage(at_end: bool) -> io::Result<()> {
             fixture(|dir, source| {
+                let mark = b"mark\0\xff";
+                fs::write(dir.join("source:Zone.Identifier"), mark)?;
                 let mut expected = entries(dir)?;
                 let original = fs::read(dir.join("source"))?;
+                let stop = if at_end { original.len() } else { CHUNK };
                 let mut moved = None;
                 let mut authorized = false;
                 let result = plan(source)?.commit(
@@ -630,14 +650,23 @@ mod windows {
                         Ok(())
                     },
                     |offset, _| {
-                        if offset == CHUNK as u64 {
+                        if offset == stop as u64 {
                             let (name, id) = entries(dir)
                                 .expect("during copy")
                                 .into_iter()
                                 .find(|(name, _)| name.to_string_lossy().starts_with(".pell-save-"))
                                 .expect("named stage");
                             fs::rename(dir.join(name), dir.join("moved")).expect("rename stage");
+                            assert_eq!(
+                                fs::read(dir.join("moved:Zone.Identifier")).expect("mark at move"),
+                                mark
+                            );
+                            assert_eq!(
+                                fs::read(dir.join("moved")).expect("bytes at move"),
+                                &original[..stop]
+                            );
                             moved = Some(id);
+                            return !at_end;
                         }
                         true
                     },
@@ -650,6 +679,40 @@ mod windows {
                 expected.insert("moved".into(), moved.expect("stage was moved"));
                 assert_eq!(entries(dir)?, expected);
                 assert_eq!(fs::read(dir.join("source"))?, original);
+                assert_eq!(fs::read(dir.join("source:Zone.Identifier"))?, mark);
+                assert_eq!(fs::read(dir.join("moved:Zone.Identifier"))?, mark);
+                assert_eq!(fs::read(dir.join("moved"))?, &original[..stop]);
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn failed_mark_creation_refuses_before_writing_content() -> io::Result<()> {
+            fixture(|dir, source| {
+                fs::write(dir.join("source:Zone.Identifier"), b"mark")?;
+                let before = entries(dir)?;
+                let mut authorized = false;
+                let mut stage_len = None;
+                let result = plan(source)?.commit_with(
+                    || {
+                        authorized = true;
+                        Ok(())
+                    },
+                    |_, _| true,
+                    |stage| {
+                        stage_len = Some(stage.metadata()?.len());
+                        Err(ErrorKind::WriteZero.into())
+                    },
+                    File::sync_all,
+                    File::sync_all,
+                );
+                assert_eq!(stage_len, Some(0));
+                assert!(!authorized);
+                assert!(
+                    matches!(result, CreateResult::Refused(e) if e.kind() == ErrorKind::WriteZero)
+                );
+                assert_eq!(entries(dir)?, before);
+                assert_eq!(fs::read(dir.join("source:Zone.Identifier"))?, b"mark");
                 Ok(())
             })
         }
@@ -662,6 +725,7 @@ mod windows {
                 let result = plan(source)?.commit_with(
                     || Ok(()),
                     |_, _| true,
+                    metadata::create_zone,
                     |file| {
                         // Model a late write-time update during the first flush.
                         file.set_modified(SystemTime::UNIX_EPOCH)?;
@@ -700,6 +764,7 @@ mod windows {
                             Err(ErrorKind::PermissionDenied.into())
                         },
                         |_, _| true,
+                        metadata::create_zone,
                         |file| {
                             flushed.set(true);
                             if deny {

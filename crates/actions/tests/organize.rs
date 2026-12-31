@@ -467,7 +467,7 @@ mod permanent {
             &mut self,
             current: &Evidence,
             check: impl FnOnce() -> Result<(), Reason>,
-            result: Result<(), Failure>,
+            result: Result<(), PermanentFailure>,
         ) -> Result<Outcome, Reason> {
             let approval = self.approval.take().ok_or(Reason::ApprovalRequired)?;
             let plan = approval.consume(current, check)?;
@@ -475,7 +475,7 @@ mod permanent {
             Ok(self.record(plan, result))
         }
 
-        fn record(&mut self, plan: ConsumedPlan, result: Result<(), Failure>) -> Outcome {
+        fn record(&mut self, plan: ConsumedPlan, result: Result<(), PermanentFailure>) -> Outcome {
             self.calls += 1;
             plan.finish(result)
         }
@@ -633,8 +633,11 @@ mod permanent {
     #[test]
     fn count_entry_once_even_when_the_result_is_lost_or_verified_unchanged() {
         for (result, expected) in [
-            (Err(Failure::VerifiedUnchanged), Outcome::RefusedUnchanged),
-            (Err(Failure::Unverified), Outcome::Unknown),
+            (
+                Err(PermanentFailure::VerifiedUnchanged),
+                Outcome::RefusedUnchanged,
+            ),
+            (Err(PermanentFailure::Unverified), Outcome::Unknown),
             (Ok(()), Outcome::Done),
         ] {
             for open in [true, false] {

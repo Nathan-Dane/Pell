@@ -178,7 +178,7 @@ impl Approval {
 pub struct ConsumedPlan(Evidence);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Failure {
+pub enum PermanentFailure {
     VerifiedUnchanged,
     Unverified,
 }
@@ -196,11 +196,11 @@ impl ConsumedPlan {
         &self.0
     }
 
-    pub fn finish(self, result: Result<(), Failure>) -> Outcome {
+    pub fn finish(self, result: Result<(), PermanentFailure>) -> Outcome {
         match result {
             Ok(()) => Outcome::Done,
-            Err(Failure::VerifiedUnchanged) => Outcome::RefusedUnchanged,
-            Err(Failure::Unverified) => Outcome::Unknown,
+            Err(PermanentFailure::VerifiedUnchanged) => Outcome::RefusedUnchanged,
+            Err(PermanentFailure::Unverified) => Outcome::Unknown,
         }
     }
 }

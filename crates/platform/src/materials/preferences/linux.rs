@@ -28,7 +28,7 @@ impl Reading {
 
         match (namespace, key, value) {
             (INTERFACE, "cursor-blink", Boolean(enabled)) => self.caret.blink = Some(enabled),
-            (INTERFACE, "cursor-blink-time", Integer(ms)) if ms > 0 => {
+            (INTERFACE, "cursor-blink-time", Integer(ms @ 100..=2500)) => {
                 self.caret.cycle = Some(Duration::from_millis(ms as u64));
             }
             (INTERFACE, "cursor-blink-timeout", Integer(seconds)) if seconds >= 0 => {

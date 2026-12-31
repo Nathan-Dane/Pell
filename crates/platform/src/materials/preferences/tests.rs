@@ -223,6 +223,31 @@ fn linux_unknown_then_full_cycle_and_zero_cutoff_preserve_blink_choice() {
 }
 
 #[test]
+fn linux_cycle_bounds_reject_invalid_updates_without_redrawing() {
+    use linux::{LinuxMotion, Reading, Setting::Integer};
+
+    let window = Applied::default();
+    let mut motion = LinuxMotion::default();
+    for (ms, accepted, cached_ms) in [
+        (100, true, 100),
+        (2501, false, 100),
+        (2500, true, 2500),
+        (99, false, 2500),
+    ] {
+        let mut reading = Reading::default();
+        let gnome = "org.gnome.desktop.interface";
+        let valid = reading.record(gnome, "cursor-blink-time", Integer(ms));
+        assert_eq!(valid, accepted);
+        let redraw = window.update_preferences(reading.sample(&mut motion));
+        assert_eq!(redraw, accepted);
+        assert_eq!(
+            window.preferences.get().cycle,
+            Some(Duration::from_millis(cached_ms))
+        );
+    }
+}
+
+#[test]
 fn linux_rejects_wrong_namespace_type_range_and_unit_without_erasing_good_values() {
     use linux::{LinuxMotion, Reading, Setting::*};
 

@@ -15,18 +15,19 @@ use std::ptr;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, NtCreateFile,
+    NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
     RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    FileFullDirectoryInfo, FileStandardInfo, GetDriveTypeW, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, SYNCHRONIZE, VOLUME_NAME_GUID,
+    DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileFullDirectoryInfo, FileStandardInfo, GetDriveTypeW,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, SYNCHRONIZE, VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -186,6 +187,94 @@ impl Folder {
         })
     }
 
+    pub fn check_creation_name(&self, name: &OsStr) -> io::Result<()> {
+        creation_name(self.strict, name).map(drop)
+    }
+
+    /// Keep the sole writer until publication or disposition by handle.
+    pub fn create_stage(&self, name: &OsStr) -> Creation<File> {
+        create_once(self.strict, name, |units| {
+            let (file, information) = self.open_shared(
+                units,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+                FILE_NON_DIRECTORY_FILE,
+                FILE_CREATE,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+            )?;
+            Ok(postcheck(file, |file| {
+                self.check_created(file, false, information)
+            }))
+        })
+    }
+
+    /// Outer errors precede dispatch. The inner result is from the only
+    /// rename attempt. Never release the original writer to obtain DELETE.
+    pub fn publish_stage(
+        &self,
+        stage: &File,
+        old: &OsStr,
+        new: &OsStr,
+        authorize: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<io::Result<()>> {
+        let units = creation_name(self.strict, new)?;
+        let (file, _) = self.open_relative(
+            creation_name(self.strict, old)?,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_NON_DIRECTORY_FILE,
+            FILE_OPEN,
+        )?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || !self.same_file_volume(&file)?
+            || !Self::single_link(&file)?
+            || identity(&file)? != identity(stage)?
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+
+        // Extend the inline array at its actual offset, before tail padding.
+        // The zero union disables replacement. Count bytes without a terminator.
+        const NAME: usize = offset_of!(FILE_RENAME_INFORMATION, FileName);
+        #[repr(C, align(8))]
+        struct Rename([u8; NAME + 255 * size_of::<u16>()]);
+        const _: () = assert!(align_of::<Rename>() >= align_of::<FILE_RENAME_INFORMATION>());
+        let mut info = Rename([0; NAME + 255 * size_of::<u16>()]);
+        let bytes = std::mem::size_of_val(units.as_slice());
+        let length = (NAME + bytes).max(size_of::<FILE_RENAME_INFORMATION>()) as u32;
+        let header = info.0.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+        let mut status_block = IO_STATUS_BLOCK::default();
+        let handle = file.as_raw_handle();
+        // SAFETY: The zeroed, aligned storage covers the native header and
+        // the validated name of at most 255 units in a separate allocation.
+        unsafe {
+            (*header).RootDirectory = self.file.as_raw_handle();
+            (*header).FileNameLength = bytes as u32;
+            ptr::copy_nonoverlapping(
+                units.as_ptr(),
+                info.0.as_mut_ptr().add(NAME).cast(),
+                units.len(),
+            );
+        }
+        authorize()?;
+        // SAFETY: Both handles, the initialized input of length bytes and
+        // the separate writable status block live through synchronous completion.
+        let status = unsafe {
+            NtSetInformationFile(
+                handle,
+                &mut status_block,
+                info.0.as_ptr().cast(),
+                length,
+                FileRenameInformation,
+            )
+        };
+        if status < 0 {
+            // SAFETY: This maps one status value and takes no pointers.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            Ok(Err(io::Error::from_raw_os_error(code as i32)))
+        } else {
+            Ok(Ok(()))
+        }
+    }
+
     /// Create one directory with the same error boundary as [Self::create_file].
     pub fn create_child(&self, name: &OsStr) -> Creation<Self> {
         create_once(self.strict, name, |units| {
@@ -205,10 +294,21 @@ impl Folder {
 
     fn open_relative(
         &self,
+        units: Vec<u16>,
+        access: u32,
+        options: u32,
+        disposition: u32,
+    ) -> io::Result<(File, usize)> {
+        self.open_shared(units, access, options, disposition, SHARE)
+    }
+
+    fn open_shared(
+        &self,
         mut units: Vec<u16>,
         access: u32,
         options: u32,
         disposition: u32,
+        share: u32,
     ) -> io::Result<(File, usize)> {
         let create = disposition == FILE_CREATE;
         let length = u16::try_from(units.len() * size_of::<u16>())
@@ -247,7 +347,7 @@ impl Folder {
                 &mut status_block,
                 ptr::null(),
                 FILE_ATTRIBUTE_NORMAL,
-                SHARE,
+                share,
                 disposition,
                 options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
                 ptr::null(),
@@ -368,12 +468,16 @@ fn create_once<T>(
     name: &OsStr,
     attempt: impl FnOnce(Vec<u16>) -> io::Result<T>,
 ) -> io::Result<io::Result<T>> {
+    Ok(attempt(creation_name(strict, name)?))
+}
+
+fn creation_name(strict: bool, name: &OsStr) -> io::Result<Vec<u16>> {
     if !strict {
         return Err(io::ErrorKind::Unsupported.into());
     }
     // At most 255 UTF-16 units, so the counted name always fits UNICODE_STRING.
     strict_name(name.to_str().ok_or(io::ErrorKind::InvalidInput)?)?;
-    Ok(attempt(child_name(name)?))
+    child_name(name)
 }
 
 fn single_link(info: &FILE_STANDARD_INFO) -> bool {

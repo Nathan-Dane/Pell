@@ -684,6 +684,10 @@ mod unix {
                 let folder = File::open(&base)?;
                 if !crate::save::lock::document_volume(&folder)? {
                     let kind = rustix::fs::fstatfs(&folder)?.f_type;
+                    assert!(
+                        std::env::var_os("GITHUB_ACTIONS").is_none(),
+                        "cannot run relocation test on filesystem type {kind:#x} in GitHub Actions"
+                    );
                     eprintln!("skipping relocation test on filesystem type {kind:#x}");
                     return Ok(None);
                 }

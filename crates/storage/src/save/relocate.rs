@@ -45,8 +45,9 @@ pub enum Relocation {
     },
 }
 
-/// Run on local APFS or a supported local Linux volume under the application's
-/// reservation of all affected tabs.
+/// Run on local APFS or a supported local Linux or Windows volume under the
+/// application's reservation of all affected tabs. Windows accepts files only
+/// and always reports `synced = false`.
 /// The caller supplies every affected version, including folder descendants.
 /// After validation, under the save lock, `authorize` must check the live
 /// grant and expiry and consume the plan without blocking or reentering Save.
@@ -60,10 +61,960 @@ pub fn relocate(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     return unix::run(source, destination, name, held, authorize);
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    return windows::run(source, destination, name, held, authorize);
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (source, destination, name, held, authorize);
         Relocation::Refused(ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod outcome {
+    use super::super::catch_save;
+    use super::*;
+
+    pub(super) fn require(condition: bool) -> io::Result<()> {
+        if condition {
+            Ok(())
+        } else {
+            Err(io::Error::other("relocation evidence changed"))
+        }
+    }
+
+    #[derive(PartialEq, Eq, Debug)]
+    pub(super) enum Entry {
+        Missing,
+        Held,
+        Other,
+    }
+
+    #[derive(PartialEq, Eq, Debug)]
+    pub(super) enum Location {
+        Old,
+        New,
+        Uncertain,
+    }
+
+    pub(super) fn location(old: Entry, new: Entry) -> Location {
+        match (old, new) {
+            (Entry::Held, Entry::Missing | Entry::Other) => Location::Old,
+            (Entry::Missing | Entry::Other, Entry::Held) => Location::New,
+            _ => Location::Uncertain,
+        }
+    }
+
+    pub(super) enum Effect {
+        Refused(io::Error),
+        Unknown(io::Error),
+        ArrivedAfterError(io::Error),
+        Applied(bool),
+    }
+
+    #[cfg(unix)]
+    pub(super) fn once(
+        call: impl FnOnce() -> io::Result<()>,
+        observe: impl FnOnce() -> io::Result<Location>,
+    ) -> Effect {
+        let result = match catch_save(call) {
+            Err(error) => return Effect::Unknown(error),
+            Ok(result) => result,
+        };
+        observed(result, observe)
+    }
+
+    pub(super) fn observed(
+        result: io::Result<()>,
+        observe: impl FnOnce() -> io::Result<Location>,
+    ) -> Effect {
+        let observed = catch_save(observe)
+            .and_then(|r| r)
+            .unwrap_or(Location::Uncertain);
+        match (result, observed) {
+            (Ok(()), Location::New) => Effect::Applied(true),
+            (Ok(()), _) => Effect::Applied(false),
+            (Err(error), Location::New) => Effect::ArrivedAfterError(error),
+            (Err(error), Location::Old) => Effect::Refused(error),
+            (Err(error), _) => Effect::Unknown(error),
+        }
+    }
+
+    pub(super) fn finish(
+        effect: Effect,
+        old: PathBuf,
+        new: PathBuf,
+        count: usize,
+        flush: impl FnOnce() -> bool,
+        check: impl FnOnce() -> io::Result<Vec<Option<Version>>>,
+    ) -> Relocation {
+        let verified = || {
+            catch_save(check)
+                .and_then(|result| result)
+                .and_then(|versions| {
+                    require(versions.len() == count)?;
+                    Ok(versions)
+                })
+        };
+        match effect {
+            Effect::Applied(confirmed) => {
+                let synced = flush();
+                let rebound = confirmed.then(verified).and_then(Result::ok);
+                Relocation::Applied {
+                    old,
+                    new,
+                    synced,
+                    location_unconfirmed: rebound.is_none(),
+                    rebound: rebound.unwrap_or_else(|| vec![None; count]),
+                }
+            }
+            Effect::ArrivedAfterError(error) => {
+                let synced = flush();
+                match verified() {
+                    Ok(rebound) => Relocation::ArrivedAfterError {
+                        old,
+                        new,
+                        rebound,
+                        synced,
+                    },
+                    Err(_) => Relocation::OutcomeUnknown { old, new, error },
+                }
+            }
+            Effect::Unknown(error) => {
+                flush();
+                Relocation::OutcomeUnknown { old, new, error }
+            }
+            Effect::Refused(error) => Relocation::Refused(error),
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::super::{
+        Expected, Handle, access, catch_save, check_document, check_reopened, refused_kind,
+        serialize,
+    };
+    use super::outcome::*;
+    use super::*;
+    use crate::listing::Kind;
+    use pell_file_metadata::{Folder, identity};
+    use std::fs::File;
+    use std::io::Read;
+    use std::sync::Arc;
+
+    // Only classify contention after the outcome is known. A sharing
+    // violation alone cannot prove that a dispatched move was refused.
+    fn classify(result: Relocation) -> Relocation {
+        match result {
+            Relocation::Refused(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
+                Relocation::Refused(io::Error::new(ErrorKind::ResourceBusy, error))
+            }
+            other => other,
+        }
+    }
+
+    fn lookup(parent: &Folder, name: &OsStr, held: &File) -> io::Result<Entry> {
+        let file = match parent.open_file(name) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Entry::Missing),
+            Err(error) if refused_kind(&error) => return Ok(Entry::Other),
+            other => other?,
+        };
+        require(parent.same_file_volume(&file)?)?;
+        Ok(if identity(&file)? == identity(held)? {
+            Entry::Held
+        } else {
+            Entry::Other
+        })
+    }
+
+    struct Plan<'a> {
+        source: &'a SourcePin,
+        destination: &'a DirectoryPin,
+        from: &'a OsStr,
+        to: &'a OsStr,
+        old: PathBuf,
+        new: PathBuf,
+    }
+
+    impl<'a> Plan<'a> {
+        fn prepare(
+            source: &'a SourcePin,
+            destination: &'a DirectoryPin,
+            to: &'a OsStr,
+        ) -> io::Result<Self> {
+            // Excluding writers on a directory cannot protect its descendants.
+            if source.kind() != Kind::File {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            let root = source.parent().root_pin();
+            let from = source
+                .relative()
+                .file_name()
+                .ok_or(ErrorKind::InvalidInput)?;
+            if !root.same_root(destination.root_pin())
+                || (from == to && source.parent().relative() == destination.relative())
+            {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            destination.held_folder().check_creation_name(to)?;
+            source.revalidate()?;
+            destination.revalidate()?;
+            Ok(Self {
+                source,
+                destination,
+                from,
+                to,
+                old: root.path().join(source.relative()),
+                new: root.path().join(destination.relative()).join(to),
+            })
+        }
+
+        fn origin(&self) -> &Folder {
+            self.source.parent().held_folder()
+        }
+
+        fn target(&self) -> &Folder {
+            self.destination.held_folder()
+        }
+
+        fn case_alias(&self) -> io::Result<bool> {
+            let from = self.from.to_str().ok_or(ErrorKind::InvalidInput)?;
+            let to = self.to.to_str().ok_or(ErrorKind::InvalidInput)?;
+            Ok(from != to
+                && from.to_lowercase() == to.to_lowercase()
+                && self.origin().identity()? == self.target().identity()?)
+        }
+
+        fn spelling(&self) -> io::Result<Location> {
+            require(Folder::single_link(self.source.held_file())?)?;
+            // Cloning a Folder shares its enumeration cursor. Start a fresh
+            // strict walk and prove it reached the pinned directory.
+            let parent = self.source.parent();
+            let mut folder = Folder::open_strict(parent.root_pin().path())?;
+            for component in parent.relative() {
+                folder = folder.open_child(component)?;
+            }
+            require(folder.identity()? == self.origin().identity()?)?;
+            for entry in folder.entries().take(65_536) {
+                let name = entry?.name;
+                if name == self.from {
+                    return Ok(Location::Old);
+                }
+                if name == self.to {
+                    return Ok(Location::New);
+                }
+            }
+            Ok(Location::Uncertain)
+        }
+
+        fn ready(&self) -> io::Result<()> {
+            match (
+                lookup(self.target(), self.to, self.source.held_file())?,
+                self.case_alias()?,
+            ) {
+                (Entry::Missing, false) => (),
+                (Entry::Missing | Entry::Held, true) if self.spelling()? == Location::Old => (),
+                _ => return Err(ErrorKind::AlreadyExists.into()),
+            }
+            self.destination.revalidate()?;
+            self.source.revalidate()
+        }
+
+        fn observe(&self) -> io::Result<Location> {
+            let held = self.source.held_file();
+            let old = lookup(self.origin(), self.from, held);
+            let new = lookup(self.target(), self.to, held);
+            let (old, new) = (old?, new?);
+            self.source.parent().revalidate()?;
+            self.destination.revalidate()?;
+            if self.case_alias()? && (old == Entry::Held || new == Entry::Held) {
+                let spelling = self.spelling()?;
+                return Ok(match spelling {
+                    Location::Old if old == Entry::Held => Location::Old,
+                    Location::New if new == Entry::Held => Location::New,
+                    _ => Location::Uncertain,
+                });
+            }
+            Ok(location(old, new))
+        }
+
+        fn check(&self, version: &Version, moved: bool) -> io::Result<()> {
+            require(version.path.as_os_str() == self.old.as_os_str())?;
+            require(identity(version.parent.as_file())? == self.origin().identity()?)?;
+            let held = self.source.held_file();
+            require(identity(version.file.as_file())? == identity(held)?)?;
+            let (parent, name) = if moved {
+                (self.target(), self.to)
+            } else {
+                (self.origin(), self.from)
+            };
+            // A fresh reader leaves the open document's cursor untouched.
+            // Windows can advance the write time late, even after a flush.
+            let file = parent.open_file(name)?;
+            require(parent.same_file_volume(&file)? && identity(&file)? == identity(held)?)?;
+            let reader = Handle::strict(file)?;
+            let len = version.text.len() as u64;
+            let check = || {
+                let info = check_document(reader.as_file())?;
+                require(info.len() == len && access(&info) == version.access)
+            };
+            check()?;
+            let mut bytes = Vec::new();
+            reader.as_file().take(len + 1).read_to_end(&mut bytes)?;
+            require(bytes == version.text.as_bytes())?;
+            check_reopened(&version.file, &reader, Some(&Expected::original(version)))?;
+            check()
+        }
+
+        fn rebind(&self, held: &[&Version]) -> io::Result<Vec<Option<Version>>> {
+            let reached = self.destination.source(self.to, Kind::File)?;
+            require(identity(reached.held_file())? == identity(self.source.held_file())?)?;
+            if held.is_empty() {
+                require(self.observe()? == Location::New)?;
+                return Ok(Vec::new());
+            }
+            let parent = Arc::new(Handle::strict(self.target().try_clone()?.into())?);
+            let versions = held
+                .iter()
+                .map(|&version| {
+                    self.check(version, true).ok()?;
+                    Some(Version {
+                        path: self.new.clone(),
+                        parent: Arc::clone(&parent),
+                        settled: false,
+                        ..version.clone()
+                    })
+                })
+                .collect();
+            require(self.observe()? == Location::New)?;
+            Ok(versions)
+        }
+    }
+
+    #[cfg(test)]
+    type ObservationHook = fn() -> io::Result<()>;
+    #[cfg(test)]
+    thread_local! {
+        static BEFORE_OBSERVE: std::cell::Cell<Option<ObservationHook>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn run(
+        source: &SourcePin,
+        destination: &DirectoryPin,
+        name: &OsStr,
+        held: &[&Version],
+        authorize: impl FnOnce() -> io::Result<()>,
+    ) -> Relocation {
+        classify(run_checked(source, destination, name, held, authorize))
+    }
+
+    fn run_checked(
+        source: &SourcePin,
+        destination: &DirectoryPin,
+        name: &OsStr,
+        held: &[&Version],
+        authorize: impl FnOnce() -> io::Result<()>,
+    ) -> Relocation {
+        let prepared = catch_save(|| {
+            let save = serialize()?;
+            let plan = Plan::prepare(source, destination, name)?;
+            let file = plan.origin().open_for_move(plan.from, source.held_file())?;
+            for version in held {
+                plan.check(version, false)?;
+            }
+            plan.ready()?;
+            Ok((file, save, plan))
+        })
+        .flatten();
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return Relocation::Refused(error),
+        };
+        // Drop the move handle before releasing process serialization on
+        // every return, including a refusal from the authorization callback.
+        let (file, _save, plan) = &prepared;
+        let mut dispatched = false;
+        let attempt = catch_save(|| {
+            file.rename(plan.target(), name, || {
+                authorize()?;
+                dispatched = true;
+                Ok(())
+            })
+        });
+        let effect = match attempt {
+            Err(error) if dispatched => Effect::Unknown(error),
+            Err(error) | Ok(Err(error)) => return Relocation::Refused(error),
+            Ok(Ok(result)) => observed(result, || {
+                #[cfg(test)]
+                if let Some(check) = BEFORE_OBSERVE.take() {
+                    check()?;
+                }
+                plan.observe()
+            }),
+        };
+        finish(
+            effect,
+            plan.old.clone(),
+            plan.new.clone(),
+            held.len(),
+            || false,
+            || plan.rebind(held),
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::listing::Root;
+        use crate::save::{create, open_regular, probe, replace, tests as hooks};
+        use std::fs;
+        use std::io::Write;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::path::Path;
+        use std::process::{Child, Command};
+        use std::time::{Duration, Instant};
+
+        fn fixture(run: impl FnOnce(&Path, DirectoryPin) -> io::Result<()>) -> io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let base = temp.path().canonicalize()?;
+            fs::write(base.join("note"), b"old")?;
+            let pin = || {
+                let parent = Root::open(&base)?.pin()?.directory(Path::new(""))?;
+                parent.source(OsStr::new("note"), Kind::File)?;
+                Ok::<_, io::Error>(parent)
+            };
+            match pin() {
+                Err(error) if error.kind() == ErrorKind::Unsupported => {
+                    assert!(
+                        std::env::var_os("GITHUB_ACTIONS").is_none(),
+                        "Windows relocation requires a supported volume in CI"
+                    );
+                    eprintln!("Skipping Windows relocation on unsupported volume at {base:?}");
+                    Ok(())
+                }
+                other => run(&base, other?),
+            }
+        }
+
+        fn refused(
+            source: &SourcePin,
+            target: &DirectoryPin,
+            name: &str,
+            held: &[&Version],
+        ) -> io::Error {
+            let mut authorized = false;
+            let result = relocate(source, target, OsStr::new(name), held, || {
+                authorized = true;
+                Ok(())
+            });
+            assert!(!authorized);
+            let Relocation::Refused(error) = result else {
+                panic!("expected refusal, got {result:?}");
+            };
+            error
+        }
+
+        fn busy(error: io::Error, code: i32) {
+            assert_eq!(error.kind(), ErrorKind::ResourceBusy);
+            let native = error.downcast::<io::Error>().expect("native error");
+            assert_eq!(native.raw_os_error(), Some(code));
+        }
+
+        fn applied(result: Relocation, from: &Path, to: &Path) -> Vec<Option<Version>> {
+            let Relocation::Applied {
+                old,
+                new,
+                rebound,
+                location_unconfirmed: false,
+                synced: false,
+            } = result
+            else {
+                panic!("expected confirmed move without sync, got {result:?}");
+            };
+            assert_eq!((old.as_path(), new.as_path()), (from, to));
+            rebound
+        }
+
+        #[test]
+        fn rename_closed_file_and_change_only_case() -> io::Result<()> {
+            fixture(|base, parent| {
+                for (from, to) in [("note", "other"), ("other", "OTHER")] {
+                    let source = parent.source(OsStr::new(from), Kind::File)?;
+                    let mut authorized = false;
+                    let result = relocate(&source, &parent, OsStr::new(to), &[], || {
+                        authorized = true;
+                        Ok(())
+                    });
+                    assert!(authorized);
+                    assert!(applied(result, &base.join(from), &base.join(to)).is_empty());
+                    let names = fs::read_dir(base)?
+                        .map(|entry| entry.map(|e| e.file_name()))
+                        .collect::<io::Result<Vec<_>>>()?;
+                    assert!(matches!(names.as_slice(), [name] if name.as_os_str() == to));
+                    assert_eq!(fs::read(base.join(to))?, b"old");
+                    let moved = parent.source(OsStr::new(to), Kind::File)?;
+                    assert_eq!(identity(source.held_file())?, identity(moved.held_file())?);
+                }
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn open_marked_file_checks_each_binding_and_rebinds_the_parent() -> io::Result<()> {
+            fixture(|base, parent| {
+                let old = base.join("note");
+                let new = base.join(r"dest\new");
+                fs::create_dir(base.join("dest"))?;
+                let dest = parent.root_pin().directory(Path::new("dest"))?;
+                let source = parent.source(OsStr::new("note"), Kind::File)?;
+                let unmarked = probe(&old)?;
+                pell_file_metadata::create_zone(source.held_file())?.write_all(b"opaque")?;
+                refused(&source, &dest, "new", &[&unmarked]);
+                let version = probe(&old)?;
+                let mut stale = version.clone();
+                stale.text = "xyz".into();
+                refused(&source, &dest, "new", &[&version, &stale]);
+                stale = version.clone();
+                stale.access = !version.access;
+                refused(&source, &dest, "new", &[&stale]);
+                stale = version.clone();
+                stale.security = Arc::from([]);
+                refused(&source, &dest, "new", &[&stale]);
+                let result = relocate(&source, &dest, OsStr::new("new"), &[&version], || Ok(()));
+                let rebound = applied(result, &old, &new);
+                let [Some(moved)] = rebound.as_slice() else {
+                    panic!("expected a rebound version");
+                };
+                assert!(!old.try_exists()?);
+                assert_eq!(moved.captured_path(), new);
+                assert!(!moved.is_settled() && moved.same_held(&version)?);
+                assert_eq!(
+                    identity(moved.parent.as_file())?,
+                    dest.held_folder().identity()?
+                );
+                assert_eq!(probe(&new)?.zone.as_deref(), Some(&b"opaque"[..]));
+                replace(&new, moved, "saved")?;
+                assert_eq!(fs::read(new)?, b"saved");
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn postcheck_keeps_only_proven_versions_and_classifies_native_errors() -> io::Result<()> {
+            fixture(|base, parent| {
+                let source = parent.source(OsStr::new("note"), Kind::File)?;
+                let plan = Plan::prepare(&source, &parent, OsStr::new("new"))?;
+                let version = probe(&plan.old)?;
+                let mut stale = version.clone();
+                stale.zone = Some(Arc::from(&b"unexpected"[..]));
+                let denied = || Err(io::Error::from_raw_os_error(5));
+                assert!(matches!(
+                    observed(denied(), || plan.observe()),
+                    Effect::Refused(_)
+                ));
+                fs::rename(&plan.old, base.join("elsewhere"))?;
+                assert!(matches!(
+                    observed(denied(), || plan.observe()),
+                    Effect::Unknown(_)
+                ));
+                fs::rename(base.join("elsewhere"), &plan.new)?;
+                let effect = observed(denied(), || plan.observe());
+                let result = finish(
+                    effect,
+                    plan.old.clone(),
+                    plan.new.clone(),
+                    2,
+                    || false,
+                    || plan.rebind(&[&version, &stale]),
+                );
+                assert!(matches!(
+                    result,
+                    Relocation::ArrivedAfterError { rebound, synced: false, .. }
+                        if matches!(rebound.as_slice(), [Some(_), None])
+                ));
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn created_changed_and_unchanged_versions_allow_move() -> io::Result<()> {
+            fixture(|base, parent| {
+                let path = base.join("created");
+                let first = create(&path, "first")?;
+                let unchanged = replace(&path, &first, "first")?;
+                let source = parent.source(OsStr::new("created"), Kind::File)?;
+                let result = relocate(
+                    &source,
+                    &parent,
+                    OsStr::new("second"),
+                    &[&first, &unchanged],
+                    || Ok(()),
+                );
+                let second = base.join("second");
+                let bindings = applied(result, &path, &second);
+                let [Some(a), Some(b)] = bindings.as_slice() else {
+                    panic!("both versions must rebind");
+                };
+                assert!(!a.is_settled() && !b.is_settled());
+                let changed = replace(&second, a, "changed")?;
+                let source = parent.source(OsStr::new("second"), Kind::File)?;
+                let result = relocate(
+                    &source,
+                    &parent,
+                    OsStr::new("third"),
+                    &[&changed],
+                    || Ok(()),
+                );
+                let bindings = applied(result, &second, &base.join("third"));
+                assert!(matches!(bindings.as_slice(), [Some(v)] if v.text() == "changed"));
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn invalid_names_folders_and_collisions_keep_the_tree() -> io::Result<()> {
+            fixture(|base, parent| {
+                let source = parent.source(OsStr::new("note"), Kind::File)?;
+                for name in ["new:stream", "NUL.txt", "new.", "new ", r"a\b", "a/b"] {
+                    assert_eq!(
+                        refused(&source, &parent, name, &[]).kind(),
+                        ErrorKind::InvalidInput
+                    );
+                }
+                fs::create_dir(base.join("dest"))?;
+                let dest = parent.root_pin().directory(Path::new("dest"))?;
+                for name in ["empty", "full"] {
+                    fs::create_dir(base.join(name))?;
+                    if name == "full" {
+                        fs::write(base.join(name).join("child"), b"child")?;
+                    }
+                    let folder = parent.source(OsStr::new(name), Kind::Directory)?;
+                    for target in [&parent, &dest] {
+                        assert_eq!(
+                            refused(&folder, target, "new", &[]).kind(),
+                            ErrorKind::Unsupported
+                        );
+                    }
+                    folder.revalidate()?;
+                }
+                assert_eq!(fs::read(base.join(r"full\child"))?, b"child");
+                assert_eq!(fs::read_dir(base.join("dest"))?.count(), 0);
+                assert!(!base.join("new").try_exists()?);
+                fs::write(base.join("taken"), b"keep")?;
+                assert_eq!(
+                    refused(&source, &parent, "taken", &[]).kind(),
+                    ErrorKind::AlreadyExists
+                );
+                let result = relocate(&source, &parent, OsStr::new("late"), &[], || {
+                    fs::write(base.join("late"), b"late")
+                });
+                assert!(matches!(result, Relocation::Refused(_)));
+                assert_eq!(fs::read(base.join("note"))?, b"old");
+                assert_eq!(fs::read(base.join("taken"))?, b"keep");
+                assert_eq!(fs::read(base.join("late"))?, b"late");
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn changed_source_or_parent_refuses_before_permission() -> io::Result<()> {
+            fixture(|base, parent| {
+                let path = base.join("note");
+                let source = parent.source(OsStr::new("note"), Kind::File)?;
+                fs::rename(&path, base.join("original"))?;
+                fs::write(&path, b"old")?;
+                refused(&source, &parent, "new", &[]);
+                let fresh = parent.source(OsStr::new("note"), Kind::File)?;
+                fs::create_dir(base.join("dest"))?;
+                let dest = parent.root_pin().directory(Path::new("dest"))?;
+                fs::rename(base.join("dest"), base.join("previous"))?;
+                fs::create_dir(base.join("dest"))?;
+                refused(&fresh, &dest, "new", &[]);
+                fresh.revalidate()?;
+                assert_eq!(fs::read(base.join("original"))?, b"old");
+                for name in ["new", r"dest\new", r"previous\new"] {
+                    assert!(!base.join(name).try_exists()?);
+                }
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn folder_collision_refuses_rename_and_move_before_permission() -> io::Result<()> {
+            fixture(|base, parent| {
+                let source = parent.source(OsStr::new("note"), Kind::File)?;
+                fs::create_dir(base.join("dest"))?;
+                let dest = parent.root_pin().directory(Path::new("dest"))?;
+                for target in [&parent, &dest] {
+                    let path = base.join(target.relative()).join("taken");
+                    fs::create_dir(&path)?;
+                    fs::write(path.join("child"), b"keep")?;
+                    let folder = target.source(OsStr::new("taken"), Kind::Directory)?;
+                    assert_eq!(
+                        refused(&source, target, "taken", &[]).kind(),
+                        ErrorKind::AlreadyExists
+                    );
+                    source.revalidate()?;
+                    folder.revalidate()?;
+                    assert_eq!(fs::read(base.join("note"))?, b"old");
+                    assert_eq!(fs::read(path.join("child"))?, b"keep");
+                }
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn busy_refusals_before_and_after_dispatch_keep_native_errors() -> io::Result<()> {
+            fixture(|base, parent| {
+                let source = parent.source(OsStr::new("note"), Kind::File)?;
+                let name = OsStr::new("new");
+                let plan = Plan::prepare(&source, &parent, name)?;
+                for code in [32, 33] {
+                    let denied = || Err(io::Error::from_raw_os_error(code));
+                    let before = relocate(&source, &parent, name, &[], denied);
+                    let after = classify(finish(
+                        observed(denied(), || plan.observe()),
+                        plan.old.clone(),
+                        plan.new.clone(),
+                        0,
+                        || false,
+                        || plan.rebind(&[]),
+                    ));
+                    for result in [before, after] {
+                        let Relocation::Refused(error) = result else {
+                            panic!("expected busy refusal, got {result:?}");
+                        };
+                        busy(error, code);
+                    }
+                }
+                assert_eq!(fs::read(base.join("note"))?, b"old");
+                assert!(!base.join("new").try_exists()?);
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn missing_delete_sharing_or_existing_writer_blocks_move() -> io::Result<()> {
+            fixture(|base, parent| {
+                let path = base.join("note");
+                let source = parent.source(OsStr::new("note"), Kind::File)?;
+                for writer in [false, true] {
+                    let handle = if writer {
+                        open_regular(&path, true)?
+                    } else {
+                        File::options().read(true).share_mode(1 | 2).open(&path)?
+                    };
+                    busy(refused(&source, &parent, "new", &[]), 32);
+                    source.revalidate()?;
+                    assert_eq!(fs::read(&path)?, b"old");
+                    assert!(!base.join("new").try_exists()?);
+                    drop(handle);
+                }
+                Ok(())
+            })
+        }
+
+        const LIMIT: Duration = Duration::from_secs(30);
+        const POLL: Duration = Duration::from_millis(10);
+
+        // Only the child waits inside an operation. The parent can always
+        // terminate it, including on an assertion failure or an I/O error.
+        fn pause() -> io::Result<()> {
+            let base = PathBuf::from(std::env::var_os("PELL_MOVE_DIR").expect("child fixture"));
+            let start = Instant::now();
+            fs::create_dir(base.join("ready"))?;
+            while !base.join("release").try_exists()? {
+                if start.elapsed() >= LIMIT {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(POLL);
+            }
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "started by the relocation contention tests"]
+        fn holder() -> io::Result<()> {
+            let Some(dir) = std::env::var_os("PELL_MOVE_DIR") else {
+                return Ok(());
+            };
+            let base = PathBuf::from(dir);
+            let path = base.join("note");
+            let version = probe(&path)?;
+            let step = std::env::var("PELL_MOVE_STEP").expect("child step");
+            match step.as_str() {
+                "stage" => hooks::BEFORE_STAGE.set(Some(|_| pause())),
+                "rename" => hooks::BEFORE_RENAME.set(Some(|_| pause())),
+                "settle" => hooks::SYNC.set(|file| {
+                    pause()?;
+                    file.sync_all()
+                }),
+                "authorize" | "observe" => {
+                    let parent = Root::open(&base)?.pin()?.directory(Path::new(""))?;
+                    let source = parent.source(OsStr::new("note"), Kind::File)?;
+                    if step == "observe" {
+                        BEFORE_OBSERVE.set(Some(pause));
+                    }
+                    let result = relocate(&source, &parent, OsStr::new("new"), &[&version], || {
+                        if step == "authorize" {
+                            pause()?;
+                            return Err(ErrorKind::PermissionDenied.into());
+                        }
+                        Ok(())
+                    });
+                    if step == "authorize" {
+                        assert!(
+                            matches!(result, Relocation::Refused(e) if e.kind() == ErrorKind::PermissionDenied)
+                        );
+                    } else {
+                        let bindings = applied(result, &path, &base.join("new"));
+                        assert!(matches!(bindings.as_slice(), [Some(_)]));
+                    }
+                    return Ok(());
+                }
+                _ => panic!("unknown step"),
+            }
+            assert!(replace(&path, &version, "saved")?.is_settled());
+            Ok(())
+        }
+
+        struct Holder(Child);
+
+        impl Drop for Holder {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let start = Instant::now();
+                while start.elapsed() < LIMIT && matches!(self.0.try_wait(), Ok(None)) {
+                    std::thread::sleep(POLL);
+                }
+            }
+        }
+
+        fn during(
+            base: &Path,
+            step: &str,
+            check: impl FnOnce() -> io::Result<()>,
+        ) -> io::Result<()> {
+            let mut child = Holder(
+                Command::new(std::env::current_exe()?)
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "save::relocate::windows::tests::holder",
+                    ])
+                    .env("PELL_MOVE_DIR", base)
+                    .env("PELL_MOVE_STEP", step)
+                    .spawn()?,
+            );
+            let start = Instant::now();
+            while !base.join("ready").try_exists()? {
+                if child.0.try_wait()?.is_some() || start.elapsed() >= LIMIT {
+                    return Err(io::Error::other("holder did not reach the requested step"));
+                }
+                std::thread::sleep(POLL);
+            }
+            check()?;
+            assert!(child.0.try_wait()?.is_none());
+            fs::create_dir(base.join("release"))?;
+            let start = Instant::now();
+            while start.elapsed() < LIMIT {
+                if let Some(status) = child.0.try_wait()? {
+                    assert!(status.success(), "holder failed at {step}: {status}");
+                    fs::remove_dir(base.join("ready"))?;
+                    fs::remove_dir(base.join("release"))?;
+                    return Ok(());
+                }
+                std::thread::sleep(POLL);
+            }
+            Err(ErrorKind::TimedOut.into())
+        }
+
+        #[test]
+        fn move_during_save_checks_the_current_occupant_through_settlement() -> io::Result<()> {
+            for step in ["stage", "rename", "settle"] {
+                fixture(|base, parent| {
+                    let old = base.join("note");
+                    let new = base.join("new");
+                    let original = parent.source(OsStr::new("note"), Kind::File)?;
+                    during(base, step, || {
+                        // The only other entry besides the note and ready
+                        // signal is the stage immediately before publication.
+                        let count = if step == "rename" { 3 } else { 2 };
+                        assert_eq!(fs::read_dir(base)?.count(), count);
+                        // At settlement the fresh pin must name the published
+                        // stage. A stale review would refuse for another reason.
+                        let source = parent.source(OsStr::new("note"), Kind::File)?;
+                        assert_eq!(
+                            identity(source.held_file())? != identity(original.held_file())?,
+                            step == "settle"
+                        );
+                        let expected = if step == "settle" { "saved" } else { "old" };
+                        assert_eq!(fs::read_to_string(&old)?, expected);
+                        busy(refused(&source, &parent, "new", &[]), 32);
+                        source.revalidate()?;
+                        assert_eq!(fs::read_to_string(&old)?, expected);
+                        assert_eq!(fs::read_dir(base)?.count(), count);
+                        assert!(!new.try_exists()?);
+                        Ok(())
+                    })?;
+                    let source = parent.source(OsStr::new("note"), Kind::File)?;
+                    let result = relocate(&source, &parent, OsStr::new("new"), &[], || Ok(()));
+                    assert!(applied(result, &old, &new).is_empty());
+                    assert_eq!(fs::read(new)?, b"saved");
+                    assert_eq!(fs::read_dir(base)?.count(), 1);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn save_during_move_is_excluded_at_the_live_name() -> io::Result<()> {
+            for step in ["authorize", "observe"] {
+                fixture(|base, _| {
+                    let old = base.join("note");
+                    let new = base.join("new");
+                    let version = probe(&old)?;
+                    let (live, missing) = if step == "observe" {
+                        (&new, &old)
+                    } else {
+                        (&old, &new)
+                    };
+                    // Same directory and object. Model a checked binding at
+                    // the moved name without probing it for write access.
+                    let binding = Version {
+                        path: live.clone(),
+                        ..version.clone()
+                    };
+                    during(base, step, || {
+                        assert!(version.same_object(live)?);
+                        assert!(!missing.try_exists()?);
+                        if step == "observe" {
+                            let absent =
+                                replace(&old, &version, "saved").expect_err("old name gone");
+                            assert_eq!(absent.kind(), ErrorKind::NotFound);
+                        }
+                        hooks::STAGE_PATH.take();
+                        let denied = open_regular(live, true).expect_err("writer excluded");
+                        assert_eq!(denied.raw_os_error(), Some(32));
+                        let error = replace(live, &binding, "saved").expect_err("move hold");
+                        assert_eq!(error.raw_os_error(), Some(32));
+                        assert!(hooks::STAGE_PATH.take().as_os_str().is_empty());
+                        assert_eq!(fs::read(live)?, b"old");
+                        assert!(!missing.try_exists()?);
+                        Ok(())
+                    })?;
+                    drop(open_regular(live, true)?);
+                    assert!(replace(live, &binding, "saved")?.is_settled());
+                    assert_eq!(fs::read(live)?, b"saved");
+                    assert_eq!(fs::read_dir(base)?.count(), 1);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -73,6 +1024,7 @@ mod unix {
         Handle, Stamp, catch_save, check_document, extended_attributes, lock::Document, serialize,
         stamp,
     };
+    use super::outcome::*;
     use super::*;
     use crate::listing::Kind;
     #[cfg(target_os = "macos")]
@@ -86,14 +1038,6 @@ mod unix {
     };
     use std::path::Path;
     use std::sync::Arc;
-
-    fn require(condition: bool) -> io::Result<()> {
-        if condition {
-            Ok(())
-        } else {
-            Err(io::Error::other("relocation evidence changed"))
-        }
-    }
 
     #[cfg(target_os = "linux")]
     fn local(file: &File) -> io::Result<()> {
@@ -160,13 +1104,6 @@ mod unix {
         matches!(catch_save(|| readable(parent)?.sync_all()), Ok(Ok(())))
     }
 
-    #[derive(PartialEq, Eq, Debug)]
-    enum Entry {
-        Missing,
-        Held,
-        Other,
-    }
-
     #[cfg(target_os = "linux")]
     fn lookup(parent: &File, name: &OsStr, held: &File) -> io::Result<Entry> {
         // PATH with NOFOLLOW identifies even a dangling link as occupied.
@@ -189,21 +1126,6 @@ mod unix {
             Ok(Entry::Held)
         } else {
             Ok(Entry::Other)
-        }
-    }
-
-    #[derive(PartialEq, Eq, Debug)]
-    enum Location {
-        Old,
-        New,
-        Uncertain,
-    }
-
-    fn location(old: Entry, new: Entry) -> Location {
-        match (old, new) {
-            (Entry::Held, Entry::Missing | Entry::Other) => Location::Old,
-            (Entry::Missing | Entry::Other, Entry::Held) => Location::New,
-            _ => Location::Uncertain,
         }
     }
 
@@ -542,81 +1464,6 @@ mod unix {
         // held object after the spelling has reverted during verification.
         require(plan.observe()? == Location::New)?;
         Ok(versions)
-    }
-
-    enum Effect {
-        Refused(io::Error),
-        Unknown(io::Error),
-        ArrivedAfterError(io::Error),
-        Applied(bool),
-    }
-
-    fn once(
-        call: impl FnOnce() -> io::Result<()>,
-        observe: impl FnOnce() -> io::Result<Location>,
-    ) -> Effect {
-        let result = match catch_save(call) {
-            Err(error) => return Effect::Unknown(error),
-            Ok(result) => result,
-        };
-        let observed = catch_save(observe)
-            .and_then(|r| r)
-            .unwrap_or(Location::Uncertain);
-        match (result, observed) {
-            (Ok(()), Location::New) => Effect::Applied(true),
-            (Ok(()), _) => Effect::Applied(false),
-            (Err(error), Location::New) => Effect::ArrivedAfterError(error),
-            (Err(error), Location::Old) => Effect::Refused(error),
-            (Err(error), _) => Effect::Unknown(error),
-        }
-    }
-
-    fn finish(
-        effect: Effect,
-        old: PathBuf,
-        new: PathBuf,
-        count: usize,
-        flush: impl FnOnce() -> bool,
-        check: impl FnOnce() -> io::Result<Vec<Option<Version>>>,
-    ) -> Relocation {
-        let verified = || {
-            catch_save(check)
-                .and_then(|result| result)
-                .and_then(|versions| {
-                    require(versions.len() == count)?;
-                    Ok(versions)
-                })
-        };
-        match effect {
-            Effect::Applied(confirmed) => {
-                let synced = flush();
-                let rebound = confirmed.then(verified).and_then(Result::ok);
-                Relocation::Applied {
-                    old,
-                    new,
-                    synced,
-                    location_unconfirmed: rebound.is_none(),
-                    rebound: rebound.unwrap_or_else(|| vec![None; count]),
-                }
-            }
-            Effect::ArrivedAfterError(error) => {
-                let synced = flush();
-                match verified() {
-                    Ok(rebound) => Relocation::ArrivedAfterError {
-                        old,
-                        new,
-                        rebound,
-                        synced,
-                    },
-                    Err(_) => Relocation::OutcomeUnknown { old, new, error },
-                }
-            }
-            Effect::Unknown(error) => {
-                flush();
-                Relocation::OutcomeUnknown { old, new, error }
-            }
-            Effect::Refused(error) => Relocation::Refused(error),
-        }
     }
 
     fn before<T>(

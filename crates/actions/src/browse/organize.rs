@@ -2,6 +2,8 @@
 //! A preview describes loaded state only. It grants no authority to commit.
 use std::path::{Component, Path};
 
+pub mod permanent;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Destination<T> {
     /// The picked authority ceiling.

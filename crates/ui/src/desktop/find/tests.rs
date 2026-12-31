@@ -1,10 +1,12 @@
 use super::*;
+#[cfg(test)]
 use pell_views::{
     CloseStep,
     operations::CloseScope,
     presentation::{Presenter, find::Hit, gallery_table::small_session},
 };
 
+#[cfg(test)]
 fn note() -> Screen {
     let mut p = Presenter::untitled();
     p.replace_source(&p.source_capture().expect("source"), "ab ab")
@@ -12,6 +14,7 @@ fn note() -> Screen {
     Screen::Example(p)
 }
 
+#[cfg(test)]
 fn start(state: &mut State, sessions: &WindowSessions, query: &str) -> Job {
     state.submit(sessions, query).expect("query");
     state.begin(sessions).expect("worker")
@@ -314,4 +317,192 @@ fn source_composition_hides_hits_until_a_passive_refresh() {
     let episode = state.finish(&sessions, result).expect("refreshed");
     assert!(episode.automatic(&sessions).is_none());
     assert!(state.current(&sessions).is_some());
+}
+
+#[test]
+fn query_preedit_blocks_traversal_but_preserves_native_input() {
+    for mac in [true, false] {
+        for shift in [false, true] {
+            for name in ["tab", "escape", "enter", "f", "g", "f3", "a"] {
+                let mut key = gpui::Keystroke::parse(name).expect("key");
+                key.modifiers.shift = shift;
+                if matches!(name, "f" | "g") {
+                    key.modifiers.platform = mac;
+                    key.modifiers.control = !mac;
+                }
+                let expected = match name {
+                    "tab" | "escape" => Route::StopTraversal,
+                    _ => Route::Platform,
+                };
+                assert_eq!(route(&key, true, true, mac), expected);
+                if name == "tab" {
+                    assert_eq!(route(&key, true, false, mac), Route::Platform);
+                }
+                if name == "enter" {
+                    assert!(matches!(
+                        route(&key, true, false, mac),
+                        Route::Find(Action::Step(_))
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "native-checks")]
+pub(crate) fn find_grid_input(name: &'static str) {
+    use crate::desktop::MORE;
+    use gpui::PlatformInput;
+    use pell_views::presentation::{files::Files, gallery_table::small_session};
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+
+    let mut sessions = small_session();
+    sessions
+        .active_table_mut()
+        .expect("table")
+        .set_selected(Some((1, 2)));
+    let title = "Find in table";
+    let done = Rc::new(Cell::new(false));
+    let completed = done.clone();
+    pell_platform::run(title, move |window, cx| {
+        let view =
+            crate::build_host(title, sessions, Some((Files::native(&[]), None)), None)(window, cx);
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |host, cx| {
+            let until = Instant::now() + Duration::from_secs(8);
+            while !cx.update(|w, _| w.is_window_active()).expect("window") {
+                assert!(Instant::now() < until, "activate");
+                executor.timer(Duration::from_millis(20)).await;
+            }
+            let open = || {
+                let mut keystroke = gpui::Keystroke::parse("f").expect("key");
+                keystroke.modifiers.platform = cfg!(target_os = "macos");
+                keystroke.modifiers.control = !cfg!(target_os = "macos");
+                KeyDownEvent {
+                    keystroke,
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+            };
+            host.update_in(cx, |h, w, cx| {
+                h.focus_editor(w, cx);
+                assert!(!h.launch_keys.suppress(true, &open()));
+            })
+            .expect("hold launch key");
+            // X11 repeats can arrive as fresh key-down events.
+            for repeat in [true, false] {
+                cx.update(|w, cx| {
+                    w.draw(cx).clear(cx);
+                    w.dispatch_event(PlatformInput::KeyDown(open()), cx);
+                })
+                .expect("shortcut");
+                host.update_in(cx, |h, w, cx| {
+                    h.launch_keys.release("f");
+                    if repeat {
+                        assert!(h.tabs.find.row.is_none());
+                    } else {
+                        assert!(h.find_focused(w, cx));
+                        h.tabs
+                            .find
+                            .row
+                            .as_ref()
+                            .expect("row")
+                            .field
+                            .update(cx, |f, cx| f.set_number(8, w, cx));
+                    }
+                })
+                .expect("launch guard");
+            }
+            while !host
+                .read_with(cx, |h, _| h.tabs.find.current(&h.sessions).is_some())
+                .expect("query")
+            {
+                assert!(Instant::now() < until, "find the unique 8");
+                executor.timer(Duration::from_millis(20)).await;
+            }
+            host.update_in(cx, |h, w, cx| h.focus_editor(w, cx))
+                .expect("return to grid");
+            cx.update(|w, cx| w.draw(cx).clear(cx)).expect("paint");
+            host.update_in(cx, |h, w, cx| {
+                h.check_find_gestures(w, cx, |h, w, cx| h.step_find(Direction::Next, w, cx));
+                h.table_cell_input()
+                    .expect("draft")
+                    .update(cx, |f, cx| f.set_number(42, w, cx));
+            })
+            .expect("same-cell wrap");
+            for attempt in 0..3 {
+                host.update_in(cx, |h, w, cx| {
+                    assert_eq!(h.table_cell_input().expect("draft").read(cx).value(), "42");
+                    h.open_find(w, cx);
+                    assert!(h.grid_focus.is_focused(w));
+                    assert!(h.table_cell_input().is_none(), "edit must be pending");
+                    if attempt < 2 {
+                        h.sessions.cancel_table_move();
+                        if attempt == 1 {
+                            w.focus(h.buttons.get(&("desktop", MORE)).expect("More"), cx);
+                        }
+                    }
+                })
+                .expect("request Find");
+                while !host
+                    .read_with(cx, |h, _| {
+                        if attempt < 2 {
+                            h.table_cell_input().is_some()
+                        } else {
+                            !h.table_holds_focus()
+                                && h.sessions
+                                    .active()
+                                    .and_then(|s| s.table(h.sessions.active_id()?))
+                                    .is_some()
+                        }
+                    })
+                    .expect("cell delivery")
+                {
+                    assert!(Instant::now() < until, "cell delivery");
+                    executor.timer(Duration::from_millis(20)).await;
+                }
+                host.update_in(cx, |h, w, cx| {
+                    if attempt < 2 {
+                        let draft = h.table_cell_input().expect("retained").read(cx);
+                        assert_eq!(draft.value(), "42");
+                        assert_eq!(draft.focus().is_focused(w), attempt == 0);
+                        if attempt == 1 {
+                            assert!(
+                                h.buttons
+                                    .get(&("desktop", MORE))
+                                    .expect("More")
+                                    .is_focused(w),
+                                "late refusal stole focus"
+                            );
+                            w.focus(&draft.focus().clone(), cx);
+                        }
+                    } else {
+                        assert!(h.find_focused(w, cx));
+                        assert!(!h.find_cell_active());
+                        assert_eq!(
+                            h.sessions
+                                .active_table_mut()
+                                .expect("rebuilt")
+                                .cell_text(1, 2)
+                                .as_deref(),
+                            Some("42")
+                        );
+                    }
+                })
+                .expect("landing");
+            }
+            cx.update(|w, _| {
+                completed.set(true);
+                crate::native_pass(name);
+                w.remove_window();
+            })
+            .expect("done");
+        })
+        .detach();
+        view
+    });
+    assert!(done.get());
 }

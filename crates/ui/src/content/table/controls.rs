@@ -369,6 +369,63 @@ impl Host {
         }
     }
 
+    #[cfg(feature = "native-checks")]
+    pub(crate) fn check_find_gestures(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        step: impl FnOnce(&mut Host, &mut Window, &mut Context<Host>),
+    ) {
+        use std::sync::Arc;
+        let actions = history(&self.sessions).expect("history");
+        let (frame, point) = {
+            let g = grid(&mut self.sessions).expect("mounted table");
+            assert_eq!(g.selected, Some((1, 2)));
+            let frame = Frame::new(&g, &actions);
+            let scene = self.table.as_ref().expect("scene");
+            let layout = scene.renderer.hit_layout(&g, frame.key).expect("painted");
+            let point = (
+                layout.gutter().end,
+                layout.heading().start - 8. * layout.zoom(),
+            );
+            (frame, point)
+        };
+        let down = MouseDownEvent {
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        };
+        assert!(self.perimeter_press(frame, point, &down, window, cx));
+        let scene = self.table.as_mut().expect("scene");
+        assert!(matches!(
+            scene.structure.press,
+            Some((_, structure::Edge::Column(0), _, _))
+        ));
+        // The completion path rechecks this weak ticket immediately before
+        // applying a paste. No native clipboard access is needed here.
+        let token = Arc::new(());
+        let paste = Arc::downgrade(&token);
+        scene.structure.clip = Some(token);
+        step(self, window, cx);
+        assert!(
+            frame.current(&self.sessions),
+            "same cell, generation and content"
+        );
+        assert!(paste.upgrade().is_none());
+        assert!(!self.perimeter_release(point, true, window, cx));
+        assert!(!self.table_holds_focus());
+        assert_eq!(
+            history(&self.sessions)
+                .expect("after")
+                .map(|a| a.activation.is_some()),
+            actions.map(|a| a.activation.is_some())
+        );
+        self.table
+            .as_mut()
+            .expect("scene")
+            .arm(&mut self.sessions, window, cx);
+    }
+
     pub(crate) fn desktop_grid(
         &mut self,
         p: Palette,

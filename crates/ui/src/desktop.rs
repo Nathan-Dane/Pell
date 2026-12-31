@@ -41,6 +41,8 @@ use tab_list::Section;
 
 mod details;
 mod find;
+#[cfg(feature = "native-checks")]
+pub(super) use find::find_grid_input;
 mod outline;
 mod overview;
 mod reorder;

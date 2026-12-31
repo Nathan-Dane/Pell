@@ -99,6 +99,7 @@ impl std::ops::Deref for Palette {
 pub fn native_check(name: &str) {
     type Check = fn(&'static str);
     let checks: &[(&'static str, Check)] = &[
+        ("find_grid_input", desktop::find_grid_input),
         #[cfg(target_os = "macos")]
         ("edited_quit_keeps_note", desktop::edited_quit_keeps_note),
         (
@@ -1187,9 +1188,6 @@ impl Render for Host {
                 if host.check_key_activity(event, window, cx) {
                     return;
                 }
-                if host.find_key(event, window, cx) {
-                    return;
-                }
                 host.settings_key(event, window, cx);
                 if let Some(request) = &mut host.opening {
                     request.key_down();
@@ -1201,7 +1199,9 @@ impl Render for Host {
                     // the text handler, independently of the default action.
                     window.prevent_default();
                     cx.stop_propagation();
+                    return;
                 }
+                host.find_key(event, window, cx);
             }))
             .capture_key_up(cx.listener(|host, event: &gpui::KeyUpEvent, window, cx| {
                 host.launch_keys.release(&event.keystroke.key);

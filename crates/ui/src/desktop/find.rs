@@ -17,8 +17,10 @@ use std::{
 };
 
 mod row;
-#[cfg(test)]
+#[cfg(any(test, feature = "native-checks"))]
 mod tests;
+#[cfg(feature = "native-checks")]
+pub(crate) use tests::find_grid_input;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Target {
@@ -267,6 +269,24 @@ enum Action {
     Close,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum Route {
+    Platform,
+    StopTraversal,
+    Find(Action),
+}
+
+fn route(key: &gpui::Keystroke, query: bool, composing: bool, mac: bool) -> Route {
+    if query && composing {
+        // Keep the query focused. Never prevent the input method's default.
+        return match key.key.as_str() {
+            "tab" | "escape" => Route::StopTraversal,
+            _ => Route::Platform,
+        };
+    }
+    shortcut(key, query, mac).map_or(Route::Platform, Route::Find)
+}
+
 fn shortcut(key: &gpui::Keystroke, query: bool, mac: bool) -> Option<Action> {
     let m = key.modifiers;
     if m.alt || m.function {
@@ -381,10 +401,27 @@ impl Host {
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         let focused = self.find_focused(window, cx);
-        let Some(action) = shortcut(&event.keystroke, focused, cfg!(target_os = "macos")) else {
-            return false;
+        let composing = focused
+            && self
+                .tabs
+                .find
+                .row
+                .as_ref()
+                .is_some_and(|row| row.field.read(cx).composing());
+        let action = match route(
+            &event.keystroke,
+            focused,
+            composing,
+            cfg!(target_os = "macos"),
+        ) {
+            Route::Platform => return,
+            Route::StopTraversal => {
+                cx.stop_propagation();
+                return;
+            }
+            Route::Find(action) => action,
         };
         if self.find_blocked()
             || !window.is_window_active()
@@ -396,7 +433,7 @@ impl Host {
             || self.find_composing(cx)
             || (action != Action::Open && self.tabs.find.row.is_none())
         {
-            return false;
+            return;
         }
         if !event.is_held {
             match action {
@@ -407,7 +444,6 @@ impl Host {
         }
         window.prevent_default();
         cx.stop_propagation();
-        true
     }
 
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {

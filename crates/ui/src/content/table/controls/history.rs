@@ -1049,6 +1049,7 @@ mod tests {
             let mut state = Rebuild::default();
             state.finish(key, result, || panic!("terminal outcome"));
             assert_eq!(state.failed, Some(key));
+            assert_eq!(state.label(), pell_views::commands::UNAVAILABLE);
             assert!(!state.wake());
         }
     }

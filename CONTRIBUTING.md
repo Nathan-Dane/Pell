@@ -628,6 +628,44 @@ again to verify that Pell reads the new contents.
 The reader keeps the original handle and checks length and modification time
 between reads. These checks cannot detect every concurrent edit.
 
+## Check desktop Find
+
+Use disposable documents in a normal desktop window. Follow the
+[Find trail](docs/trails.md#current-document-find) for focused tests.
+Run this native check in a graphical session and require exit 0 and
+`PASS find_grid_input` after the table edit lands.
+
+```sh
+cargo run --locked -p pell-ui --features native-checks --example native-checks -- find_grid_input
+```
+
+- Open **More** → **Find**, then **All actions** → **Find**. Try ⌘F on
+  macOS or Ctrl+F elsewhere. Type `a` then `ab` in a note containing
+  `ab ab`. Check the first hit stays selected. Test Enter and Shift+Enter,
+  ⌘G and Shift+⌘G on macOS, F3 and Shift+F3 elsewhere, including wrap
+  from the document. Escape in the field and Close should restore focus.
+  Check a miss, an empty query, tab return, Undo and closing the last tab.
+- With an input method, compose in Source, a cell and the query. Check
+  that Find leaves marked text alone. Try Tab and Shift+Tab in the marked
+  query, then Enter and Escape. Check focus and the final committed text.
+  Delay a paste across a sheet and check that the count follows the field
+  without a jump. Hold a launch key through a file open on X11.
+- With VoiceOver and a screen reader on Windows or Linux, check the query
+  name and activate Previous, Next and Close. Listen for one polite count
+  change and no repeat on repaint. Press Previous, move to Document details
+  and release. Neither action should run.
+- In an editable CSV and a held read-only table, check decoded quotes,
+  sorting, filtered counts, a pinned heading and the first visible cell.
+  Narrow the window until the count wraps. Check the entire row clears the
+  hit in both views, including a long line at high zoom. Try paged text
+  and raw bytes and check the shortcut explains why Find is absent.
+- Hold an insertion control, step to the same cell and release. Repeat
+  with a pending paste. Check bytes, history and selection. Request Find
+  during a changed cell edit, then try a refusal and a queued Save. Verify
+  Save takes priority and a refused draft keeps its text. Change focus
+  before delivery and check the reply leaves it there. Record platform,
+  input method, assistive technology and observed outcomes separately.
+
 ## Check window translucency
 
 On macOS put a high-contrast pattern behind the desktop window. Compare light

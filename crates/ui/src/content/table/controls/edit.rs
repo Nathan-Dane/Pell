@@ -711,7 +711,10 @@ fn pending_cell_save_supersedes_travel_once() {
         Landing::Added,
         Landing::Find,
     ] {
-        next.request_landing(Landing::Save(FileCommand::Save, FileScope::Background));
+        let SaveRoute::Queue(pending) = save_route(true, false, Some(&mut next)) else {
+            panic!("queue Save behind the active edit");
+        };
+        pending.request_landing(Landing::Save(FileCommand::Save, FileScope::Background));
         next.request_landing(Landing::Find);
         next.request_landing(Landing::Save(FileCommand::SaveAs, FileScope::Background));
         assert!(matches!(

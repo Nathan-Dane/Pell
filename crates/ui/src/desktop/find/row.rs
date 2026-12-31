@@ -6,13 +6,16 @@ use crate::{
     icon::{IconSize, icon},
     modal,
 };
-use gpui::{Context, Div, Entity, FocusHandle, Role, Window, accesskit, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Div, Entity, FocusHandle, Role, Stateful, Window, accesskit, div, prelude::*, px, rgb,
+};
 use pell_design::placement::{
     browser::{self, Area, LocationRow},
     find::{self, Placement},
 };
 use pell_views::{
     presentation::{field, find::Hits},
+    surface::Display,
     tool::Tool,
 };
 
@@ -53,6 +56,37 @@ pub(crate) struct Prepared {
 }
 
 const LINE: f32 = 16.;
+
+// Document details owns usize::MAX. Menu rows count up from zero.
+fn button_slot(index: usize) -> usize {
+    usize::MAX - 1 - index
+}
+
+fn waiting_status(display: Option<Display>, ready: bool, index: &'static str) -> &'static str {
+    match display {
+        None | Some(Display::Bytes) => labels::UNAVAILABLE,
+        Some(Display::Table) if !ready => index,
+        Some(_) => labels::SEARCHING,
+    }
+}
+
+fn status_node(message: Option<&str>) -> Stateful<Div> {
+    div()
+        .id("document-find-status")
+        .role(Role::Status)
+        .when_some(message, |node, text| {
+            if cfg!(target_os = "macos") {
+                node.aria_value(text.to_owned())
+            } else {
+                node.aria_label(text.to_owned())
+            }
+        })
+        .a11y_synthetic_children(|b| polite(b.parent_node()))
+}
+
+fn polite(node: &mut accesskit::Node) {
+    node.set_live(accesskit::Live::Polite);
+}
 
 fn width(window: &Window, text: &str) -> f32 {
     let run = window.text_style().to_run(text.len());
@@ -161,16 +195,17 @@ impl Host {
                 Hits::Cells(cells) => !cells.is_empty(),
             };
             Some(labels::status(reply.hits(), current, reply.hidden_rows()))
-        } else if self
-            .sessions
-            .active()
-            .zip(self.sessions.active_id())
-            .and_then(|(screen, open)| labels::target(screen, open))
-            .is_none()
-        {
-            Some(labels::UNAVAILABLE.to_owned())
         } else {
-            Some(labels::SEARCHING.to_owned())
+            let display = self
+                .sessions
+                .active()
+                .zip(self.sessions.active_id())
+                .and_then(|(screen, open)| labels::target(screen, open))
+                .map(|key| key.display);
+            Some(
+                waiting_status(display, episode.observed.is_some(), self.rebuild.label())
+                    .to_owned(),
+            )
         };
         let Some(fit) = self.find_placement(status.as_deref(), window) else {
             let owner = self.tabs.find.row.as_ref()?.field.entity_id();
@@ -256,18 +291,16 @@ impl Host {
             .h(px(panel.height))
             .block_mouse_except_scroll()
             .child(face(query, fit.query, panel));
-        if let Some((area, text)) = fit.status.zip(status) {
-            let status = div()
-                .id("document-find-status")
-                .role(Role::Status)
-                .aria_label(text.clone())
-                .a11y_synthetic_children(|b| b.parent_node().set_live(accesskit::Live::Polite))
-                .text_size(px(search::TEXT_SIZE))
-                .line_height(px(LINE))
-                .text_color(rgb(p.quiet))
-                .child(gpui::Text::new_inaccessible(text.into()));
-            island = island.child(face(status, area, panel));
-        }
+        let message = status_node(status.as_deref())
+            .text_size(px(search::TEXT_SIZE))
+            .line_height(px(LINE))
+            .text_color(rgb(p.quiet));
+        island = island.child(match (fit.status, status) {
+            (Some(area), Some(text)) => {
+                face(message, area, panel).child(gpui::Text::new_inaccessible(text.into()))
+            }
+            _ => message.absolute().w(px(0.)).h(px(0.)),
+        });
         let actions = [
             (
                 fit.previous,
@@ -324,12 +357,56 @@ impl Host {
             });
             island = island.child(self.guarded_toggle(
                 control,
-                modal::Target::Desktop(epoch, usize::MAX - i),
+                modal::Target::Desktop(epoch, button_slot(i)),
                 &row.buttons[i],
                 cx,
                 move |host, _, window, cx| activate(host, window, cx),
             ));
         }
         Some(island)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::Element;
+
+    #[test]
+    fn one_polite_status_survives_empty_and_changed_counts() {
+        let render = |text: Option<&str>| {
+            let face = status_node(text);
+            assert_eq!(face.a11y_role(), Some(Role::Status));
+            let mut node = accesskit::Node::new(Role::Status);
+            face.write_a11y_info(&mut node);
+            polite(&mut node);
+            assert_eq!(node.live(), Some(accesskit::Live::Polite));
+            let mac = cfg!(target_os = "macos");
+            assert_eq!(node.value(), text.filter(|_| mac));
+            assert_eq!(node.label(), text.filter(|_| !mac));
+            (Element::id(&face).expect("status"), node)
+        };
+        let empty = render(None);
+        let first = render(Some("1 of 2"));
+        assert_eq!(empty.0, first.0);
+        assert_eq!(first, render(Some("1 of 2")));
+        assert_ne!(first.1, render(Some("2 of 2")).1);
+    }
+
+    #[test]
+    fn unavailable_index_does_not_announce_an_active_scan() {
+        use pell_views::commands::{LOADING, UNAVAILABLE};
+        let table = Some(Display::Table);
+        assert_eq!(waiting_status(table, false, LOADING), LOADING);
+        assert_eq!(waiting_status(table, false, UNAVAILABLE), UNAVAILABLE);
+        assert_eq!(waiting_status(table, true, UNAVAILABLE), labels::SEARCHING);
+        assert_eq!(waiting_status(None, false, LOADING), labels::UNAVAILABLE);
+    }
+
+    #[test]
+    fn find_buttons_avoid_the_document_details_press() {
+        let slots = [0, 1, 2].map(button_slot);
+        assert!(!slots.contains(&usize::MAX));
+        assert!(slots[0] > slots[1] && slots[1] > slots[2]);
     }
 }

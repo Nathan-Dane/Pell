@@ -3780,6 +3780,7 @@ name = "pell-windows-caption"
 version = "0.0.1"
 dependencies = [
  "cc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

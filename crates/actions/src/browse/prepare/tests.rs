@@ -220,12 +220,12 @@ fn duplicate_is_a_separate_saved_bytes_right() -> io::Result<()> {
     ));
     let request = CreationRequest::duplicate(entry).expect("copy");
     assert_eq!(request.right(), Right::DuplicateSaved);
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     assert!(matches!(
         request.pin(|| true).expect("pin").named("copy", || true),
         Err(Reason::Unsupported)
     ));
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let impact = Impact {
             dirty: true,
@@ -235,10 +235,10 @@ fn duplicate_is_a_separate_saved_bytes_right() -> io::Result<()> {
         let pin = match request.pin(|| true).expect("pin").named("copy", || true) {
             Ok(pin) => pin,
             Err(Reason::Unsupported) => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 assert!(
                     std::env::var_os("GITHUB_ACTIONS").is_none(),
-                    "Linux Duplicate must be supported in CI"
+                    "Duplicate must be supported in CI"
                 );
                 return Ok(());
             }

@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pell-contracts = { path = "../contracts" }
 pell-document = { path = "../../crates/document" }
 pell-settings = { path = "../settings" }
 pell-storage = { path = "../storage" }

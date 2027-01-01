@@ -13,7 +13,11 @@ mod workspace;
 
 pub use workspace::{CloseStep, Workspace};
 
-use command::{Access, Definition};
+use command::Definition;
+pub use pell_contracts::definitions::{
+    DOCUMENT_READ, DOCUMENT_REDO, DOCUMENT_REPLACE, DOCUMENT_UNDO,
+};
+use pell_contracts::{self as registry, Command};
 pub use pell_document::{Delta, EDITABLE_LIMIT, Rejection, TextSnapshot, is_raw_control};
 use pell_document::{Document, Revision};
 use resources::OwnedDocument;
@@ -255,27 +259,6 @@ fn check_text(value: &str) -> Result<(), Rejection> {
     Ok(())
 }
 
-pub const DOCUMENT_READ: Definition = Definition {
-    id: "document.read",
-    access: &[Access::Read],
-    purpose: "Read committed text and its snapshot.",
-};
-pub const DOCUMENT_REPLACE: Definition = Definition {
-    id: "document.replace",
-    access: &[Access::Edit],
-    purpose: "Replace a UTF-8 byte range in the document.",
-};
-pub const DOCUMENT_UNDO: Definition = Definition {
-    id: "document.undo",
-    access: &[Access::Edit],
-    purpose: "Undo the last document edit.",
-};
-pub const DOCUMENT_REDO: Definition = Definition {
-    id: "document.redo",
-    access: &[Access::Edit],
-    purpose: "Redo the last undone document edit.",
-};
-
 #[derive(Debug)]
 pub enum Edit<'a> {
     Replace { range: Range<usize>, value: &'a str },
@@ -285,10 +268,14 @@ pub enum Edit<'a> {
 
 impl Edit<'_> {
     pub fn definition(&self) -> Definition {
+        self.command().definition()
+    }
+
+    pub fn command(&self) -> Command<registry::Document> {
         match self {
-            Self::Replace { .. } => DOCUMENT_REPLACE,
-            Self::Undo => HistoryCommand::Undo.definition(),
-            Self::Redo => HistoryCommand::Redo.definition(),
+            Self::Replace { .. } => registry::DOCUMENT_REPLACE,
+            Self::Undo => HistoryCommand::Undo.command(),
+            Self::Redo => HistoryCommand::Redo.command(),
         }
     }
 }
@@ -302,9 +289,13 @@ pub enum HistoryCommand {
 
 impl HistoryCommand {
     pub fn definition(self) -> Definition {
+        self.command().definition()
+    }
+
+    fn command(self) -> Command<registry::Document> {
         match self {
-            Self::Undo => DOCUMENT_UNDO,
-            Self::Redo => DOCUMENT_REDO,
+            Self::Undo => registry::DOCUMENT_UNDO,
+            Self::Redo => registry::DOCUMENT_REDO,
         }
     }
 

@@ -23,6 +23,7 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 | Package group | Responsibility |
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
+| contracts | Typed command registry, required permissions and discovery order |
 | actions, mcp | Session-bound edits, opt-in draft capture and restore, file jobs, folder reads, checked settings and style changes and admission in Actions, in-process command discovery and grants in MCP |
 | storage | Bounded inspection, folder listing, reads of listed files, disk versions, checked file publication and draft journals |
 | file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
@@ -152,9 +153,14 @@ accept other sizes.
 
 ## In-process editing grant
 
-[Actions](../crates/actions/src/command.rs) defines the document port and
-command metadata. The [MCP client](../crates/mcp/src/lib.rs) depends only on
-Actions in production. Only an explicit dev-dependency lets its
+[Contracts](../crates/contracts/src/lib.rs) declares each operation once.
+The same registration supplies a typed document or folder-visit command
+and its public discovery entry. Contracts has no dependencies.
+[Actions](../crates/actions/src/command.rs) defines the ports and keeps the
+existing definition names available. The [MCP client](../crates/mcp/src/lib.rs)
+uses Contracts for discovery and Actions for invocation. A command's scope
+selects the kind of target. The client still checks the live grant on each
+request and delivery. Only an explicit dev-dependency lets its
 [integration tests](../crates/mcp/tests/shared_commands.rs) use Views to
 check shared undo history and grant isolation across real windows.
 

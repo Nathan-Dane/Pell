@@ -1,23 +1,10 @@
 //! Stable command identities and the authority a host must check.
 use crate::{Edit, EditOutcome, OpenId, Rejection, Snapshot};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Access {
-    Read,
-    View,
-    Edit,
-    Open,
-    Save,
-    Drafts,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Definition {
-    pub id: &'static str,
-    /// All listed permissions are required.
-    pub access: &'static [Access],
-    pub purpose: &'static str,
-}
+pub use pell_contracts::{
+    Access, Definition,
+    definitions::{FILES_LIST, FIND_SEARCH, FIND_STEP, OPEN_LISTED},
+};
 
 /// Committed UTF-8 text without the file prefix or any composition.
 #[derive(Debug, Eq, PartialEq)]
@@ -33,18 +20,6 @@ pub trait DocumentPort {
     fn read(&self) -> Result<DocumentText, Rejection>;
     fn edit(&mut self, expected: Snapshot, edit: Edit<'_>) -> Result<EditOutcome, Rejection>;
 }
-
-pub const FIND_SEARCH: Definition = Definition {
-    id: "find.search",
-    access: &[Access::Read],
-    purpose: "Find literal text in Source or the displayed table cells.",
-};
-
-pub const FIND_STEP: Definition = Definition {
-    id: "find.step",
-    access: &[Access::Read],
-    purpose: "Return the next or previous match without changing the selection.",
-};
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Hits {
@@ -92,18 +67,6 @@ pub trait FindPort: DocumentPort {
         wrap: bool,
     ) -> Result<Option<Self::Step>, Rejection>;
 }
-
-pub const FILES_LIST: Definition = Definition {
-    id: "files.list",
-    access: &[Access::Open],
-    purpose: "List displayed rows at the granted folder location.",
-};
-
-pub const OPEN_LISTED: Definition = Definition {
-    id: "files.open_listed",
-    access: &[Access::Open],
-    purpose: "Open a displayed file or return its existing tab.",
-};
 
 pub struct ListedPage<T, S> {
     pub rows: Vec<ListedRow<T, S>>,

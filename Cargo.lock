@@ -3607,6 +3607,7 @@ dependencies = [
 name = "pell-actions"
 version = "0.0.1"
 dependencies = [
+ "pell-contracts",
  "pell-document",
  "pell-settings",
  "pell-storage",
@@ -3627,6 +3628,10 @@ dependencies = [
  "cc",
  "x11rb",
 ]
+
+[[package]]
+name = "pell-contracts"
+version = "0.0.1"
 
 [[package]]
 name = "pell-design"
@@ -3706,6 +3711,7 @@ name = "pell-mcp"
 version = "0.0.1"
 dependencies = [
  "pell-actions",
+ "pell-contracts",
  "pell-views",
 ]
 

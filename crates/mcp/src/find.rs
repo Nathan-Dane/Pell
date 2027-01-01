@@ -2,8 +2,9 @@
 use super::{Client, Refusal};
 use pell_actions::{
     Snapshot,
-    command::{Definition, FIND_SEARCH, FIND_STEP, FindPort, FindWork, SearchResult},
+    command::{FindPort, FindWork, SearchResult},
 };
+use pell_contracts::{Command, Document, FIND_SEARCH, FIND_STEP};
 use std::sync::Arc;
 
 /// Both the captured work and the worker reply stay opaque to request handlers.
@@ -68,7 +69,7 @@ impl<P: FindPort + ?Sized> Client<'_, P> {
 
     fn authorize_delivery<T>(
         &self,
-        command: Definition,
+        command: Command<Document>,
         delivery: Search<T>,
     ) -> Result<T, Refusal> {
         if !Arc::ptr_eq(&self.grant.identity, &delivery.owner) {

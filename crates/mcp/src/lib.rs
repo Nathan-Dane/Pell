@@ -5,25 +5,13 @@ pub mod find;
 use std::sync::Arc;
 
 use pell_actions::{
-    DOCUMENT_READ, DOCUMENT_REDO, DOCUMENT_REPLACE, DOCUMENT_UNDO, Edit, EditOutcome, OpenId,
-    Rejection, Snapshot,
-    command::{
-        Access, Definition, DocumentPort, DocumentText, FILES_LIST, FIND_SEARCH, FIND_STEP,
-        OPEN_LISTED,
-    },
+    Edit, EditOutcome, OpenId, Rejection, Snapshot,
+    command::{DocumentPort, DocumentText},
 };
+use pell_contracts::{Access, Command, DOCUMENT_READ, Definition, Document};
 
 pub fn commands() -> &'static [Definition] {
-    &[
-        DOCUMENT_READ,
-        DOCUMENT_REPLACE,
-        DOCUMENT_UNDO,
-        DOCUMENT_REDO,
-        FIND_SEARCH,
-        FIND_STEP,
-        FILES_LIST,
-        OPEN_LISTED,
-    ]
+    pell_contracts::COMMANDS
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -69,10 +57,10 @@ impl<'a, P: DocumentPort + ?Sized> Client<'a, P> {
         Self { grant, port }
     }
 
-    fn authorize(&self, command: Definition) -> Result<(), Refusal> {
+    fn authorize(&self, command: Command<Document>) -> Result<(), Refusal> {
         let access = self.grant.access.ok_or(Refusal::Denied)?;
         if self.grant.open != self.port.open()
-            || !command.access.iter().all(|&required| {
+            || !command.definition().access.iter().all(|&required| {
                 required == access || (access == Access::Edit && required == Access::Read)
             })
         {
@@ -94,7 +82,7 @@ impl<'a, P: DocumentPort + ?Sized> Client<'a, P> {
     }
 
     pub fn invoke(&mut self, expected: Snapshot, edit: Edit<'_>) -> Result<EditOutcome, Refusal> {
-        self.authorize(edit.definition())?;
+        self.authorize(edit.command())?;
         self.port.edit(expected, edit).map_err(Refusal::Rejected)
     }
 }
@@ -391,7 +379,7 @@ mod tests {
         let grant = Grant::new(&port, Access::Edit).expect("granted");
         let mut client = Client::new(&grant, &mut port);
         let mut snapshot = client.read().expect("granted").snapshot;
-        let mut ran = vec![DOCUMENT_READ];
+        let mut ran = vec![pell_actions::DOCUMENT_READ];
         for (edit, expected) in [
             (
                 Edit::Replace {
@@ -410,21 +398,57 @@ mod tests {
         assert_eq!(&commands()[..ran.len()], ran);
         let ids: std::collections::HashSet<_> = commands().iter().map(|d| d.id).collect();
         assert_eq!(ids.len(), commands().len());
-        assert_eq!(
-            commands()
-                .iter()
-                .map(|command| command.id)
-                .collect::<Vec<_>>(),
-            [
+    }
+
+    #[test]
+    fn discovery_preserves_order_rights_and_purposes() {
+        let expected = [
+            (
                 "document.read",
+                Access::Read,
+                "Read committed text and its snapshot.",
+            ),
+            (
                 "document.replace",
+                Access::Edit,
+                "Replace a UTF-8 byte range in the document.",
+            ),
+            (
                 "document.undo",
+                Access::Edit,
+                "Undo the last document edit.",
+            ),
+            (
                 "document.redo",
+                Access::Edit,
+                "Redo the last undone document edit.",
+            ),
+            (
                 "find.search",
+                Access::Read,
+                "Find literal text in Source or the displayed table cells.",
+            ),
+            (
                 "find.step",
+                Access::Read,
+                "Return the next or previous match without changing the selection.",
+            ),
+            (
                 "files.list",
-                "files.open_listed"
-            ]
-        );
+                Access::Open,
+                "List displayed rows at the granted folder location.",
+            ),
+            (
+                "files.open_listed",
+                Access::Open,
+                "Open a displayed file or return its existing tab.",
+            ),
+        ];
+        assert_eq!(commands().len(), expected.len());
+        for (command, (id, access, purpose)) in commands().iter().zip(expected) {
+            assert_eq!(command.id, id);
+            assert_eq!(command.access, &[access], "{id}");
+            assert_eq!(command.purpose, purpose, "{id}");
+        }
     }
 }

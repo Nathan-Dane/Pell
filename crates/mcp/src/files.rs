@@ -1,8 +1,6 @@
 //! An Open grant covers one visit to a folder, never a document or its text.
-use pell_actions::command::{
-    Access, Definition, FILES_LIST, FilesPort, ListedOpen, ListedPage, OPEN_LISTED, OpenFailure,
-    OpenRequest,
-};
+use pell_actions::command::{FilesPort, ListedOpen, ListedPage, OpenFailure, OpenRequest};
+use pell_contracts::{Access, Command, FILES_LIST, OPEN_LISTED, Visit};
 use std::sync::Arc;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -53,9 +51,9 @@ impl<'a, P: FilesPort> Client<'a, P> {
         Self { grant, port }
     }
 
-    fn authorize(&self, command: Definition) -> Result<(), Refusal> {
+    fn authorize(&self, command: Command<Visit>) -> Result<(), Refusal> {
         let visit = self.grant.visit.ok_or(Refusal::Denied)?;
-        if command.access != [Access::Open] || self.port.visit() != Some(visit) {
+        if command.definition().access != [Access::Open] || self.port.visit() != Some(visit) {
             return Err(Refusal::Denied);
         }
         Ok(())

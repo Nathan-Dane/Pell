@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 pell-actions = { path = "../../crates/actions" }
+pell-contracts = { path = "../contracts" }
 
 [dev-dependencies]
 pell-views = { path = "../../crates/views" }

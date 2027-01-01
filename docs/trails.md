@@ -523,8 +523,11 @@ One session owns mutation. Undo restores text from an earlier root while the
 revision advances. A retained text snapshot alone cannot authorize an edit.
 
 1. [Session::apply](../crates/actions/src/lib.rs) checks identity and policy.
-   Check [document command constants](../crates/actions/src/lib.rs) and
-   [command types and port](../crates/actions/src/command.rs). Follow a request
+   For missing commands check the [registry](../crates/contracts/src/lib.rs),
+   [edit bindings](../crates/actions/src/lib.rs) and
+   [ports](../crates/actions/src/command.rs). Check discovery order, rights
+   and purposes with `cargo test --locked -p pell-mcp discovery_preserves`.
+   Follow a request
    from the [in-process client](../crates/mcp/src/lib.rs) to the
    [named tab](../crates/views/src/window/edit.rs). Check grants and revocation
    with `cargo test --locked -p pell-mcp`. Native [menu commands](../crates/views/src/commands.rs)

@@ -40,16 +40,16 @@ fn run(args: &[&str]) -> Result<()> {
 // Adapters come from their validated manifests instead of this list.
 fn allowed(name: &str, adapters: &HashSet<String>) -> Option<&'static str> {
     Some(match name {
-        "document" | "settings" | "design" | "format-core" | "windows-caption" | "clipboard"
-        | "appkit" | "file-metadata" | "xtask" => "",
+        "contracts" | "document" | "settings" | "design" | "format-core" | "windows-caption"
+        | "clipboard" | "appkit" | "file-metadata" | "xtask" => "",
         "platform" => "windows-caption clipboard appkit",
         "navigation" => "document",
         "storage" => "document file-metadata",
-        "actions" => "document storage settings",
+        "actions" => "contracts document storage settings",
         "layout" => "settings",
         "ui" => "design platform views",
         "views" => "navigation actions format-core format-tabular",
-        "mcp" => "actions",
+        "mcp" => "actions contracts",
         "desktop" => "actions ui views format-core",
         "gallery" => "actions ui views",
         "format-tabular" => "format-core",
@@ -60,6 +60,10 @@ fn allowed(name: &str, adapters: &HashSet<String>) -> Option<&'static str> {
 
 fn check_edge(owner: &str, dependency: &str, adapters: &HashSet<String>) -> Result<()> {
     let rules = allowed(owner, adapters).ok_or_else(|| format!("unclassified package {owner}"))?;
+    // Contracts must remain a leaf, including platform-specific and external crates.
+    if owner == "contracts" {
+        return Err(format!("forbidden dependency: {owner} -> {dependency}").into());
+    }
     if let Some(target) = dependency.strip_prefix("pell-") {
         if !(rules.split_whitespace().any(|name| name == target)
             || (owner == "desktop" && adapters.contains(target)))
@@ -514,6 +518,38 @@ fn boundaries() {
     assert!(check_edge("ui", "pell-actions").is_err());
     assert!(check_edge("format-tabular", "pell-format-csv").is_err());
     assert!(check_edge("format-tsv", "pell-format-tabular").is_ok());
+}
+
+#[test]
+fn command_contracts_are_a_leaf() {
+    use serde_json::json;
+
+    let adapters = sample_adapters();
+    for owner in ["actions", "mcp"] {
+        assert!(check_edge(owner, "pell-contracts", &adapters).is_ok());
+    }
+    for owner in [
+        "document",
+        "storage",
+        "views",
+        "ui",
+        "desktop",
+        "format-csv",
+    ] {
+        assert!(check_edge(owner, "pell-contracts", &adapters).is_err());
+    }
+    let check = |package: Value| check_dependencies("contracts", &package, "=0.3.0", &adapters);
+    assert!(check(json!({"dependencies": []})).is_ok());
+    for name in ["pell-actions", "pell-mcp", "pell-views", "gpui", "helper"] {
+        let package = json!({"dependencies": [{
+            "name": name, "rename": "indirect", "target": "cfg(windows)", "optional": true
+        }]});
+        let error = check(package).expect_err("contracts cannot import a consumer or helper");
+        assert_eq!(
+            error.to_string(),
+            format!("forbidden dependency: contracts -> {name}")
+        );
+    }
 }
 
 #[test]

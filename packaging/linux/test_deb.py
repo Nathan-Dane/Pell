@@ -58,8 +58,9 @@ class DebTests(unittest.TestCase):
         self.assertTrue(check)
         return mock.Mock(stdout=b"shlibs:Depends=libc6 (>= 2.34), libfoo1t64\n")
 
-    def build(self, maintainer="Test Owner <test@example.org>"):
-        return deb.author(self.ready, self.dest, self.digest, maintainer)
+    def build(self, maintainer="Test Owner <test@example.org>", *, reviewed_notices=None):
+        return deb.author(self.ready, self.dest, self.digest, maintainer,
+                          reviewed_notices=reviewed_notices)
 
     def unpack(self, data, expected):
         dirs = {parent.as_posix() for path in expected for parent in Path(path).parents}
@@ -110,6 +111,51 @@ class DebTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.build()
         self.assertEqual(result.read_bytes(), data)
+
+    def test_reviewed_notices_have_fixed_path_and_exact_bytes(self):
+        source = self.root / "private input"
+        text = "Synthetic ©\r\n  Terms  ".encode()
+        source.write_bytes(text)
+        result = self.build(reviewed_notices=(source, hashlib.sha256(text).hexdigest()))
+        data = result.read_bytes()
+        self.assertEqual(result.with_suffix(".deb.sha256").read_bytes(),
+                         f"{hashlib.sha256(data).hexdigest()}  {result.name}\n".encode())
+        _, _, payload = members(data)
+        expected = {"usr/bin/pell": self.data, deb.DESKTOP: deb.ENTRY,
+                    "usr/share/doc/pell/THIRD-PARTY-NOTICES.txt": text}
+        for path in stage.NOTICES:
+            expected["usr/share/doc/pell/" + path] = (stage.ROOT / path).read_bytes()
+        self.unpack(payload[1], expected)
+        self.assertFalse((self.docs / "THIRD-PARTY-NOTICES.txt").exists())
+
+    def test_stale_notice_or_build_pin_stops_before_analysis(self):
+        source = self.root / "notice"
+        source.write_bytes(b"Synthetic")
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.build(reviewed_notices=(source, "0" * 64))
+        self.binary.write_bytes(self.data + b"changed")
+        updated = hashlib.sha256(self.binary.read_bytes()).hexdigest()
+        self.sums.write_bytes(updated.encode() + self.sums.read_bytes()[64:])
+        with self.assertRaises(ValueError):
+            self.build(reviewed_notices=(source, digest))
+        self.run.assert_not_called()
+        self.assertFalse(self.dest.exists())
+
+    def test_notice_changed_during_analysis_never_promotes(self):
+        source = self.root / "notice"
+        source.write_bytes(b"Synthetic")
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+
+        def change(*args, **kwargs):
+            source.write_bytes(b"changed")
+            return self.analyze(*args, **kwargs)
+
+        self.run.side_effect = change
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.build(reviewed_notices=(source, digest))
+        self.run.assert_called_once()
+        self.assertFalse((self.dest / "ready").exists())
 
     def test_reject_stale_version_digest_and_rewritten_manifest(self):
         self.version.return_value = "1.2.4"

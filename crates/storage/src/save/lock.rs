@@ -3,9 +3,46 @@ use std::fs::{File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+pub(super) struct Document {
+    _held: Handle,
+}
+
+#[cfg(windows)]
+impl Document {
+    pub(super) fn acquire(original: Handle, expected: &super::Version) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ_DELETE: u32 = 1 | 4;
+
+        // Our own writable capture would prevent denying write sharing.
+        // The final full check catches edits made across this reopen.
+        drop(original);
+        let path = &expected.path;
+        #[cfg(test)]
+        if let Some(change) = super::tests::BEFORE_HOLD.take() {
+            change(path)?;
+        }
+        check_parent(super::parent_path(path)?, &expected.parent)?;
+        super::regular(&std::fs::symlink_metadata(path)?).map_err(super::changed_kind)?;
+        // OpenOptions creates a non-inheritable handle. Share delete so
+        // our own rename can replace the original while we still hold it.
+        let file = super::no_follow_options()
+            .write(true)
+            .share_mode(SHARE_READ_DELETE)
+            .open(path)?;
+        let held = Handle::from_file(file)?;
+        if !held.same(&expected.file)? {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        Ok(Self { _held: held })
+    }
+}
+
 /// Keep the writable capture alive until the replacement has settled.
+#[cfg(not(windows))]
 pub(super) struct Document(Handle);
 
+#[cfg(not(windows))]
 impl Document {
     pub(super) fn acquire(original: Handle) -> io::Result<Option<Self>> {
         let volume = document_volume(original.as_file());
@@ -37,6 +74,7 @@ impl Document {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for Document {
     fn drop(&mut self) {
         let _ = self.0.as_file().unlock();
@@ -63,11 +101,12 @@ pub(super) fn document_volume(file: &File) -> io::Result<bool> {
     .contains(&kind))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn document_volume(_: &File) -> io::Result<bool> {
     Ok(false)
 }
 
+#[cfg(not(windows))]
 #[test]
 fn document_lock_fallback_and_refusal() -> io::Result<()> {
     let original = || Handle::from_file(tempfile::tempfile()?);

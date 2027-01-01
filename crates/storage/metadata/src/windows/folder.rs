@@ -53,6 +53,25 @@ pub struct Folder {
     strict: bool,
 }
 
+/// Only a synchronous open may supply the handle to NtSetInformationFile.
+/// Keep it alive through observation, including when the call reports failure.
+pub struct MoveFile(File);
+
+impl MoveFile {
+    pub fn rename(
+        &self,
+        target: &Folder,
+        name: &OsStr,
+        authorize: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<io::Result<()>> {
+        let units = creation_name(target.strict, name)?;
+        if !target.same_file_volume(&self.0)? || !Folder::single_link(&self.0)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        target.rename_once(&self.0, units, authorize)
+    }
+}
+
 impl From<Folder> for File {
     fn from(folder: Folder) -> Self {
         folder.file
@@ -207,6 +226,30 @@ impl Folder {
         })
     }
 
+    /// Exclude writers, including Save's original and published stage handles.
+    pub fn open_for_move(&self, name: &OsStr, expected: &File) -> io::Result<MoveFile> {
+        let file = self.open_for_rename(name, expected, FILE_SHARE_READ | FILE_SHARE_DELETE)?;
+        Ok(MoveFile(file))
+    }
+
+    fn open_for_rename(&self, name: &OsStr, expected: &File, share: u32) -> io::Result<File> {
+        let (file, _) = self.open_shared(
+            creation_name(self.strict, name)?,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_NON_DIRECTORY_FILE,
+            FILE_OPEN,
+            share,
+        )?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || !self.same_file_volume(&file)?
+            || !Self::single_link(&file)?
+            || identity(&file)? != identity(expected)?
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(file)
+    }
+
     /// Outer errors precede dispatch. The inner result is from the only
     /// rename attempt. Never release the original writer to obtain DELETE.
     pub fn publish_stage(
@@ -217,20 +260,16 @@ impl Folder {
         authorize: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<io::Result<()>> {
         let units = creation_name(self.strict, new)?;
-        let (file, _) = self.open_relative(
-            creation_name(self.strict, old)?,
-            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_NON_DIRECTORY_FILE,
-            FILE_OPEN,
-        )?;
-        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || !self.same_file_volume(&file)?
-            || !Self::single_link(&file)?
-            || identity(&file)? != identity(stage)?
-        {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
+        let file = self.open_for_rename(old, stage, SHARE)?;
+        self.rename_once(&file, units, authorize)
+    }
 
+    fn rename_once(
+        &self,
+        file: &File,
+        units: Vec<u16>,
+        authorize: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<io::Result<()>> {
         // Extend the inline array at its actual offset, before tail padding.
         // The zero union disables replacement. Count bytes without a terminator.
         const NAME: usize = offset_of!(FILE_RENAME_INFORMATION, FileName);

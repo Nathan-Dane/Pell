@@ -29,13 +29,54 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 | navigation | Source anchors, grapheme movement and literal search with exact or case-insensitive matching |
 | settings | Parse and rewrite versioned, sparse TOML preferences and combine contrast choices with system requests |
 | layout | Reserved for configurable island layout |
-| views | Portable pane state, presentation, intent routing, file lifecycle, the folder each window browses and what tools, file types and icons mean |
-| design, ui | Portable tokens and placement rules in design, GPUI composition, controls and icon shapes in the kit |
+| views | Design intents, portable pane state, intent routing, file lifecycle, the folder each window browses and what tools, file types and icons mean |
+| design | Portable tokens and placement rules |
+| ui | GPUI controls, measurement, painting, icon shapes and native event translation |
 | platform | Activation, window geometry and native capabilities |
 | appkit | macOS accessibility focus forwarding and application termination |
 | windows-caption, clipboard | Native caption, Windows startup dialog and plain-text clipboard bridges |
-| apps/desktop, apps/gallery | Product composition and isolated production control examples |
+| apps/desktop, apps/gallery | Desktop host wiring and isolated production control examples |
 | formats/core, families, adapters | Format identity, shared semantics and dialect defaults |
+
+### Core, design intents and interface
+
+Design each interaction in three layers. Use these boundaries when changing
+an existing surface, preserving its behavior as decisions move to their owners.
+
+**Core** owns domain state, invariants and effects. It exposes facts,
+capabilities, stable typed commands and results. Recheck permissions and
+live targets when executing a command. Keep presentation and input devices
+out of Core.
+
+**Design intents** describe the experience independently of any framework.
+Use shared definitions in Views and portable rules in Design. Given state,
+capabilities, measurements and semantic events, define the hierarchy,
+order, layout variants, content and semantic styles. Specify visibility,
+enabled and selected states, focus, navigation, shortcuts, accessibility
+semantics, interaction transitions, feedback and dismissal. Bind actions
+to checked commands by typed reference.
+
+**The interface** translates design intents into framework controls. It
+measures, places and paints them, bridges native input and accessibility,
+and reports measurements and semantic events. Keep pixels, native handles
+and toolkit callbacks here.
+
+For example, design **Undo** in **All actions** as follows.
+
+1. Have Core report whether history is available and check the session
+   and revision again before applying Undo.
+2. In the design intents, place the item in the menu, give it an accessible
+   name and shortcut, determine when it is enabled and bind it to the Undo
+   command. On success, close the menu and return focus to the text.
+3. In the interface, render the item, translate a press into activation
+   and move physical focus as directed. Use the supplied command binding.
+
+Use the smallest typed model that describes the surface. Given the same
+state, capabilities, measurements and events, a second framework must be
+able to reproduce the experience from those definitions alone. Regrouping
+or reordering existing controls or changing their layout policy should
+change only design intents. A new control may need an interface adapter.
+A new operation may need a Core command.
 
 ## Changes have one owner
 

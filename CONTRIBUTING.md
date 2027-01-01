@@ -940,6 +940,19 @@ After staging new files, run `python3 tools/docs.py` (or `python tools/docs.py`
 on Windows) and `git diff --cached --check`. The checker reads tracked paths.
 Follow section links manually and verify examples against the current CLI.
 
+## Design and review an interaction
+
+Identify [Core, design intents and interface](docs/architecture.md#core-design-intents-and-interface)
+for each element from the first proposal through review. Name the checked
+operation, show which shared definitions govern the experience and explain
+how the interface translates events. Keep product decisions and command
+logic out of the renderer.
+
+Test structure and behavior without GPUI. Then check the interface against
+the same definitions and verify real input, accessibility and platform
+effects on the target system. When changing an existing surface, preserve
+its behavior and record any remaining ownership gaps with its maintainer.
+
 ## Submit a change
 
 1. Small fixes and documentation can go straight to a PR. For larger work,

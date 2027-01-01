@@ -194,6 +194,19 @@ class LocalPackages(PackageTest):
         binary.write_bytes(data)
         root = self.base / "preview"
         self.details.return_value = [b"Identifier=io.github.nathan-dane.Pell", b"Signature=adhoc"]
+
+        def check_notices(app):
+            for path in NOTICES:
+                expected = (stage.ROOT / path).read_bytes()
+                self.assertEqual((app.parent / path).read_bytes(), expected)
+                self.assertEqual((app / "Contents/Resources" / path).read_bytes(), expected)
+
+        def sign_with_notices(app):
+            check_notices(app)
+            simulate_sign(app)
+
+        self.sign.side_effect = sign_with_notices
+        self.verify.side_effect = check_notices
         outputs = self.run_main("macos", binary, root, public=True)
         ready = root / "ready"
         name = "Pell-Preview-1.2.3-macos-arm64"
@@ -207,8 +220,12 @@ class LocalPackages(PackageTest):
         self.assertEqual(files["BUILD-SHA256"].decode().strip(), hashlib.sha256(data).hexdigest())
         with zipfile.ZipFile(ready / archive) as source:
             main, info, _ = PACKAGES["macos"]
-            self.assertEqual(set(source.namelist()),
-                             {f"{name}/{path}" for path in (main, info, SEAL, *NOTICES)})
+            resources = [f"Pell.app/Contents/Resources/{path}" for path in NOTICES]
+            expected = (main, info, SEAL, *NOTICES, *resources)
+            self.assertCountEqual(source.namelist(), [f"{name}/{path}" for path in expected])
+            for path, resource in zip(NOTICES, resources):
+                for entry in (path, resource):
+                    self.assertEqual(source.read(f"{name}/{entry}"), (stage.ROOT / path).read_bytes())
             self.assertEqual(plistlib.loads(source.read(f"{name}/{info}"))["CFBundleIdentifier"],
                              "io.github.nathan-dane.Pell")
         self.sign.assert_called_once()
@@ -222,6 +239,24 @@ class LocalPackages(PackageTest):
                 shutil.copyfile(ready / path, download / path)
             subprocess.run(["shasum", "-a", "256", "-c", checksum], cwd=download,
                            stdout=subprocess.PIPE, check=True)
+
+    def test_public_preview_refuses_modified_notices(self):
+        for location in ("root", "app"):
+            for phase in ("staged", "extracted"):
+                root = self.base / f"{location}-{phase}"
+                self.verify.reset_mock()
+
+                def tamper(app):
+                    if self.verify.call_count == (1 if phase == "staged" else 2):
+                        folder = app.parent if location == "root" else app / "Contents/Resources"
+                        (folder / "LICENSES/AGPL-3.0-only.txt").write_bytes(b"changed")
+
+                with self.subTest(location=location, phase=phase):
+                    self.verify.side_effect = tamper
+                    with self.assertRaisesRegex(ValueError, "wrong package contents"):
+                        stage.stage(preview_mach(build_version()), root, "macos", "arm64",
+                                    "1.2.3", public=True)
+                    self.assertFalse((root / "ready").exists())
 
     def test_preview_refuses_incompatible_deployment_before_signing(self):
         valid = build_version()

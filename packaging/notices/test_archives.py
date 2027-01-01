@@ -35,6 +35,66 @@ def locked(checksum, source=archives.REGISTRY, version="1.0.0"):
             f'source = "{source}"\nchecksum = "{checksum}"\n')
 
 
+class NoticeBytes(unittest.TestCase):
+    def setUp(self):
+        self.text = "© Example\r\n\tTerms  ".encode()
+        self.entries = [
+            (f"{ROOT}/Cargo.toml", MANIFEST + b'license-file = "./legal/terms"\n'),
+            (f"{ROOT}/legal/terms", self.text),
+            (f"{ROOT}/NOTICE", b"Credits"),
+            (f"{ROOT}/README", b"Not a notice"),
+        ]
+        self.data = crate(self.entries)
+        self.package = dict(name="sample", version="1.0.0", source=archives.REGISTRY,
+                            checksum=hashlib.sha256(self.data).hexdigest())
+        self.digest = hashlib.sha256(self.text).hexdigest()
+
+    def test_exact_notice_from_one_snapshot(self):
+        report = archives.inspect(self.data, "sample", "1.0.0")
+        self.assertEqual(len(report["candidates"]), 2)
+        self.assertNotIn("Example", json.dumps(report))
+        for candidate in report["candidates"]:
+            content = archives.notice_bytes(self.data, self.package, candidate["sha256"])
+            self.assertEqual(content, dict(self.entries)[f"{ROOT}/{candidate['path']}"])
+            self.assertIsInstance(content, bytes)
+
+    def test_independent_pins_and_identity(self):
+        for change in (dict(source="other"), dict(name="another"), dict(version="1.0.1"),
+                       dict(checksum="0" * 64)):
+            with self.subTest(change=change), self.assertRaises(archives.Invalid):
+                archives.notice_bytes(self.data, dict(self.package, **change), self.digest)
+        for digest in ("bad", "0" * 64, hashlib.sha256(b"Not a notice").hexdigest()):
+            with self.subTest(digest=digest), self.assertRaises(archives.Invalid):
+                archives.notice_bytes(self.data, self.package, digest)
+        changed = crate(self.entries + [(f"{ROOT}/extra", b"stale")])
+        with self.assertRaisesRegex(archives.Invalid, "archive checksum"):
+            archives.notice_bytes(changed, self.package, self.digest)
+        with patch.object(archives, "MAX_NOTICE", len(self.text) - 1):
+            with self.assertRaisesRegex(archives.Invalid, "notice size"):
+                archives.notice_bytes(self.data, self.package, self.digest)
+        with patch.object(archives, "MAX_ARCHIVE", len(self.data) - 1):
+            with self.assertRaises(archives.Invalid):
+                archives.notice_bytes(self.data, self.package, self.digest)
+
+    def test_ambiguous_missing_or_unsafe_members(self):
+        for entries in (self.entries + [(f"{ROOT}/COPYING", self.text)],
+                        self.entries + [(f"{ROOT}/private/link", None)],
+                        self.entries + [(f"{ROOT}/../private", b"x")],
+                        self.entries + [self.entries[1]], self.entries[:1] + self.entries[2:]):
+            data = crate(entries)
+            package = dict(self.package, checksum=hashlib.sha256(data).hexdigest())
+            with self.assertRaises(archives.Invalid) as error:
+                archives.notice_bytes(data, package, self.digest)
+            self.assertNotIn("private", str(error.exception))
+
+    def test_invalid_text(self):
+        for text in (b"", b" \r\n", b"\xff", b"terms\0"):
+            data = crate([self.entries[0], (self.entries[1][0], text)])
+            package = dict(self.package, checksum=hashlib.sha256(data).hexdigest())
+            with self.subTest(text=text), self.assertRaises(archives.Invalid):
+                archives.notice_bytes(data, package, hashlib.sha256(text).hexdigest())
+
+
 class Archives(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()

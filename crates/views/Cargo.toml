@@ -17,6 +17,7 @@ pell-actions = { path = "../actions" }
 pell-format-core = { path = "../../formats/core" }
 pell-format-tabular = { path = "../../formats/families/tabular" }
 pell-navigation = { path = "../navigation" }
+pell-runtime = { path = "../runtime" }
 
 [dev-dependencies]
 pell-actions = { path = "../actions", features = ["test-support"] }

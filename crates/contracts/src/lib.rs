@@ -2,6 +2,8 @@
 //! its target scope. Only the client can check a live grant for that target.
 use std::marker::PhantomData;
 
+pub mod files;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Access {
     Read,
@@ -86,4 +88,6 @@ registry! {
         "List displayed rows at the granted folder location.";
     OPEN_LISTED: Visit, "files.open_listed", Open,
         "Open a displayed file or return its existing tab.";
+    COLLAPSE_ALL: Visit, "files.collapse_all", View,
+        "Collapse all expanded folders in the current visit.";
 }

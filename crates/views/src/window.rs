@@ -23,6 +23,7 @@ mod files;
 pub mod find;
 pub mod recovery;
 pub use edit::HostInput;
+pub use pell_runtime::files::{CollapseAll, CollapseSummary, Refusal as CollapseRefusal};
 mod table_move;
 
 /// The native host fits the display name to the available title width.
@@ -107,6 +108,7 @@ pub struct WindowSessions {
     pub(crate) rechecks: Rechecks,
     pub(crate) checking: Option<crate::operations::Checking>,
     browser: Browser,
+    collapse_host: pell_runtime::files::CollapseHost,
     listed: Vec<files::Pending>,
     recovery: Option<recovery::Recovery>,
     close_drafts: Option<recovery::CloseDrafts>,
@@ -130,6 +132,7 @@ impl WindowSessions {
             rechecks: Rechecks::default(),
             checking: None,
             browser: Browser::default(),
+            collapse_host: Default::default(),
             listed: Vec::new(),
             recovery: None,
             close_drafts: None,

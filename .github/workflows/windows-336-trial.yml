@@ -56,7 +56,8 @@ jobs:
             if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2]) }
           }
           $toolPaths = foreach ($name in 'cl','link','lib','rc','fxc') {
-            (Get-Command "$name.exe" -CommandType Application | Select-Object -First 1).Source
+            $tool = Get-Command "$name.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($tool) { $tool.Source } else { 'missing' }
           }
           # Only emit fixed labels, version numbers and search indices, never raw environment paths.
           $sdkCheck = @'
@@ -117,8 +118,10 @@ jobs:
                       if not d.is_dir():
                           raise ValueError()
                       dirs.append((i, d))
-                      if d.is_relative_to(kit / key.title()) and not d.is_relative_to(kit / key.title() / sdk):
-                          errors.append(key + " other SDK")
+                      section = kit / key.title()
+                      for entry in (d, d.resolve(strict=True)):
+                          if entry.is_relative_to(section) and not entry.is_relative_to(section / sdk):
+                              errors.append(key + " other SDK")
                   for label, (expected, names) in entries.items():
                       present = expected.is_dir()
                       hits = [i for i, d in dirs if present and same(d, expected)]
@@ -182,13 +185,30 @@ jobs:
           $test = $target[0].executable
           $testCheck = @'
           from pathlib import Path
-          import re, sys
+          import re, stat, sys
+
+          def local(raw):
+              text = raw.replace("\\", "/")
+              p = Path(text)
+              if text.startswith("//") or not p.is_absolute() or ".." in p.parts:
+                  sys.exit("Nonlocal or ambiguous output")
+              return p
+
           try:
-              root = Path(sys.argv[1]).resolve(strict=True) / "release"
-              exe = Path(sys.argv[2])
-              if (not exe.is_absolute() or ".." in exe.parts or root.resolve(strict=True) != root
-                      or not exe.resolve(strict=True).is_relative_to(root) or not exe.is_file()
-                      or not re.fullmatch(r"pell_ui-[0-9a-f]{16}\.exe", exe.name)):
+              target, exe = map(local, sys.argv[1:])
+              root = target / "release"
+              if not exe.is_relative_to(root) or not re.fullmatch(r"pell_ui-[0-9a-f]{16}\.exe", exe.name):
+                  sys.exit("Unexpected test output")
+              # Check every component before following it, including the target root.
+              current = Path(target.anchor)
+              for part in exe.parts[1:]:
+                  current /= part
+                  info = current.lstat()
+                  if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                      sys.exit("Redirected output")
+              resolved = exe.resolve(strict=True)
+              if (root.resolve(strict=True) != root or resolved != exe or not resolved.is_relative_to(root)
+                      or resolved.name != exe.name or not stat.S_ISREG(info.st_mode) or info.st_size == 0):
                   sys.exit("Invalid test output")
           except (OSError, RuntimeError, ValueError):
               sys.exit("Cannot resolve test output")

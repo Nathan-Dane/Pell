@@ -24,6 +24,7 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
 | contracts | Typed command registry, required permissions and discovery order |
+| runtime | Single-use host bindings and admission for the browser's Collapse all command |
 | actions, mcp | Session-bound edits, opt-in draft capture and restore, file jobs, folder reads, checked settings and style changes and admission in Actions, in-process command discovery and grants in MCP |
 | storage | Bounded inspection, folder listing, reads of listed files, disk versions, checked file publication and draft journals |
 | file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
@@ -223,6 +224,10 @@ an empty page. Only its absence ends the scan. `files.open_listed` takes the
 browser's row token and checks visibility again. Neither command accepts
 a path. The completed request returns a tab ID and whether the file was
 already open. Reading or editing the document still requires its own grant.
+
+Discovery also lists `files.collapse_all` with View access. No MCP grant
+provides this access. The Files client refuses the request before querying
+the target. Its port has no method to change expansion.
 
 The [window port](../crates/views/src/window/files.rs) uses the same read
 slots, pins and ownership checks as the sidebar. The first file opened in
@@ -750,6 +755,18 @@ the location, up to eight earlier ones, expansion, focus, selection and the name
 filter. Its only way to a new root is the answer to its own latest folder picker.
 The current location stays until the new one has opened. Entering a listed folder
 keeps the same root.
+
+Sort and location options bind Collapse all once when the menu opens.
+The [popup](../crates/ui/src/sidebar/popup.rs) checks the mounted item and
+samples live input before returning focus. The [window](../crates/views/src/window/files.rs)
+owns the lease and the only mutable browser. The [gate](../crates/runtime/src/files.rs)
+rejects a foreign or replaced binding, held or unknown input, a different
+mount or visit, and a retired listing. A refresh can retain every key, so a
+weak reference identifies the listing at both request and delivery.
+Admission and mutation share one exclusive window borrow. Even when no
+expansion changes, an admitted collapse cancels Show and retires moves.
+Refusal leaves both alone. The result carries the visible focused key.
+Only Views imports Runtime, which depends solely on Contracts.
 
 Visiting a place keeps the same root. `places` names the picked folder and the
 current one inside it, never an earlier location or pick. `visit_place` accepts only a target

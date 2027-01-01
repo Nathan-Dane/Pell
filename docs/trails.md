@@ -447,6 +447,15 @@ its own tests fill.
    A press that reaches the wrong row starts at `Target` in
    [modal](../crates/ui/src/modal.rs). If the folder's name above the search is
    missing, start at `location_parts` in [sidebar](../crates/ui/src/sidebar.rs).
+7. For Collapse all, follow `mount_popup` and `collapse_option` to the
+   [window binding](../crates/views/src/window/files.rs) and
+   [runtime gate](../crates/runtime/src/files.rs). Check visit, listing and
+   menu identity before tracing expansion in `Tree::collapse_all`. Run
+   `cargo test --locked -p pell-runtime` for admission,
+   `cargo test --locked -p pell-views --test sidebar --test files_show collaps`
+   for stale work and focus, and
+   `cargo test --locked -p pell-mcp --test files open_never_authorizes_collapse`
+   for denial with an Open grant.
 
 Run `cargo test --locked -p pell-ui --lib sidebar::tree` for rows, messages, focus and
 the search over real folders, and `cargo test --locked -p pell-ui --lib sidebar::popup`

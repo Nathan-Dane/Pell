@@ -25,7 +25,10 @@ use pell_views::{
         sidebar::{Destination, EntryKind, Target as Entry},
     },
     tool::Tool,
-    window::browser::{Browser, PathTarget, Place},
+    window::{
+        CollapseAll, CollapseRefusal, CollapseSummary, HostInput, WindowSessions,
+        browser::{Browser, PathTarget, Place},
+    },
 };
 
 /// The most items any of these menus has.
@@ -105,6 +108,7 @@ pub(super) enum Kind {
 pub(super) struct Popup {
     pub kind: Kind,
     parts: Vec<Part>,
+    collapse: Option<CollapseAll>,
     /// The control it opened from, in the window it was measured in.
     anchor: Area,
     client: Size<Pixels>,
@@ -543,6 +547,33 @@ fn step(at: usize, count: usize, key: &str, shift: bool) -> Option<usize> {
 }
 
 impl Sidebar {
+    fn mount_popup(&mut self, popup: Popup, sessions: &mut WindowSessions) {
+        self.show_popup(popup);
+        if let Some(popup) = &mut self.popup
+            && popup.items().any(|item| item == Item::CollapseAll)
+        {
+            popup.collapse = sessions.capture_collapse(self.epoch);
+        }
+    }
+
+    fn collapse_option(
+        &mut self,
+        sessions: &mut WindowSessions,
+        epoch: u64,
+        slot: usize,
+        input: Option<HostInput>,
+    ) -> Result<CollapseSummary, CollapseRefusal> {
+        if !self.admits(epoch, Some(slot)) {
+            return Err(CollapseRefusal::Stale);
+        }
+        let popup = self.popup.as_mut().ok_or(CollapseRefusal::Stale)?;
+        if popup.item_at(slot) != Some(Item::CollapseAll) {
+            return Err(CollapseRefusal::Stale);
+        }
+        let call = popup.collapse.take().ok_or(CollapseRefusal::Denied)?;
+        sessions.collapse_all(call, self.epoch, input)
+    }
+
     pub(super) fn show_popup(&mut self, popup: Popup) {
         self.epoch += 1;
         self.popup = Some(popup);
@@ -575,6 +606,7 @@ impl Popup {
         Self {
             kind,
             parts,
+            collapse: None,
             anchor,
             client,
             stand: None,
@@ -585,6 +617,10 @@ impl Popup {
 
     fn items(&self) -> impl Iterator<Item = Item> + '_ {
         items(&self.parts)
+    }
+
+    fn item_at(&self, slot: usize) -> Option<Item> {
+        self.items().nth(slot.checked_sub(FIRST_ITEM)?)
     }
 
     /// Whether what it acts on has gone or its row has another place.
@@ -673,7 +709,7 @@ impl Host {
         self.press = None;
         self.end_input(window, cx);
         self.modal_press = None;
-        self.sidebar.show_popup(popup);
+        self.sidebar.mount_popup(popup, &mut self.sessions);
         self.tab_navigation = window.last_input_was_keyboard();
         let first = self.button_focus(control_id(FIRST_ITEM), cx).clone();
         self.focus_control(&first, window, cx);
@@ -793,6 +829,9 @@ impl Host {
         // A folder that finished opening can add or remove the location row.
         let anchor = trigger.and_then(|slot| self.trigger_area(slot, window, cx));
         if let (Some(anchor), Some(popup)) = (anchor, &mut self.sidebar.popup) {
+            if popup.collapse.is_some() && popup.anchor != anchor {
+                self.modal_press = None;
+            }
             popup.anchor = anchor;
         }
     }
@@ -880,8 +919,39 @@ impl Host {
         true
     }
 
-    fn choose_item(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(popup) = self.close_popup(window, cx) else {
+    fn collapse_input(&self, window: &Window, cx: &gpui::App) -> Option<HostInput> {
+        let search = self.sidebar.view.as_ref()?.search.read(cx);
+        // Opening the menu ended editor input. Check holds that can survive
+        // that transition or arrive while the menu owns focus.
+        let held = !window.is_window_active()
+            || self.file_in_flight()
+            || self.save_retry.is_some()
+            || self.table_holds_focus()
+            || self.sidebar.picking
+            || self.sessions.browser().is_opening()
+            || self.sidebar.drag.is_some()
+            || self.sidebar.path_copy.is_some()
+            || self.sidebar.path_reveal
+            || search.submittable().is_none();
+        Some(if held {
+            HostInput::Held
+        } else {
+            HostInput::Idle
+        })
+    }
+
+    fn choose_item(
+        &mut self,
+        item: Item,
+        epoch: u64,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sidebar_slot_current(epoch, slot) {
+            return;
+        }
+        let Some(popup) = &self.sidebar.popup else {
             return;
         };
         let browser = self.sessions.browser();
@@ -894,10 +964,29 @@ impl Host {
                 .view
                 .as_ref()
                 .is_some_and(|view| view.stand_moved(stand))
-        }) || !popup.items().any(|offered| offered == item)
+        }) || popup.item_at(slot) != Some(item)
         {
+            self.close_popup(window, cx);
             return;
         }
+        // Consume the exact live occurrence before dismissal returns focus.
+        let collapsed = if item == Item::CollapseAll {
+            if let Some(trigger) = popup.kind.anchor_slot()
+                && self.trigger_area(trigger, window, cx) != Some(popup.anchor)
+            {
+                self.close_popup(window, cx);
+                return;
+            }
+            let input = self.collapse_input(window, cx);
+            self.sidebar
+                .collapse_option(&mut self.sessions, epoch, slot, input)
+                .ok()
+        } else {
+            None
+        };
+        let Some(popup) = self.close_popup(window, cx) else {
+            return;
+        };
         match item {
             Item::Browse => self.show_places(Origin::Sort, window, cx),
             Item::Refresh => {
@@ -910,9 +999,15 @@ impl Host {
                 self.browsed(window, cx);
             }
             Item::CollapseAll => {
-                let browser = self.sessions.browser_mut();
-                browser.collapse_all();
-                if let Some(row) = browser.focused_row() {
+                let Some(summary) = collapsed else {
+                    return;
+                };
+                let browser = self.sessions.browser();
+                if let Some(row) = browser.focused_row()
+                    && browser
+                        .row(row)
+                        .is_some_and(|entry| Some(entry.target.key().id()) == summary.focused)
+                {
                     self.scroll_tree(row);
                 }
                 self.browsed(window, cx);
@@ -1143,9 +1238,10 @@ impl Host {
         focus: &FocusHandle,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let target = modal::Target::Sidebar(self.sidebar.epoch, slot);
+        let epoch = self.sidebar.epoch;
+        let target = modal::Target::Sidebar(epoch, slot);
         self.guarded_action(row, target, focus, cx, move |host, window, cx| {
-            host.choose_item(item, window, cx);
+            host.choose_item(item, epoch, slot, window, cx);
         })
     }
 }
@@ -1397,6 +1493,84 @@ mod tests {
                 assert!(tall <= place.max_height);
             }
         }
+    }
+
+    #[test]
+    fn collapse_binds_both_menus_once_and_matches_a_direct_host_call() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary folder")
+            .join(format!("pell-collapse-menu-{}", std::process::id()));
+        std::fs::create_dir(&root).expect("new test folder");
+        std::fs::create_dir_all(root.join("folder/child")).expect("tree");
+        let mut sessions = WindowSessions::empty();
+        let browser = sessions.browser_mut();
+        let picker = browser.begin_choice();
+        assert!(browser.finish_choice(picker, Some(root.clone())));
+        let finish = |browser: &mut Browser| {
+            while let Some(work) = browser.next_work() {
+                browser.deliver(work.run());
+            }
+        };
+        finish(browser);
+        let folder = browser.row(0).expect("folder").target;
+        let expand = |sessions: &mut WindowSessions| {
+            let browser = sessions.browser_mut();
+            assert!(browser.toggle(&folder));
+            finish(browser);
+            let child = browser.row(1).expect("child").target;
+            assert!(browser.focus(&child));
+        };
+        let idle = Some(HostInput::Idle);
+        expand(&mut sessions);
+        let call = sessions.capture_collapse(1).expect("host");
+        let expected = sessions.collapse_all(call, 1, idle).expect("collapse");
+        assert!(expected.changed);
+        assert_eq!(expected.focused, Some(folder.key().id()));
+
+        let mut sidebar = Sidebar::default();
+        for location in [false, true] {
+            expand(&mut sessions);
+            let mount = |sidebar: &mut Sidebar, sessions: &mut WindowSessions| {
+                let browser = sessions.browser();
+                let kind = if location {
+                    Kind::Location {
+                        place: browser.places().pop().expect("place"),
+                        from: LocationOrigin::Button,
+                        target: browser.path_target(Destination::Current).expect("path"),
+                    }
+                } else {
+                    Kind::sort(Mode::Dock, browser)
+                };
+                let popup = Popup::new(kind, Popup::at_origin().anchor, Size::default(), true);
+                let slot = FIRST_ITEM
+                    + popup
+                        .items()
+                        .position(|i| i == Item::CollapseAll)
+                        .expect("option");
+                sidebar.mount_popup(popup, sessions);
+                (sidebar.epoch(), slot)
+            };
+            let (old, slot) = mount(&mut sidebar, &mut sessions);
+            let (epoch, current) = mount(&mut sidebar, &mut sessions);
+            assert_eq!(slot, current);
+            for (mount, wrong) in [(old, slot), (epoch, FIRST_ITEM)] {
+                assert_eq!(
+                    sidebar.collapse_option(&mut sessions, mount, wrong, idle),
+                    Err(CollapseRefusal::Stale)
+                );
+            }
+            assert_eq!(
+                sidebar.collapse_option(&mut sessions, epoch, slot, idle),
+                Ok(expected)
+            );
+            assert_eq!(sessions.browser().count(), 1);
+            assert_eq!(
+                sidebar.collapse_option(&mut sessions, epoch, slot, idle),
+                Err(CollapseRefusal::Denied)
+            );
+        }
+        std::fs::remove_dir_all(root).expect("remove tree");
     }
 
     #[test]

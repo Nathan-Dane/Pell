@@ -1,6 +1,8 @@
 //! An Open grant covers one visit to a folder, never a document or its text.
 use pell_actions::command::{FilesPort, ListedOpen, ListedPage, OpenFailure, OpenRequest};
-use pell_contracts::{Access, Command, FILES_LIST, OPEN_LISTED, Visit};
+use pell_contracts::{
+    Access, COLLAPSE_ALL, Command, FILES_LIST, OPEN_LISTED, Visit, files::CollapseSummary,
+};
 use std::sync::Arc;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -73,6 +75,14 @@ impl<'a, P: FilesPort> Client<'a, P> {
         })
     }
 
+    /// Discoverable, but an Open grant cannot operate the host's folder view.
+    pub fn collapse_all(&self) -> Result<CollapseSummary, Refusal> {
+        self.authorize(COLLAPSE_ALL)?;
+        // Even a misclassified entry must fail closed. FilesPort has no
+        // mounted occurrence and cannot mint or consume the host's lease.
+        Err(Refusal::Denied)
+    }
+
     /// None means the worker or an ownership recheck is still pending.
     pub fn outcome(&self, request: &Request) -> Result<Option<ListedOpen>, Refusal> {
         self.authorize(OPEN_LISTED)?;
@@ -81,4 +91,31 @@ impl<'a, P: FilesPort> Client<'a, P> {
         }
         request.open.outcome().map_err(Refusal::Rejected)
     }
+}
+
+#[test]
+fn collapse_is_denied_before_the_first_target_query() {
+    struct Unavailable;
+    impl FilesPort for Unavailable {
+        type Target = ();
+        type FolderState = ();
+        fn visit(&self) -> Option<u32> {
+            panic!("must not inspect the visit")
+        }
+        fn list(&self, _: std::ops::Range<usize>) -> ListedPage<(), ()> {
+            panic!("must not read the listing")
+        }
+        fn start(&mut self, _: ()) -> Result<OpenRequest, OpenFailure> {
+            panic!("must not open anything")
+        }
+    }
+
+    let grant = Grant {
+        visit: Some(1),
+        identity: Arc::new(()),
+    };
+    assert_eq!(
+        Client::new(&grant, Unavailable).collapse_all(),
+        Err(Refusal::Denied)
+    );
 }

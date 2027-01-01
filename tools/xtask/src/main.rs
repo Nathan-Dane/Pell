@@ -48,7 +48,8 @@ fn allowed(name: &str, adapters: &HashSet<String>) -> Option<&'static str> {
         "actions" => "contracts document storage settings",
         "layout" => "settings",
         "ui" => "design platform views",
-        "views" => "navigation actions format-core format-tabular",
+        "views" => "navigation actions format-core format-tabular runtime",
+        "runtime" => "contracts",
         "mcp" => "actions contracts",
         "desktop" => "actions ui views format-core",
         "gallery" => "actions ui views",
@@ -60,8 +61,8 @@ fn allowed(name: &str, adapters: &HashSet<String>) -> Option<&'static str> {
 
 fn check_edge(owner: &str, dependency: &str, adapters: &HashSet<String>) -> Result<()> {
     let rules = allowed(owner, adapters).ok_or_else(|| format!("unclassified package {owner}"))?;
-    // Contracts must remain a leaf, including platform-specific and external crates.
-    if owner == "contracts" {
+    // Include platform-specific and external crates in the command boundary.
+    if owner == "contracts" || (owner == "runtime" && dependency != "pell-contracts") {
         return Err(format!("forbidden dependency: {owner} -> {dependency}").into());
     }
     if let Some(target) = dependency.strip_prefix("pell-") {
@@ -521,11 +522,24 @@ fn boundaries() {
 }
 
 #[test]
+fn runtime_admits_only_contracts_and_is_private_to_views() {
+    let adapters = sample_adapters();
+    assert!(check_edge("views", "pell-runtime", &adapters).is_ok());
+    assert!(check_edge("runtime", "pell-contracts", &adapters).is_ok());
+    for owner in ["contracts", "actions", "mcp", "ui", "desktop", "gallery"] {
+        assert!(check_edge(owner, "pell-runtime", &adapters).is_err());
+    }
+    for name in ["pell-views", "pell-actions", "pell-mcp", "gpui", "helper"] {
+        assert!(check_edge("runtime", name, &adapters).is_err());
+    }
+}
+
+#[test]
 fn command_contracts_are_a_leaf() {
     use serde_json::json;
 
     let adapters = sample_adapters();
-    for owner in ["actions", "mcp"] {
+    for owner in ["actions", "mcp", "runtime"] {
         assert!(check_edge(owner, "pell-contracts", &adapters).is_ok());
     }
     for owner in [

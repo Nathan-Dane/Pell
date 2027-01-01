@@ -771,3 +771,55 @@ mod apfs {
         }
     }
 }
+
+#[test]
+fn duplicate_residue_survives_denial_uncertainty_and_applied_warnings() {
+    use pell_storage::listing::duplicate::stage_cleanup_failure;
+
+    let receipt = |result: CreateResult<bool>| {
+        CreationReceipt::from_result(result, |synced| (None, Some(synced)))
+    };
+    let refused = receipt(CreateResult::Refused(stage_cleanup_failure()));
+    assert_eq!(refused.outcome(), Outcome::Refused(Reason::Unverified));
+    let denied = refused.with_denial(Some(Reason::Denied));
+    assert_eq!(denied.outcome(), Outcome::Refused(Reason::Denied));
+    assert_eq!(denied.synced(), None);
+
+    let unknown = receipt(CreateResult::OutcomeUnknown(stage_cleanup_failure()));
+    assert_eq!(unknown.outcome(), Outcome::OutcomeUnknown);
+    assert_eq!(unknown.synced(), None);
+
+    let applied = receipt(CreateResult::Applied {
+        result: false,
+        location_unconfirmed: Some(stage_cleanup_failure()),
+    });
+    assert_eq!(
+        applied.outcome(),
+        Outcome::AppliedWithWarning(Reason::CopyUnverified)
+    );
+    assert_eq!(applied.synced(), Some(false));
+    for result in [denied, unknown, applied] {
+        assert_eq!(result.stage_residue(), StageResidue::MayRemain);
+        assert!(result.created.is_none());
+    }
+}
+
+#[test]
+fn unmarked_duplicate_errors_leave_residue_unreported() {
+    let lookalike = pell_storage::listing::duplicate::stage_cleanup_failure().to_string();
+    for result in [
+        CreateResult::Refused(io::Error::other(lookalike)),
+        CreateResult::OutcomeUnknown(io::ErrorKind::Interrupted.into()),
+        CreateResult::Applied {
+            result: false,
+            location_unconfirmed: Some(io::Error::other("source changed")),
+        },
+        CreateResult::Applied {
+            result: false,
+            location_unconfirmed: None,
+        },
+    ] {
+        let receipt = CreationReceipt::from_result(result, |synced| (None, Some(synced)));
+        assert_eq!(receipt.stage_residue(), StageResidue::Unreported);
+    }
+}

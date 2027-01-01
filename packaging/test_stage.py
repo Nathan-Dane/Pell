@@ -54,13 +54,14 @@ def pe(machine=0x8664, flags=0x22, magic=0x20B, optional=240):
             + struct.pack("<H", magic) + bytes(max(optional - 2, 0)))
 
 
-def gui_pe(subsystem=2, entry=0x1000, **options):
+def gui_pe(subsystem=2, entry=0x1000, virtual_size=1, raw_size=1, **options):
     data = bytearray(pe(**options))
     struct.pack_into("<H", data, 70, 1)  # One section
     struct.pack_into("<I", data, 88 + 16, entry)
     struct.pack_into("<H", data, 88 + 68, subsystem)
-    section = struct.pack("<8sIIII12xI", b".text", 1, 0x1000, 1, len(data) + 40, 0x60000020)
-    return bytes(data) + section + b"\0"
+    section = struct.pack("<8sIIII12xI", b".text", virtual_size, 0x1000,
+                          raw_size, len(data) + 40, 0x60000020)
+    return bytes(data) + section + bytes(raw_size)
 
 
 def linux_elf(flags=5, **options):
@@ -307,6 +308,25 @@ class LocalPackages(PackageTest):
                     with self.assertRaises(SystemExit):
                         self.run_main(system, binary, root, public=True)
                     self.assertEqual(list(root.iterdir()), [root / "incomplete"])
+
+    def test_public_pe_entry_requires_both_file_and_virtual_bytes(self):
+        for virtual, raw in ((2, 3), (3, 2)):
+            with self.subTest(virtual=virtual, raw=raw):
+                data = gui_pe(entry=0x1001, virtual_size=virtual, raw_size=raw)
+                self.assertEqual(stage.target(data, installer=True), ("windows", "x64"))
+
+        binary = self.base / "input"
+        for virtual, raw in ((1, 2), (2, 1), (0, 1)):
+            with self.subTest(virtual=virtual, raw=raw):
+                entry = 0x1000 + min(virtual, raw)
+                data = gui_pe(entry=entry, virtual_size=virtual, raw_size=raw)
+                self.assertEqual(stage.target(data), ("windows", "x64"))
+                binary.write_bytes(data)
+                root = self.base / "invalid-entry"
+                with self.assertRaises(SystemExit):
+                    self.run_main("windows", binary, root, public=True)
+                self.assertFalse(root.exists())
+                self.assertEqual(binary.read_bytes(), data)
 
     def test_public_rejects_other_targets_before_staging(self):
         binary = self.base / "input"

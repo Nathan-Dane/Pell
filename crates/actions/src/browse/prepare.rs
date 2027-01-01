@@ -224,10 +224,7 @@ impl CreationPin {
             }
             _ => return CreationReceipt::refused(Reason::Unsupported),
         };
-        match denial {
-            Some(reason) => CreationReceipt::refused(reason),
-            None => result,
-        }
+        result.with_denial(denial)
     }
 }
 
@@ -305,6 +302,24 @@ impl<S: Eq> CreationDecision<S> {
     }
 }
 
+/// A warning about a temporary duplicate, independent of publication.
+/// Neither variant identifies an entry or permits cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageResidue {
+    Unreported,
+    MayRemain,
+}
+
+impl StageResidue {
+    fn from_error(error: &std::io::Error) -> Self {
+        if pell_storage::listing::duplicate::stage_may_remain(error) {
+            Self::MayRemain
+        } else {
+            Self::Unreported
+        }
+    }
+}
+
 /// A terminal result. Refresh once after success or uncertainty. Do not retry
 /// creation or infer ownership from a name that appears after an error.
 #[must_use]
@@ -312,6 +327,7 @@ pub struct CreationReceipt {
     outcome: Outcome,
     created: Option<SourcePin>,
     synced: Option<bool>,
+    residue: StageResidue,
 }
 
 impl CreationReceipt {
@@ -320,6 +336,17 @@ impl CreationReceipt {
             outcome: Outcome::Refused(reason),
             created: None,
             synced: None,
+            residue: StageResidue::Unreported,
+        }
+    }
+
+    fn with_denial(self, denial: Option<Reason>) -> Self {
+        match denial {
+            Some(reason) => Self {
+                residue: self.residue,
+                ..Self::refused(reason)
+            },
+            None => self,
         }
     }
 
@@ -328,8 +355,12 @@ impl CreationReceipt {
         map: impl FnOnce(T) -> (Option<SourcePin>, Option<bool>),
     ) -> Self {
         match result {
-            CreateResult::Refused(error) => Self::refused(refusal(error)),
-            CreateResult::OutcomeUnknown(_) => Self {
+            CreateResult::Refused(error) => Self {
+                residue: StageResidue::from_error(&error),
+                ..Self::refused(refusal(error))
+            },
+            CreateResult::OutcomeUnknown(error) => Self {
+                residue: StageResidue::from_error(&error),
                 outcome: Outcome::OutcomeUnknown,
                 created: None,
                 synced: None,
@@ -355,9 +386,16 @@ impl CreationReceipt {
                     outcome,
                     created,
                     synced,
+                    residue: location_unconfirmed
+                        .as_ref()
+                        .map_or(StageResidue::Unreported, StageResidue::from_error),
                 }
             }
         }
+    }
+
+    pub fn stage_residue(&self) -> StageResidue {
+        self.residue
     }
 
     pub fn outcome(&self) -> Outcome {

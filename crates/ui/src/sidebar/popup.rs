@@ -1703,8 +1703,6 @@ mod tests {
                 .is_some_and(|place| place.current)
         );
         assert!(picked.place(Item::Current).is_none());
-        // A place shows its folder's state, not what an item does.
-        assert_eq!([Item::Picked, Item::Current].map(Item::icon), [None; 2]);
         assert_eq!(
             face(&picked, Item::Open),
             ("Open folder…".to_owned(), Some(Icon::FolderBrowse))
@@ -1767,6 +1765,8 @@ mod tests {
         assert_eq!(outer.location.label, current.location.label);
         assert_ne!(outer.location.full_path, current.location.full_path);
         assert_eq!((outer.current, current.current), (false, true));
+        assert_eq!(face(&nested, Item::Picked).1, Some(outer.icon()));
+        assert_eq!(face(&nested, Item::Current).1, Some(current.icon()));
         // Listing the folder again keeps the menu.
         browser.refresh();
         finish(&mut browser);

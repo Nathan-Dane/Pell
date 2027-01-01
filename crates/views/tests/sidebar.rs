@@ -147,6 +147,25 @@ fn engadin() -> (Disk, Browser) {
     (disk, browser)
 }
 
+fn collapse(browser: &mut Browser) -> bool {
+    use pell_views::window::{HostInput, WindowSessions};
+    let mut window = WindowSessions::empty();
+    *window.browser_mut() = std::mem::take(browser);
+    let call = window.capture_collapse(1).expect("current folder");
+    let summary = window
+        .collapse_all(call, 1, Some(HostInput::Idle))
+        .expect("live option");
+    *browser = std::mem::take(window.browser_mut());
+    assert_eq!(
+        summary.focused,
+        browser
+            .focused_row()
+            .and_then(|i| browser.row(i))
+            .map(|row| row.target.key().id())
+    );
+    summary.changed
+}
+
 #[test]
 fn work_and_replies_can_cross_to_a_worker() {
     fn send<T: Send + 'static>() {}
@@ -1626,6 +1645,117 @@ fn active_file_follows_the_nearest_visible_folder_and_filter() {
 }
 
 #[test]
+fn collapse_rejects_old_visits_and_refreshes_even_when_rows_survive() {
+    use pell_views::window::{CollapseRefusal, HostInput, WindowSessions};
+
+    let mut w = WindowSessions::empty();
+    assert!(w.capture_collapse(1).is_none());
+    *w.browser_mut() = engadin().1;
+    toggle(w.browser_mut(), "Transport");
+    settle(w.browser_mut());
+    let transport = target(w.browser(), "Transport");
+    let before_enter = w.capture_collapse(1).expect("root");
+    assert!(w.browser_mut().enter(&transport));
+    settle(w.browser_mut());
+    assert!(w.browser_mut().back());
+    settle(w.browser_mut());
+    let idle = Some(HostInput::Idle);
+    assert_eq!(
+        w.collapse_all(before_enter, 1, idle),
+        Err(CollapseRefusal::Stale)
+    );
+    let before_refresh = w.capture_collapse(1).expect("restored root");
+    w.browser_mut().refresh();
+    assert_eq!(
+        w.collapse_all(before_refresh, 1, idle),
+        Err(CollapseRefusal::Stale)
+    );
+    let pending = w.capture_collapse(1).expect("pending refresh");
+    settle(w.browser_mut());
+    assert_eq!(
+        w.collapse_all(pending, 1, idle),
+        Err(CollapseRefusal::Stale)
+    );
+    assert_eq!(target(w.browser(), "Transport"), transport);
+    assert_eq!(row(w.browser(), "Transport").expanded, Some(true));
+    let fresh = w.capture_collapse(1).expect("refreshed root");
+    assert!(w.collapse_all(fresh, 1, idle).expect("fresh").changed);
+}
+
+#[test]
+fn collapse_requires_the_issuing_window_and_respects_a_new_owner_hold() {
+    use pell_views::window::{CollapseRefusal, HostInput, WindowSessions};
+
+    let mut w = WindowSessions::empty();
+    let mut other = WindowSessions::empty();
+    *w.browser_mut() = engadin().1;
+    *other.browser_mut() = engadin().1;
+    toggle(w.browser_mut(), "Transport");
+    settle(w.browser_mut());
+    let local = w.capture_collapse(1).expect("local");
+    let foreign = other.capture_collapse(1).expect("foreign");
+    let idle = Some(HostInput::Idle);
+    assert_eq!(
+        w.collapse_all(foreign, 1, idle),
+        Err(CollapseRefusal::Denied)
+    );
+
+    // Reserve the read without executing it. Host input alone cannot clear it.
+    assert!(w.queue_system_open("pending.txt".into()));
+    let _pending = w.start_system_open().expect("reserved read");
+    assert_eq!(w.collapse_all(local, 1, idle), Err(CollapseRefusal::Busy));
+    assert!(w.opening());
+    assert_eq!(row(w.browser(), "Transport").expanded, Some(true));
+}
+
+#[test]
+fn a_checked_collapse_preserves_the_document_and_undo_history() {
+    use pell_actions::{Edit, command::DocumentPort};
+    use pell_views::{
+        presentation::Presenter,
+        window::{HostInput, Screen, WindowSessions},
+    };
+
+    let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+    let id = w.active_id().expect("document");
+    let before = {
+        let mut port = w.document_port(id, HostInput::Idle);
+        port.edit(
+            port.snapshot().expect("initial"),
+            Edit::Replace {
+                range: 0..0,
+                value: "draft",
+            },
+        )
+        .expect("edit");
+        port.read().expect("edited")
+    };
+    *w.browser_mut() = engadin().1;
+    toggle(w.browser_mut(), "Transport");
+    settle(w.browser_mut());
+    let child = target(w.browser(), "Timetable.csv");
+    assert!(w.browser_mut().focus(&child));
+    let call = w.capture_collapse(3).expect("option");
+    let summary = w
+        .collapse_all(call, 3, Some(HostInput::Idle))
+        .expect("live");
+    assert!(summary.changed);
+    assert_eq!(
+        summary.focused,
+        Some(target(w.browser(), "Transport").key().id())
+    );
+    assert_eq!(w.active_id(), Some(id));
+    let mut port = w.document_port(id, HostInput::Idle);
+    assert_eq!(port.read().expect("unchanged"), before);
+    port.edit(before.snapshot, Edit::Undo)
+        .expect("undo original edit");
+    assert_eq!(port.read().expect("initial").text, "");
+    port.edit(port.snapshot().expect("undone"), Edit::Redo)
+        .expect("redo original edit");
+    assert_eq!(port.read().expect("restored").text, "draft");
+}
+
+#[test]
 fn collapse_all_forgets_hidden_expansion_and_cancels_pending_reads() {
     let (_, mut browser) = engadin();
     toggle(&mut browser, "Transport");
@@ -1633,8 +1763,8 @@ fn collapse_all_forgets_hidden_expansion_and_cancels_pending_reads() {
     toggle(&mut browser, "Route");
     settle(&mut browser);
     toggle(&mut browser, "Transport");
-    assert!(browser.collapse_all());
-    assert!(!browser.collapse_all());
+    assert!(collapse(&mut browser));
+    assert!(!collapse(&mut browser));
     toggle(&mut browser, "Transport");
     settle(&mut browser);
     assert_eq!(row(&browser, "Route").expanded, Some(false));
@@ -1642,7 +1772,7 @@ fn collapse_all_forgets_hidden_expansion_and_cancels_pending_reads() {
     let late = browser.next_work().expect("listing").run();
     let pass = target(&browser, "Pass.md");
     assert!(browser.focus(&pass));
-    assert!(browser.collapse_all());
+    assert!(collapse(&mut browser));
     assert_eq!(focused(&browser), Some("Transport"));
     assert!(!browser.deliver(late));
     settle(&mut browser);
@@ -1911,7 +2041,7 @@ fn collapsing_during_search_keeps_focus_until_the_filter_is_cleared() {
     browser.set_filter("pass");
     settle(&mut browser);
     assert!(browser.focus(&target(&browser, "Pass.md")));
-    assert!(browser.collapse_all());
+    assert!(collapse(&mut browser));
     let focused = |b: &Browser| {
         b.row(b.focused_row().expect("focused"))
             .expect("row")

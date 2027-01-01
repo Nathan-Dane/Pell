@@ -29,8 +29,7 @@ use pell_views::{
     },
     tool::Tool,
     window::{
-        CollapseRefusal, CollapseSummary, FolderOptions, HostInput, ResizeSidebar, SidebarAction,
-        WindowSessions,
+        CollapseRefusal, CollapseSummary, FolderOptions, HostInput, ResizeSidebar, WindowSessions,
         browser::{Browser, PathTarget, Place},
     },
 };
@@ -1154,6 +1153,7 @@ mod tests {
     use gpui::{NoopTextSystem, TextSystem, WindowTextSystem};
     use pell_design::appearance::{COARSE_MENU_ROW_HEIGHT, MENU_ROW_HEIGHT};
     use pell_interface::layout::{layout, step};
+    use pell_views::window::SidebarAction;
     type Part = Piece<Item>;
     const SORT_ITEMS: usize = 5;
 

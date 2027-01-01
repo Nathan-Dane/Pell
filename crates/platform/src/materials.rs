@@ -5,7 +5,7 @@ use gpui::WindowBackgroundAppearance;
 use gpui::{App, Window};
 
 mod preferences;
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 use preferences::Preferences;
 
 #[cfg(target_os = "macos")]
@@ -67,7 +67,7 @@ pub fn reduced_motion() -> bool {
 }
 
 /// What one window last applied.
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 #[derive(Default)]
 struct Applied {
     /// Whether this window may ever blur.
@@ -82,9 +82,13 @@ struct Applied {
     #[cfg(any(target_os = "macos", test))]
     reduced_transparency: std::cell::Cell<bool>,
     preferences: std::cell::Cell<Preferences>,
+    #[cfg(target_os = "linux")]
+    motion: std::cell::Cell<preferences::LinuxMotion>,
+    #[cfg(target_os = "linux")]
+    monitor: std::cell::Cell<Option<gpui::Task<()>>>,
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 impl Applied {
     fn update_preferences(&self, sample: Preferences) -> bool {
         let previous = self.preferences.get();
@@ -125,11 +129,11 @@ impl Applied {
 
 /// Keep on the window root. Dropping the root cancels preference monitoring.
 pub struct WindowMaterials {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     current: std::rc::Rc<Applied>,
     #[cfg(any(target_os = "macos", windows))]
     _monitor: gpui::Task<()>,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     _activation: gpui::Subscription,
 }
 
@@ -172,7 +176,7 @@ impl WindowMaterials {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     pub fn new(_translucent: bool, _window: &Window, _cx: &App) -> Self {
         Self {}
     }
@@ -220,7 +224,7 @@ async fn observe_preferences<E>(mut tick: impl AsyncFnMut() -> Result<(), E>) {
     }
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 fn sample_if_live(state: &std::rc::Weak<Applied>, sample: impl FnOnce(&Applied) -> bool) -> bool {
     state.upgrade().is_some_and(|current| sample(&current))
 }
@@ -296,11 +300,12 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn only_macos_offers_window_or_local_blur() {
-        #[cfg(not(windows))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let materials = WindowMaterials {};
-        #[cfg(windows)]
+        #[cfg(any(target_os = "linux", windows))]
         let materials = WindowMaterials {
             current: Default::default(),
+            #[cfg(windows)]
             _monitor: gpui::Task::ready(()),
             _activation: gpui::Subscription::new(|| {}),
         };

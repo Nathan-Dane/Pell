@@ -1,6 +1,11 @@
 use super::WindowMaterials;
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", test))]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(super) use linux::LinuxMotion;
+
 /// Individual native readings. Missing data leaves the last successful reading
 /// intact. Design owns fallback timing when the system has supplied none.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -36,7 +41,7 @@ impl Preferences {
         }
     }
 
-    #[cfg(any(target_os = "macos", windows, test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     pub(super) fn merge(self, sample: Self) -> Self {
         Self {
             blink: sample.blink.or(self.blink),
@@ -46,7 +51,7 @@ impl Preferences {
         }
     }
 
-    #[cfg(any(target_os = "macos", windows, test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     pub(super) fn changed_from(self, previous: Self) -> bool {
         self.enabled() != previous.enabled()
             || self.cycle != previous.cycle
@@ -65,11 +70,11 @@ impl Preferences {
 
 impl WindowMaterials {
     fn preferences(&self) -> Preferences {
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             self.current.preferences.get()
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             Preferences::default()
         }

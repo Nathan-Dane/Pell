@@ -114,7 +114,8 @@ class LocalPackages(PackageTest):
     def stage(self, system, root):
         return stage.stage(BINARIES[system], root, system, "arm64", "1.2.3")
 
-    def run_main(self, system, binary, root, version="1.2.3", during_lookup=None, public=False):
+    def run_main(self, system, binary, root, version="1.2.3", during_lookup=None, public=False,
+                 extra=()):
         def metadata(command, **options):
             self.assertIn("--locked", command)
             self.assertTrue(options["check"])
@@ -128,7 +129,7 @@ class LocalPackages(PackageTest):
                 mock.patch.object(sys, "platform", HOSTS[system]), \
                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
             flags = ["--public"] if public else []
-            stage.main([*flags, str(binary), str(root)])
+            stage.main([*flags, *extra, str(binary), str(root)])
         return output.getvalue().splitlines()
 
     def test_command_line_packages_every_system(self):
@@ -239,6 +240,96 @@ class LocalPackages(PackageTest):
                 shutil.copyfile(ready / path, download / path)
             subprocess.run(["shasum", "-a", "256", "-c", checksum], cwd=download,
                            stdout=subprocess.PIPE, check=True)
+
+    def test_reviewed_notices_use_fixed_paths_and_original_bytes(self):
+        data = preview_mach(build_version())
+        binary = self.base / "input"
+        binary.write_bytes(data)
+        source = self.base / "private-name"
+        content = "Synthetic ©\r\n  Terms  ".encode()
+        source.write_bytes(content)
+        filename = "THIRD-PARTY-NOTICES.txt"
+        self.details.return_value = [b"Identifier=io.github.nathan-dane.Pell", b"Signature=adhoc"]
+
+        def check(app):
+            self.assertEqual((app.parent / filename).read_bytes(), content)
+            self.assertEqual((app / "Contents/Resources" / filename).read_bytes(), content)
+
+        def sign(app):
+            check(app)
+            source.write_bytes(b"later replacement")
+            simulate_sign(app)
+
+        self.sign.side_effect = sign
+        self.verify.side_effect = check
+        root = self.base / "preview"
+        args = ("--reviewed-notices", str(source), hashlib.sha256(content).hexdigest(),
+                hashlib.sha256(data).hexdigest())
+        self.run_main("macos", binary, root, public=True, extra=args)
+        self.sign.assert_called_once()
+        self.assertEqual(self.verify.call_count, 2)
+        with zipfile.ZipFile(next((root / "ready").glob("*.zip"))) as archive:
+            name = "Pell-Preview-1.2.3-macos-arm64"
+            self.assertEqual(archive.read(f"{name}/{filename}"), content)
+            self.assertEqual(archive.read(f"{name}/Pell.app/Contents/Resources/{filename}"), content)
+            self.assertNotIn(source.name, str(archive.namelist()))
+
+    def test_reviewed_notices_refuse_stale_or_invalid_input_before_writes(self):
+        binary = self.base / "input"
+        source = self.base / "review"
+        root = self.base / "preview"
+        content = b"Synthetic notice"
+        data = preview_mach(build_version())
+        binary.write_bytes(data)
+        source.write_bytes(content)
+        build = hashlib.sha256(data).hexdigest()
+        notice = hashlib.sha256(content).hexdigest()
+        option = "--reviewed-notices"
+        for args in [(option, str(source), notice), (option, str(source), notice, "0" * 64),
+                     (option, str(source), "0" * 64, build), (option, str(self.base), notice, build)]:
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                self.run_main("macos", binary, root, public=True, extra=args)
+            self.assertFalse(root.exists())
+        for system, sample, public in (("macos", data, False), ("windows", gui_pe(), True),
+                                       ("linux", linux_elf(), True)):
+            binary.write_bytes(sample)
+            args = (option, str(source), notice, hashlib.sha256(sample).hexdigest())
+            with self.subTest(system=system), self.assertRaises(SystemExit):
+                self.run_main(system, binary, root, public=public, extra=args)
+            self.assertFalse(root.exists())
+        with mock.patch.object(stage, "MAX_REVIEWED_NOTICES", len(content) - 1):
+            with self.assertRaisesRegex(ValueError, "exceed"):
+                stage.stage(data, root, "macos", "arm64", "1.2.3", public=True,
+                            reviewed_notices=(source, notice, build))
+            self.assertFalse(root.exists())
+        for text in (b"", b" \t", b"\xff", b"terms\0"):
+            source.write_bytes(text)
+            inputs = (source, hashlib.sha256(text).hexdigest(), build)
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                stage.stage(data, root, "macos", "arm64", "1.2.3", public=True,
+                            reviewed_notices=inputs)
+            self.assertFalse(root.exists())
+        self.sign.assert_not_called()
+
+    def test_reviewed_notices_reject_tampering(self):
+        source = self.base / "review"
+        source.write_bytes(b"Synthetic notice")
+        data = preview_mach(build_version())
+        inputs = (source, hashlib.sha256(source.read_bytes()).hexdigest(),
+                  hashlib.sha256(data).hexdigest())
+        for index, location in enumerate(("Contents/Resources", ".."), 1):
+            root = self.base / str(index)
+            self.verify.reset_mock()
+
+            def tamper(app):
+                if self.verify.call_count == index:
+                    (app / location / "THIRD-PARTY-NOTICES.txt").write_bytes(b"changed")
+
+            self.verify.side_effect = tamper
+            with self.assertRaisesRegex(ValueError, "wrong package contents"):
+                stage.stage(data, root, "macos", "arm64", "1.2.3", public=True,
+                            reviewed_notices=inputs)
+            self.assertFalse((root / "ready").exists())
 
     def test_public_preview_refuses_modified_notices(self):
         for location in ("root", "app"):

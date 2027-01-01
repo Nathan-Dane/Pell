@@ -18,6 +18,10 @@ Keep raw records private. Only crates.io and local workspace members are
 supported. Metadata can include extra dependencies and unified features.
 Review gaps against the original capture. Exit 1 indicates gaps, 2 invalid input.
 
+Optionally pass --archives with JSON from archives.py for the same lock.
+Only target inventory rows are matched. Candidate hashes refer back to the
+private archive report for manual review. Its contents are caller assertions.
+
 Host tools can generate shipped material. This report proves neither linkage
 nor archive bytes, runtime coverage, corresponding source or license clearance.
 """
@@ -253,12 +257,54 @@ def inventory(metadata, messages, lock, target, artifact_sha256, build_directory
     }
 
 
+def match_archives(report, archives):
+    """Attach evidence without copying private paths or treating it as clearance."""
+    packages = archives["packages"]
+    require(isinstance(packages, list), "expected archive packages")
+    registry = index((row for row in packages if row["source"] == REGISTRY), identity)
+    gaps = set(report["gaps"])
+    for row in report["registry_inputs"]:
+        archive = registry.get(identity(row))
+        checksum = row["locked_checksum"]
+        if archive is None or archive["status"] == "missing":
+            problem = "missing archive evidence"
+        elif archive["status"] != "verified":
+            problem = "unverified archive evidence"
+        elif (archive["expected_sha256"] != checksum
+              or archive["archive_sha256"] != checksum):
+            problem = "archive checksum mismatch"
+        else:
+            candidates = archive["candidates"]
+            require(isinstance(candidates, list) and isinstance(archive["gaps"], list),
+                    "invalid archive report")
+            files = index(candidates, lambda item: item["path"])
+            declared = archive["metadata"]["license-file"]
+            require(declared is None or isinstance(declared, str), "invalid license file")
+            hashes = []
+            for name, item in files.items():
+                require(isinstance(name, str) and name and type(item["bytes"]) is int
+                        and item["bytes"] >= 0, "invalid archive candidate")
+                hashes.append(digest(item["sha256"]))
+            if (not files or archive["gaps"] or any(not item["bytes"] for item in candidates)
+                    or (declared is not None and declared not in files)
+                    or row["declared_license"] != archive["metadata"]["license"]
+                    or row["license_file_declared"] != (declared is not None)):
+                problem = "incomplete archive notices"
+            else:
+                row["archive_evidence"] = {"status": "matched", "candidate_sha256": sorted(hashes)}
+                continue
+        row["archive_evidence"] = {"status": problem}
+        gaps.add(problem)
+    report["gaps"] = sorted(gaps)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("metadata", type=Path)
     parser.add_argument("build", type=Path)
     parser.add_argument("lock", type=Path)
+    parser.add_argument("--archives", type=Path, help="optional archives.py JSON report")
     parser.add_argument("--target", required=True)
     parser.add_argument("--build-directory")
     parser.add_argument("--artifact-sha256", required=True)
@@ -269,8 +315,10 @@ def main():
         with args.build.open(encoding="utf-8") as stream:
             report = inventory(metadata, map(json.loads, stream), lock,
                                args.target, args.artifact_sha256, args.build_directory)
+        if args.archives is not None:
+            match_archives(report, json.loads(args.archives.read_bytes()))
     except (OSError, KeyError, TypeError, AttributeError, ValueError, RecursionError):
-        print("Invalid or inconsistent Cargo evidence. Check capture assumptions.", file=sys.stderr)
+        print("Invalid or inconsistent Cargo or archive evidence.", file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, sort_keys=True))
     return int(bool(report["gaps"]))

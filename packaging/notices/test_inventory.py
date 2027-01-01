@@ -3,7 +3,7 @@
 import json
 import unittest
 
-from inventory import DESKTOP, REGISTRY, inventory
+from inventory import DESKTOP, REGISTRY, inventory, match_archives
 
 
 TARGET = "aarch64-apple-darwin"
@@ -61,6 +61,73 @@ class InventoryTests(unittest.TestCase):
     def report(self, build_directory=None):
         return inventory(self.metadata, self.messages, self.lock, TARGET, "c" * 64,
                          build_directory)
+
+    def archive_rows(self):
+        return [
+            dict(name="sample", version=version, source=REGISTRY, status="verified",
+                 expected_sha256=key * 64, archive_sha256=key * 64, gaps=[],
+                 metadata={"license-file": declared,
+                           "license": "MIT OR Apache-2.0" if declared else "MIT"},
+                 candidates=[dict(path="private/LICENSE", bytes=10, sha256=value * 64)])
+            for version, key, value, declared in [
+                ("1.2.3", "a", "d", "private/LICENSE"), ("1.0.0", "b", "e", None)
+            ]
+        ]
+
+    def test_archive_match_keeps_exact_versions_and_private_paths_separate(self):
+        rows = self.archive_rows()
+        rows.append(dict(name="unused", version="2.0.0", source=REGISTRY, status="missing"))
+        rows.append(dict(name=DESKTOP, version="0.0.1", source="local", status="unsupported"))
+        report = self.report()
+        self.assertNotIn("archive_evidence", report["registry_inputs"][0])
+        match_archives(report, {"packages": rows})
+        self.assertEqual(report["gaps"], [])
+        self.assertIn("archive bytes", report["unverified"])
+        self.assertNotIn("private", json.dumps(report))
+        self.assertEqual({row["package_id"]: row["archive_evidence"]["candidate_sha256"]
+                          for row in report["registry_inputs"]}, {LIB: ["d" * 64], OLD: ["e" * 64]})
+        other = self.report()
+        match_archives(other, {"packages": rows[::-1]})
+        self.assertEqual(report, other)
+
+    def test_archive_gaps_do_not_erase_build_gaps(self):
+        self.messages.pop(0)
+        for changes, gap in [
+            (dict(source="other"), "missing archive evidence"),
+            (dict(status="missing"), "missing archive evidence"),
+            (dict(status="invalid"), "unverified archive evidence"),
+            (dict(expected_sha256="b" * 64), "archive checksum mismatch"),
+            (dict(archive_sha256="b" * 64), "archive checksum mismatch"),
+            (dict(gaps=["private"]), "incomplete archive notices"),
+            (dict(candidates=[]), "incomplete archive notices"),
+            (dict(metadata={"license-file": "missing", "license": "MIT OR Apache-2.0"}),
+             "incomplete archive notices"),
+            (dict(metadata={"license-file": "private/LICENSE", "license": "BSD-3-Clause"}),
+             "incomplete archive notices"),
+        ]:
+            with self.subTest(changes=changes):
+                rows = self.archive_rows()
+                rows[0].update(changes)
+                report = self.report()
+                match_archives(report, {"packages": rows})
+                self.assertIn("missing compiler artifact", report["gaps"])
+                self.assertIn(gap, report["gaps"])
+                self.assertNotIn("private", json.dumps(report))
+                current = next(r for r in report["registry_inputs"] if r["package_id"] == LIB)
+                self.assertEqual(current["archive_evidence"], {"status": gap})
+
+    def test_ambiguous_or_malformed_archive_evidence(self):
+        rows = self.archive_rows()
+        with self.assertRaisesRegex(ValueError, "duplicate identity"):
+            match_archives(self.report(), {"packages": rows + rows})
+        candidates = rows[0]["candidates"]
+        candidates.append(candidates[0])
+        with self.assertRaisesRegex(ValueError, "duplicate identity"):
+            match_archives(self.report(), {"packages": rows})
+        candidates.pop()
+        candidates[0]["sha256"] = "/private/example"
+        with self.assertRaisesRegex(ValueError, "invalid SHA-256"):
+            match_archives(self.report(), {"packages": rows})
 
     def split_build(self):
         for message in self.messages[:3]:

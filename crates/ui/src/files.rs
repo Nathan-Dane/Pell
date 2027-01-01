@@ -25,8 +25,8 @@ use pell_views::operations::{
     PickerCompletion,
 };
 use pell_views::presentation::{
-    ClipboardReply, CloseRequest, FileFact, FileFacts, Intent, NoteIdentity,
-    files::{Comparison, FileDetails, Opened, SaveRefusal, labels as text},
+    CloseRequest, FileFact, FileFacts, Intent, NoteIdentity,
+    files::{Comparison, FileDetails, Opened, SaveRefusal, labels as text, path_copy},
     sidebar::{BrowseError, EntryKind},
 };
 use pell_views::tool::Tool;
@@ -1356,13 +1356,17 @@ impl Host {
         } else {
             copy_path_text(&listed.absolute())
         };
+        let report = |host: &mut Self, event: path_copy::Event<'_>| match event.feedback() {
+            path_copy::Feedback::News(label) => host.sidebar.path_news = Some(label.into()),
+            path_copy::Feedback::Warning(label) => host.sidebar.warn_path(label.into()),
+        };
         let Some(path) = path else {
-            self.sidebar.warn_path(text::PATH_NOT_TEXT.into());
+            report(self, path_copy::Event::Nontext);
             cx.notify();
             return;
         };
         let Some(ticket) = self.sidebar.begin_path_copy(target, feedback) else {
-            self.sidebar.warn_path(text::PATH_COPY_FAILED.into());
+            report(self, path_copy::Event::Busy);
             cx.notify();
             return;
         };
@@ -1379,18 +1383,13 @@ impl Host {
                 {
                     return;
                 }
-                if matches!(reply, Some(ClipboardReply::Written(_))) {
-                    host.sidebar.path_news = Some(
-                        if relative {
-                            text::RELATIVE_PATH_COPIED
-                        } else {
-                            text::PATH_COPIED
-                        }
-                        .into(),
-                    );
-                } else {
-                    host.sidebar.warn_path(text::PATH_COPY_FAILED.into());
-                }
+                report(
+                    host,
+                    path_copy::Event::Delivered {
+                        relative,
+                        reply: reply.as_ref(),
+                    },
+                );
                 cx.notify();
             });
         })

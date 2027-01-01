@@ -25,6 +25,7 @@ pub mod recovery;
 pub use edit::HostInput;
 pub use pell_runtime::files::{
     CollapseAll, CollapseSummary, FolderOptions, Refresh, Refusal as CollapseRefusal,
+    ResizeSidebar, SidebarAction, SidebarMode, SortBindings,
 };
 mod table_move;
 
@@ -110,7 +111,7 @@ pub struct WindowSessions {
     pub(crate) rechecks: Rechecks,
     pub(crate) checking: Option<crate::operations::Checking>,
     browser: Browser,
-    collapse_host: pell_runtime::files::CollapseHost,
+    collapse_host: pell_runtime::files::MenuHost,
     listed: Vec<files::Pending>,
     recovery: Option<recovery::Recovery>,
     close_drafts: Option<recovery::CloseDrafts>,

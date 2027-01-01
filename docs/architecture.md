@@ -48,35 +48,40 @@ capabilities, stable typed commands and results. Recheck permissions and
 live targets when executing a command. Keep presentation and input devices
 out of Core.
 
-**Design intents** describe the experience independently of any framework.
-Use shared definitions in Views and portable rules in Design. Given state,
-capabilities, measurements and semantic events, define the hierarchy,
-order, layout variants, content and semantic styles. Specify visibility,
-enabled and selected states, focus, navigation, shortcuts, accessibility
-semantics, interaction transitions, feedback and dismissal. Bind actions
-to checked commands by typed reference.
+**Design intents** describe what a feature offers. In Views, declare the
+panel kind, meaningful groups and relationships, labels, content, current
+values, capabilities, availability and semantic roles. Bind actions to
+checked commands by typed reference. Preserve meaningful domain order,
+such as sorted file results, and identify the selected result.
 
-**The interface** translates design intents into framework controls. It
-measures, places and paints them, bridges native input and accessibility,
-and reports measurements and semantic events. Keep pixels, native handles
-and toolkit callbacks here.
+The **interface** interprets those roles consistently for each panel kind.
+Its shared policy chooses controls, layout, spacing, focus and selection
+order, navigation, keyboard behavior, dismissal and accessibility. Keep
+that policy portable so another framework can reproduce the experience
+from the same design intents, conventions and runtime context. Native
+adapters measure and paint controls, manage physical focus, bridge native
+accessibility and translate input into semantic events.
 
-For example, design **Undo** in **All actions** as follows.
+For example, consider **Undo** in **All actions**.
 
-1. Have Core report whether history is available and check the session
-   and revision again before applying Undo.
-2. In the design intents, place the item in the menu, give it an accessible
-   name and shortcut, determine when it is enabled and bind it to the Undo
-   command. On success, close the menu and return focus to the text.
-3. In the interface, render the item, translate a press into activation
-   and move physical focus as directed. Use the supplied command binding.
+1. Core reports whether Undo is available and rechecks authorization,
+   session and revision before applying it.
+2. Design intents declare the Undo label, action role, availability and
+   typed binding to the checked Undo command.
+3. The interface applies the menu's spacing, traversal, shortcut and
+   accessibility rules. It routes activation through the binding. On
+   success it dismisses the menu and returns focus to the text.
 
-Use the smallest typed model that describes the surface. Given the same
-state, capabilities, measurements and events, a second framework must be
-able to reproduce the experience from those definitions alone. Regrouping
-or reordering existing controls or changing their layout policy should
-change only design intents. A new control may need an interface adapter.
-A new operation may need a Core command.
+Consider two panels of the same kind. One declares **Save** (execute)
+then **Cancel**. The other declares **Cancel** then **Export** (execute).
+Both show Cancel on the left and the execution button on the right, with
+the same spacing and traversal by role. Execution always goes to the right
+of a cancel or null action, regardless of declaration order. Position alone
+never grants consent or makes a destructive action the default.
+
+Use the smallest typed model for each surface. Features that use existing
+patterns require zero interface changes. Extend the shared interface once
+when a genuinely new interaction pattern calls for it.
 
 ## Changes have one owner
 

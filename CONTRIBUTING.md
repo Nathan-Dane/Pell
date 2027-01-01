@@ -943,15 +943,18 @@ Follow section links manually and verify examples against the current CLI.
 ## Design and review an interaction
 
 Identify [Core, design intents and interface](docs/architecture.md#core-design-intents-and-interface)
-for each element from the first proposal through review. Name the checked
-operation, show which shared definitions govern the experience and explain
-how the interface translates events. Keep product decisions and command
-logic out of the renderer.
+for each element from the first proposal through review. Add features that
+use existing patterns through Core and design intents alone. Declare roles,
+content, domain state and typed command bindings. Leave control placement,
+spacing and interaction rules to the shared interface.
 
-Test structure and behavior without GPUI. Then check the interface against
-the same definitions and verify real input, accessibility and platform
-effects on the target system. When changing an existing surface, preserve
-its behavior and record any remaining ownership gaps with its maintainer.
+Review feature semantics, shared interface policy and native adaptation
+separately. Test the first two without GPUI. Give equivalent panels different
+commands and reverse their declaration order. Verify identical role placement,
+spacing, focus and selection order. Check that execution stays to the right
+of cancel or null actions. Then verify native input, accessibility and
+platform effects on the target system. Preserve existing behavior and
+record remaining ownership gaps with the feature owner.
 
 ## Submit a change
 

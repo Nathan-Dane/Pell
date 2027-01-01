@@ -296,6 +296,33 @@ fn late_replies_cannot_restart_a_cancelled_walk() {
 }
 
 #[test]
+fn checked_refresh_keeps_pending_show_and_rejects_its_old_listing() {
+    use pell_views::window::{CollapseRefusal, HostInput, WindowSessions};
+
+    let mut w = WindowSessions::empty();
+    *w.browser_mut() = browse().0;
+    assert_eq!(w.browser_mut().show(Path::new(DEEP)), ShowState::Waiting);
+    let late = w.browser_mut().next_work().expect("a").run();
+    let held = w.capture_options(1).expect("first menu");
+    assert_eq!(
+        w.refresh_folder(held.refresh, 1, Some(HostInput::Held)),
+        Err(CollapseRefusal::Busy)
+    );
+    assert_eq!(w.browser().show_state(), &ShowState::Waiting);
+    assert!(w.browser_mut().next_work().is_none());
+    let current = w.capture_options(2).expect("next menu");
+    w.refresh_folder(current.refresh, 2, Some(HostInput::Idle))
+        .expect("refresh");
+    assert!(!w.browser_mut().deliver(late));
+    assert_eq!(w.browser().show_state(), &ShowState::Waiting);
+    settle(w.browser_mut());
+    assert_eq!(
+        w.browser().show_state(),
+        &ShowState::Listed(target(w.browser(), "note"))
+    );
+}
+
+#[test]
 fn refresh_replaces_in_flight_work_without_cancelling_show() {
     let (mut browser, _) = browse();
     assert_eq!(browser.show(Path::new(DEEP)), ShowState::Waiting);

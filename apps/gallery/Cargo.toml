@@ -10,5 +10,7 @@ workspace = true
 
 [dependencies]
 pell-actions = { path = "../../crates/actions" }
+pell-host = { path = "../../crates/host" }
+pell-interface = { path = "../../crates/interface" }
 pell-ui = { path = "../../crates/ui" }
 pell-views = { path = "../../crates/views" }

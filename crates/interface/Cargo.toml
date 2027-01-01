@@ -1,0 +1,13 @@
+[package]
+name = "pell-interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pell-design = { path = "../design" }
+pell-intents = { path = "../intents" }

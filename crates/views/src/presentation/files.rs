@@ -1,5 +1,6 @@
 //! File authority and saved baselines belong to the editing session.
 mod compare;
+pub mod menu;
 pub mod path_copy;
 
 use super::{

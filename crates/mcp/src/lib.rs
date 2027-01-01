@@ -402,57 +402,62 @@ mod tests {
 
     #[test]
     fn discovery_preserves_order_rights_and_purposes() {
-        let expected = [
+        let expected: &[(&str, &[Access], &str)] = &[
             (
                 "document.read",
-                Access::Read,
+                &[Access::Read],
                 "Read committed text and its snapshot.",
             ),
             (
                 "document.replace",
-                Access::Edit,
+                &[Access::Edit],
                 "Replace a UTF-8 byte range in the document.",
             ),
             (
                 "document.undo",
-                Access::Edit,
+                &[Access::Edit],
                 "Undo the last document edit.",
             ),
             (
                 "document.redo",
-                Access::Edit,
+                &[Access::Edit],
                 "Redo the last undone document edit.",
             ),
             (
                 "find.search",
-                Access::Read,
+                &[Access::Read],
                 "Find literal text in Source or the displayed table cells.",
             ),
             (
                 "find.step",
-                Access::Read,
+                &[Access::Read],
                 "Return the next or previous match without changing the selection.",
             ),
             (
                 "files.list",
-                Access::Open,
+                &[Access::Open],
                 "List displayed rows at the granted folder location.",
             ),
             (
                 "files.open_listed",
-                Access::Open,
+                &[Access::Open],
                 "Open a displayed file or return its existing tab.",
             ),
             (
                 "files.collapse_all",
-                Access::View,
+                &[Access::View],
                 "Collapse all expanded folders in the current visit.",
+            ),
+            (
+                "files.refresh",
+                &[Access::Open, Access::View],
+                "Refresh the folder listings in the current visit.",
             ),
         ];
         assert_eq!(commands().len(), expected.len());
-        for (command, (id, access, purpose)) in commands().iter().zip(expected) {
+        for (command, &(id, access, purpose)) in commands().iter().zip(expected) {
             assert_eq!(command.id, id);
-            assert_eq!(command.access, &[access], "{id}");
+            assert_eq!(command.access, access, "{id}");
             assert_eq!(command.purpose, purpose, "{id}");
         }
     }

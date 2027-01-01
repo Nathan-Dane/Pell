@@ -1645,6 +1645,113 @@ fn active_file_follows_the_nearest_visible_folder_and_filter() {
 }
 
 #[test]
+fn either_folder_option_consumes_the_pair_and_rebinding_retires_both() {
+    use pell_views::window::{CollapseRefusal::Denied, HostInput, WindowSessions};
+
+    let mut w = WindowSessions::empty();
+    assert!(w.capture_options(1).is_none());
+    *w.browser_mut() = engadin().1;
+    toggle(w.browser_mut(), "Transport");
+    settle(w.browser_mut());
+    let idle = Some(HostInput::Idle);
+    let old = w.capture_options(1).expect("old menu");
+    let current = w.capture_options(1).expect("replacement");
+    assert_eq!(w.refresh_folder(old.refresh, 1, idle), Err(Denied));
+    assert_eq!(w.collapse_all(old.collapse, 1, idle), Err(Denied));
+    assert!(w.browser_mut().next_work().is_none());
+
+    assert!(
+        w.collapse_all(current.collapse, 1, idle)
+            .expect("collapse")
+            .changed
+    );
+    assert_eq!(w.refresh_folder(current.refresh, 1, idle), Err(Denied));
+    assert_eq!(row(w.browser(), "Transport").expanded, Some(false));
+    assert!(w.browser_mut().next_work().is_none());
+
+    let next = w.capture_options(2).expect("next menu");
+    w.refresh_folder(next.refresh, 2, idle).expect("refresh");
+    assert_eq!(w.collapse_all(next.collapse, 2, idle), Err(Denied));
+    let listing = w.browser_mut().next_work().expect("root refresh");
+    w.browser_mut().deliver(listing.run());
+    settle(w.browser_mut());
+}
+
+#[test]
+fn refused_folder_refresh_neither_schedules_reads_nor_retires_a_move() {
+    use pell_views::window::{
+        CollapseRefusal::{Busy, Denied, Stale},
+        HostInput, WindowSessions,
+        browser::{DragHit, DragPreview},
+    };
+    let mut w = WindowSessions::empty();
+    *w.browser_mut() = engadin().1;
+    let lake = target(w.browser(), "lake.md");
+    let gesture = w.browser_mut().move_gesture(lake).expect("current move");
+    let idle = Some(HostInput::Idle);
+    for (mount, input, reason) in [
+        (1, None, Busy),
+        (1, Some(HostInput::Held), Busy),
+        (2, idle, Stale),
+    ] {
+        let options = w.capture_options(1).expect("mounted");
+        assert_eq!(w.refresh_folder(options.refresh, mount, input), Err(reason));
+        assert_eq!(w.collapse_all(options.collapse, 1, idle), Err(Denied));
+        assert!(w.browser_mut().next_work().is_none());
+        assert!(matches!(
+            w.browser().drag_preview(&gesture, DragHit::Current),
+            DragPreview::Resolved { .. }
+        ));
+    }
+    let old = w.capture_options(1).expect("before automatic refresh");
+    w.browser_mut().refresh();
+    settle(w.browser_mut());
+    assert_eq!(target(w.browser(), "lake.md"), lake);
+    assert_eq!(w.refresh_folder(old.refresh, 1, idle), Err(Stale));
+    assert!(w.browser_mut().next_work().is_none());
+    let previous = w.capture_options(1).expect("before visiting");
+    let folder = target(w.browser(), "Transport");
+    assert!(w.browser_mut().enter(&folder));
+    settle(w.browser_mut());
+    assert!(w.browser_mut().back());
+    settle(w.browser_mut());
+    assert_eq!(w.refresh_folder(previous.refresh, 1, idle), Err(Stale));
+    assert!(w.browser_mut().next_work().is_none());
+}
+
+#[test]
+fn checked_refresh_updates_filter_only_folders_without_changing_focus() {
+    use pell_views::window::{HostInput, WindowSessions};
+
+    let (disk, mut browser) = engadin();
+    for folder in ["Transport", "Route"] {
+        toggle(&mut browser, folder);
+        settle(&mut browser);
+    }
+    toggle(&mut browser, "Transport");
+    browser.set_filter("pass");
+    settle(&mut browser);
+    let pass = target(&browser, "Pass.md");
+    assert!(browser.focus(&pass));
+    let mut w = WindowSessions::empty();
+    *w.browser_mut() = browser;
+    disk.put(
+        &["Transport", "Route"],
+        &[("Pass.md", FILE), ("Passage.md", FILE)],
+    );
+    let options = w.capture_options(4).expect("filtered");
+    w.refresh_folder(options.refresh, 4, Some(HostInput::Idle))
+        .expect("refresh");
+    settle(w.browser_mut());
+    assert_eq!(w.browser().filter(), "pass");
+    assert_eq!(target(w.browser(), "Pass.md"), pass);
+    assert_eq!(focused(w.browser()), Some("Pass.md"));
+    assert!(labels(w.browser()).contains(&"Passage.md"));
+    w.browser_mut().set_filter("");
+    assert_eq!(row(w.browser(), "Transport").expanded, Some(false));
+}
+
+#[test]
 fn collapse_rejects_old_visits_and_refreshes_even_when_rows_survive() {
     use pell_views::window::{CollapseRefusal, HostInput, WindowSessions};
 

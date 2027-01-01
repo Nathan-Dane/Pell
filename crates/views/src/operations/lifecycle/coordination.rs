@@ -14,7 +14,7 @@ use std::{collections::VecDeque, path::PathBuf};
 use crate::presentation::sidebar::Target;
 use pell_actions::{
     browse::{BrowseError, ListedFile, PinnedFile},
-    command::{Access, Definition},
+    command::Definition,
 };
 
 type Targets = Vec<(OpenId, OpenTarget)>;
@@ -287,11 +287,7 @@ impl WindowSessions {
     }
 
     pub const OPEN_LISTED: Definition = pell_actions::command::OPEN_LISTED;
-    pub const REFRESH_FILES: Definition = Definition {
-        id: "files.refresh",
-        access: &[Access::View],
-        purpose: "Refresh the displayed folder listings.",
-    };
+    pub const REFRESH_FILES: Definition = pell_runtime::files::REFRESH_FILES;
 
     fn focus_origin(&self) -> Option<ReadSource> {
         match self.file_source() {

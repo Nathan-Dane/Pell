@@ -29,7 +29,7 @@ use pell_views::{
 };
 
 /// The most items any of these menus has.
-pub(super) const MAX_ITEMS: usize = 5;
+pub(super) const MAX_ITEMS: usize = 6;
 const CAPTION_SIZE: f32 = 12.;
 const CAPTION_LINE: f32 = CAPTION_SIZE * 1.42;
 /// Left of a caption, and right of it.
@@ -86,8 +86,13 @@ pub(super) fn pointer_anchor(at: gpui::Point<Pixels>) -> Area {
 }
 
 pub(super) enum Kind {
-    /// Sort and browse. Leaving or entering the full sidebar closes it.
-    Sort { full: bool, picked: bool },
+    /// Sort and browse. Leaving or entering the full sidebar closes it. `file`
+    /// is whether the picked folder holds the document in front.
+    Sort {
+        full: bool,
+        picked: bool,
+        file: bool,
+    },
     Row {
         target: PathTarget,
         kind: EntryKind,
@@ -121,6 +126,7 @@ pub(super) enum Item {
     Browse,
     Full,
     Restore,
+    Show,
     Refresh,
     CollapseAll,
     Name,
@@ -137,6 +143,7 @@ impl Item {
         match self {
             Self::Picked => "picked-place",
             Self::Current => "current-place",
+            Self::Show => text::SHOW_IN_FILES,
             Self::Refresh => text::REFRESH,
             Self::CollapseAll => text::COLLAPSE_ALL,
             Self::Name => text::SORT_NAME,
@@ -156,6 +163,7 @@ impl Item {
         match self {
             // The chosen order, not a command.
             Self::Name => Some(Icon::Check),
+            Self::Show => Some(Icon::ShowInFiles),
             Self::Refresh => Some(Icon::Retry),
             Self::CollapseAll => Some(Icon::CollapseAll),
             Self::Picked | Self::Current => None,
@@ -211,6 +219,14 @@ const fn sort_with_folder(size: Item) -> [Part; 8] {
     ]
 }
 
+const fn sort_with_file(size: Item) -> [Part; 9] {
+    let [browse, size, rule, refresh, collapse, _, caption, order] = sort_with_folder(size);
+    let show = Part::Item(Item::Show);
+    [
+        browse, size, rule, show, refresh, collapse, rule, caption, order,
+    ]
+}
+
 /// The folders to browse, with the current one last if it is inside the other.
 const PICKED: &[Part] = &[
     Part::Caption,
@@ -227,10 +243,11 @@ const NESTED: &[Part] = &[
 ];
 
 impl Kind {
-    pub(super) fn sort(mode: Mode, browser: &Browser) -> Self {
+    pub(super) fn sort(mode: Mode, browser: &Browser, file: bool) -> Self {
         Self::Sort {
             full: mode == Mode::Full,
             picked: browser.state().is_some(),
+            file,
         }
     }
 
@@ -238,11 +255,13 @@ impl Kind {
         match self {
             Self::Browse { places, .. } if places.len() > 1 => NESTED,
             Self::Browse { .. } => PICKED,
-            Self::Sort { full, picked } => match (*full, *picked) {
-                (false, false) => const { &sort(Item::Full) },
-                (true, false) => const { &sort(Item::Restore) },
-                (false, true) => const { &sort_with_folder(Item::Full) },
-                (true, true) => const { &sort_with_folder(Item::Restore) },
+            Self::Sort { full, picked, file } => match (*full, *picked, *file) {
+                (false, false, _) => const { &sort(Item::Full) },
+                (true, false, _) => const { &sort(Item::Restore) },
+                (false, true, false) => const { &sort_with_folder(Item::Full) },
+                (true, true, false) => const { &sort_with_folder(Item::Restore) },
+                (false, true, true) => const { &sort_with_file(Item::Full) },
+                (true, true, true) => const { &sort_with_file(Item::Restore) },
             },
             Self::Location { .. } => LOCATION,
             Self::Row {
@@ -642,6 +661,7 @@ impl Popup {
             Kind::Sort {
                 full: false,
                 picked: false,
+                file: false,
             },
             anchor,
             Size::default(),
@@ -691,7 +711,8 @@ impl Host {
     }
 
     pub(super) fn show_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = Kind::sort(self.sidebar.mode(), self.sessions.browser());
+        let file = self.shown_document().is_some();
+        let kind = Kind::sort(self.sidebar.mode(), self.sessions.browser(), file);
         let anchor = self.sidebar_contents(window, cx).sort.target;
         self.open_popup(kind, anchor, None, window, cx);
     }
@@ -906,8 +927,10 @@ impl Host {
                 {
                     view.keep_scroll_on_focus = true;
                 }
-                self.sessions.browser_mut().refresh();
-                self.browsed(window, cx);
+                self.refresh_files(window, cx);
+            }
+            Item::Show => {
+                self.show_current_file(window, cx);
             }
             Item::CollapseAll => {
                 let browser = self.sessions.browser_mut();
@@ -1166,6 +1189,7 @@ mod tests {
             let menu = Kind::Sort {
                 full,
                 picked: false,
+                file: false,
             };
             // The rule and caption come between the actions and the order.
             assert_eq!(
@@ -1184,56 +1208,72 @@ mod tests {
     }
 
     #[test]
-    fn five_items_fit_and_every_key_can_reach_both_ends() {
-        for full in [false, true] {
-            let menu = Kind::Sort { full, picked: true };
+    fn every_sort_menu_fits_and_every_key_can_reach_both_ends() {
+        for (full, file) in [(false, false), (false, true), (true, false), (true, true)] {
+            let menu = Kind::Sort {
+                full,
+                picked: true,
+                file,
+            };
             let size = if full { Item::Restore } else { Item::Full };
-            assert_eq!(
-                menu.parts(),
-                [
-                    Part::Item(Item::Browse),
-                    Part::Item(size),
-                    Part::Rule,
-                    Part::Item(Item::Refresh),
-                    Part::Item(Item::CollapseAll),
-                    Part::Rule,
-                    Part::Caption,
-                    Part::Item(Item::Name),
-                ]
-            );
-            assert_eq!(menu.items().count(), MAX_ITEMS);
+            let mut expected = vec![
+                Part::Item(Item::Browse),
+                Part::Item(size),
+                Part::Rule,
+                Part::Item(Item::Refresh),
+                Part::Item(Item::CollapseAll),
+                Part::Rule,
+                Part::Caption,
+                Part::Item(Item::Name),
+            ];
+            let mut places = vec![0, 1, 3, 4, 7];
+            if file {
+                expected.insert(3, Part::Item(Item::Show));
+                places = vec![0, 1, 3, 4, 5, 8];
+            }
+            assert_eq!(menu.parts(), expected);
+            let count = menu.items().count();
+            assert_eq!(count, if file { MAX_ITEMS } else { MAX_ITEMS - 1 });
             assert_eq!(menu.trigger(), Some(SORT));
             for row in [MENU_ROW_HEIGHT, COARSE_MENU_ROW_HEIGHT] {
                 for scale in [1_f32, 1.75] {
                     let snap = |value: f32| (value * scale).round() / scale;
-                    let rows = [snap(row); MAX_ITEMS];
+                    let rows = vec![snap(row); count];
                     let tall = height(menu.parts(), &rows, snap(CAPTION_LINE));
                     let place = browser::popup((430., 390.), Popup::at_origin().anchor, tall);
                     assert!(tall <= place.max_height);
                     let areas = layout(menu.parts(), &rows, snap(CAPTION_LINE), place.width);
-                    for (at, part) in [0, 1, 3, 4, 7].into_iter().enumerate() {
+                    for (at, part) in places.iter().copied().enumerate() {
                         assert_eq!(resting(menu.parts(), at, 0.).expect("item").0, part);
                         assert!(areas[part].top + areas[part].height <= tall);
-                        let next = (at + 1) % MAX_ITEMS;
+                        let next = (at + 1) % count;
                         for key in ["down", "tab"] {
-                            assert_eq!(step(at, MAX_ITEMS, key, false), Some(next));
+                            assert_eq!(step(at, count, key, false), Some(next));
                         }
-                        assert_eq!(step(next, MAX_ITEMS, "up", false), Some(at));
-                        assert_eq!(step(next, MAX_ITEMS, "tab", true), Some(at));
-                        assert_eq!(step(at, MAX_ITEMS, "home", false), Some(0));
-                        assert_eq!(step(at, MAX_ITEMS, "end", false), Some(4));
+                        assert_eq!(step(next, count, "up", false), Some(at));
+                        assert_eq!(step(next, count, "tab", true), Some(at));
+                        assert_eq!(step(at, count, "home", false), Some(0));
+                        assert_eq!(step(at, count, "end", false), Some(count - 1));
                     }
                 }
             }
         }
-        assert_eq!(
-            (Item::Refresh.label(), Item::Refresh.icon()),
-            ("Refresh", Some(Icon::Retry))
-        );
-        assert_eq!(
-            (Item::CollapseAll.label(), Item::CollapseAll.icon()),
-            ("Collapse all", Some(Icon::CollapseAll))
-        );
+        for (item, label, icon) in [
+            (Item::Show, "Show in Files", Icon::ShowInFiles),
+            (Item::Refresh, "Refresh", Icon::Retry),
+            (Item::CollapseAll, "Collapse all", Icon::CollapseAll),
+        ] {
+            assert_eq!((item.label(), item.icon()), (label, Some(icon)));
+        }
+        // Without a picked folder there is nothing to show the document in.
+        for file in [false, true] {
+            let menu = Kind::Sort {
+                full: false,
+                picked: false,
+                file,
+            };
+            assert_eq!(menu.parts(), sort(Item::Full));
+        }
     }
 
     fn near(actual: f32, expected: f32) {
@@ -1261,6 +1301,7 @@ mod tests {
             let menu = Kind::Sort {
                 full,
                 picked: false,
+                file: false,
             };
             let expected = [
                 [4., 4., 286., 28.],
@@ -1415,7 +1456,7 @@ mod tests {
         assert!(browser.places().is_empty(), "the picker opens directly");
         let modes = [Mode::Dock, Mode::Sheet, Mode::Full];
         for mode in modes {
-            assert_eq!(Kind::sort(mode, &browser).items().count(), 3);
+            assert_eq!(Kind::sort(mode, &browser, false).items().count(), 3);
         }
         let picker = browser.begin_choice();
         assert!(browser.finish_choice(picker, Some(root.join("same"))));
@@ -1426,7 +1467,7 @@ mod tests {
         };
 
         for mode in modes {
-            let sort = Kind::sort(mode, &browser);
+            let sort = Kind::sort(mode, &browser, false);
             assert_eq!(sort.items().count(), 5);
             assert_eq!(
                 sort.items().nth(1),
@@ -1712,6 +1753,7 @@ mod tests {
             let parts = Kind::Sort {
                 full,
                 picked: false,
+                file: false,
             }
             .parts();
             let areas = layout(parts, &[MENU_ROW_HEIGHT; MAX_ITEMS], CAPTION_LINE, 294.);
@@ -1959,6 +2001,7 @@ mod tests {
                 Kind::Sort {
                     full,
                     picked: false,
+                    file: false,
                 }
                 .parts(),
                 &[MENU_ROW_HEIGHT; MAX_ITEMS],
@@ -1980,6 +2023,7 @@ mod tests {
             Kind::Sort {
                 full: false,
                 picked: false,
+                file: false,
             }
             .parts(),
         ] {

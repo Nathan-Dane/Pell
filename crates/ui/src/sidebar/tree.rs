@@ -203,6 +203,8 @@ struct RowLook {
     current_label: Option<&'static str>,
     /// Only files expose a selection state, even when a folder stands in for one.
     selected: Option<bool>,
+    /// Why the row has a dot, which is why its tab has one.
+    unsaved: Option<&'static str>,
 }
 
 impl RowLook {
@@ -274,6 +276,7 @@ impl RowLook {
                 text::CURRENT_FILE
             }),
             selected: (row.kind == EntryKind::File).then_some(current),
+            unsaved: None,
         }
     }
 
@@ -381,6 +384,31 @@ fn row_showing(browser: &Browser, path: &Path) -> Option<Entry> {
         ActiveState::Listed(row) | ActiveState::Collapsed(row) => Some(row),
         ActiveState::Filtered | ActiveState::Outside | ActiveState::Missing => None,
     }
+}
+
+/// The listed files whose tab in this window has a dot, each with what the row
+/// says about it. Like the current row, this goes by name and proves nothing
+/// about the file.
+fn unsaved_rows(sessions: &WindowSessions) -> Vec<(Entry, &'static str)> {
+    let browser = sessions.browser();
+    sessions
+        .items()
+        .filter_map(|(_, screen)| {
+            let details = screen.details()?;
+            if !details.needs_confirmation() {
+                return None;
+            }
+            let label = if details.identity.modified {
+                text::UNSAVED_EDITS
+            } else {
+                text::CHECK_SAVE
+            };
+            match browser.active_state(details.path()?) {
+                ActiveState::Listed(row) => Some((row, label)),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// The row a focused tree stands on. Without one it starts at the first, once
@@ -681,6 +709,9 @@ impl Host {
     }
 
     fn deliver_browse(&mut self, reply: Reply, window: &mut Window, cx: &mut Context<Self>) {
+        // Another document or place for the focus ends Show before this reply can
+        // move it on.
+        self.settle_show(window, cx);
         let browser = self.sessions.browser_mut();
         let (opening, row) = (browser.is_opening(), browser.focused_row());
         if browser.deliver(reply) {
@@ -697,6 +728,7 @@ impl Host {
             {
                 self.cancel_listed_focus();
             }
+            self.follow_show(window, cx);
             cx.notify();
         }
         self.run_browser(window, cx);
@@ -801,6 +833,12 @@ impl Host {
                 window.focus(&tree, cx);
             }
         }
+        self.browsed(window, cx);
+    }
+
+    /// List the folders on show again. The rows stay until the answers arrive.
+    pub(super) fn refresh_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sessions.browser_mut().refresh();
         self.browsed(window, cx);
     }
 
@@ -1208,6 +1246,7 @@ impl Host {
                             if host.sidebar_current(epoch)
                                 && let Some(tree) = host.tree_focus()
                             {
+                                host.cancel_show(window, cx);
                                 host.tab_navigation = true;
                                 window.focus(&tree, cx);
                                 cx.notify();
@@ -1320,6 +1359,7 @@ impl Host {
             .drawn
             .unwrap_or_else(|| frame.list(f32::MAX, browser.count(), window));
         let scrolled = view.scrolled();
+        let unsaved = unsaved_rows(&self.sessions);
         let wanted = range.len();
         browser
             .rows(range.clone())
@@ -1333,6 +1373,10 @@ impl Host {
                 }
                 let focused = inside && row.focused;
                 let mut look = RowLook::new(&row, frame.width, top, current, p);
+                look.unsaved = unsaved
+                    .iter()
+                    .find(|(entry, _)| *entry == row.target)
+                    .map(|(_, label)| *label);
                 if !frame.contrast {
                     look = look.faded(list, frame.end);
                 }
@@ -1394,12 +1438,13 @@ impl Host {
             mark,
             current_label,
             selected,
+            unsaved,
             ..
         } = look;
         let origin = (place.face.left, place.face.top);
         let id = row.target.key().id();
         let detail = row_detail(row);
-        let description = text::row_description(detail, current_label);
+        let description = text::row_description([detail, current_label, unsaved]);
         let weight = if folder {
             FOLDER_WEIGHT
         } else {
@@ -1481,20 +1526,31 @@ impl Host {
         } else {
             target
         };
+        let options_shown = focused && self.tab_navigation || self.sidebar.shows_options(&entry);
+        // The options take its place, and the description still says it.
+        let dot = unsaved.map(|_| {
+            within(div(), place.unsaved, origin)
+                .flex()
+                .items_center()
+                .when(live && has_options, |el| {
+                    el.opacity(if options_shown { 0. } else { 1. })
+                        .group_hover(ROW, |style| style.opacity(0.))
+                })
+                .child(icon(Icon::Dot, IconSize::Medium, mark))
+        });
         let options = (live && has_options).then(|| {
             let label = match row.kind {
                 EntryKind::Folder => text::FOLDER_OPTIONS,
                 EntryKind::Link => text::LINK_OPTIONS,
                 _ => text::FILE_OPTIONS,
             };
-            let shown = focused && self.tab_navigation || self.sidebar.shows_options(&entry);
             let button = within(div().id("folder-options"), place.context, origin)
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(px(ROW_RADIUS))
                 .cursor_pointer()
-                .opacity(if shown { 1. } else { 0. })
+                .opacity(if options_shown { 1. } else { 0. })
                 .group_hover(ROW, |style| style.opacity(1.))
                 .hover(move |style| style.opacity(1.).bg(surfaces::color(options_hover)))
                 .when(hints, |el| {
@@ -1524,6 +1580,7 @@ impl Host {
             .child(within(div(), place.icon, origin).child(lead(row.icon(), icon_ink)))
             .child(name)
             .children(note)
+            .children(dot)
             .children(options);
         if !live {
             return face;
@@ -1607,6 +1664,8 @@ impl Host {
         row.on_a11y_action(action, move |_, window, cx| {
             let _ = host.update(cx, |host, cx| {
                 if host.sidebar_current(epoch) {
+                    // A late reply must not take the focus from this row.
+                    host.cancel_show(window, cx);
                     act(host, window, cx);
                 }
             });
@@ -2211,7 +2270,7 @@ mod tests {
         finish(&mut browser);
         assert!(menu.is_gone(&browser));
         assert_eq!(menu.menu_row(&browser), None);
-        assert!(!Kind::sort(crate::sidebar::Mode::Dock, &browser).is_gone(&browser));
+        assert!(!Kind::sort(crate::sidebar::Mode::Dock, &browser, false).is_gone(&browser));
     }
 
     #[test]
@@ -2295,7 +2354,7 @@ mod tests {
             let file = row.kind == EntryKind::File;
             assert_eq!(look.selected, file.then_some(filled), "{}", row.label);
             let detail = row_detail(&row);
-            let description = text::row_description(detail, look.current_label);
+            let description = text::row_description([detail, look.current_label, None]);
             if filled {
                 let expected = if file {
                     "Current file"
@@ -2512,6 +2571,49 @@ mod tests {
     }
 
     #[test]
+    fn unsaved_edits_mark_the_listed_file_and_nothing_that_stands_in_for_it() {
+        let folder = Folder::new("unsaved", &["a.md", "outer/c.md"]);
+        let mut w = WindowSessions::empty();
+        *w.browser_mut() = browse(&folder.0);
+        toggle(w.browser_mut(), "outer");
+        for name in ["a.md", "c.md"] {
+            let entry = target(w.browser(), name);
+            let work = w.start_listed_open(&entry, true).expect("open");
+            let OpenResult::Opened(file, true) = w.finish_open(work.execute(Files::native(&[])))
+            else {
+                panic!("an ordinary open that takes focus")
+            };
+            w.add(file.into());
+        }
+        assert!(unsaved_rows(&w).is_empty());
+
+        // Edit the document that opened last.
+        let Some(Screen::Example(presenter)) = w.active_mut() else {
+            panic!("an editable note")
+        };
+        let input = presenter.source_input().expect("input");
+        presenter
+            .insert_source(&input, None, "Tide")
+            .expect("typed");
+        let edited = (target(w.browser(), "c.md"), text::UNSAVED_EDITS);
+        assert_eq!(unsaved_rows(&w), [edited]);
+        // It stays marked behind another tab, but not through a closed folder.
+        let first = w.at(0).expect("a.md").0;
+        assert!(w.activate(first));
+        assert_eq!(unsaved_rows(&w), [edited]);
+        toggle(w.browser_mut(), "outer");
+        assert!(unsaved_rows(&w).is_empty());
+
+        assert_eq!(
+            text::row_description([None, Some(text::CURRENT_FILE), Some(edited.1)]).as_deref(),
+            Some("Current file. Unsaved edits")
+        );
+        assert_eq!(text::row_description([None; 3]), None);
+        // The documents hold their files open.
+        drop(w);
+    }
+
+    #[test]
     fn current_rows_speak_the_problem_first_and_keep_the_problem_hint() {
         let folder = Folder::new("current-problem", &["a.md", "outer/deep.md"]);
         let mut browser = browse(&folder.0);
@@ -2543,7 +2645,7 @@ mod tests {
             let detail = row_detail(&row);
             assert_eq!(detail, Some(problem));
             assert_eq!(
-                text::row_description(detail, look.current_label),
+                text::row_description([detail, look.current_label, None]),
                 Some(format!("{problem}. {label}"))
             );
             assert_eq!(

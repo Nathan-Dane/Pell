@@ -218,9 +218,9 @@ impl CreationPin {
                 )
             }
             (Effect::Duplicate(copy), Operation::Duplicate { .. }) => {
-                CreationReceipt::from_result(copy.commit(guard, progress), |synced| {
-                    (None, Some(synced))
-                })
+                let mut stop = DuplicateStop::NotObserved;
+                let result = copy.commit(guard, stop.observe(progress));
+                CreationReceipt::duplicate(result, stop)
             }
             _ => return CreationReceipt::refused(Reason::Unsupported),
         };
@@ -281,8 +281,11 @@ impl<S: Eq> CreationDecision<S> {
     /// Consume even on failure. The first check protects inspection. The last
     /// check must atomically consume live authority under the host reservation
     /// after final disk validation. It cannot block or perform I/O.
-    /// Progress reports bytes compared and total. Returning false ends only
-    /// the check and keeps the published copy with a warning.
+    /// Duplicate reports bytes processed and total. Returning false requests
+    /// a stop. Windows verifies the stage after each progress call before
+    /// honoring that request. Linux reports progress before publication.
+    /// On macOS progress covers verification after publication, so stopping
+    /// the check leaves the copy in place with a warning.
     pub fn commit(
         mut self,
         id: PlanId,
@@ -320,6 +323,29 @@ impl StageResidue {
     }
 }
 
+/// A request records only that Duplicate progress returned false. It does
+/// not establish why work ended or whether the copy was published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplicateStop {
+    NotObserved,
+    Requested,
+}
+
+impl DuplicateStop {
+    fn observe(
+        &mut self,
+        mut progress: impl FnMut(u64, u64) -> bool,
+    ) -> impl FnMut(u64, u64) -> bool {
+        move |offset, total| {
+            let proceed = progress(offset, total);
+            if !proceed {
+                *self = Self::Requested;
+            }
+            proceed
+        }
+    }
+}
+
 /// A terminal result. Refresh once after success or uncertainty. Do not retry
 /// creation or infer ownership from a name that appears after an error.
 #[must_use]
@@ -328,6 +354,7 @@ pub struct CreationReceipt {
     created: Option<SourcePin>,
     synced: Option<bool>,
     residue: StageResidue,
+    stop: DuplicateStop,
 }
 
 impl CreationReceipt {
@@ -337,6 +364,7 @@ impl CreationReceipt {
             created: None,
             synced: None,
             residue: StageResidue::Unreported,
+            stop: DuplicateStop::NotObserved,
         }
     }
 
@@ -344,9 +372,17 @@ impl CreationReceipt {
         match denial {
             Some(reason) => Self {
                 residue: self.residue,
+                stop: self.stop,
                 ..Self::refused(reason)
             },
             None => self,
+        }
+    }
+
+    fn duplicate(result: CreateResult<bool>, stop: DuplicateStop) -> Self {
+        Self {
+            stop,
+            ..Self::from_result(result, |synced| (None, Some(synced)))
         }
     }
 
@@ -361,6 +397,7 @@ impl CreationReceipt {
             },
             CreateResult::OutcomeUnknown(error) => Self {
                 residue: StageResidue::from_error(&error),
+                stop: DuplicateStop::NotObserved,
                 outcome: Outcome::OutcomeUnknown,
                 created: None,
                 synced: None,
@@ -386,12 +423,17 @@ impl CreationReceipt {
                     outcome,
                     created,
                     synced,
+                    stop: DuplicateStop::NotObserved,
                     residue: location_unconfirmed
                         .as_ref()
                         .map_or(StageResidue::Unreported, StageResidue::from_error),
                 }
             }
         }
+    }
+
+    pub fn duplicate_stop(&self) -> DuplicateStop {
+        self.stop
     }
 
     pub fn stage_residue(&self) -> StageResidue {

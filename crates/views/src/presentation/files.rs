@@ -1,5 +1,6 @@
 //! File authority and saved baselines belong to the editing session.
 mod compare;
+pub mod path_copy;
 
 use super::{
     CloseRequest, Inspection, Model, NoteIdentity, Presenter, ReadError, Snapshot, en, en::facts,

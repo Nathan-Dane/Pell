@@ -299,6 +299,7 @@ fn build_host_with_drafts(
                 .detach();
         }
         cx.observe_window_activation(window, |host, window, cx| {
+            host.session_activation(window.is_window_active(), cx);
             if !window.is_window_active() {
                 host.sidebar.deactivate_files();
                 #[cfg(target_os = "macos")]
@@ -331,6 +332,7 @@ fn build_host_with_drafts(
         })
         .detach();
         let mut host = Host {
+            session_pause: Default::default(),
             profile: Default::default(),
             styles_directory: None,
             // The gallery stays opaque but follows the contrast setting.
@@ -507,6 +509,7 @@ impl Polite {
 }
 
 struct Host {
+    session_pause: close::SessionPause,
     // Retain refusal evidence and distinguish read failures from missing files.
     profile: desktop_settings::Profile,
     styles_directory: Option<fn() -> Option<std::path::PathBuf>>,
@@ -1115,6 +1118,8 @@ fn heading(title: &'static str) -> Stateful<Div> {
 
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        pell_platform::clear_session_reason(window, || self.session_end_reason(cx).is_none());
         self.local.reset();
         self.islands = Default::default();
         self.settle_sidebar(window, cx);
@@ -1178,9 +1183,16 @@ impl Render for Host {
         } else {
             (body, None)
         };
+        // A table rebuild can mount a new field during this paint.
+        self.pause_cell_if_needed(cx);
         let content = pointer_focus(interactive, cx)
             .child(desktop::check_pointer_activity(cx))
             .capture_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, window, cx| {
+                if host.session_pause.blocks_input() {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if host.check_key_activity(event, window, cx) {
                     return;
                 }
@@ -1493,6 +1505,9 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(intent) = self.session_pause.admit(intent) else {
+            return;
+        };
         self.cancel_check(cx);
         if self.dialog.is_some() || self.control_blocked(intent) || self.showing_pattern() {
             return;

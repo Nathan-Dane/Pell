@@ -104,6 +104,76 @@ fn changed_text_requires_confirmation_even_in_the_background() {
 }
 
 #[test]
+fn composition_precedes_confirmation_and_survives_the_query_on_either_tab() {
+    for parked in [false, true] {
+        for edited in [false, true] {
+            let mut p = Presenter::untitled();
+            if edited {
+                edit(&mut p);
+            }
+            p.mark_source(&p.source_capture().expect("source"), None, "字", None)
+                .expect("preedit");
+            let before = p.source_input().expect("marked input");
+            let mut w = WindowSessions::empty();
+            if parked {
+                w.add(note());
+            }
+            let owner = w.add_background(Screen::Example(p));
+            check(&w, Some(SessionEndBlocker::Composing));
+            let (_, Screen::Example(p)) = w.at(w.position(owner).expect("tab")).expect("editor")
+            else {
+                panic!("missing editor")
+            };
+            let after = p.source_input().expect("still marked");
+            assert!(after.binding.same_binding(before.binding));
+            assert_eq!(
+                after.change_from(&before),
+                pell_views::presentation::SourceChange::Unchanged
+            );
+            assert_eq!(after.text, before.text);
+            assert_eq!(after.marked, before.marked);
+            assert_eq!(after.selection, before.selection);
+            assert!(p.pending_close().is_none());
+            assert!(w.writer().is_none());
+        }
+    }
+}
+
+#[test]
+fn session_query_leaves_the_only_write_and_its_notice_alone() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static WRITES: AtomicUsize = AtomicUsize::new(0);
+    let mut files = FILES;
+    let CheckedFiles::Fixture(ref mut fixture) = files.checked else {
+        unreachable!()
+    };
+    fixture.replace = |_, _, _| {
+        WRITES.fetch_add(1, Ordering::Relaxed);
+        Ok(DiskVersion::settled_fixture(TEXT, 2))
+    };
+    let mut w = WindowSessions::new(note());
+    let mut flow = FileLifecycle::default();
+    let work = save(&mut w, &mut flow);
+    let writer = w.active_id();
+    let generation = flow.generation();
+    let notice = w.take_close_notice();
+    let writes = WRITES.load(Ordering::Relaxed);
+    for parked in [false, true] {
+        if parked {
+            w.add(Screen::Example(Presenter::untitled()));
+        }
+        check(&w, Some(SessionEndBlocker::Writing));
+        assert_eq!(w.writer(), writer);
+        assert_eq!(w.take_close_notice(), notice);
+        assert_eq!(flow.generation(), generation);
+        assert_eq!(WRITES.load(Ordering::Relaxed), writes);
+    }
+    let _ = w.deliver_write(&mut flow, work.execute(files));
+    assert_eq!(WRITES.load(Ordering::Relaxed), writes + 1);
+    check(&w, None);
+}
+
+#[test]
 fn undo_to_saved_text_still_waits_for_the_write_receipt() {
     let mut w = WindowSessions::new(note());
     let mut flow = FileLifecycle::default();

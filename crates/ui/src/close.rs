@@ -24,7 +24,11 @@ use pell_views::presentation::{
     files::{Files, labels},
     shell::OpenState,
 };
-use pell_views::{file_type::FileType, tool::Tool, window::WindowSessions};
+use pell_views::{
+    file_type::FileType,
+    tool::Tool,
+    window::{SessionEndBlocker, WindowSessions, session},
+};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -477,8 +481,421 @@ pub(super) fn abort_quit_check(
     drop(pending);
 }
 
+// The host alone owns the strong reference. Replaced cells and stale timers
+// keep only weak references to the pause they observed.
+#[derive(Default)]
+pub(super) struct SessionPause {
+    ticket: Option<Rc<()>>,
+    inactive: bool,
+}
+
+impl SessionPause {
+    fn begin(&mut self, active: bool) -> std::rc::Weak<()> {
+        self.inactive = !active;
+        Rc::downgrade(self.ticket.insert(Rc::new(())))
+    }
+
+    pub(crate) fn ticket(&self) -> Option<&Rc<()>> {
+        self.ticket.as_ref()
+    }
+
+    pub(crate) fn blocks_input(&self) -> bool {
+        self.ticket.is_some()
+    }
+
+    // Drop the request here, before a command can dismiss UI, retire input
+    // or capture a revision for a worker. Nothing is queued for replay.
+    pub(crate) fn admit<T>(&self, request: T) -> Option<T> {
+        (!self.blocks_input()).then_some(request)
+    }
+
+    fn resume(&mut self) -> bool {
+        self.ticket.take().is_some()
+    }
+
+    fn returned(&mut self, active: bool) -> bool {
+        if !self.blocks_input() {
+            return false;
+        }
+        self.inactive |= !active;
+        active && self.inactive && self.resume()
+    }
+
+    fn expire(&mut self, ticket: &std::rc::Weak<()>) -> bool {
+        self.ticket()
+            .is_some_and(|current| ticket.ptr_eq(&Rc::downgrade(current)))
+            && self.resume()
+    }
+}
+
+#[derive(Default)]
+struct SessionWork {
+    settings_write: bool,
+    style_write: bool,
+    dialog: bool,
+    panel: bool,
+    folder_picker: bool,
+    editor_transfer: bool,
+}
+
+fn session_reason(
+    sessions: &WindowSessions,
+    flow: &FileLifecycle,
+    work: SessionWork,
+    unfinished_table: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    if work.settings_write
+        || work.style_write
+        || matches!(
+            flow.phase(),
+            FilePhase::Working {
+                kind: FileKind::Save | FileKind::SaveAs,
+                ..
+            }
+        )
+    {
+        return Some(session::SAVING);
+    }
+    match sessions.session_end_blocker() {
+        Some(SessionEndBlocker::Writing) => Some(session::SAVING),
+        Some(SessionEndBlocker::NeedsConfirmation) => Some(session::UNSAVED),
+        // The decision is final. Only the wording needs another look at the tabs.
+        Some(_) => {
+            if sessions
+                .items()
+                .any(|(_, screen)| screen.needs_confirmation())
+            {
+                Some(session::UNSAVED)
+            } else {
+                Some(session::UNFINISHED)
+            }
+        }
+        None => (work.dialog
+            || work.panel
+            || work.folder_picker
+            || matches!(flow.phase(), FilePhase::Picking(_))
+            || flow.review().is_some()
+            || work.editor_transfer
+            || unfinished_table())
+        .then_some(session::UNFINISHED),
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use pell_views::presentation::{Inspection, Presenter, SourceChange, SourcePage, SourceSpan};
+
+    fn answer(w: &WindowSessions, flow: &FileLifecycle) -> Option<&'static str> {
+        session_reason(w, flow, SessionWork::default(), || false)
+    }
+
+    #[test]
+    fn session_pause_releases_input_only_for_the_current_answer() {
+        use pell_views::{
+            preferences::Settings,
+            presentation::{SourceCommand, TableEdit, styles::Intent},
+        };
+
+        fn check(pause: &SessionPause, allowed: bool) {
+            let mut p = Presenter::untitled();
+            let input = p.source_capture().expect("source");
+            if let Some(text) = pause.admit("typed") {
+                p.insert_source(&input, None, text).expect("input");
+            }
+            assert_eq!(p.needs_confirmation(), allowed);
+            if let Some(undo) = pause.admit(SourceCommand::Undo) {
+                p.source_command(&p.source_capture().expect("source"), undo)
+                    .expect("undo");
+            }
+            assert!(!p.needs_confirmation());
+            if let Some(mark) = pause.admit("字") {
+                p.mark_source(&p.source_capture().expect("source"), None, mark, None)
+                    .expect("preedit");
+            }
+            assert_eq!(p.source_capture().expect("input").is_marked(), allowed);
+            assert_eq!(
+                pause.admit(TableEdit::Replace("cell".into())).is_some(),
+                allowed
+            );
+            assert_eq!(pause.admit(FileCommand::Save).is_some(), allowed);
+            assert_eq!(pause.admit(Settings::default()).is_some(), allowed);
+            assert_eq!(pause.admit(Intent::Save("style".into())).is_some(), allowed);
+        }
+
+        let mut pause = SessionPause::default();
+        assert!(!pause.blocks_input());
+        for exit in 0..3 {
+            let stale = pause.begin(true);
+            let current = pause.begin(true);
+            let field = Rc::downgrade(pause.ticket().expect("mounted field"));
+            assert!(!pause.expire(&stale));
+            assert!(!pause.returned(true));
+            assert!(pause.blocks_input());
+            assert!(field.upgrade().is_some());
+            check(&pause, false);
+            match exit {
+                0 => assert!(pause.resume()),
+                1 => {
+                    assert!(!pause.returned(false));
+                    assert!(pause.blocks_input());
+                    assert!(pause.returned(true));
+                }
+                _ => assert!(pause.expire(&current)),
+            }
+            assert!(!pause.blocks_input());
+            check(&pause, true);
+            assert!(field.upgrade().is_none());
+            assert!(!pause.expire(&current));
+        }
+        let _ = pause.begin(false);
+        assert!(pause.returned(true));
+    }
+
+    #[test]
+    fn session_query_reads_fresh_text_and_preserves_a_question_on_either_tab() {
+        for parked in [false, true] {
+            let flow = FileLifecycle::default();
+            let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+            assert_eq!(answer(&w, &flow), None);
+            let Some(Screen::Example(p)) = w.active_mut() else {
+                panic!("note")
+            };
+            p.insert_source(&p.source_capture().expect("input"), None, "edit")
+                .expect("change");
+            assert_eq!(answer(&w, &flow), Some(session::UNSAVED));
+            let Some(Screen::Example(p)) = w.active_mut() else {
+                panic!("note")
+            };
+            let request = p.request_close().expect("question");
+            let before = p.source_input().expect("input");
+            // Mount a pre-existing question without a tab switch retiring it.
+            let mut mounted = WindowSessions::empty();
+            if parked {
+                mounted.add(Screen::Example(Presenter::untitled()));
+            }
+            let owner = mounted
+                .add_background(Screen::Example(std::mem::replace(p, Presenter::untitled())));
+            let ids = || mounted.items().map(|(id, _)| id).collect::<Vec<_>>();
+            let tabs = ids();
+            let active = mounted.active_id();
+            let attempt = flow.generation();
+            for _ in 0..2 {
+                assert_eq!(
+                    mounted.session_end_blocker(),
+                    Some(SessionEndBlocker::Closing)
+                );
+                assert_eq!(answer(&mounted, &flow), Some(session::UNSAVED));
+                assert_eq!(active, mounted.active_id());
+                assert_eq!(tabs, ids());
+                assert_eq!(attempt, flow.generation());
+                assert!(mounted.writer().is_none());
+                let (_, Screen::Example(p)) = mounted
+                    .at(mounted.position(owner).expect("tab"))
+                    .expect("note")
+                else {
+                    panic!("editor")
+                };
+                assert!(p.pending_close() == Some(request));
+                let after = p.source_input().expect("input");
+                assert_eq!(after.change_from(&before), SourceChange::Unchanged);
+                assert_eq!(after.text, before.text);
+                assert_eq!(after.selection, before.selection);
+                assert_eq!(after.marked, before.marked);
+                let writing = SessionWork {
+                    settings_write: true,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    session_reason(&mounted, &flow, writing, || unreachable!()),
+                    Some(session::SAVING)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn session_work_stops_at_the_first_reason_and_ignores_finished_messages() {
+        let w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+        let mut flow = FileLifecycle::default();
+        for work in [
+            SessionWork {
+                dialog: true,
+                ..Default::default()
+            },
+            SessionWork {
+                panel: true,
+                ..Default::default()
+            },
+            SessionWork {
+                folder_picker: true,
+                ..Default::default()
+            },
+            SessionWork {
+                editor_transfer: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                session_reason(&w, &flow, work, || unreachable!()),
+                Some(session::UNFINISHED)
+            );
+        }
+        assert_eq!(
+            session_reason(&w, &flow, Default::default(), || true),
+            Some(session::UNFINISHED)
+        );
+        for work in [
+            SessionWork {
+                settings_write: true,
+                ..Default::default()
+            },
+            SessionWork {
+                style_write: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                session_reason(&w, &flow, work, || unreachable!()),
+                Some(session::SAVING)
+            );
+        }
+        flow.open_menu();
+        assert_eq!(answer(&w, &flow), None);
+        let picker = flow
+            .start_picker(FileKind::Open, w.file_source())
+            .expect("picker");
+        assert_eq!(answer(&w, &flow), Some(session::UNFINISHED));
+        assert!(flow.awaits(&picker));
+        let _ = flow.picked(picker, w.file_source(), Err(()));
+        assert!(matches!(flow.phase(), FilePhase::Failed { .. }));
+        let generation = flow.generation();
+        assert_eq!(answer(&w, &flow), None);
+        assert_eq!(flow.generation(), generation);
+        assert!(matches!(flow.phase(), FilePhase::Failed { .. }));
+        for kind in [FileKind::Open, FileKind::SaveAs] {
+            let mut w = WindowSessions::new(Screen::Example(Presenter::untitled()));
+            flow.open_menu();
+            let picker = flow.start_picker(kind, w.file_source()).expect("picker");
+            assert_eq!(answer(&w, &flow), Some(session::UNFINISHED));
+            let _job = flow.picked(
+                picker,
+                w.file_source(),
+                Ok::<_, ()>(Some("note.txt".into())),
+            );
+            assert!(matches!(flow.phase(), FilePhase::Working { .. }));
+            if kind == FileKind::Open {
+                assert_eq!(answer(&w, &flow), None);
+                let mut edited = Presenter::untitled();
+                let input = edited.source_capture().expect("input");
+                edited.insert_source(&input, None, "edit").expect("change");
+                w.add_background(Screen::Example(edited));
+                assert_eq!(answer(&w, &flow), Some(session::UNSAVED));
+            } else {
+                assert_eq!(answer(&w, &flow), Some(session::SAVING));
+            }
+            flow = FileLifecycle::default();
+        }
+    }
+
+    #[test]
+    #[ignore = "measure the complete decision in a Windows release build"]
+    fn session_end_time_for_one_hundred_full_notes() {
+        use pell_views::window::EDITABLE_LIMIT;
+
+        let mut w = WindowSessions::empty();
+        let flow = FileLifecycle::default();
+        for _ in 0..100 {
+            let mut inspection = Inspection::new(|_| {
+                let text = "a".repeat(EDITABLE_LIMIT);
+                Ok(SourcePage {
+                    offset: 0,
+                    more: false,
+                    spans: vec![SourceSpan::Text(text.clone())],
+                    editable: Some((b"", text)),
+                })
+            });
+            let read = inspection.take_read().expect("reader");
+            assert!(inspection.deliver(read.execute()));
+            let (control, _) = inspection.present().edit_copy.expect("copy");
+            let mut p = inspection
+                .promote(control.activation.expect("edit"))
+                .expect("note");
+            // Prime the modified revision, then restore the last byte.
+            // Every tab must compare equal before the window can say yes.
+            for value in ["b", "a"] {
+                p.insert_source(
+                    &p.source_capture().expect("input"),
+                    Some(EDITABLE_LIMIT - 1..EDITABLE_LIMIT),
+                    value,
+                )
+                .expect("overwrite");
+                if value == "b" {
+                    assert!(p.needs_confirmation());
+                }
+            }
+            w.add_background(Screen::Example(p));
+        }
+        assert_eq!(w.count(), 100);
+        for label in ["new", "cached"] {
+            let start = Instant::now();
+            let result = answer(&w, &flow);
+            let elapsed = start.elapsed();
+            assert_eq!(result, None);
+            println!("{label} session answer for 100 × {EDITABLE_LIMIT} bytes: {elapsed:?}");
+        }
+    }
+}
+
 impl pell_platform::QuitHost for Host {
     type Check = CloseCheck;
+    const SESSION_BUSY: &'static str = session::BUSY;
+    const SESSION_INSTALL_FAILED: fn(&mut Self) = |host| {
+        host.file_failure = Some(session::INSTALL_FAILED);
+    };
+
+    fn query_session_end(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<&'static str> {
+        if let Some(reason) = self.session_end_reason(cx) {
+            return Some(reason);
+        }
+        let ticket = self.session_pause.begin(window.is_window_active());
+        let timer = cx.background_executor().timer(Duration::from_secs(60));
+        let handle = window
+            .window_handle()
+            .downcast::<Self>()
+            .expect("window root");
+        cx.spawn(async move |_, cx| {
+            timer.await;
+            while ticket.strong_count() != 0 {
+                if handle
+                    .update(cx, |host, _, cx| {
+                        if host.session_pause.expire(&ticket) {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok()
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+            }
+        })
+        .detach();
+        self.pause_cell_if_needed(cx);
+        None
+    }
+
+    fn session_continues(&mut self, cx: &mut Context<Self>) {
+        if self.session_pause.resume() {
+            cx.notify();
+        }
+    }
 
     fn poll_quit(&mut self, check: CloseCheck, cx: &mut Context<Self>) -> bool {
         self.owns_check(check) && self.checking_close(cx)
@@ -505,6 +922,26 @@ impl pell_platform::QuitHost for Host {
 }
 
 impl Host {
+    pub(super) fn session_end_reason(&self, cx: &Context<Self>) -> Option<&'static str> {
+        let work = SessionWork {
+            settings_write: self.profile.writing(),
+            style_write: self.writing_style(),
+            dialog: self.dialog.is_some(),
+            panel: self.panel.is_some(),
+            folder_picker: self.sidebar_picking(),
+            editor_transfer: self.editor_transfer_pending(),
+        };
+        session_reason(&self.sessions, &self.file_lifecycle, work, || {
+            self.unfinished_table_input(cx)
+        })
+    }
+
+    pub(super) fn session_activation(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.session_pause.returned(active) {
+            cx.notify();
+        }
+    }
+
     pub(super) fn checking_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.tabs.checking.is_some() && !self.sessions.checking_close() {
             self.file_failure = Some(labels::CLOSE_CHANGED);
@@ -718,6 +1155,9 @@ impl Host {
         origin: pell_platform::CloseOrigin,
     ) -> pell_platform::CloseProgress<CloseCheck> {
         use pell_platform::CloseProgress::*;
+        if self.session_pause.blocks_input() {
+            return Stopped;
+        }
         if self.checking_close(cx) {
             return Checking(self.tabs.checking.as_ref().expect("live check").check);
         }

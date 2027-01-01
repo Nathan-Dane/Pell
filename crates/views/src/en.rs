@@ -1,4 +1,5 @@
 pub mod preferences;
+pub mod session;
 pub mod styles;
 
 pub const TABLE: &str = "Table";

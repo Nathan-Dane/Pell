@@ -138,6 +138,10 @@ impl State {
 }
 
 impl Host {
+    pub(crate) fn writing_style(&self) -> bool {
+        self.tabs.styles.publication.is_some()
+    }
+
     pub(crate) fn defer_style_close(&mut self, origin: pell_platform::CloseOrigin) -> bool {
         let Some(write) = &mut self.tabs.styles.publication else {
             return false;
@@ -340,6 +344,9 @@ impl Host {
     }
 
     fn write_style(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(intent) = self.session_pause.admit(intent) else {
+            return;
+        };
         let state = &mut self.tabs.styles;
         let Some(panel) = state.panel.clone() else {
             return;

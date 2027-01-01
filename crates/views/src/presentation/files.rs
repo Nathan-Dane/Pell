@@ -553,6 +553,10 @@ impl CloseBinding {
 }
 
 impl Presenter {
+    pub(crate) fn has_composition(&self) -> bool {
+        matches!(&self.0, Model::Editor(e) if e.pane.composition.is_some())
+    }
+
     pub(crate) fn close_binding(
         &self,
         id: OpenId,

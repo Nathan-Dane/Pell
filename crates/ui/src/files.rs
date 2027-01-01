@@ -968,6 +968,9 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(command) = self.session_pause.admit(command) else {
+            return;
+        };
         self.cancel_check(cx);
         if self.file_in_flight() {
             if self.hold_file_work(cx) {

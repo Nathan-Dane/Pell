@@ -34,6 +34,7 @@ pub(crate) struct TextField {
     composing: bool,
     text_size: Pixels,
     clipboard: Option<PendingClipboard>,
+    pause: std::rc::Weak<()>,
     retired: bool,
     inline: bool,
     armed: bool,
@@ -79,6 +80,7 @@ impl TextField {
             composing: false,
             text_size: px(14.),
             clipboard: None,
+            pause: Default::default(),
             retired: false,
             inline: false,
             armed: false,
@@ -155,6 +157,18 @@ impl TextField {
         )
     }
 
+    pub(crate) fn clipboard_pending(&self) -> bool {
+        self.clipboard.is_some()
+    }
+
+    pub(crate) fn pause_until_released(&mut self, ticket: &std::rc::Rc<()>) {
+        self.pause = std::rc::Rc::downgrade(ticket);
+    }
+
+    fn paused(&self) -> bool {
+        self.pause.strong_count() != 0
+    }
+
     /// The committed text.
     pub(crate) fn value(&self) -> &str {
         self.model.value()
@@ -171,7 +185,7 @@ impl TextField {
     }
 
     fn accepts_edits(&self) -> bool {
-        !self.retired && !self.composing()
+        !self.paused() && !self.retired && !self.composing()
     }
 
     pub(crate) fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -196,6 +210,10 @@ impl TextField {
     }
 
     fn active(&self, window: &Window) -> bool {
+        !self.paused() && self.focused(window)
+    }
+
+    fn focused(&self, window: &Window) -> bool {
         !self.retired && window.is_window_active() && self.focus.is_focused(window)
     }
 
@@ -245,7 +263,7 @@ impl TextField {
         edit: impl FnOnce(&mut Field, &Target) -> Result<bool, Rejection>,
     ) {
         let before = self.model.projection();
-        if apply_edit(&mut self.model, &mut self.clipboard, edit) == Ok(true) {
+        if apply_edit(&self.pause, &mut self.model, &mut self.clipboard, edit) == Ok(true) {
             cx.emit(Event::Change(self.model.value().to_owned()));
         }
         let after = self.model.projection();
@@ -313,7 +331,7 @@ impl TextField {
     }
 
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.retired {
+        if self.paused() || self.retired {
             return;
         }
         self.begin_input(window, cx);
@@ -530,7 +548,8 @@ impl TextField {
                 (painted, projection, style, layout)
             },
             move |bounds, (entity, projection, style, mut layout), window, cx| {
-                let active = entity.read(cx).active(window);
+                // Keep the native registration and caret intact across a session pause.
+                let active = entity.read(cx).focused(window);
                 if active {
                     let handler = entity.update(cx, |field, cx| {
                         field
@@ -666,10 +685,14 @@ fn select_all_text(model: &mut Field, target: &Target) -> Result<bool, Rejection
 }
 
 fn apply_edit(
+    pause: &std::rc::Weak<()>,
     model: &mut Field,
     clipboard: &mut Option<PendingClipboard>,
     edit: impl FnOnce(&mut Field, &Target) -> Result<bool, Rejection>,
 ) -> Result<bool, Rejection> {
+    if pause.strong_count() != 0 {
+        return Err(Rejection::Stale);
+    }
     *clipboard = None;
     let target = model.target();
     edit(model, &target)
@@ -712,6 +735,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn session_pause_preserves_cell_input_and_releases_replaced_fields() {
+        use std::rc::Rc;
+        for text in ["x", "字", "pasted text"] {
+            let mut field = Field::cell("old").expect("cell");
+            field.select(&field.target(), 0, 3).expect("select");
+            let target = field.target();
+            let pause = Rc::new(());
+            let first = Rc::downgrade(&pause);
+            let replacement = Rc::downgrade(&pause);
+            let input = |model: &mut Field, target: &Target| {
+                if text == "字" {
+                    model.mark(target, None, text, None).map(|_| false)
+                } else {
+                    model.replace(target, None, text)
+                }
+            };
+            for ticket in [&first, &replacement] {
+                assert_eq!(
+                    apply_edit(ticket, &mut field, &mut None, input),
+                    Err(Rejection::Stale)
+                );
+                assert!(field.is_current(&target));
+                assert_eq!(field.submittable(), Some("old"));
+                assert_eq!(field.projection().selected(), 0..3);
+            }
+            drop(pause);
+            assert_eq!(first.strong_count(), 0);
+            apply_edit(&replacement, &mut field, &mut None, input).expect("resumed");
+            assert_eq!(field.projection().text, text);
+        }
+    }
+
+    #[test]
     fn select_all_retires_clipboard_work_without_changing_text() {
         use std::sync::Arc;
 
@@ -731,7 +787,12 @@ mod tests {
             let mut clipboard = Some((command, pending, gpui::Task::ready(())));
             assert_eq!(submission_value(&model, false, Some(command)), None);
             assert_eq!(
-                apply_edit(&mut model, &mut clipboard, select_all_text),
+                apply_edit(
+                    &Default::default(),
+                    &mut model,
+                    &mut clipboard,
+                    select_all_text
+                ),
                 Ok(false)
             );
             assert!(ticket.upgrade().is_none());

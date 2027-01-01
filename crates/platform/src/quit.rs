@@ -16,6 +16,14 @@ pub enum CloseProgress<C> {
 
 pub trait QuitHost: Render + Sized + 'static {
     type Check: Copy + 'static;
+    const SESSION_BUSY: &'static str;
+    const SESSION_INSTALL_FAILED: fn(&mut Self);
+    fn query_session_end(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<&'static str>;
+    fn session_continues(&mut self, cx: &mut Context<Self>);
     fn poll_quit(&mut self, check: Self::Check, cx: &mut Context<Self>) -> bool;
     fn stop_quit(&mut self, check: Self::Check, cx: &mut Context<Self>);
     fn abort_quit(&mut self, cx: &mut Context<Self>);
@@ -24,11 +32,8 @@ pub trait QuitHost: Render + Sized + 'static {
 pub(super) type Request<V> =
     fn(&mut V, &mut Window, &mut Context<V>, CloseOrigin) -> CloseProgress<<V as QuitHost>::Check>;
 
-#[cfg(any(target_os = "macos", test))]
-mod state {
-    use super::CloseProgress;
-    use std::time::{Duration, Instant};
-
+#[cfg(any(target_os = "macos", windows, test))]
+pub(super) mod host {
     // GPUI takes both the window and its entity out of their stores during
     // update. Return normally to GPUI even if the host or cleanup panics.
     pub fn with_host<H, C, T>(
@@ -46,6 +51,16 @@ mod state {
             }
         }
     }
+
+    pub fn borrowed(error: &str) -> bool {
+        error.starts_with("RefCell already borrowed:")
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+mod state {
+    use super::CloseProgress;
+    use std::time::{Duration, Instant};
 
     // The task owns its ticket. Cancelling it releases the queue even
     // when it is waiting for GPUI to return the window.
@@ -76,10 +91,6 @@ mod state {
         pub fn clear(&self) {
             self.0.take();
         }
-    }
-
-    pub fn borrowed(error: &str) -> bool {
-        error.starts_with("RefCell already borrowed:")
     }
 
     pub fn limit() -> Duration {
@@ -190,7 +201,7 @@ mod state {
 
 #[cfg(target_os = "macos")]
 pub(super) mod mac {
-    use super::{CloseOrigin, CloseProgress, QuitHost, Request, state::*};
+    use super::{CloseOrigin, CloseProgress, QuitHost, Request, host::*, state::*};
     use gpui::{AsyncApp, WindowHandle};
     use std::{
         cell::{Cell, RefCell},
@@ -460,7 +471,9 @@ pub(super) mod mac {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloseProgress::*, state::Action::*, state::Reply::*, state::Update::*, state::*};
+    use super::{
+        CloseProgress::*, host::*, state::Action::*, state::Reply::*, state::Update::*, state::*,
+    };
     use std::{cell::Cell, time::Instant};
 
     #[test]

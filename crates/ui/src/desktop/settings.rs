@@ -94,6 +94,10 @@ enum Settled {
 }
 
 impl Profile {
+    pub(super) fn writing(&self) -> bool {
+        self.work == Some(Work::Change)
+    }
+
     fn snapshot(&self) -> Snapshot {
         let editable = self.stored.is_some() && self.work.is_none() && self.issue.is_none();
         Snapshot {
@@ -405,7 +409,10 @@ impl Host {
                 return;
             }
             Event::Reload { revision } => self.profile.reload(revision),
-            Event::Propose { revision, values } => self.profile.proposal(revision, values),
+            Event::Propose { revision, values } => self
+                .session_pause
+                .admit(values)
+                .and_then(|values| self.profile.proposal(revision, values)),
         };
         if let Some(job) = job {
             self.profile_job(job, window, cx);
@@ -661,6 +668,19 @@ mod tests {
         profile
             .proposal(profile.revision, light())
             .expect("editable profile")
+    }
+
+    #[test]
+    fn session_end_waits_only_for_a_settings_change() {
+        for work in [Work::Startup, Work::Reload, Work::Change] {
+            let mut profile = Profile::default();
+            profile.visit();
+            assert!(!profile.writing());
+            let revision = profile.begin(work).expect("start");
+            assert_eq!(profile.writing(), work == Work::Change);
+            assert_eq!(profile.revision, revision);
+            assert_eq!(profile.work, Some(work));
+        }
     }
 
     #[test]

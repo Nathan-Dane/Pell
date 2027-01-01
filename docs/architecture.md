@@ -842,6 +842,32 @@ element or the view is missing, the superclass answers. Focus installation
 never replaces a GPUI method. Installation failures go to stderr and startup
 continues.
 
+On Windows, `guard_close` installs the [session guard](../crates/platform/windows/src/session.rs)
+on the same top-level window. For `WM_QUERYENDSESSION` the
+[platform bridge](../crates/platform/src/session.rs) tries to update that
+window immediately. A nested query, borrowed app, missing window or host
+panic gets a refusal with a fixed reason. The bridge catches host panics
+inside the update so GPUI can restore the window. Installation failure
+leaves the app usable and adds a file notice.
+
+[WindowSessions](../crates/views/src/window.rs) checks the writer, close
+walk and questions, save reviews, input method text and confirmation state
+across all tabs. The [host](../crates/ui/src/close.rs) also checks settings
+and style writes, dialogs, file panels, native pickers, file work, clipboard
+transfers and unfinished table input or moves.
+Opening a file does not keep the session open. A refusal names saving first,
+then unsaved edits, then other unfinished work. Only the wording may need
+another pass over the tabs. An ordinary paint clears a registered refusal
+when the work settles. The query opens no question, starts no save and
+never runs the ordinary close walk.
+
+Each yes pauses input and new writes without retiring the current field.
+`WM_ENDSESSION` with a false result lifts the pause, deferring delivery if
+GPUI is busy. Returning from inactivity or the current answer's 60-second
+timer also lifts it. A later query checks fresh state. Critical shutdown,
+forced termination and power loss are outside this path. Real sign-out
+has not been verified yet.
+
 On macOS the [quit bridge](../crates/platform/appkit/quit.m) also installs
 the delegate decision and application termination methods before launch.
 Failure stops startup. The sole exception to leaving GPUI methods intact is

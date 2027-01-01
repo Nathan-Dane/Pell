@@ -368,7 +368,12 @@ def stage(data, destination, system, arch, version, *, public=False):
     files = {executable: data}
     files.update((f"{name}/{path}", content) for path, content in bundled.items())
     notices = f"{name}/usr/share/doc/pell" if installer and system == "linux" else name
-    files.update((f"{notices}/{path}", (ROOT / path).read_bytes()) for path in NOTICES)
+    for path in NOTICES:
+        content = (ROOT / path).read_bytes()
+        files[f"{notices}/{path}"] = content
+        if public and system == "macos":
+            # Keep the same licenses when only Pell.app is copied out of the ZIP.
+            files[f"{name}/Pell.app/Contents/Resources/{path}"] = content
     if installer:
         files["SHA256SUMS"] = f"{hashlib.sha256(data).hexdigest()}  {executable}\n".encode()
 

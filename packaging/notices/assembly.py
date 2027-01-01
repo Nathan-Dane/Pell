@@ -25,10 +25,45 @@ def _digest(value):
     return value
 
 
-def assemble(executable_sha256, selections, snapshots):
+def _inventory_rows(report, executable_sha256):
+    if not isinstance(report, dict) or report.get("reported_artifact_sha256") != executable_sha256:
+        raise archives.Invalid("inventory executable mismatch")
+    rows = report.get("registry_inputs")
+    if not isinstance(rows, list):
+        raise archives.Invalid("expected registry inputs")
+    indexed = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("source") != archives.REGISTRY:
+            raise archives.Invalid("invalid registry input")
+        name, version = row.get("name"), row.get("version")
+        archives.check_identity(name, version)
+        if row.get("package_id") != f"{archives.REGISTRY}#{name}@{version}":
+            raise archives.Invalid("inconsistent inventory identity")
+        if (name, version) in indexed:
+            raise archives.Invalid("duplicate inventory identity")
+        indexed[name, version] = row
+    return indexed
+
+
+def _check_selection(row, checksum, candidate):
+    if row is None or row.get("locked_checksum") != checksum:
+        raise archives.Invalid("selected archive absent or stale in inventory")
+    evidence = row.get("archive_evidence")
+    if not isinstance(evidence, dict) or evidence.get("status") != "matched":
+        raise archives.Invalid("expected matched archive evidence")
+    hashes = evidence.get("candidate_sha256")
+    if not isinstance(hashes, list) or len({_digest(h) for h in hashes}) != len(hashes):
+        raise archives.Invalid("invalid inventory candidates")
+    if candidate not in hashes:
+        raise archives.Invalid("selected notice absent from inventory")
+
+
+def assemble(executable_sha256, selections, snapshots, *, inventory=None):
     """Join ordered (lock package, candidate SHA-256) pairs using crate bytes by checksum.
 
     The caller supplies the executable digest and chooses the entries and order.
+    An optional inventory from match_archives checks membership of those
+    selections only. Unselected rows and report gaps still need separate review.
     Review the text and both digests together before use. This does not establish
     build provenance, coverage, privacy or license clearance.
     """
@@ -36,6 +71,7 @@ def assemble(executable_sha256, selections, snapshots):
     if not isinstance(selections, (list, tuple)) or not selections or not isinstance(snapshots, dict):
         raise archives.Invalid("expected notice selections and archive snapshots")
 
+    rows = None if inventory is None else _inventory_rows(inventory, executable_sha256)
     pins = {}
     seen = set()
     output = bytearray()
@@ -54,6 +90,8 @@ def assemble(executable_sha256, selections, snapshots):
         if key in seen:
             raise archives.Invalid("duplicate notice selection")
         seen.add(key)
+        if rows is not None:
+            _check_selection(rows.get((name, version)), checksum, candidate)
         if checksum not in snapshots:
             raise archives.Invalid("missing selected archive")
         content = archives.notice_bytes(snapshots[checksum], package, candidate)

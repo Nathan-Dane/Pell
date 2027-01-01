@@ -7,6 +7,7 @@ import unittest
 
 import archives
 import assembly
+from inventory import match_archives
 from test_archives import crate
 
 
@@ -44,6 +45,54 @@ class Assembly(unittest.TestCase):
         self.assertEqual(result.notice_sha256, sha(expected))
         self.assertEqual(result.executable_sha256, BUILD)
         self.assertNotIn("Credits", repr(result))
+
+    def matched_inventory(self, *items):
+        rows = []
+        reports = []
+        for package, _ in items:
+            name, version = package["name"], package["version"]
+            checksum = package["checksum"]
+            rows.append(dict(name=name, version=version, source=archives.REGISTRY,
+                             package_id=f"{archives.REGISTRY}#{name}@{version}",
+                             locked_checksum=checksum, declared_license="MIT",
+                             license_file_declared=False))
+            report = archives.inspect(self.snapshots[checksum], name, version)
+            reports.append(dict(report, **package, expected_sha256=checksum,
+                                archive_sha256=checksum))
+        inventory = dict(reported_artifact_sha256=BUILD, registry_inputs=rows, gaps=[])
+        match_archives(inventory, {"packages": reports})
+        return inventory
+
+    def test_inventory_preserves_explicit_selection(self):
+        first = self.select("1.0.0", b"Terms", [("NOTICE", b"Credits")])
+        second = self.select("2.0.0", b"Terms")
+        unused = self.select("3.0.0", b"Other")
+        report = self.matched_inventory(first, second, unused)
+        chosen = [second, (first[0], sha(b"Credits")), first]
+        self.assertEqual(assembly.assemble(BUILD, chosen, self.snapshots, inventory=report),
+                         assembly.assemble(BUILD, chosen, self.snapshots))
+        with self.assertRaises(archives.Invalid):
+            assembly.assemble(BUILD, [first], self.snapshots,
+                              inventory=self.matched_inventory(second))
+
+    def test_inventory_refuses_stale_or_ambiguous_evidence(self):
+        item = self.select("1.0.0", b"Terms")
+        report = self.matched_inventory(item)
+        row, = report["registry_inputs"]
+        evidence = row["archive_evidence"]
+        digest = item[1]
+        with self.assertRaisesRegex(archives.Invalid, "inventory executable"):
+            assembly.assemble(sha(b"changed"), [item], self.snapshots, inventory=report)
+        cases = [[], [row, row], [dict(row, source="other")],
+                 [dict(row, package_id="wrong")], [dict(row, locked_checksum=sha(b"other"))],
+                 [dict(row, archive_evidence=None)],
+                 [dict(row, archive_evidence=dict(evidence, status="missing"))]]
+        for hashes in ([], [sha(b"other")], [digest, digest], [digest, None], digest):
+            cases.append([dict(row, archive_evidence=dict(evidence, candidate_sha256=hashes))])
+        for rows in cases:
+            with self.subTest(rows=rows), self.assertRaises(archives.Invalid):
+                assembly.assemble(BUILD, [item], self.snapshots,
+                                  inventory=dict(report, registry_inputs=rows))
 
     def test_reviewed_notice_handoff(self):
         text = "© Synthetic\r\n  ".encode()

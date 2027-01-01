@@ -1,4 +1,4 @@
-use pell_contracts::{Access, Command, Definition, Visit, files::Refusal};
+use pell_contracts::{Access, Command, files::Refusal};
 use std::sync::{Arc, Weak};
 
 /// Live facts sampled by the window owner. They confer no authority.
@@ -14,40 +14,39 @@ pub enum Input {
 #[derive(Default)]
 pub(crate) struct ViewLease(Weak<()>);
 
-pub(crate) struct Ticket(Arc<()>, Definition);
+pub(crate) struct Ticket<S>(Arc<()>, Command<S>);
+
+impl<S> Ticket<S> {
+    /// Share the mount lifetime without sharing the operation or its scope.
+    pub(crate) fn sibling<T>(&self, command: Command<T>) -> Ticket<T> {
+        Ticket(Arc::clone(&self.0), command)
+    }
+}
 
 impl ViewLease {
-    pub(crate) fn issue(&mut self, command: Command<Visit>) -> Ticket {
+    pub(crate) fn issue<S>(&mut self, command: Command<S>) -> Ticket<S> {
         let occurrence = Arc::new(());
         self.0 = Arc::downgrade(&occurrence);
-        Ticket(occurrence, command.definition())
+        Ticket(occurrence, command)
     }
 
-    pub(crate) fn pair(
+    pub(crate) fn consume<S>(
         &mut self,
-        first: Command<Visit>,
-        second: Command<Visit>,
-    ) -> (Ticket, Ticket) {
-        let first = self.issue(first);
-        let second = Ticket(Arc::clone(&first.0), second.definition());
-        (first, second)
-    }
-
-    pub(crate) fn consume(
-        &mut self,
-        ticket: Ticket,
-        command: Command<Visit>,
+        ticket: Ticket<S>,
+        command: Command<S>,
         required: &[Access],
         input: Input,
     ) -> Result<(), Refusal> {
         // A foreign release cannot invalidate the owner's current binding.
-        if !self.0.ptr_eq(&Arc::downgrade(&ticket.0))
-            || ticket.1 != command.definition()
-            || ticket.1.access != required
-        {
+        if !self.0.ptr_eq(&Arc::downgrade(&ticket.0)) {
             return Err(Refusal::Denied);
         }
+        // A release from this mount retires its siblings even on refusal.
         *self = Self::default();
+        let bound = ticket.1.definition();
+        if bound != command.definition() || bound.access != required {
+            return Err(Refusal::Denied);
+        }
         match input {
             Input::Ready => Ok(()),
             Input::Held | Input::Unknown => Err(Refusal::Busy),

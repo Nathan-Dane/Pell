@@ -23,13 +23,13 @@ use pell_views::{
     presentation::{
         files::{
             labels as text,
-            menu::{OptionAction, options},
+            menu::{OptionAction, SortAction, options, sort},
         },
         sidebar::{Destination, EntryKind, Target as Entry},
     },
     tool::Tool,
     window::{
-        CollapseRefusal, CollapseSummary, FolderOptions, HostInput, WindowSessions,
+        CollapseRefusal, CollapseSummary, FolderOptions, HostInput, ResizeSidebar, WindowSessions,
         browser::{Browser, PathTarget, Place},
     },
 };
@@ -90,7 +90,7 @@ pub(super) fn pointer_anchor(at: gpui::Point<Pixels>) -> Area {
 
 pub(super) enum Kind {
     /// Sort and browse. Leaving or entering the full sidebar closes it.
-    Sort { full: bool, picked: bool },
+    Sort { mode: Mode, picked: bool },
     Row {
         target: PathTarget,
         kind: EntryKind,
@@ -109,6 +109,7 @@ pub(super) struct Popup {
     pub kind: Kind,
     port: Box<dyn MenuWindow<usize, Icon>>,
     bindings: Vec<Item>,
+    resize: Option<ResizeSidebar>,
     options: Option<FolderOptions>,
     /// The control it opened from, in the window it was measured in.
     anchor: Area,
@@ -123,16 +124,22 @@ pub(super) struct Popup {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Item {
-    Browse,
-    Full,
-    Restore,
+    Sort(SortAction),
     Option(OptionAction),
-    Name,
     Enter,
     Picked,
     Current,
     Open,
     Path(PathAction),
+}
+
+impl Item {
+    fn option(self) -> Option<OptionAction> {
+        match self {
+            Self::Sort(SortAction::Option(action)) | Self::Option(action) => Some(action),
+            _ => None,
+        }
+    }
 }
 
 /// Legacy siblings stay on the same interaction route until their owners
@@ -159,48 +166,32 @@ fn menu_name(label: &str) -> String {
 impl Kind {
     pub(super) fn sort(mode: Mode, browser: &Browser) -> Self {
         Self::Sort {
-            full: mode == Mode::Full,
+            mode,
             picked: browser.state().is_some(),
         }
     }
 
     fn declarations(&self) -> Vec<Intent> {
-        let caption = Node::Caption(self.caption());
         match self {
-            Self::Sort { full, picked } => {
-                let size = if *full {
-                    command("files.restore", Item::Restore, Tool::RestoreSidebar)
-                } else {
-                    command("files.full", Item::Full, Tool::FullSidebar)
-                };
-                let mut groups = vec![Node::Group(vec![
-                    command("files.browse", Item::Browse, Tool::BrowseFolders),
-                    size,
-                ])];
-                if *picked {
-                    groups.push(options().map(Item::Option));
-                }
-                let mut name = Action::new(
-                    "files.order.name",
-                    Item::Name,
-                    text::SORT_NAME,
-                    Some(Icon::Check),
-                );
-                name.checked = Some(true);
-                groups.push(Node::Group(vec![caption, Node::Command(name)]));
-                groups
-            }
-            Self::Location { .. } => vec![caption, options().map(Item::Option)],
+            Self::Sort { mode, picked } => sort(*mode, *picked)
+                .into_iter()
+                .map(|node| node.map(Item::Sort))
+                .collect(),
+            Self::Location { place, .. } => vec![
+                Node::Caption(menu_name(&place.location.label)),
+                options().map(Item::Option),
+            ],
             Self::Row {
                 kind: EntryKind::Folder,
+                name,
                 ..
             } => vec![
-                caption,
+                Node::Caption(menu_name(name)),
                 command("files.enter", Item::Enter, Tool::BrowseFolder),
             ],
-            Self::Row { .. } => vec![caption],
+            Self::Row { name, .. } => vec![Node::Caption(menu_name(name))],
             Self::Browse { places, .. } => {
-                let mut group = vec![caption];
+                let mut group = vec![Node::Caption(text::BROWSE_TITLE.to_owned())];
                 for (id, item, place) in [
                     ("files.picked", Item::Picked, places.first()),
                     ("files.current", Item::Current, places.get(1)),
@@ -268,15 +259,6 @@ impl Kind {
             }
         }
         nodes
-    }
-
-    fn caption(&self) -> String {
-        match self {
-            Self::Sort { .. } => text::SORT_BY.to_owned(),
-            Self::Row { name, .. } => menu_name(name),
-            Self::Location { place, .. } => menu_name(&place.location.label),
-            Self::Browse { .. } => text::BROWSE_TITLE.to_owned(),
-        }
     }
 
     /// The folder that an item stands for.
@@ -399,13 +381,56 @@ fn reaches_window(event: &KeyDownEvent) -> bool {
 impl Sidebar {
     fn mount_popup(&mut self, popup: Popup, sessions: &mut WindowSessions) {
         self.show_popup(popup);
-        if let Some(popup) = &mut self.popup
-            && popup
-                .bindings
-                .iter()
-                .any(|item| matches!(item, Item::Option(_)))
-        {
-            popup.options = sessions.capture_options(self.epoch);
+        let mode = self.mode();
+        let Some(popup) = &mut self.popup else {
+            return;
+        };
+        match popup.kind {
+            Kind::Sort { mode: offered, .. } => {
+                if offered == mode
+                    && !popup.kind.is_gone(sessions.browser())
+                    && let Some(sort) = sessions.capture_sort(self.epoch, mode)
+                {
+                    popup.resize = Some(sort.resize);
+                    popup.options = sort.options;
+                }
+            }
+            Kind::Location { .. } => popup.options = sessions.capture_options(self.epoch),
+            Kind::Browse { .. } | Kind::Row { .. } => {}
+        }
+    }
+
+    /// Take the host request once. Check its actual slot and live authority
+    /// before returning an action that can survive focus restoration.
+    fn admit_request(
+        &mut self,
+        sessions: &mut WindowSessions,
+        epoch: u64,
+        slot: usize,
+        input: Option<HostInput>,
+    ) -> Result<(Item, Option<CollapseSummary>), CollapseRefusal> {
+        if !self.admits(epoch, Some(slot)) {
+            return Err(CollapseRefusal::Stale);
+        }
+        let mode = self.mode();
+        let popup = self.popup.as_mut().ok_or(CollapseRefusal::Stale)?;
+        let item = popup.take_request(slot).ok_or(CollapseRefusal::Stale)?;
+        match item {
+            Item::Sort(SortAction::Resize(action)) => {
+                let call = popup.resize.take().ok_or(CollapseRefusal::Denied)?;
+                let accepted = sessions.resize_sidebar(call, action, self.epoch, mode, input)?;
+                Ok((Item::Sort(SortAction::Resize(accepted)), None))
+            }
+            Item::Sort(SortAction::Option(action)) | Item::Option(action) => {
+                let summary = self.folder_option(sessions, epoch, slot, action, input)?;
+                Ok((item, summary))
+            }
+            Item::Sort(SortAction::Browse | SortAction::Name)
+            | Item::Enter
+            | Item::Picked
+            | Item::Current
+            | Item::Open
+            | Item::Path(_) => Ok((item, None)),
         }
     }
 
@@ -421,7 +446,7 @@ impl Sidebar {
             return Err(CollapseRefusal::Stale);
         }
         let popup = self.popup.as_mut().ok_or(CollapseRefusal::Stale)?;
-        if popup.item_at(slot) != Some(Item::Option(action)) {
+        if popup.item_at(slot).and_then(Item::option) != Some(action) {
             return Err(CollapseRefusal::Stale);
         }
         let pair = popup.options.take().ok_or(CollapseRefusal::Denied)?;
@@ -474,6 +499,7 @@ impl Popup {
             kind,
             port,
             bindings,
+            resize: None,
             options: None,
             anchor,
             client,
@@ -498,8 +524,10 @@ impl Popup {
 
     fn take_request(&mut self, slot: usize) -> Option<Item> {
         let binding = self.port.take_request()?;
-        let item = *self.bindings.get(binding)?;
-        (self.item_at(slot) == Some(item)).then_some(item)
+        if slot.checked_sub(FIRST_ITEM)? != binding {
+            return None;
+        }
+        self.item_at(slot)
     }
 
     /// Whether what it acts on has gone or its row has another place.
@@ -555,7 +583,7 @@ impl Popup {
         };
         Self::new(
             Kind::Sort {
-                full: false,
+                mode: Mode::Dock,
                 picked: false,
             },
             anchor,
@@ -879,22 +907,9 @@ impl Host {
             return;
         }
         let input = self.option_input(window, cx);
-        let Some(popup) = self.sidebar.popup.as_mut() else {
-            return;
-        };
-        let Some(item) = popup.take_request(slot) else {
-            self.close_popup(window, cx);
-            return;
-        };
-        // Admission precedes dismissal. A retired occurrence is never rebound
-        // during release, even if its sibling could otherwise still run.
-        let result = match item {
-            Item::Option(action) => {
-                self.sidebar
-                    .folder_option(&mut self.sessions, epoch, slot, action, input)
-            }
-            _ => Ok(None),
-        };
+        let result = self
+            .sidebar
+            .admit_request(&mut self.sessions, epoch, slot, input);
         let Some(popup) = self.sidebar.popup.as_mut() else {
             return;
         };
@@ -909,12 +924,12 @@ impl Host {
         let Some(popup) = self.close_popup(window, cx) else {
             return;
         };
-        let Ok(summary) = result else {
+        let Ok((item, summary)) = result else {
             return;
         };
         match item {
-            Item::Browse => self.show_places(Origin::Sort, window, cx),
-            Item::Option(_) => {
+            Item::Sort(SortAction::Browse) => self.show_places(Origin::Sort, window, cx),
+            Item::Sort(SortAction::Option(_)) | Item::Option(_) => {
                 if let Some(summary) = summary {
                     let browser = self.sessions.browser();
                     if let Some(row) = browser.focused_row()
@@ -937,8 +952,8 @@ impl Host {
                     self.visit_place(&place.target, window, cx);
                 }
             }
-            Item::Full | Item::Restore => {
-                self.sidebar.toggle_full();
+            Item::Sort(SortAction::Resize(action)) => {
+                self.sidebar.apply_size(action);
                 cx.notify();
             }
             Item::Enter => {
@@ -956,7 +971,7 @@ impl Host {
                 }
             }
             // Rows are always in this order, so choosing it only confirms it.
-            Item::Name => {}
+            Item::Sort(SortAction::Name) => {}
         }
     }
 
@@ -1138,6 +1153,7 @@ mod tests {
     use gpui::{NoopTextSystem, TextSystem, WindowTextSystem};
     use pell_design::appearance::{COARSE_MENU_ROW_HEIGHT, MENU_ROW_HEIGHT};
     use pell_interface::layout::{layout, step};
+    use pell_views::window::SidebarAction;
     type Part = Piece<Item>;
     const SORT_ITEMS: usize = 5;
 
@@ -1219,23 +1235,34 @@ mod tests {
 
     #[test]
     fn sorting_offers_the_picker_the_other_size_and_the_order() {
-        for (full, size, label, icon) in [
-            (false, Item::Full, "Full sidebar", Icon::SidebarFull),
-            (true, Item::Restore, "Restore sidebar", Icon::SidebarRestore),
+        for (mode, action, label, icon) in [
+            (
+                Mode::Dock,
+                SidebarAction::Full,
+                "Full sidebar",
+                Icon::SidebarFull,
+            ),
+            (
+                Mode::Full,
+                SidebarAction::Restore,
+                "Restore sidebar",
+                Icon::SidebarRestore,
+            ),
         ] {
+            let size = Item::Sort(SortAction::Resize(action));
             let menu = Kind::Sort {
-                full,
+                mode,
                 picked: false,
             };
             // The rule and caption come between the actions and the order.
             assert_eq!(
                 menu.parts(),
                 [
-                    Part::Item(Item::Browse),
+                    Part::Item(Item::Sort(SortAction::Browse)),
                     Part::Item(size),
                     Part::Rule,
                     Part::Caption,
-                    Part::Item(Item::Name),
+                    Part::Item(Item::Sort(SortAction::Name)),
                 ]
             );
             assert_eq!(menu.items().count(), 3);
@@ -1245,20 +1272,20 @@ mod tests {
 
     #[test]
     fn five_items_fit_and_every_key_can_reach_both_ends() {
-        for full in [false, true] {
-            let menu = Kind::Sort { full, picked: true };
-            let size = if full { Item::Restore } else { Item::Full };
+        for mode in [Mode::Dock, Mode::Full] {
+            let menu = Kind::Sort { mode, picked: true };
+            let size = Item::Sort(SortAction::Resize(mode.size_action().expect("visible")));
             assert_eq!(
                 menu.parts(),
                 [
-                    Part::Item(Item::Browse),
+                    Part::Item(Item::Sort(SortAction::Browse)),
                     Part::Item(size),
                     Part::Rule,
-                    Part::Item(Item::Option(OptionAction::Refresh)),
-                    Part::Item(Item::Option(OptionAction::CollapseAll)),
+                    Part::Item(Item::Sort(SortAction::Option(OptionAction::Refresh))),
+                    Part::Item(Item::Sort(SortAction::Option(OptionAction::CollapseAll))),
                     Part::Rule,
                     Part::Caption,
-                    Part::Item(Item::Name),
+                    Part::Item(Item::Sort(SortAction::Name)),
                 ]
             );
             assert_eq!(menu.items().count(), SORT_ITEMS);
@@ -1289,20 +1316,20 @@ mod tests {
         assert_eq!(
             face(
                 &Kind::Sort {
-                    full: false,
+                    mode: Mode::Dock,
                     picked: true
                 },
-                Item::Option(OptionAction::Refresh)
+                Item::Sort(SortAction::Option(OptionAction::Refresh))
             ),
             ("Refresh".to_owned(), Some(Icon::Retry))
         );
         assert_eq!(
             face(
                 &Kind::Sort {
-                    full: false,
+                    mode: Mode::Dock,
                     picked: true
                 },
-                Item::Option(OptionAction::CollapseAll)
+                Item::Sort(SortAction::Option(OptionAction::CollapseAll))
             ),
             ("Collapse all".to_owned(), Some(Icon::CollapseAll))
         );
@@ -1329,9 +1356,9 @@ mod tests {
         let fine = MENU_ROW_HEIGHT;
         let coarse = COARSE_MENU_ROW_HEIGHT;
         assert_eq!((fine, coarse), (28., 36.));
-        for full in [false, true] {
+        for mode in [Mode::Dock, Mode::Full] {
             let menu = Kind::Sort {
-                full,
+                mode,
                 picked: false,
             };
             let expected = [
@@ -1472,6 +1499,112 @@ mod tests {
     }
 
     #[test]
+    fn sort_size_uses_the_mounted_request_and_restores_to_live_fit() {
+        let mut sessions = WindowSessions::empty();
+        for fits in [false, true] {
+            let mut sidebar = Sidebar {
+                width: 300.,
+                ..Sidebar::default()
+            };
+            sidebar.settle(fits, false);
+            sidebar.show();
+            for action in [SidebarAction::Full, SidebarAction::Restore] {
+                let kind = Kind::sort(sidebar.mode(), sessions.browser());
+                let popup = Popup::new(kind, Popup::at_origin().anchor, Size::default(), true);
+                sidebar.mount_popup(popup, &mut sessions);
+                let epoch = sidebar.epoch();
+                if action == SidebarAction::Restore {
+                    assert!(!sidebar.settle(!fits, false));
+                    assert_eq!(sidebar.epoch(), epoch);
+                }
+                let popup = sidebar.popup.as_mut().expect("mounted");
+                assert!(popup.options.is_none());
+                let frame = popup.port.frame();
+                let id = action.command().definition().id;
+                let slot = FIRST_ITEM + frame.index(id).expect("size action");
+                let name = frame.index("files.order.name").expect("order");
+                assert_eq!(frame.rows[name].role, Meaning::Radio(true));
+                let frame = frame.id;
+                let update = match action {
+                    SidebarAction::Full => menu::activate(popup.port.as_mut(), frame, id),
+                    SidebarAction::Restore => menu::accessible(popup.port.as_mut(), frame, id),
+                };
+                assert_eq!(update, Update::Requested);
+                let idle = Some(HostInput::Idle);
+                let before = sidebar.mode();
+                let (Item::Sort(SortAction::Resize(accepted)), None) = sidebar
+                    .admit_request(&mut sessions, epoch, slot, idle)
+                    .expect("admitted")
+                else {
+                    panic!("expected resize")
+                };
+                assert_eq!((accepted, sidebar.mode()), (action, before));
+                assert_eq!(
+                    sidebar.admit_request(&mut sessions, epoch, slot, idle),
+                    Err(CollapseRefusal::Stale)
+                );
+                let popup = sidebar.popup.as_mut().expect("mounted");
+                assert_eq!(popup.port.settle(Settlement::Accepted), Update::Dismiss);
+                let popup = sidebar.popup.take().expect("dismissed menu");
+                assert_eq!(popup.kind.trigger(), Some(SORT));
+                sidebar.apply_size(accepted);
+                let expected = match action {
+                    SidebarAction::Full => Mode::Full,
+                    SidebarAction::Restore if fits => Mode::Sheet,
+                    SidebarAction::Restore => Mode::Dock,
+                };
+                assert_eq!((sidebar.mode(), sidebar.width), (expected, 300.));
+                assert_ne!(sidebar.epoch(), epoch);
+            }
+        }
+        assert!(sessions.browser().state().is_none());
+        assert!(sessions.browser_mut().next_work().is_none());
+    }
+
+    #[test]
+    fn sort_size_rejects_replaced_wrong_slot_and_held_presses() {
+        let mut sessions = WindowSessions::empty();
+        let mut sidebar = Sidebar::default();
+        sidebar.show();
+        let mount = |sidebar: &mut Sidebar, sessions: &mut WindowSessions| {
+            let kind = Kind::sort(sidebar.mode(), sessions.browser());
+            let popup = Popup::new(kind, Popup::at_origin().anchor, Size::default(), true);
+            sidebar.mount_popup(popup, sessions);
+            sidebar.epoch()
+        };
+        let old = mount(&mut sidebar, &mut sessions);
+        for wrong_slot in [true, false] {
+            let epoch = mount(&mut sidebar, &mut sessions);
+            let popup = sidebar.popup.as_mut().expect("mounted");
+            let frame = popup.port.frame();
+            let size = FIRST_ITEM + frame.index("files.full").expect("full");
+            let name = FIRST_ITEM + frame.index("files.order.name").expect("name");
+            let frame = frame.id;
+            assert_eq!(
+                menu::activate(popup.port.as_mut(), frame, "files.full"),
+                Update::Requested
+            );
+            let idle = Some(HostInput::Idle);
+            assert_eq!(
+                sidebar.admit_request(&mut sessions, old, size, idle),
+                Err(CollapseRefusal::Stale)
+            );
+            let (slot, input, refusal) = if wrong_slot {
+                (name, idle, CollapseRefusal::Stale)
+            } else {
+                (size, Some(HostInput::Held), CollapseRefusal::Busy)
+            };
+            assert_eq!(
+                sidebar.admit_request(&mut sessions, epoch, slot, input),
+                Err(refusal)
+            );
+            let popup = sidebar.popup.as_mut().expect("still mounted");
+            assert_eq!(popup.port.settle(Settlement::Retired), Update::Dismiss);
+            assert_eq!((sidebar.mode(), sidebar.epoch()), (Mode::Sheet, epoch));
+        }
+    }
+
+    #[test]
     fn collapse_binds_both_menus_once_and_matches_a_direct_host_call() {
         let root = std::env::temp_dir()
             .canonicalize()
@@ -1505,6 +1638,8 @@ mod tests {
         assert_eq!(expected.focused, Some(folder.key().id()));
 
         let mut sidebar = Sidebar::default();
+        sidebar.settle(true, false);
+        sidebar.show();
         for location in [false, true] {
             expand(&mut sessions);
             let mount = |sidebar: &mut Sidebar, sessions: &mut WindowSessions| {
@@ -1516,7 +1651,7 @@ mod tests {
                         target: browser.path_target(Destination::Current).expect("path"),
                     }
                 } else {
-                    Kind::sort(Mode::Dock, browser)
+                    Kind::sort(sidebar.mode(), browser)
                 };
                 let popup = Popup::new(kind, Popup::at_origin().anchor, Size::default(), true);
                 let slot = FIRST_ITEM
@@ -1524,7 +1659,7 @@ mod tests {
                         .bindings
                         .iter()
                         .copied()
-                        .position(|i| i == Item::Option(OptionAction::CollapseAll))
+                        .position(|i| i.option() == Some(OptionAction::CollapseAll))
                         .expect("option");
                 sidebar.mount_popup(popup, sessions);
                 (sidebar.epoch(), slot)
@@ -1553,14 +1688,11 @@ mod tests {
                 menu::activate(popup.port.as_mut(), frame, id)
             };
             assert_eq!(update, Update::Requested);
-            let Some(Item::Option(action)) = popup.take_request(slot) else {
-                panic!("host request")
-            };
-            assert_eq!(action, OptionAction::CollapseAll);
-            assert_eq!(
-                sidebar.folder_option(&mut sessions, epoch, slot, action, idle),
-                Ok(Some(expected))
-            );
+            let (item, summary) = sidebar
+                .admit_request(&mut sessions, epoch, slot, idle)
+                .expect("host request");
+            assert_eq!(item.option(), Some(OptionAction::CollapseAll));
+            assert_eq!(summary, Some(expected));
             assert_eq!(sessions.browser().count(), 1);
             assert_eq!(
                 sidebar.folder_option(&mut sessions, epoch, slot, OptionAction::CollapseAll, idle),
@@ -1584,14 +1716,11 @@ mod tests {
                 screen.click(popup.port.as_mut(), area.left as usize, area.top as usize),
                 Update::Requested
             );
-            let Some(Item::Option(action)) = popup.take_request(slot) else {
-                panic!("refresh request")
-            };
-            assert_eq!(action, OptionAction::Refresh);
-            assert_eq!(
-                sidebar.folder_option(&mut sessions, epoch, slot, action, idle),
-                Ok(None)
-            );
+            let (item, summary) = sidebar
+                .admit_request(&mut sessions, epoch, slot, idle)
+                .expect("refresh request");
+            assert_eq!(item.option(), Some(OptionAction::Refresh));
+            assert_eq!(summary, None);
             let read = sessions.browser_mut().next_work().expect("fresh listing");
             sessions.browser_mut().deliver(read.run());
             finish(sessions.browser_mut());
@@ -1687,11 +1816,9 @@ mod tests {
             assert_eq!(sort.items().count(), 5);
             assert_eq!(
                 sort.items().nth(1),
-                Some(if mode == Mode::Full {
-                    Item::Restore
-                } else {
-                    Item::Full
-                })
+                Some(Item::Sort(SortAction::Resize(
+                    mode.size_action().expect("visible")
+                )))
             );
         }
         let picked = menu(&browser, Origin::Sort);
@@ -1740,7 +1867,8 @@ mod tests {
                     Part::Item(Item::Option(OptionAction::CollapseAll))
                 ]
             );
-            assert_eq!(kind.caption(), "same");
+            let bound = bind(kind.declarations(), pell_host::mount).expect("location");
+            assert_eq!(bound.port.frame().caption.as_deref(), Some("same"));
             assert_eq!(kind.label(), text::FOLDER_OPTIONS);
             assert!(!kind.is_gone(&browser));
             assert_eq!((kind.anchor_slot(), kind.trigger()), (anchor, focus));
@@ -1971,9 +2099,9 @@ mod tests {
             );
             assert_eq!(areas[0].top, MENU_INSET + 4.);
         }
-        for full in [false, true] {
+        for mode in [Mode::Dock, Mode::Full] {
             let parts = Kind::Sort {
-                full,
+                mode,
                 picked: false,
             }
             .parts();
@@ -2207,20 +2335,20 @@ mod tests {
             width: 28.,
             height: 30.,
         };
-        for (client, full, trigger, left) in [
-            ((740., 510.), false, 236., 236.),
+        for (client, mode, trigger, left) in [
+            ((740., 510.), Mode::Dock, 236., 236.),
             // In the full sidebar it ends with the button.
-            ((740., 510.), true, 688., 422.),
-            ((1080., 720.), true, 1028., 762.),
-            ((430., 390.), true, 378., 112.),
+            ((740., 510.), Mode::Full, 688., 422.),
+            ((1080., 720.), Mode::Full, 1028., 762.),
+            ((430., 390.), Mode::Full, 378., 112.),
             // Past the middle of the smallest window, the left margin comes
             // before the button's edge. Before the middle, the right one does.
-            ((430., 390.), false, 236., 8.),
-            ((430., 390.), false, 204., 128.),
+            ((430., 390.), Mode::Dock, 236., 8.),
+            ((430., 390.), Mode::Dock, 204., 128.),
         ] {
             let tall = height(
                 &Kind::Sort {
-                    full,
+                    mode,
                     picked: false,
                 }
                 .parts(),
@@ -2241,7 +2369,7 @@ mod tests {
         for parts in [
             FOLDER,
             &Kind::Sort {
-                full: false,
+                mode: Mode::Dock,
                 picked: false,
             }
             .parts(),

@@ -6,7 +6,10 @@ use crate::{
 use pell_actions::command::{
     FilesPort, ListedOpen, ListedPage, ListedRow, OpenFailure, OpenRequest,
 };
-use pell_runtime::files::{CollapseAll, CollapseSummary, FolderOptions, Input, Refresh, Refusal};
+use pell_runtime::files::{
+    CollapseAll, CollapseSummary, FolderOptions, Input, Refresh, Refusal, ResizeSidebar,
+    SidebarAction, SidebarMode, SortBindings, SortTarget,
+};
 
 /// Each entry occupies a workspace read slot until final delivery.
 pub(super) struct Pending {
@@ -42,6 +45,43 @@ impl WindowSessions {
             self.collapse_host
                 .bind_options(visit, self.browser.collapse_listing(), mount),
         )
+    }
+
+    fn sort_target(&self, mount: u64, mode: SidebarMode) -> SortTarget {
+        SortTarget {
+            mount,
+            mode,
+            picked: self.browser.state().is_some(),
+        }
+    }
+
+    /// Bind one menu lease. Only its optional folder commands need a visit.
+    pub fn capture_sort(&mut self, mount: u64, mode: SidebarMode) -> Option<SortBindings> {
+        self.collapse_host.revoke();
+        if self.is_terminal() {
+            return None;
+        }
+        let target = self.sort_target(mount, mode);
+        let folder = self
+            .browser
+            .visit_id()
+            .map(|visit| (visit, self.browser.collapse_listing()));
+        self.collapse_host.bind_sort(target, folder)
+    }
+
+    /// Check before dismissal. The window restores focus and applies the
+    /// accepted action using the space available at that moment.
+    pub fn resize_sidebar(
+        &mut self,
+        call: ResizeSidebar,
+        action: SidebarAction,
+        mount: u64,
+        mode: SidebarMode,
+        input: Option<HostInput>,
+    ) -> Result<SidebarAction, Refusal> {
+        let live = self.sort_target(mount, mode);
+        let input = self.folder_input(input);
+        self.collapse_host.admit_resize(call, action, live, input)
     }
 
     fn folder_options_held(&self) -> bool {

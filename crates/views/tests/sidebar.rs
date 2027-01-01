@@ -1645,6 +1645,105 @@ fn active_file_follows_the_nearest_visible_folder_and_filter() {
 }
 
 #[test]
+fn sort_resize_needs_a_visible_window_but_no_folder() {
+    use pell_views::window::{HostInput, SidebarAction, SidebarMode, WindowSessions};
+    let mut w = WindowSessions::empty();
+    assert!(w.capture_sort(1, SidebarMode::Hidden).is_none());
+    for (mode, action) in [
+        (SidebarMode::Dock, SidebarAction::Full),
+        (SidebarMode::Sheet, SidebarAction::Full),
+        (SidebarMode::Full, SidebarAction::Restore),
+    ] {
+        let menu = w.capture_sort(1, mode).expect("visible sidebar");
+        assert!(menu.options.is_none());
+        assert_eq!(
+            w.resize_sidebar(menu.resize, action, 1, mode, Some(HostInput::Idle)),
+            Ok(action)
+        );
+    }
+    assert!(w.browser().state().is_none());
+    assert!(w.browser_mut().next_work().is_none());
+}
+
+#[test]
+fn sort_resize_checks_the_advertised_action_mount_mode_and_folder_presence() {
+    use pell_views::window::{
+        CollapseRefusal::{Busy, Denied, Stale},
+        HostInput,
+        SidebarAction::{Full, Restore},
+        SidebarMode::{Dock, Sheet},
+        WindowSessions,
+    };
+    let mut w = WindowSessions::empty();
+    let idle = Some(HostInput::Idle);
+    for (action, mount, mode, input, refusal) in [
+        (Restore, 1, Dock, idle, Denied),
+        (Full, 2, Dock, idle, Stale),
+        (Full, 1, Sheet, idle, Stale),
+        (Full, 1, Dock, None, Busy),
+        (Full, 1, Dock, Some(HostInput::Held), Busy),
+    ] {
+        let menu = w.capture_sort(1, Dock).expect("dock");
+        assert_eq!(
+            w.resize_sidebar(menu.resize, action, mount, mode, input),
+            Err(refusal)
+        );
+    }
+    let old = w.capture_sort(1, Dock).expect("before picking");
+    *w.browser_mut() = engadin().1;
+    assert_eq!(
+        w.resize_sidebar(old.resize, Full, 1, Dock, idle),
+        Err(Stale)
+    );
+}
+
+#[test]
+fn sort_resize_and_folder_actions_retire_each_other_even_on_refusal() {
+    use pell_views::window::{
+        CollapseRefusal::{Busy, Denied},
+        HostInput,
+        SidebarAction::Full,
+        SidebarMode::Dock,
+        WindowSessions,
+    };
+    let mut w = WindowSessions::empty();
+    *w.browser_mut() = engadin().1;
+    toggle(w.browser_mut(), "Transport");
+    settle(w.browser_mut());
+    let idle = Some(HostInput::Idle);
+    for (input, expected) in [(idle, Ok(Full)), (Some(HostInput::Held), Err(Busy))] {
+        let menu = w.capture_sort(1, Dock).expect("sort");
+        let options = menu.options.expect("folder");
+        assert_eq!(
+            w.resize_sidebar(menu.resize, Full, 1, Dock, input),
+            expected
+        );
+        assert_eq!(w.refresh_folder(options.refresh, 1, idle), Err(Denied));
+        assert_eq!(w.collapse_all(options.collapse, 1, idle), Err(Denied));
+        assert_eq!(row(w.browser(), "Transport").expanded, Some(true));
+        assert!(w.browser_mut().next_work().is_none());
+    }
+    let menu = w.capture_sort(1, Dock).expect("sort");
+    let options = menu.options.expect("folder");
+    assert!(
+        w.collapse_all(options.collapse, 1, idle)
+            .expect("collapse")
+            .changed
+    );
+    assert_eq!(
+        w.resize_sidebar(menu.resize, Full, 1, Dock, idle),
+        Err(Denied)
+    );
+    let menu = w.capture_sort(1, Dock).expect("sort");
+    let options = menu.options.expect("folder");
+    assert_eq!(w.refresh_folder(options.refresh, 1, None), Err(Busy));
+    assert_eq!(
+        w.resize_sidebar(menu.resize, Full, 1, Dock, idle),
+        Err(Denied)
+    );
+}
+
+#[test]
 fn either_folder_option_consumes_the_pair_and_rebinding_retires_both() {
     use pell_views::window::{CollapseRefusal::Denied, HostInput, WindowSessions};
 

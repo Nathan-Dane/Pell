@@ -24,7 +24,7 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
 | contracts | Typed command registry, required permissions and discovery order |
-| runtime | Single-use host bindings and admission for Refresh and Collapse all |
+| runtime | Single-use window and folder bindings for sidebar size, Refresh and Collapse all |
 | intents | Named menu actions, groups, branches, quantities and decision roles |
 | interface | Portable interaction, layout and semantics for these declarations |
 | host | Sequence input, one pending typed request and its checked outcome |
@@ -159,7 +159,7 @@ accept other sizes.
 ## In-process editing grant
 
 [Contracts](../crates/contracts/src/lib.rs) declares each operation once.
-The same registration supplies a typed document or folder-visit command
+The same registration supplies a typed document, folder-visit or window command
 and its public discovery entry. Contracts has no dependencies.
 [Actions](../crates/actions/src/command.rs) defines the ports and keeps the
 existing definition names available. The [MCP client](../crates/mcp/src/lib.rs)
@@ -229,8 +229,10 @@ browser's row token and checks visibility again. Neither command accepts
 a path. The completed request returns a tab ID and whether the file was
 already open. Reading or editing the document still requires its own grant.
 
-Discovery lists `files.collapse_all` with View access and `files.refresh`
-with both Open and View. No MCP grant provides View. The Files client
+Discovery lists `files.full` and `files.restore` as window commands requiring
+View. A folder visit cannot supply a window binding. Within a visit,
+`files.collapse_all` requires View and `files.refresh` requires both Open
+and View. No MCP grant provides View. The Files client
 refuses Collapse all before querying the target. Its port cannot change
 expansion or schedule a refresh. Listing cached rows remains Open only.
 
@@ -477,8 +479,11 @@ location empties the filter. A keyboard move, a row that moved or a new number
 of visible rows brings the focused row into view. Other redraws leave the
 scroll position alone.
 
-`sidebar::popup` owns the three menus inside Files, for sorting and browsing, for
-the folders to browse and for one folder. An open one takes input from everything
+Views [declares Sort and browse](../crates/views/src/presentation/files/menu.rs).
+The selected Name item confirms the existing order. Browse opens the picker
+directly or shows the available places. `sidebar::popup` mounts the menus.
+It still declares places, row actions and the location menu around the
+shared folder options. An open menu takes input from everything
 behind it, including window and document shortcuts, and returns focus to the
 control or tree it opened from. It closes when the window changes size, when its
 folder leaves the tree, when the location changes under its list of folders or
@@ -761,16 +766,27 @@ filter. Its only way to a new root is the answer to its own latest folder picker
 The current location stays until the new one has opened. Entering a listed folder
 keeps the same root.
 
+The [sidebar](../crates/ui/src/sidebar.rs) owns the window's mode and saved
+width. Sort binds Full sidebar from a dock or sheet and Restore sidebar from
+Full, even before a folder is picked. A hidden sidebar offers neither.
+The window checks the action, menu identity, current mode, folder presence
+and input holds before dismissal. Focus returns to Sort before the window
+applies the accepted action. Restore uses the current window width to choose
+a dock or sheet without changing the saved sidebar width.
+
 Sort and location share a [folder options group](../crates/views/src/presentation/files/menu.rs).
-Both entries bind once when the menu opens. Releasing Refresh or Collapse all
-consumes the pair. Refresh requests new reads using the existing browser.
+Sort captures the size action and optional folder pair together. The first
+release on that lease retires its siblings, even on refusal. A foreign
+release leaves the current lease intact. Refresh requests new reads using
+the existing browser.
 Automatic refresh on sidebar open and after Save As remains separate.
 The [popup](../crates/ui/src/sidebar/popup.rs) checks the mounted item and
 samples live input before returning focus. The [window](../crates/views/src/window/files.rs)
 owns the lease and the only mutable browser. The [gate](../crates/runtime/src/files.rs)
-rejects a foreign or replaced binding, held or unknown input, a different
-mount or visit, and a retired listing. A refresh can retain every key, so a
-weak reference identifies the listing at both request and delivery.
+rejects a foreign or replaced binding, held or unknown input and a different
+mount. Folder commands also check the visit and listing. A refresh can
+retain every key, so a weak reference identifies the listing at both
+request and delivery.
 Admission and mutation share one exclusive window borrow. Even when no
 expansion changes, an admitted collapse cancels Show and retires moves.
 Refusal leaves both alone. The result carries the visible focused key.

@@ -29,7 +29,10 @@ use pell_design::{
 use pell_views::{
     presentation::{Intent, files::labels as text, sidebar::Location},
     tool::Tool,
-    window::browser::{Browser, PathTarget},
+    window::{
+        SidebarAction, SidebarMode as Mode,
+        browser::{Browser, PathTarget},
+    },
 };
 use std::sync::{Arc, Weak};
 
@@ -140,15 +143,6 @@ struct ToolButton {
     radius: f32,
     icon: Icon,
     activate: fn(&mut Host, &mut Window, &mut Context<Host>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
-    Hidden,
-    Dock,
-    Sheet,
-    /// The whole width over the document, in place of a dock or a sheet.
-    Full,
 }
 
 #[derive(Clone, Copy)]
@@ -448,9 +442,19 @@ impl Sidebar {
         });
     }
 
-    /// Fill the window's width, or go back to the dock or sheet that fits now.
+    /// Apply the admitted direction after the menu has returned focus.
+    /// The current fit determines whether Restore reveals a dock or sheet.
+    fn apply_size(&mut self, action: SidebarAction) {
+        if self.mode().size_action() == Some(action) {
+            self.change(|sidebar| sidebar.full = action == SidebarAction::Full);
+        }
+    }
+
+    #[cfg(test)]
     fn toggle_full(&mut self) {
-        self.change(|sidebar| sidebar.full = !sidebar.full);
+        if let Some(action) = self.mode().size_action() {
+            self.apply_size(action);
+        }
     }
 
     /// Uncover the document. A wide window keeps the dock. A narrow one closes

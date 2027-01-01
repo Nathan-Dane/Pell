@@ -453,6 +453,16 @@ mod tests {
                 &[Access::Open, Access::View],
                 "Refresh the folder listings in the current visit.",
             ),
+            (
+                "files.full",
+                &[Access::View],
+                "Expand the Files sidebar across the window.",
+            ),
+            (
+                "files.restore",
+                &[Access::View],
+                "Restore the Files sidebar to the dock or sheet that fits the window.",
+            ),
         ];
         assert_eq!(commands().len(), expected.len());
         for (command, &(id, access, purpose)) in commands().iter().zip(expected) {

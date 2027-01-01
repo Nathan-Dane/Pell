@@ -30,11 +30,20 @@ pub enum Document {}
 #[derive(Clone, Copy, Debug)]
 pub enum Visit {}
 
+/// Window view changes do not require a document or a folder visit.
+#[derive(Clone, Copy, Debug)]
+pub enum Window {}
+
 /// Only this registry can pair a definition with a scope.
 ///
 /// ```compile_fail
 /// use pell_contracts::{Command, Document, FILES_LIST};
 /// let _: Command<Document> = FILES_LIST;
+/// ```
+///
+/// ```compile_fail
+/// use pell_contracts::{Command, Visit, FULL};
+/// let _: Command<Visit> = FULL;
 /// ```
 #[derive(Clone, Copy, Debug)]
 pub struct Command<Scope> {
@@ -92,4 +101,8 @@ registry! {
         "Collapse all expanded folders in the current visit.";
     REFRESH: Visit, "files.refresh", Open + View,
         "Refresh the folder listings in the current visit.";
+    FULL: Window, "files.full", View,
+        "Expand the Files sidebar across the window.";
+    RESTORE: Window, "files.restore", View,
+        "Restore the Files sidebar to the dock or sheet that fits the window.";
 }

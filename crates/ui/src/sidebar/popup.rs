@@ -1,6 +1,6 @@
 //! The menus that open from the sidebar's own controls: sorting and browsing,
 //! and entry or location options. They list only what works now.
-use super::{BROWSE, FIRST_ITEM, Mode, SORT, Sidebar, control_id, lines, tree::Stand};
+use super::{BROWSE, FIRST_ITEM, Mode, SORT, ShowOffer, Sidebar, control_id, lines, tree::Stand};
 use crate::{
     Host, Palette,
     controls::{self, MENU_LINE_HEIGHT},
@@ -23,7 +23,7 @@ use pell_views::{
     presentation::{
         files::{
             labels as text,
-            menu::{OptionAction, SortAction, options, sort},
+            menu::{OptionAction, SortAction, options, sort_with_show},
         },
         sidebar::{Destination, EntryKind, Target as Entry},
     },
@@ -90,7 +90,11 @@ pub(super) fn pointer_anchor(at: gpui::Point<Pixels>) -> Area {
 
 pub(super) enum Kind {
     /// Sort and browse. Leaving or entering the full sidebar closes it.
-    Sort { mode: Mode, picked: bool },
+    Sort {
+        mode: Mode,
+        picked: bool,
+        show: Option<ShowOffer>,
+    },
     Row {
         target: PathTarget,
         kind: EntryKind,
@@ -142,6 +146,10 @@ impl Item {
     }
 }
 
+fn resumes_show(accepted: Option<Item>) -> bool {
+    accepted.and_then(Item::option) == Some(OptionAction::Refresh)
+}
+
 /// Legacy siblings stay on the same interaction route until their owners
 /// supply declarations. The shared adapter never receives this enum.
 type Intent = Node<Item, Icon>;
@@ -168,12 +176,33 @@ impl Kind {
         Self::Sort {
             mode,
             picked: browser.state().is_some(),
+            show: None,
         }
+    }
+
+    fn with_show(mut self, offer: Option<ShowOffer>) -> Self {
+        if let Self::Sort {
+            picked: true, show, ..
+        } = &mut self
+        {
+            *show = offer;
+        }
+        self
+    }
+
+    fn check_offer(&self, current: impl FnOnce(&ShowOffer) -> bool) -> Result<(), CollapseRefusal> {
+        let Self::Sort {
+            show: Some(offer), ..
+        } = self
+        else {
+            return Err(CollapseRefusal::Stale);
+        };
+        current(offer).then_some(()).ok_or(CollapseRefusal::Stale)
     }
 
     fn declarations(&self) -> Vec<Intent> {
         match self {
-            Self::Sort { mode, picked } => sort(*mode, *picked)
+            Self::Sort { mode, picked, show } => sort_with_show(*mode, *picked, show.is_some())
                 .into_iter()
                 .map(|node| node.map(Item::Sort))
                 .collect(),
@@ -416,6 +445,30 @@ impl Sidebar {
         let popup = self.popup.as_mut().ok_or(CollapseRefusal::Stale)?;
         let item = popup.take_request(slot).ok_or(CollapseRefusal::Stale)?;
         match item {
+            Item::Sort(SortAction::Show) => {
+                if popup.resize.is_none() || popup.options.is_none() {
+                    return Err(CollapseRefusal::Denied);
+                }
+                // Show owns this release. Drop both scoped siblings together.
+                popup.resize = None;
+                popup.options = None;
+                if input != Some(HostInput::Idle)
+                    || sessions.is_terminal()
+                    || sessions.checking_close()
+                    || sessions.pending_review().is_some()
+                    || sessions.opening()
+                    || sessions.writer().is_some()
+                {
+                    return Err(CollapseRefusal::Busy);
+                }
+                if !matches!(popup.kind, Kind::Sort { mode: offered, picked: true, show: Some(_) }
+                    if offered == mode)
+                    || popup.kind.is_gone(sessions.browser())
+                {
+                    return Err(CollapseRefusal::Stale);
+                }
+                Ok((item, None))
+            }
             Item::Sort(SortAction::Resize(action)) => {
                 let call = popup.resize.take().ok_or(CollapseRefusal::Denied)?;
                 let accepted = sessions.resize_sidebar(call, action, self.epoch, mode, input)?;
@@ -585,6 +638,7 @@ impl Popup {
             Kind::Sort {
                 mode: Mode::Dock,
                 picked: false,
+                show: None,
             },
             anchor,
             Size::default(),
@@ -638,7 +692,8 @@ impl Host {
     }
 
     pub(super) fn show_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = Kind::sort(self.sidebar.mode(), self.sessions.browser());
+        let kind =
+            Kind::sort(self.sidebar.mode(), self.sessions.browser()).with_show(self.show_offer());
         let anchor = self.sidebar_contents(window, cx).sort.target;
         self.open_popup(kind, anchor, None, window, cx);
     }
@@ -707,6 +762,22 @@ impl Host {
         Some(popup)
     }
 
+    /// Restore the trigger before resuming the old walk or cancelling its line.
+    fn dismiss_popup(
+        &mut self,
+        accepted: Option<Item>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Popup> {
+        let popup = self.close_popup(window, cx)?;
+        if resumes_show(accepted) {
+            self.resume_show_after_refresh(window, cx);
+        } else {
+            self.cancel_show(window, cx);
+        }
+        Some(popup)
+    }
+
     /// A menu ends with the space it was placed in, with the folders it acts on
     /// or when another surface takes over. Until then it keeps the focus and
     /// follows its button, if any. Run this before anything is placed.
@@ -715,13 +786,15 @@ impl Host {
             return;
         };
         if !self.sidebar_ready() {
+            // A covering decision already owns focus.
             self.sidebar.popup = None;
+            self.cancel_show(window, cx);
             return;
         }
         let browser = self.sessions.browser();
         let row = popup.kind.menu_row(browser);
         if popup.is_over(window.viewport_size(), row, browser) {
-            self.close_popup(window, cx);
+            self.dismiss_popup(None, window, cx);
             if let Some(row) = row {
                 self.scroll_tree(row);
             }
@@ -765,7 +838,7 @@ impl Host {
         {
             return;
         };
-        self.close_popup(window, cx);
+        self.dismiss_popup(None, window, cx);
         self.scroll_tree(stand.row);
     }
 
@@ -827,7 +900,7 @@ impl Host {
         let next = match menu::key(popup.port.as_mut(), frame, event) {
             Update::Ignored => return false,
             Update::Dismiss => {
-                self.close_popup(window, cx);
+                self.dismiss_popup(None, window, cx);
                 return true;
             }
             Update::Focus(id) => {
@@ -873,6 +946,22 @@ impl Host {
         })
     }
 
+    /// The popup still owns focus here. Files checks this same offer again
+    /// after the focus callback, before starting the walk.
+    fn check_show_release(&self, cx: &gpui::App) -> Result<(), CollapseRefusal> {
+        if self.tabs.menu.is_some()
+            || self.search_marked(cx)
+            || matches!(self.sessions.active(), Some(super::Screen::Example(p))
+                if p.source_capture().is_some_and(|input| input.is_marked()))
+        {
+            return Err(CollapseRefusal::Busy);
+        }
+        let popup = self.sidebar.popup.as_ref().ok_or(CollapseRefusal::Stale)?;
+        popup
+            .kind
+            .check_offer(|offer| self.show_offer_current(offer))
+    }
+
     fn choose_item(
         &mut self,
         epoch: u64,
@@ -897,19 +986,25 @@ impl Host {
                 .as_ref()
                 .is_some_and(|view| view.stand_moved(stand))
         }) {
-            self.close_popup(window, cx);
+            self.dismiss_popup(None, window, cx);
             return;
         }
         if let Some(trigger) = popup.kind.anchor_slot()
             && self.trigger_area(trigger, window, cx) != Some(popup.anchor)
         {
-            self.close_popup(window, cx);
+            self.dismiss_popup(None, window, cx);
             return;
         }
         let input = self.option_input(window, cx);
         let result = self
             .sidebar
-            .admit_request(&mut self.sessions, epoch, slot, input);
+            .admit_request(&mut self.sessions, epoch, slot, input)
+            .and_then(|choice| {
+                if choice.0 == Item::Sort(SortAction::Show) {
+                    self.check_show_release(cx)?;
+                }
+                Ok(choice)
+            });
         let Some(popup) = self.sidebar.popup.as_mut() else {
             return;
         };
@@ -921,13 +1016,23 @@ impl Host {
         if popup.port.settle(outcome) != Update::Dismiss {
             return;
         }
-        let Some(popup) = self.close_popup(window, cx) else {
+        let accepted = result.as_ref().ok().map(|(item, _)| *item);
+        let Some(popup) = self.dismiss_popup(accepted, window, cx) else {
             return;
         };
         let Ok((item, summary)) = result else {
             return;
         };
         match item {
+            Item::Sort(SortAction::Show) => {
+                let Kind::Sort {
+                    show: Some(offer), ..
+                } = popup.kind
+                else {
+                    return;
+                };
+                self.show_current_file(offer, window, cx);
+            }
             Item::Sort(SortAction::Browse) => self.show_places(Origin::Sort, window, cx),
             Item::Sort(SortAction::Option(_)) | Item::Option(_) => {
                 if let Some(summary) = summary {
@@ -1104,7 +1209,7 @@ impl Host {
                     window.prevent_default();
                     controls::clear_focus_cues(host, event, window, cx);
                     if host.sidebar.epoch() == epoch {
-                        host.close_popup(window, cx);
+                        host.dismiss_popup(None, window, cx);
                     }
                     cx.stop_propagation();
                 }))
@@ -1253,6 +1358,7 @@ mod tests {
             let menu = Kind::Sort {
                 mode,
                 picked: false,
+                show: None,
             };
             // The rule and caption come between the actions and the order.
             assert_eq!(
@@ -1273,7 +1379,11 @@ mod tests {
     #[test]
     fn five_items_fit_and_every_key_can_reach_both_ends() {
         for mode in [Mode::Dock, Mode::Full] {
-            let menu = Kind::Sort { mode, picked: true };
+            let menu = Kind::Sort {
+                mode,
+                picked: true,
+                show: None,
+            };
             let size = Item::Sort(SortAction::Resize(mode.size_action().expect("visible")));
             assert_eq!(
                 menu.parts(),
@@ -1317,7 +1427,8 @@ mod tests {
             face(
                 &Kind::Sort {
                     mode: Mode::Dock,
-                    picked: true
+                    picked: true,
+                    show: None,
                 },
                 Item::Sort(SortAction::Option(OptionAction::Refresh))
             ),
@@ -1327,7 +1438,8 @@ mod tests {
             face(
                 &Kind::Sort {
                     mode: Mode::Dock,
-                    picked: true
+                    picked: true,
+                    show: None,
                 },
                 Item::Sort(SortAction::Option(OptionAction::CollapseAll))
             ),
@@ -1360,6 +1472,7 @@ mod tests {
             let menu = Kind::Sort {
                 mode,
                 picked: false,
+                show: None,
             };
             let expected = [
                 [4., 4., 286., 28.],
@@ -1495,6 +1608,181 @@ mod tests {
                 assert_eq!((place.left, place.top), (left, top));
                 assert!(tall <= place.max_height);
             }
+        }
+    }
+
+    #[test]
+    fn show_uses_a_dynamic_slot_and_keeps_the_original_offer() -> std::io::Result<()> {
+        use pell_views::operations::OpenId;
+
+        let root = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("pell-show-sort-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let document = OpenId::new();
+        let path = root.join("Maps/Tide.md");
+        let offer = || {
+            Some(ShowOffer {
+                document,
+                path: path.clone(),
+            })
+        };
+        let mut sessions = WindowSessions::empty();
+        let mut sidebar = Sidebar::default();
+        sidebar.show();
+        let empty = Kind::sort(sidebar.mode(), sessions.browser()).with_show(offer());
+        assert_eq!(empty.items().count(), 3);
+        let browser = sessions.browser_mut();
+        let picker = browser.begin_choice();
+        assert!(browser.finish_choice(picker, Some(root.clone())));
+        while let Some(work) = browser.next_work() {
+            browser.deliver(work.run());
+        }
+        assert!(browser.can_show(&path));
+        let location = Kind::Location {
+            place: browser.places().pop().expect("folder"),
+            from: LocationOrigin::Button,
+            target: browser.path_target(Destination::Current).expect("current"),
+        };
+        assert_eq!(location.with_show(offer()).parts(), LOCATION);
+        let mount = |sidebar: &mut Sidebar, sessions: &mut WindowSessions| {
+            let kind = Kind::sort(sidebar.mode(), sessions.browser()).with_show(offer());
+            let popup = Popup::new(kind, Popup::at_origin().anchor, Size::default(), true);
+            sidebar.mount_popup(popup, sessions);
+            sidebar.epoch()
+        };
+        let old = mount(&mut sidebar, &mut sessions);
+        let old_frame = sidebar.popup.as_ref().expect("first").port.frame().id;
+        let epoch = mount(&mut sidebar, &mut sessions);
+        let popup = sidebar.popup.as_mut().expect("replacement");
+        let frame = popup.port.frame();
+        let at = frame.index("files.show").expect("offered");
+        let slot = FIRST_ITEM + at;
+        assert_eq!(frame.index("files.refresh"), Some(at + 1));
+        assert_eq!(frame.index("files.collapse_all"), Some(at + 2));
+        assert_eq!(frame.rows[at].name, text::SHOW_IN_FILES);
+        assert_eq!(frame.rows[at].icon, Some(Icon::ShowInFiles));
+        assert!(frame.rows[at].description.is_none());
+        let cells =
+            pell_trace_renderer::Screen::paint(frame, 224, 240, &vec![28.; frame.rows.len()], 17.)
+                .expect("frame");
+        assert_eq!(cells.nodes.len(), 6);
+        assert_eq!(cells.nodes[at].name, text::SHOW_IN_FILES);
+        assert_eq!(
+            menu::activate(popup.port.as_mut(), old_frame, "files.show"),
+            Update::Ignored
+        );
+        assert_eq!(
+            cells.key(popup.port.as_mut(), "end", false),
+            Update::Focus("files.order.name")
+        );
+        assert_eq!(cells.accessible(popup.port.as_mut(), at), Update::Requested);
+        let idle = Some(HostInput::Idle);
+        assert_eq!(
+            sidebar.admit_request(&mut sessions, old, slot, idle),
+            Err(CollapseRefusal::Stale)
+        );
+        assert_eq!(
+            sidebar.admit_request(&mut sessions, epoch, slot, idle),
+            Ok((Item::Sort(SortAction::Show), None))
+        );
+        assert_eq!(
+            sidebar.admit_request(&mut sessions, epoch, slot, idle),
+            Err(CollapseRefusal::Stale)
+        );
+        let popup = sidebar.popup.as_mut().expect("pending");
+        assert!(popup.resize.is_none() && popup.options.is_none());
+        assert_eq!(
+            popup.kind.check_offer(|o| o.matches(OpenId::new(), &path)),
+            Err(CollapseRefusal::Stale)
+        );
+        assert_eq!(
+            popup
+                .kind
+                .check_offer(|o| o.matches(document, &root.join("Bay/Tide.md"))),
+            Err(CollapseRefusal::Stale)
+        );
+        assert_eq!(
+            popup.kind.check_offer(|o| o.matches(document, &path)),
+            Ok(())
+        );
+        assert_eq!(popup.port.settle(Settlement::Accepted), Update::Dismiss);
+        let popup = sidebar.popup.take().expect("dismissed");
+        assert_eq!(popup.kind.trigger(), Some(SORT));
+        let Kind::Sort {
+            show: Some(captured),
+            ..
+        } = popup.kind
+        else {
+            panic!("missing offer")
+        };
+        assert!(captured.matches(document, &path));
+        assert!(!captured.matches(OpenId::new(), &path));
+        for (offset, input, refusal) in [
+            (1, idle, CollapseRefusal::Stale),
+            (0, None, CollapseRefusal::Busy),
+            (0, Some(HostInput::Held), CollapseRefusal::Busy),
+        ] {
+            let epoch = mount(&mut sidebar, &mut sessions);
+            let popup = sidebar.popup.as_mut().expect("mounted");
+            let frame = popup.port.frame().id;
+            assert_eq!(
+                menu::activate(popup.port.as_mut(), frame, "files.show"),
+                Update::Requested
+            );
+            assert_eq!(
+                sidebar.admit_request(&mut sessions, epoch, slot + offset, input),
+                Err(refusal)
+            );
+            let popup = sidebar.popup.as_mut().expect("retire");
+            assert_eq!(popup.port.settle(Settlement::Retired), Update::Dismiss);
+        }
+        assert!(sessions.browser_mut().next_work().is_none());
+
+        // Both existing commands must still invoke their own binding after
+        // the additional row shifts the slots.
+        for (id, offset, action) in [
+            ("files.collapse_all", 2, OptionAction::CollapseAll),
+            ("files.refresh", 1, OptionAction::Refresh),
+        ] {
+            let epoch = mount(&mut sidebar, &mut sessions);
+            let popup = sidebar.popup.as_mut().expect("mounted");
+            let frame = popup.port.frame().id;
+            assert_eq!(
+                menu::activate(popup.port.as_mut(), frame, id),
+                Update::Requested
+            );
+            let (item, summary) = sidebar
+                .admit_request(&mut sessions, epoch, slot + offset, idle)
+                .expect("shifted option");
+            assert_eq!(item, Item::Sort(SortAction::Option(action)));
+            assert_eq!(summary.is_some(), action == OptionAction::CollapseAll);
+            assert_eq!(resumes_show(Some(item)), action == OptionAction::Refresh);
+            let popup = sidebar.popup.as_mut().expect("pending");
+            assert_eq!(popup.port.settle(Settlement::Accepted), Update::Dismiss);
+        }
+        let read = sessions.browser_mut().next_work().expect("refresh");
+        sessions.browser_mut().deliver(read.run());
+        drop(sessions);
+        std::fs::remove_dir(root)
+    }
+
+    #[test]
+    fn only_accepted_refresh_resumes_a_suspended_show() {
+        assert!(resumes_show(Some(Item::Option(OptionAction::Refresh))));
+        assert!(resumes_show(Some(Item::Sort(SortAction::Option(
+            OptionAction::Refresh
+        )))));
+        assert!(!resumes_show(None));
+        for item in [
+            Item::Option(OptionAction::CollapseAll),
+            Item::Sort(SortAction::Option(OptionAction::CollapseAll)),
+            Item::Sort(SortAction::Show),
+            Item::Sort(SortAction::Browse),
+            Item::Sort(SortAction::Resize(SidebarAction::Full)),
+            Item::Sort(SortAction::Name),
+        ] {
+            assert!(!resumes_show(Some(item)));
         }
     }
 
@@ -2103,6 +2391,7 @@ mod tests {
             let parts = Kind::Sort {
                 mode,
                 picked: false,
+                show: None,
             }
             .parts();
             let areas = layout(&parts, &[MENU_ROW_HEIGHT; SORT_ITEMS], CAPTION_LINE, 294.);
@@ -2350,6 +2639,7 @@ mod tests {
                 &Kind::Sort {
                     mode,
                     picked: false,
+                    show: None,
                 }
                 .parts(),
                 &[MENU_ROW_HEIGHT; SORT_ITEMS],
@@ -2371,6 +2661,7 @@ mod tests {
             &Kind::Sort {
                 mode: Mode::Dock,
                 picked: false,
+                show: None,
             }
             .parts(),
         ] {

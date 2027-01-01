@@ -32,6 +32,17 @@ pub const SECTION_GAP: f32 = 8.;
 /// Below the search, where more contrast rules off a scrolled list.
 pub const SCROLL_RULE_TOP: f32 = 3.;
 
+/// The least height of the line of text below the tree. Two lines of text fit.
+pub const LINE_HEIGHT: f32 = 32.;
+pub const LINE_TEXT: f32 = 16.;
+/// Between the tree and that line. More contrast draws its rule at the top.
+pub const LINE_GAP: f32 = 4.;
+/// Beside its text and its action, and between them.
+pub const LINE_START: f32 = 9.;
+pub const LINE_END: f32 = 3.;
+pub const LINE_SPACE: f32 = 7.;
+pub const LINE_ACTION_HEIGHT: f32 = 26.;
+
 /// Between controls that stand side by side.
 const GAP: f32 = 2.;
 const ROW_GAP: f32 = 1.;

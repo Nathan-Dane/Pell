@@ -14,7 +14,11 @@ pub enum OptionAction {
 }
 
 pub fn options() -> Node<OptionAction, Icon> {
-    Node::Group(vec![
+    Node::Group(folder_commands())
+}
+
+fn folder_commands() -> Vec<Node<OptionAction, Icon>> {
+    vec![
         Node::Command(Entry::new(
             "files.refresh",
             OptionAction::Refresh,
@@ -27,19 +31,29 @@ pub fn options() -> Node<OptionAction, Icon> {
             labels::COLLAPSE_ALL,
             Some(Icon::CollapseAll),
         )),
-    ])
+    ]
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SortAction {
     Browse,
     Resize(SidebarAction),
+    Show,
     Option(OptionAction),
     Name,
 }
 
 /// Sort and browse remains available before the first folder is picked.
 pub fn sort(mode: SidebarMode, picked: bool) -> Vec<Node<SortAction, Icon>> {
+    sort_with_show(mode, picked, false)
+}
+
+/// Only the window knows the document and path behind this offer.
+pub fn sort_with_show(
+    mode: SidebarMode,
+    picked: bool,
+    can_show: bool,
+) -> Vec<Node<SortAction, Icon>> {
     let Some(action) = mode.size_action() else {
         return Vec::new();
     };
@@ -63,7 +77,21 @@ pub fn sort(mode: SidebarMode, picked: bool) -> Vec<Node<SortAction, Icon>> {
         )),
     ])];
     if picked {
-        groups.push(options().map(SortAction::Option));
+        let mut folder = Vec::new();
+        if can_show {
+            folder.push(Node::Command(Entry::new(
+                "files.show",
+                SortAction::Show,
+                labels::SHOW_IN_FILES,
+                Some(Icon::ShowInFiles),
+            )));
+        }
+        folder.extend(
+            folder_commands()
+                .into_iter()
+                .map(|node| node.map(SortAction::Option)),
+        );
+        groups.push(Node::Group(folder));
     }
     let mut name = Entry::new(
         "files.order.name",
@@ -82,6 +110,28 @@ pub fn sort(mode: SidebarMode, picked: bool) -> Vec<Node<SortAction, Icon>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn show_precedes_refresh_only_in_an_eligible_sort_group() {
+        for mode in [SidebarMode::Dock, SidebarMode::Sheet, SidebarMode::Full] {
+            assert_eq!(sort_with_show(mode, false, true), sort(mode, false));
+            let mut shown = sort_with_show(mode, true, true);
+            let Node::Group(folder) = &mut shown[1] else {
+                panic!("folder commands")
+            };
+            let Node::Command(show) = folder.remove(0) else {
+                panic!("show command")
+            };
+            assert_eq!(show.id, "files.show");
+            assert_eq!(show.action, SortAction::Show);
+            assert_eq!(show.label, labels::SHOW_IN_FILES);
+            assert_eq!(show.icon, Some(Icon::ShowInFiles));
+            assert!(show.enabled && show.checked.is_none());
+            assert_eq!(shown, sort(mode, true));
+            assert_eq!(shown[1], options().map(SortAction::Option));
+        }
+        assert!(sort_with_show(SidebarMode::Hidden, true, true).is_empty());
+    }
 
     #[test]
     fn sort_keeps_browse_and_selected_name_around_the_available_commands() {

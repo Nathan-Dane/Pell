@@ -331,7 +331,7 @@ fn query_preedit_blocks_traversal_but_preserves_native_input() {
                     key.modifiers.control = !mac;
                 }
                 let expected = match name {
-                    "tab" | "escape" => Route::StopTraversal,
+                    "tab" | "escape" => Route::StopPropagation,
                     _ => Route::Platform,
                 };
                 assert_eq!(route(&key, true, true, mac), expected);
@@ -346,6 +346,55 @@ fn query_preedit_blocks_traversal_but_preserves_native_input() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn marked_query_stops_window_show_with_files_hidden_or_docked() {
+    use pell_views::presentation::field::{Field, MAX_BYTES};
+
+    // Both layouts bubble Show to the same window listener. Capture must
+    // decide before any sidebar focus or visibility check.
+    for mac in [true, false] {
+        let mut show = gpui::Keystroke::parse("j").expect("J");
+        show.modifiers.platform = mac;
+        show.modifiers.control = !mac;
+        show.modifiers.shift = true;
+        for commit in [true, false] {
+            let mut query = Field::new("", MAX_BYTES).expect("query");
+            let capture = |q: &Field| route(&show, true, q.submittable().is_none(), mac);
+            assert_eq!(capture(&query), Route::Platform);
+            query.mark(&query.target(), None, "日", None).expect("mark");
+            assert_eq!(capture(&query), Route::StopPropagation);
+            if commit {
+                assert!(query.unmark(&query.target()).expect("commit"));
+            } else {
+                query.cancel();
+            }
+            assert_eq!(capture(&query), Route::Platform);
+        }
+        assert_eq!(route(&show, false, true, mac), Route::Platform);
+        assert_eq!(route(&show, true, true, !mac), Route::Platform);
+        let mut other = show.clone();
+        other.key = "k".into();
+        assert_eq!(route(&other, true, true, mac), Route::Platform);
+        other = show.clone();
+        other.modifiers.alt = true;
+        assert_eq!(route(&other, true, true, mac), Route::Platform);
+        other = show.clone();
+        other.modifiers.shift = false;
+        assert_eq!(route(&other, true, true, mac), Route::Platform);
+        other = show.clone();
+        other.modifiers.platform = true;
+        other.modifiers.control = true;
+        assert_eq!(route(&other, true, true, mac), Route::Platform);
+        show.modifiers.function = true;
+        let expected = if mac {
+            Route::Platform
+        } else {
+            Route::StopPropagation
+        };
+        assert_eq!(route(&show, true, true, mac), expected);
     }
 }
 

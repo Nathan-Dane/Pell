@@ -272,15 +272,28 @@ enum Action {
 #[derive(Debug, Eq, PartialEq)]
 enum Route {
     Platform,
-    StopTraversal,
+    StopPropagation,
     Find(Action),
+}
+
+fn primary(key: &gpui::Keystroke, mac: bool) -> bool {
+    let m = key.modifiers;
+    if mac {
+        m.platform && !m.control && !m.function
+    } else {
+        m.control && !m.platform
+    }
 }
 
 fn route(key: &gpui::Keystroke, query: bool, composing: bool, mac: bool) -> Route {
     if query && composing {
         // Keep the query focused. Never prevent the input method's default.
         return match key.key.as_str() {
-            "tab" | "escape" => Route::StopTraversal,
+            "tab" | "escape" => Route::StopPropagation,
+            // Show in Files listens on the window even when Files is hidden.
+            "j" if primary(key, mac) && key.modifiers.shift && !key.modifiers.alt => {
+                Route::StopPropagation
+            }
             _ => Route::Platform,
         };
     }
@@ -292,11 +305,7 @@ fn shortcut(key: &gpui::Keystroke, query: bool, mac: bool) -> Option<Action> {
     if m.alt || m.function {
         return None;
     }
-    let primary = if mac {
-        m.platform && !m.control
-    } else {
-        m.control && !m.platform
-    };
+    let primary = primary(key, mac);
     let plain = !m.control && !m.platform;
     let direction = if m.shift {
         Direction::Previous
@@ -417,7 +426,7 @@ impl Host {
             cfg!(target_os = "macos"),
         ) {
             Route::Platform => return,
-            Route::StopTraversal => {
+            Route::StopPropagation => {
                 cx.stop_propagation();
                 return;
             }

@@ -121,7 +121,9 @@ fn listed_open_reuses_dirty_owner_without_focus_history_or_text_authority() -> i
         FILES_LIST,
         OPEN_LISTED,
         pell_contracts::COLLAPSE_ALL.definition(),
-        WindowSessions::REFRESH_FILES
+        WindowSessions::REFRESH_FILES,
+        pell_contracts::FULL.definition(),
+        pell_contracts::RESTORE.definition(),
     ]));
     let note = target(&mut w, &grant, "note.txt");
     let request = start(&mut w, &grant, note);
@@ -172,6 +174,46 @@ fn listed_open_reuses_dirty_owner_without_focus_history_or_text_authority() -> i
     assert_eq!(p.draft().expect("original").text(), "saved");
     assert_eq!(fs::read(folder.0.join("note.txt"))?, b"saved");
     Ok(())
+}
+
+#[test]
+fn sort_size_discovery_does_not_issue_window_authority() {
+    use pell_views::window::{SidebarAction, SidebarMode};
+
+    let mut w = window();
+    let active = w.active_id().expect("initial");
+    let read = pell_mcp::Grant::new(&w.document_port(active, HostInput::Idle), Access::Read)
+        .expect("document only");
+    let snapshot = |w: &mut WindowSessions| {
+        pell_mcp::Client::new(&read, &mut w.document_port(active, HostInput::Idle))
+            .read()
+            .expect("same document")
+    };
+    let before = snapshot(&mut w);
+    for (mode, action) in [
+        (SidebarMode::Dock, SidebarAction::Full),
+        (SidebarMode::Full, SidebarAction::Restore),
+    ] {
+        let binding = w.capture_sort(7, mode).expect("host menu");
+        let definition = action.command().definition();
+        assert!(pell_mcp::commands().contains(&definition));
+        assert_eq!(definition.access, &[Access::View]);
+        assert!(
+            pell_mcp::Grant::new(
+                &w.document_port(active, HostInput::Idle),
+                definition.access[0],
+            )
+            .is_none()
+        );
+        assert!(Grant::new(&w.files_port()).is_none());
+        assert_eq!(
+            w.resize_sidebar(binding.resize, action, 7, mode, Some(HostInput::Idle)),
+            Ok(action)
+        );
+        assert_eq!(w.active_id(), Some(active));
+        assert_eq!(snapshot(&mut w), before);
+        assert!(w.browser_mut().next_work().is_none());
+    }
 }
 
 #[test]

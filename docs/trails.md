@@ -438,8 +438,17 @@ its own tests fill.
    `apply_filter` after a search. If a message is missing, start at `empty_message`
    for the tree, `folder_note` for an open folder's row and `folder_notices` for the
    document.
-6. [Its menus](../crates/ui/src/sidebar/popup.rs) list Sort and browse, the folders
-   to browse and a folder's options. If a menu stays open too long, start at
+6. Follow [Sort and browse](../crates/views/src/presentation/files/menu.rs)
+   through `mount_popup` and `admit_request` in the
+   [popup](../crates/ui/src/sidebar/popup.rs). Full and Restore use
+   `capture_sort` and `resize_sidebar` in the [window](../crates/views/src/window/files.rs).
+   Check `close_popup` for focus return and `apply_size` in the
+   [sidebar](../crates/ui/src/sidebar.rs) for the resulting mode.
+   Run `cargo test --locked -p pell-views --test sidebar sort_resize`,
+   `cargo test --locked -p pell-ui --lib sidebar::popup::tests::sort_size`
+   and `cargo test --locked -p pell-mcp --test files sort_size` for
+   admission, changed fit and grant isolation.
+   If a menu stays open too long, start at
    `settle_popup`. If a shortcut acts behind one, start at `reaches_window`. If its
    rows, rule or caption are misplaced, start at
    [layout](../crates/interface/src/layout.rs). If the focused item is

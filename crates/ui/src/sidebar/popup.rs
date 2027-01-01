@@ -1609,7 +1609,8 @@ mod tests {
             .canonicalize()
             .expect("temporary folder")
             .join(format!("pell-space-menu-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("child")).expect("folders");
+        std::fs::create_dir(&root).expect("new test folder");
+        std::fs::create_dir(root.join("child")).expect("new child folder");
         let mut browser = Browser::default();
         let choice = browser.begin_choice();
         assert!(browser.finish_choice(choice, Some(root.clone())));
@@ -1651,7 +1652,8 @@ mod tests {
             assert_eq!(picked.description.as_ref(), Some(&place.location.full_path));
             assert_eq!(browse.kind.place(Item::Picked), Some(&place));
         }
-        std::fs::remove_dir_all(root).expect("clean up");
+        std::fs::remove_dir(root.join("child")).expect("remove empty child");
+        std::fs::remove_dir(root).expect("remove empty test folder");
     }
 
     #[test]

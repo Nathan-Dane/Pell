@@ -6,7 +6,7 @@ use crate::{
 use pell_actions::command::{
     FilesPort, ListedOpen, ListedPage, ListedRow, OpenFailure, OpenRequest,
 };
-use pell_runtime::files::{CollapseAll, CollapseSummary, Input, Refusal};
+use pell_runtime::files::{CollapseAll, CollapseSummary, FolderOptions, Input, Refresh, Refusal};
 
 /// Each entry occupies a workspace read slot until final delivery.
 pub(super) struct Pending {
@@ -18,20 +18,33 @@ pub(super) struct Pending {
 struct Port<'a>(&'a mut WindowSessions);
 
 impl WindowSessions {
-    /// Bind once when the host mounts the option, never on release.
-    pub fn capture_collapse(&mut self, mount: u64) -> Option<CollapseAll> {
+    fn begin_folder_binding(&mut self) -> Option<u32> {
         self.collapse_host.revoke();
         if self.is_terminal() {
             return None;
         }
-        let visit = self.browser.visit_id()?;
+        self.browser.visit_id()
+    }
+
+    /// Bind once when the host mounts the option, never on release.
+    pub fn capture_collapse(&mut self, mount: u64) -> Option<CollapseAll> {
+        let visit = self.begin_folder_binding()?;
         Some(
             self.collapse_host
                 .bind(visit, self.browser.collapse_listing(), mount),
         )
     }
 
-    fn collapse_held(&self) -> bool {
+    /// Both entries belong to this mount. Releasing either consumes the pair.
+    pub fn capture_options(&mut self, mount: u64) -> Option<FolderOptions> {
+        let visit = self.begin_folder_binding()?;
+        Some(
+            self.collapse_host
+                .bind_options(visit, self.browser.collapse_listing(), mount),
+        )
+    }
+
+    fn folder_options_held(&self) -> bool {
         self.is_terminal()
             || self.opening()
             || self.writer().is_some()
@@ -43,6 +56,34 @@ impl WindowSessions {
             )
     }
 
+    fn folder_input(&self, input: Option<HostInput>) -> Input {
+        match input {
+            None => Input::Unknown,
+            Some(HostInput::Idle) if !self.folder_options_held() => Input::Ready,
+            Some(HostInput::Idle | HostInput::Held) => Input::Held,
+        }
+    }
+
+    /// An explicit refresh schedules the same listings as an automatic refresh,
+    /// but only after the mounted command passes its live authority checks.
+    pub fn refresh_folder(
+        &mut self,
+        call: Refresh,
+        mount: u64,
+        input: Option<HostInput>,
+    ) -> Result<(), Refusal> {
+        let input = self.folder_input(input);
+        self.collapse_host.admit_refresh(
+            call,
+            self.browser.visit_id(),
+            self.browser.collapse_listing(),
+            mount,
+            input,
+        )?;
+        self.browser.refresh();
+        Ok(())
+    }
+
     /// The host samples its own input holds at invocation. Admission must
     /// precede even a no-change collapse, which still retires Show and Move.
     pub fn collapse_all(
@@ -51,11 +92,7 @@ impl WindowSessions {
         mount: u64,
         input: Option<HostInput>,
     ) -> Result<CollapseSummary, Refusal> {
-        let input = match input {
-            None => Input::Unknown,
-            Some(HostInput::Idle) if !self.collapse_held() => Input::Ready,
-            Some(HostInput::Idle | HostInput::Held) => Input::Held,
-        };
+        let input = self.folder_input(input);
         self.collapse_host.admit(
             call,
             self.browser.visit_id(),

@@ -46,6 +46,7 @@ jobs:
             if (Test-Path -LiteralPath $path -ErrorAction Stop) { throw 'unexpected prior state' }
           }
           if (Get-ChildItem Env: | Where-Object Name -Match '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_PROFILE_.*|CARGO_BUILD_.*|CARGO_TARGET_.*_RUSTFLAGS|RUSTC.*|CFLAGS|CXXFLAGS|CL|_CL_|LINK|_LINK_)$') { throw 'build overrides' }
+          $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
           $vs = 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise'
           $vc = "$vs\VC\Tools\MSVC\14.44.35207"
           $kit = 'C:\Program Files (x86)\Windows Kits\10'
@@ -54,22 +55,115 @@ jobs:
           foreach ($line in $vars) {
             if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2]) }
           }
-          if ($env:VCToolsInstallDir.TrimEnd('\') -ne $vc -or $env:WindowsSDKVersion.TrimEnd('\') -ne $sdk) { throw 'toolchain' }
-          foreach ($dir in @("$vc\include", "$kit\Include\$sdk\um", "$kit\Include\$sdk\shared", "$kit\Include\$sdk\ucrt")) {
-            if ($dir -notin ($env:INCLUDE -split ';' | ForEach-Object { $_.TrimEnd('\') })) { throw "missing include $dir" }
+          $toolPaths = foreach ($name in 'cl','link','lib','rc','fxc') {
+            (Get-Command "$name.exe" -CommandType Application | Select-Object -First 1).Source
           }
-          foreach ($dir in @("$vc\lib\x64", "$kit\Lib\$sdk\um\x64", "$kit\Lib\$sdk\ucrt\x64")) {
-            if ($dir -notin ($env:LIB -split ';' | ForEach-Object { $_.TrimEnd('\') })) { throw "missing lib $dir" }
-          }
-          foreach ($name in 'cl','link','lib','rc','fxc') {
-            $bin = if ($name -in 'rc','fxc') { "$kit\bin\$sdk\x64" } else { "$vc\bin\Hostx64\x64" }
-            $exe = (Get-Command "$name.exe" -CommandType Application | Select-Object -First 1).Source
-            if ($exe -ne "$bin\$name.exe") { throw "unexpected $exe" }
-            Write-Host "$exe $((Get-FileHash $exe).Hash)"
+          # Only emit fixed labels, version numbers and search indices, never raw environment paths.
+          $sdkCheck = @'
+          import os, re, stat, sys
+          from pathlib import Path
+
+          def path(raw):
+              # Reject nonlocal and ambiguous entries before querying the filesystem.
+              text = raw.replace("\\", "/")
+              p = Path(text)
+              if not p.is_absolute() or text.startswith("//") or ".." in p.parts:
+                  raise ValueError()
+              return p
+
+          def same(a, b):
+              return a.resolve(strict=True).samefile(b.resolve(strict=True))
+
+          def file(p):
+              info = p.stat()
+              return stat.S_ISREG(info.st_mode) and info.st_size > 0
+
+          def exists(p):
+              try:
+                  p.stat()
+                  return True
+              except FileNotFoundError:
+                  return False
+
+          def check(vc, kit, sdk, tools):
+              env = os.environ
+              inc = kit / "Include" / sdk
+              lib = kit / "Lib" / sdk
+              required = {
+                  "INCLUDE": {
+                      "vc": (vc / "include", ["vcruntime.h"]),
+                      "um": (inc / "um", ["windows.h", "winuser.h"]),
+                      "shared": (inc / "shared", ["sdkddkver.h"]),
+                      "ucrt": (inc / "ucrt", ["stdio.h"]),
+                  },
+                  "LIB": {
+                      "vc": (vc / "lib/x64", ["libcmt.lib"]),
+                      "um": (lib / "um/x64", ["kernel32.lib", "user32.lib"]),
+                      "ucrt": (lib / "ucrt/x64", ["ucrt.lib"]),
+                  },
+              }
+              version = env.get("WindowsSDKVersion", "").rstrip("\\/")
+              print("Selected SDK:", version if re.fullmatch(r"[0-9]{1,3}([.][0-9]{1,6}){3}", version) else "invalid", flush=True)
+              errors = []
+              for key, entries in required.items():
+                  raw = [v for v in env.get(key, "").split(";") if v]
+                  print(key, "entries", len(raw), "repeated separators", sum(bool(re.search(r"[\\/]{2}", v)) for v in raw))
+                  dirs = []
+                  for i, value in enumerate(raw):
+                      d = path(value)
+                      if not exists(d):
+                          print(key, i, "unavailable")
+                          continue
+                      if not d.is_dir():
+                          raise ValueError()
+                      dirs.append((i, d))
+                      if d.is_relative_to(kit / key.title()) and not d.is_relative_to(kit / key.title() / sdk):
+                          errors.append(key + " other SDK")
+                  for label, (expected, names) in entries.items():
+                      present = expected.is_dir()
+                      hits = [i for i, d in dirs if present and same(d, expected)]
+                      print(key, label, "directory", present, "matching indices", hits)
+                      if not hits or expected.resolve(strict=True) != expected:
+                          errors.append(key + " " + label)
+                      for name in names:
+                          target = expected / name
+                          first = next((d / name for _, d in dirs if exists(d / name)), None)
+                          valid = first is not None and exists(target) and file(target) and target.resolve(strict=True) == target and same(first, target)
+                          print(name, "first match verified", valid)
+                          if not valid:
+                              errors.append(name)
+              for root in (vc, kit):
+                  if root.resolve(strict=True) != root:
+                      errors.append("redirected toolchain")
+              if version != sdk:
+                  errors.append("SDK version")
+              for key, expected in (("VCToolsInstallDir", vc), ("WindowsSdkDir", kit)):
+                  if not same(path(env[key]), expected):
+                      errors.append(key)
+              for name in ("cl", "link", "lib", "rc", "fxc"):
+                  root = kit / "bin" / sdk / "x64" if name in ("rc", "fxc") else vc / "bin/Hostx64/x64"
+                  selected = path(tools[name])
+                  target = root / (name + ".exe")
+                  valid = exists(target) and file(target) and target.resolve(strict=True) == target and same(selected.parent, root) and same(selected, target)
+                  print(name, "tool identity", valid)
+                  if not valid:
+                      errors.append(name)
+              if errors:
+                  sys.exit("Invalid toolchain: " + ", ".join(errors))
+
+          try:
+              check(path(sys.argv[1]), path(sys.argv[2]), sys.argv[3],
+                    dict(zip(("cl","link","lib","rc","fxc"), sys.argv[4:], strict=True)))
+          except (KeyError, OSError, RuntimeError, ValueError):
+              sys.exit("Cannot establish SDK or tool identity")
+          '@
+          & $python -I -S -B -c $sdkCheck $vc $kit $sdk @toolPaths
+          if ($LASTEXITCODE -ne 0) { throw 'SDK validation failed' }
+          foreach ($exe in $toolPaths) {
+            Write-Host "$(Split-Path $exe -Leaf) $((Get-FileHash $exe).Hash)"
           }
           $env:RC = "$kit\bin\$sdk\x64\rc.exe"
           $env:GPUI_FXC_PATH = "$kit\bin\$sdk\x64\fxc.exe"
-          Write-Host "INCLUDE=$env:INCLUDE LIB=$env:LIB"
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
           $rust = rustc -vV
           $cargo = cargo -V
@@ -86,7 +180,21 @@ jobs:
           $target = @($tests | ConvertFrom-Json -AsHashtable | Where-Object { $_.executable -and $_.profile.test -and $_.target.name -eq 'pell_ui' })
           if ($target.Count -ne 1) { throw 'test output' }
           $test = $target[0].executable
-          if (!$test.StartsWith((Join-Path $env:CARGO_TARGET_DIR 'release\')) -or (Split-Path $test -Leaf) -notmatch '^pell_ui-[0-9a-f]{16}\.exe$') { throw 'test path' }
+          $testCheck = @'
+          from pathlib import Path
+          import re, sys
+          try:
+              root = Path(sys.argv[1]).resolve(strict=True) / "release"
+              exe = Path(sys.argv[2])
+              if (not exe.is_absolute() or ".." in exe.parts or root.resolve(strict=True) != root
+                      or not exe.resolve(strict=True).is_relative_to(root) or not exe.is_file()
+                      or not re.fullmatch(r"pell_ui-[0-9a-f]{16}\.exe", exe.name)):
+                  sys.exit("Invalid test output")
+          except (OSError, RuntimeError, ValueError):
+              sys.exit("Cannot resolve test output")
+          '@
+          & $python -I -S -B -c $testCheck $env:CARGO_TARGET_DIR $test
+          if ($LASTEXITCODE -ne 0) { throw 'test path' }
           if (Test-Path -LiteralPath $ready) { throw 'SDK changed' }
           $app = Join-Path $env:CARGO_TARGET_DIR 'release\pell-desktop.exe'
           $appHash = (Get-FileHash $app).Hash

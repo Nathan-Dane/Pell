@@ -127,7 +127,7 @@ impl Version {
                 &self.path,
                 parent_path(&self.path)?,
                 &self.parent,
-                Some(Expectation::Stage(&Expected::original(&self))),
+                Some(Expectation::Held(&Expected::original(&self))),
                 EDITABLE_LIMIT,
             )?;
         }
@@ -382,7 +382,13 @@ fn replace_with_writer<'a>(
                 .map_err(Error);
         }
 
-        let (_document, sibling) = match coordination {
+        let (document, sibling) = match coordination {
+            #[cfg(windows)]
+            Coordination::Process => (
+                Some(lock::Document::acquire(captured.file, expected).map_err(Error)?),
+                None,
+            ),
+            #[cfg(not(windows))]
             Coordination::Process => (lock::Document::acquire(captured.file).map_err(Error)?, None),
             Coordination::Settings => {
                 drop(captured.file);
@@ -398,7 +404,7 @@ fn replace_with_writer<'a>(
             expected,
             text,
             &captured.metadata,
-            sibling.as_ref(),
+            (document.as_ref(), sibling.as_ref()),
             write,
             before_publish,
         )
@@ -412,12 +418,16 @@ fn publish_replacement<'a>(
     expected: &Version,
     text: SaveText<'a>,
     metadata: &Metadata,
-    lock: Option<&lock::Sibling>,
+    (document, sibling): (Option<&lock::Document>, Option<&lock::Sibling>),
     write: impl FnOnce(&mut StageCleanup<'a>, SaveText<'a>) -> io::Result<()>,
     before_publish: impl FnOnce(&StageCleanup<'_>) -> io::Result<()>,
 ) -> io::Result<Version> {
     let dir = parent_path(path)?;
     let original = Expected::original(expected);
+    #[cfg(all(test, windows))]
+    if let Some(check) = tests::BEFORE_STAGE.take() {
+        check(path)?;
+    }
     let (stage, mut cleanup) = stage_in(dir, Arc::clone(&expected.parent), text)?;
     #[cfg(windows)]
     if cleanup.baseline.security != expected.security {
@@ -433,16 +443,19 @@ fn publish_replacement<'a>(
         File::sync_all,
         before_publish,
     )?;
-    capture(
-        path,
-        dir,
-        &expected.parent,
-        Some(Expectation::Complete(&original)),
-        EDITABLE_LIMIT,
-    )?;
-    if let Some(lock) = lock {
+    let check = if cfg!(windows) && document.is_some() {
+        Expectation::Held(&original)
+    } else {
+        Expectation::Complete(&original)
+    };
+    capture(path, dir, &expected.parent, Some(check), EDITABLE_LIMIT)?;
+    if let Some(lock) = sibling {
         lock.check(dir, &expected.parent)?;
     }
+    // On Windows the document guard stays with the old object through
+    // settlement. After rename, StageCleanup::publish lends its cloned
+    // create_stage writer (also denying write sharing) to settle. Only
+    // the separately opened reader goes into Version.
     cleanup.publish(|writer| {
         #[cfg(unix)]
         {
@@ -453,6 +466,10 @@ fn publish_replacement<'a>(
                 parent,
                 path.file_name().ok_or(ErrorKind::InvalidInput)?,
             )?;
+        }
+        #[cfg(all(test, windows))]
+        if let Some(check) = tests::BEFORE_RENAME.take() {
+            check(path)?;
         }
         #[cfg(not(unix))]
         fs::rename(stage.path(), path)?;
@@ -995,7 +1012,7 @@ impl<'a> Expected<'a> {
 enum Expectation<'a> {
     Identity { file: &'a Handle, editable: bool },
     Complete(&'a Expected<'a>),
-    Stage(&'a Expected<'a>),
+    Held(&'a Expected<'a>),
 }
 
 fn capture(
@@ -1012,8 +1029,8 @@ fn capture(
             None => error,
         })
     };
-    // Only originals and probes need proof of write access. A stage is
-    // already held for writing and Windows excludes a second writer.
+    // A held writer already proves write access and on Windows excludes
+    // another writer. Keep all other checks identical.
     let write = matches!(
         expectation,
         None | Some(Expectation::Complete(_) | Expectation::Identity { editable: true, .. })
@@ -1026,7 +1043,7 @@ fn capture(
             }
             None
         }
-        Some(Expectation::Complete(version) | Expectation::Stage(version)) => {
+        Some(Expectation::Complete(version) | Expectation::Held(version)) => {
             if !source.same(version.file)? {
                 return Err(ErrorKind::AlreadyExists.into());
             }
@@ -1496,7 +1513,7 @@ fn staged_version(
         &stage.path,
         dir,
         &stage.parent,
-        Some(Expectation::Stage(&expected)),
+        Some(Expectation::Held(&expected)),
         EDITABLE_LIMIT,
     )?;
     stage.count = count;
@@ -1580,6 +1597,8 @@ mod tests {
                 add(&file, bytes)?;
                 #[cfg(target_os = "linux")]
                 rustix::fs::fsetxattr(&file, "user.empty", b"", rustix::fs::XattrFlags::CREATE)?;
+                #[cfg(windows)]
+                drop(file);
                 let original = probe(&path)?;
                 assert_eq!(mark(&original), Some(bytes));
                 assert_eq!(recheck(&path, &original), Standing::Same);
@@ -1599,6 +1618,8 @@ mod tests {
                 assert_eq!(reopened.text(), saved.text());
                 assert_eq!(mark(&saved), Some(bytes));
                 assert_eq!(mark(&reopened), Some(bytes));
+                #[cfg(windows)]
+                assert_eq!(original.security, reopened.security);
                 #[cfg(target_os = "linux")]
                 assert_eq!(original.attributes, reopened.attributes);
                 let copy = path.with_extension("copy");
@@ -1859,13 +1880,18 @@ mod tests {
         Ok(supported)
     }
 
+    #[cfg(windows)]
+    fn document_lock_fixture(_: &Version) -> io::Result<bool> {
+        Ok(true)
+    }
+
     // A successful test harness exit could mean --exact matched zero tests.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     const EXIT_LOCKED: i32 = 41;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     const EXIT_REFUSED: i32 = 42;
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     #[ignore = "started by the publishing process"]
     fn document_lock_contender() -> io::Result<()> {
@@ -1875,13 +1901,29 @@ mod tests {
         let path = PathBuf::from(path);
         let original = probe(&path)?;
         assert_eq!(original.text(), "old");
-        if std::env::var_os("PELL_TEST_LOCK_EXIT").is_some() {
+        let exit_locked = std::env::var_os("PELL_TEST_LOCK_EXIT").is_some();
+        #[cfg(unix)]
+        if exit_locked {
             let _lock = lock::Document::acquire(Handle::from_file(open_regular(&path, true)?)?)?
                 .expect("supported fixture");
             // Leave cleanup to process exit, bypassing the guard's destructor.
             std::process::exit(EXIT_LOCKED);
         }
         replace(&path, &original, "old")?;
+        #[cfg(windows)]
+        {
+            // Probe before the parent starts saving. Even a probe needs
+            // write access, so starting it under the hold tests no save.
+            let _guard = if exit_locked {
+                let file = Handle::from_file(open_regular(&path, true)?)?;
+                Some(lock::Document::acquire(file, &original)?)
+            } else {
+                None
+            };
+            fs::create_dir(path.with_extension("ready"))?;
+            std::io::stdin().read_exact(&mut [0])?;
+            assert!(!exit_locked);
+        }
         let draft = Document::new("other");
         // Even a broken implementation must stop before publishing.
         FAULT.set(("initial", ""));
@@ -1894,7 +1936,7 @@ mod tests {
         std::process::exit(EXIT_REFUSED)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn document_lock_refuses_a_second_process_before_staging() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
@@ -1904,16 +1946,39 @@ mod tests {
         if !document_lock_fixture(&original)? {
             return Ok(());
         }
-        run_document_lock_child(&path, true)?;
-        original.file.as_file().try_lock()?;
-        original.file.as_file().unlock()?;
+        #[cfg(unix)]
+        {
+            wait_document_lock_child(document_lock_child(&path, true)?, EXIT_LOCKED)?;
+            original.file.as_file().try_lock()?;
+            original.file.as_file().unlock()?;
+        }
+        #[cfg(windows)]
+        let mut contender = {
+            let mut holder = document_lock_child(&path, true)?;
+            let busy = open_regular(&path, true).expect_err("child holds the note");
+            assert_eq!(busy.raw_os_error(), Some(32));
+            holder.kill()?;
+            holder.wait()?;
+            drop(open_regular(&path, true)?);
+            document_lock_child(&path, false)?
+        };
         let saved = replace_checked(&path, &original, SaveText::Flat("winner"), |stage| {
-            run_document_lock_child(&path, false)?;
+            #[cfg(unix)]
+            let contender = document_lock_child(&path, false)?;
+            #[cfg(windows)]
+            contender
+                .stdin
+                .take()
+                .expect("child input")
+                .write_all(b"x")?;
+            wait_document_lock_child(contender, EXIT_REFUSED)?;
             assert_eq!(fs::read(&path)?, b"old");
             assert_eq!(fs::read(&stage.path)?, b"winner");
             assert_eq!(dir.read_dir()?.count(), 2);
             Ok(())
         })?;
+        assert_eq!(fs::read(&path)?, b"winner");
+        assert_eq!(dir.read_dir()?.count(), 1);
         replace(&path, &saved, "next")?;
         assert_eq!(
             replace(&path, &original, "stale")
@@ -1925,9 +1990,8 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn run_document_lock_child(path: &Path, exit_locked: bool) -> io::Result<()> {
-        use std::time::{Duration, Instant};
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    fn document_lock_child(path: &Path, exit_locked: bool) -> io::Result<std::process::Child> {
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command
             .args([
@@ -1940,15 +2004,33 @@ mod tests {
         if exit_locked {
             command.env("PELL_TEST_LOCK_EXIT", "1");
         }
-        let mut child = command.spawn()?;
+        #[cfg(unix)]
+        return command.spawn();
+        #[cfg(windows)]
+        {
+            use std::time::{Duration, Instant};
+            let mut child = command.stdin(std::process::Stdio::piped()).spawn()?;
+            let ready = path.with_extension("ready");
+            let start = Instant::now();
+            while !ready.try_exists()? {
+                if child.try_wait()?.is_some() || start.elapsed() >= Duration::from_secs(30) {
+                    let _ = child.kill();
+                    child.wait()?;
+                    return Err(io::Error::other("child did not signal readiness"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            fs::remove_dir(ready)?;
+            Ok(child)
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    fn wait_document_lock_child(mut child: std::process::Child, expected: i32) -> io::Result<()> {
+        use std::time::{Duration, Instant};
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(30) {
             if let Some(status) = child.try_wait()? {
-                let expected = if exit_locked {
-                    EXIT_LOCKED
-                } else {
-                    EXIT_REFUSED
-                };
                 assert_eq!(status.code(), Some(expected));
                 return Ok(());
             }
@@ -1959,9 +2041,10 @@ mod tests {
         Err(ErrorKind::TimedOut.into())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn document_lock_lasts_through_settlement_and_releases_on_every_outcome() -> io::Result<()> {
+        #[cfg(unix)]
         thread_local! {
             static OLD: Cell<Option<File>> = const { Cell::new(None) };
         }
@@ -1971,10 +2054,13 @@ mod tests {
         if !document_lock_fixture(&old)? {
             return Ok(());
         }
+        #[cfg(unix)]
         let released = |version: &Version| -> io::Result<()> {
             version.file.as_file().try_lock()?;
             version.file.as_file().unlock()
         };
+        #[cfg(windows)]
+        let released = |_: &Version| open_regular(&path, true).map(drop);
         for unwind in [false, true] {
             let result = replace_checked(&path, &old, SaveText::Flat("new"), |_| {
                 if unwind {
@@ -1996,7 +2082,9 @@ mod tests {
         }
         let saved = replace(&path, &old, "saved")?;
         released(&old)?;
+        #[cfg(unix)]
         OLD.set(Some(open_regular(&path, true)?));
+        #[cfg(unix)]
         SYNC.set(|_| {
             let original = OLD.take().expect("settling");
             let busy = matches!(original.try_lock(), Err(TryLockError::WouldBlock));
@@ -2005,15 +2093,33 @@ mod tests {
             }
             Ok(())
         });
+        #[cfg(windows)]
+        {
+            // Give the old object a test-only name after the last link
+            // count check so we can try opening both objects after rename.
+            BEFORE_RENAME.set(Some(|path| fs::hard_link(path, path.with_extension("old"))));
+            SYNC.set(|writer| {
+                let path = pell_file_metadata::stage_name(writer)?;
+                let old = path.with_extension("old");
+                if matches!(open_regular(&old, true), Err(e) if e.raw_os_error() == Some(32))
+                    && matches!(move_handle(&path), Err(e) if e.raw_os_error() == Some(32))
+                {
+                    panic!("during settlement");
+                }
+                Ok(())
+            });
+        }
         let result = replace(&path, &saved, "unclear");
         SYNC.set(File::sync_all);
         assert!(SaveError::from(result.expect_err("panic after rename")).may_have_published());
         assert_eq!(fs::read(&path)?, b"unclear");
         released(&saved)?;
+        #[cfg(windows)]
+        drop(open_regular(&path.with_extension("old"), true)?);
         Ok(())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn document_lock_skips_the_shared_settings_and_styles_writer() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
@@ -2022,9 +2128,188 @@ mod tests {
         if !document_lock_fixture(&old)? {
             return Ok(());
         }
+        #[cfg(unix)]
         old.file.as_file().try_lock()?;
+        #[cfg(windows)]
+        let _writer = open_regular(&path, true)?;
         replace_settings(&path, &old, "new")?;
         assert_eq!(fs::read(&path)?, b"new");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    type CheckPath = fn(&Path) -> io::Result<()>;
+    #[cfg(windows)]
+    thread_local! {
+        pub(super) static BEFORE_HOLD: Cell<Option<CheckPath>> = const { Cell::new(None) };
+        pub(super) static BEFORE_STAGE: Cell<Option<CheckPath>> = const { Cell::new(None) };
+        pub(super) static BEFORE_RENAME: Cell<Option<CheckPath>> = const { Cell::new(None) };
+    }
+
+    #[cfg(windows)]
+    fn move_handle(path: &Path) -> io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const READ_DELETE: u32 = 0x8001_0000;
+        no_follow_options()
+            .access_mode(READ_DELETE)
+            .share_mode(1 | 4)
+            .open(path)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn document_lock_refuses_move_and_writer_before_staging() -> io::Result<()> {
+        for mover in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path().canonicalize()?;
+            let path = dir.join("note");
+            let old = create(&path, "old")?;
+            STAGE_PATH.take();
+            let held = if mover {
+                move_handle(&path)?
+            } else {
+                let writer = open_regular(&path, true)?;
+                assert!(replace(&path, &old, "old")?.same_held(&old)?);
+                writer
+            };
+            let error = SaveError::from(replace(&path, &old, "ours").expect_err("busy"));
+            assert_eq!(error.kind(), ErrorKind::ResourceBusy);
+            assert!(!error.may_have_published());
+            assert!(STAGE_PATH.take().as_os_str().is_empty());
+            assert_eq!(fs::read(&path)?, b"old");
+            assert_eq!(dir.read_dir()?.count(), 1);
+            drop(held);
+            replace(&path, &old, "ours")?;
+            assert_eq!(fs::read(path)?, b"ours");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn document_lock_reports_a_locked_byte_range_before_staging() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?.join("note");
+        let old = create(&path, "old")?;
+        STAGE_PATH.take();
+        let writer = open_regular(&path, true)?;
+        writer.try_lock()?;
+        let error = SaveError::from(replace(&path, &old, "ours").expect_err("locked"));
+        assert_eq!(error.cause().raw_os_error(), Some(33));
+        assert_eq!(error.kind(), ErrorKind::ResourceBusy);
+        assert!(!error.may_have_published());
+        assert!(STAGE_PATH.take().as_os_str().is_empty());
+        writer.unlock()?;
+        assert_eq!(fs::read(path)?, b"old");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn document_lock_refuses_confirmed_overwrite_of_busy_target() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let path = dir.join("target");
+        fs::write(&path, "target")?;
+        let reviewed = probe(&path)?;
+        let draft = Document::new("draft");
+        let _writer = open_regular(&path, true)?;
+        let error = replace_snapshot(&path, &reviewed, "", draft.content()).expect_err("busy");
+        assert_eq!(error.kind(), ErrorKind::ResourceBusy);
+        assert!(!error.may_have_published());
+        assert!(reviewed.same_object(&path)?);
+        assert_eq!(fs::read(&path)?, b"target");
+        assert_eq!(dir.read_dir()?.count(), 1);
+        let copy = dir.join("copy");
+        create_snapshot(&copy, "", draft.content())?;
+        assert_eq!(fs::read(copy)?, b"draft");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn document_lock_excludes_move_and_writes_but_allows_readers() -> io::Result<()> {
+        thread_local! {
+            static READER: Cell<Option<File>> = const { Cell::new(None) };
+            static SETTLING: Cell<bool> = const { Cell::new(false) };
+        }
+        fn excluded(path: &Path) -> io::Result<()> {
+            for attempt in [move_handle(path), open_regular(path, true)] {
+                assert_eq!(attempt.expect_err("held").raw_os_error(), Some(32));
+            }
+            Ok(())
+        }
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?.join("note");
+        let original = create(&path, "old")?;
+        BEFORE_STAGE.set(Some(|path| {
+            excluded(path)?;
+            READER.set(Some(File::open(path)?));
+            Ok(())
+        }));
+        BEFORE_RENAME.set(Some(excluded));
+        SYNC.set(|file| {
+            let path = pell_file_metadata::stage_name(file)?;
+            excluded(&path)?;
+            assert_eq!(fs::read(path)?, b"new");
+            SETTLING.set(true);
+            file.sync_all()
+        });
+        let saved = replace(&path, &original, "new")?;
+        SYNC.set(File::sync_all);
+        assert!(saved.is_settled() && SETTLING.get());
+        assert!(BEFORE_RENAME.take().is_none());
+        let mut bytes = Vec::new();
+        READER
+            .take()
+            .expect("reader before staging")
+            .read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"old");
+        drop(move_handle(&path)?);
+        drop(open_regular(&path, true)?);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn document_lock_rechecks_identity_and_bytes_across_reopen() -> io::Result<()> {
+        fn moved(path: &Path) -> io::Result<()> {
+            fs::rename(path, path.with_extension("moved"))
+        }
+        fn substituted(path: &Path) -> io::Result<()> {
+            moved(path)?;
+            fs::write(path, "old")
+        }
+        fn edited(path: &Path) -> io::Result<()> {
+            fs::write(path, "new")
+        }
+        for (change, remaining, renamed) in [
+            (moved as CheckPath, None, true),
+            (substituted, Some("old"), true),
+            (edited, Some("new"), false),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path().canonicalize()?;
+            let path = dir.join("note");
+            let old = create(&path, "old")?;
+            STAGE_PATH.take();
+            BEFORE_HOLD.set(Some(change));
+            let error = SaveError::from(replace(&path, &old, "ours").expect_err("changed"));
+            assert!(!error.may_have_published());
+            if renamed {
+                assert_eq!(fs::read(path.with_extension("moved"))?, b"old");
+                assert!(STAGE_PATH.take().as_os_str().is_empty());
+            }
+            if let Some(text) = remaining {
+                assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+                assert_eq!(fs::read_to_string(path)?, text);
+            } else {
+                assert_eq!(error.kind(), ErrorKind::NotFound);
+                assert!(!path.try_exists()?);
+            }
+            let entries = usize::from(renamed) + usize::from(remaining.is_some());
+            assert_eq!(dir.read_dir()?.count(), entries);
+        }
         Ok(())
     }
 
@@ -3664,11 +3949,23 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().canonicalize()?.join("note.txt");
         let before = create(&path, "old")?;
-        let error = replace_checked(&path, &before, SaveText::Flat("ours"), |_| {
+        let result = replace_checked(&path, &before, SaveText::Flat("ours"), |_| {
             fs::write(&path, "new")
-        })
-        .expect_err("the other writer changed the bytes");
-        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        });
+        #[cfg(windows)]
+        {
+            let error = result.expect_err("write during the hold");
+            assert_eq!(error.raw_os_error(), Some(32));
+            assert_eq!(fs::read(&path)?, b"old");
+            fs::write(&path, "new")?;
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            result
+                .expect_err("the other writer changed the bytes")
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
         assert_eq!(fs::read(&path)?, b"new");
         assert_eq!(
             replace(&path, &before, before.text())

@@ -209,8 +209,10 @@ def check_gui_entry(data, number, pe, optional):
         offset = number(pos + 20, 4)
         if size and (offset < table + count * 40 or offset + size > len(data)):
             raise ValueError("invalid PE section")
+        # Exclude both file alignment padding and virtual zero-fill.
+        virtual_size = number(pos + 8, 4)
         if (number(pos + 36, 4) & 0x20000000
-                and 0 <= entry - number(pos + 12, 4) < size):
+                and 0 <= entry - number(pos + 12, 4) < min(size, virtual_size)):
             found = True
     if not found:
         raise ValueError("missing executable PE entry point")

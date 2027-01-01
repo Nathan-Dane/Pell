@@ -623,3 +623,127 @@ pub(crate) fn find_grid_input(name: &'static str) {
     });
     assert!(done.get());
 }
+
+#[cfg(feature = "native-checks")]
+pub(crate) fn find_source_input(name: &'static str) {
+    use pell_views::presentation::{Presenter, files::Files, find::Hits};
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+
+    const TEXT: &str = "ab ab\ncd cd\nef ef\n";
+
+    fn source(host: &Host) -> &Presenter {
+        let Some(Screen::Example(p)) = host.sessions.active() else {
+            panic!("expected the untitled note");
+        };
+        p
+    }
+
+    fn dispatch(key: &'static str, window: &mut Window, cx: &mut gpui::App) {
+        window.draw(cx).clear(cx);
+        let stroke = gpui::Keystroke::parse(key).expect("keystroke");
+        assert!(window.dispatch_keystroke(stroke, cx), "unhandled {key}");
+    }
+
+    let mut note = Presenter::untitled();
+    note.replace_source(&note.source_capture().expect("empty note"), TEXT)
+        .expect("insert fixture");
+    note.select_source_utf16(&note.source_capture().expect("note"), 0..0)
+        .expect("initial caret");
+    let sessions = WindowSessions::new(Screen::Example(note));
+    let title = "Find in Source";
+    let done = Rc::new(Cell::new(false));
+    let completed = done.clone();
+    pell_platform::run(title, move |window, cx| {
+        let view =
+            crate::build_host(title, sessions, Some((Files::native(&[]), None)), None)(window, cx);
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |host, cx| {
+            let until = Instant::now() + Duration::from_secs(8);
+            while !cx.update(|w, _| w.is_window_active()).expect("window") {
+                assert!(Instant::now() < until, "activate");
+                executor.timer(Duration::from_millis(20)).await;
+            }
+            let original = host
+                .update_in(cx, |h, w, cx| {
+                    h.focus_editor(w, cx);
+                    assert_eq!(source(h).source_capture().expect("note").selected(), 0..0);
+                    Target::active(&h.sessions).expect("source target")
+                })
+                .expect("focus Source");
+            let (open, next, previous) = if cfg!(target_os = "macos") {
+                ("cmd-f", "cmd-g", "cmd-shift-g")
+            } else {
+                ("ctrl-f", "f3", "shift-f3")
+            };
+            cx.update(|w, cx| dispatch(open, w, cx)).expect("open Find");
+            for (key, query, selected) in [
+                ("a", "a", 0..1),
+                ("b", "ab", 0..2),
+                ("enter", "ab", 3..5),
+                (next, "ab", 0..2),
+                (previous, "ab", 3..5),
+                ("shift-enter", "ab", 0..2),
+                ("enter", "ab", 3..5),
+            ] {
+                cx.update(|w, cx| dispatch(key, w, cx)).expect("Find key");
+                while !host
+                    .read_with(cx, |h, _| {
+                        h.tabs
+                            .find
+                            .current(&h.sessions)
+                            .is_some_and(|(find, _)| find.query() == query)
+                    })
+                    .expect("validated results")
+                {
+                    assert!(Instant::now() < until, "waiting for {query}");
+                    executor.timer(Duration::from_millis(20)).await;
+                }
+                host.update_in(cx, |h, w, cx| {
+                    assert!(h.find_focused(w, cx));
+                    assert!(Target::active(&h.sessions) == Some(original));
+                    let (_, reply) = h.tabs.find.current(&h.sessions).expect("live hits");
+                    let Hits::Text(ranges) = reply.hits() else {
+                        panic!("expected text hits");
+                    };
+                    assert_eq!(ranges.as_slice(), &[0..query.len(), 3..3 + query.len()]);
+                    let input = source(h).source_input().expect("Source");
+                    assert_eq!(input.text, TEXT);
+                    assert_eq!(input.selected(), selected, "after {key}");
+                })
+                .expect("selection");
+            }
+            cx.update(|w, cx| {
+                dispatch("escape", w, cx);
+                w.draw(cx).clear(cx);
+            })
+            .expect("close Find");
+            host.update_in(cx, |h, w, _| {
+                assert!(h.tabs.find.row.is_none());
+                assert!(h.editor.active(w) && h.editor.handler_id().is_some());
+                assert!(Target::active(&h.sessions) == Some(original));
+                assert_eq!(source(h).source_capture().expect("Source").selected(), 3..5);
+            })
+            .expect("restore Source");
+            cx.update(|w, cx| dispatch("x", w, cx))
+                .expect("replace match");
+            host.update_in(cx, |h, w, _| {
+                let input = source(h).source_input().expect("edited Source");
+                assert_eq!(input.text, "ab x\ncd cd\nef ef\n");
+                assert_eq!(input.selected(), 4..4);
+                let edited = Target::active(&h.sessions).expect("edited target");
+                assert_eq!(edited.surface.open, original.surface.open);
+                assert_ne!(edited.surface.content, original.surface.content);
+                completed.set(true);
+                crate::native_pass(name);
+                w.remove_window();
+            })
+            .expect("selected edit");
+        })
+        .detach();
+        view
+    });
+    assert!(done.get());
+}

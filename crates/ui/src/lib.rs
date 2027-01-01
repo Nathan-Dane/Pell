@@ -100,6 +100,7 @@ pub fn native_check(name: &str) {
     type Check = fn(&'static str);
     let checks: &[(&'static str, Check)] = &[
         ("find_grid_input", desktop::find_grid_input),
+        ("find_source_input", desktop::find_source_input),
         #[cfg(target_os = "macos")]
         ("edited_quit_keeps_note", desktop::edited_quit_keeps_note),
         (

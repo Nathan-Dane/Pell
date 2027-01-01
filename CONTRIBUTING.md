@@ -632,11 +632,14 @@ between reads. These checks cannot detect every concurrent edit.
 
 Use disposable documents in a normal desktop window. Follow the
 [Find trail](docs/trails.md#current-document-find) for focused tests.
-Run this native check in a graphical session and require exit 0 and
-`PASS find_grid_input` after the table edit lands.
+Run each native check in a graphical session. Require exit 0 and a
+`PASS` line naming the check. The grid check follows an accepted cell edit.
+The Source check types through the registered input handlers, steps through
+matches in both directions and replaces the selection after Escape.
 
 ```sh
 cargo run --locked -p pell-ui --features native-checks --example native-checks -- find_grid_input
+cargo run --locked -p pell-ui --features native-checks --example native-checks -- find_source_input
 ```
 
 - Open **More** → **Find**, then **All actions** → **Find**. Try ⌘F on

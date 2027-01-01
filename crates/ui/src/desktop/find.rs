@@ -20,7 +20,7 @@ mod row;
 #[cfg(any(test, feature = "native-checks"))]
 mod tests;
 #[cfg(feature = "native-checks")]
-pub(crate) use tests::find_grid_input;
+pub(crate) use tests::{find_grid_input, find_source_input};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Target {

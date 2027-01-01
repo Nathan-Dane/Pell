@@ -3739,6 +3739,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pell-runtime"
+version = "0.0.1"
+dependencies = [
+ "pell-contracts",
+]
+
+[[package]]
 name = "pell-settings"
 version = "0.0.1"
 dependencies = [
@@ -3778,6 +3785,7 @@ dependencies = [
  "pell-format-core",
  "pell-format-tabular",
  "pell-navigation",
+ "pell-runtime",
  "sha2",
 ]
 

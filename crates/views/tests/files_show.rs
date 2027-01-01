@@ -66,6 +66,25 @@ fn target(browser: &Browser, name: &str) -> Target {
         .target
 }
 
+fn collapse(browser: &mut Browser) -> bool {
+    use pell_views::window::{HostInput, WindowSessions};
+    let mut window = WindowSessions::empty();
+    *window.browser_mut() = std::mem::take(browser);
+    let call = window.capture_collapse(1).expect("current folder");
+    let summary = window
+        .collapse_all(call, 1, Some(HostInput::Idle))
+        .expect("live option");
+    *browser = std::mem::take(window.browser_mut());
+    assert_eq!(
+        summary.focused,
+        browser
+            .focused_row()
+            .and_then(|i| browser.row(i))
+            .map(|row| row.target.key().id())
+    );
+    summary.changed
+}
+
 #[test]
 fn availability_is_lexical_and_lookup_is_exact() {
     let (mut browser, reads) = browse();
@@ -100,7 +119,7 @@ fn expand_only_the_chain_and_reuse_closed_listings_without_moving_focus() {
     settle(&mut browser);
     let note = target(&browser, "note");
     assert_eq!(browser.show_state(), &ShowState::Listed(note));
-    assert!(browser.collapse_all());
+    assert!(collapse(&mut browser));
     assert_eq!(browser.show(Path::new(DEEP)), ShowState::Listed(note));
     settle(&mut browser);
     assert_eq!(reads.load(Ordering::Relaxed), 3);
@@ -188,6 +207,57 @@ fn outside_consent_visits_the_pick_and_back_retires_the_request() {
 }
 
 #[test]
+fn refused_collapse_preserves_show_and_move_until_a_live_release() {
+    use pell_views::window::{
+        CollapseRefusal, HostInput, WindowSessions,
+        browser::{DragHit, DragPreview},
+    };
+    let mut w = WindowSessions::empty();
+    *w.browser_mut() = browse().0;
+    let top = target(w.browser(), "top");
+    assert_eq!(w.browser_mut().show(Path::new(DEEP)), ShowState::Waiting);
+    let gesture = w.browser_mut().move_gesture(top).expect("live move");
+    let idle = Some(HostInput::Idle);
+    let replaced = w.capture_collapse(7).expect("original");
+    let held = w.capture_collapse(7).expect("replacement");
+    assert_eq!(
+        w.collapse_all(replaced, 8, None),
+        Err(CollapseRefusal::Denied)
+    );
+    assert_eq!(
+        w.collapse_all(held, 8, Some(HostInput::Held)),
+        Err(CollapseRefusal::Busy)
+    );
+    let unknown = w.capture_collapse(7).expect("unknown");
+    assert_eq!(w.collapse_all(unknown, 7, None), Err(CollapseRefusal::Busy));
+    let stale = w.capture_collapse(7).expect("old mount");
+    assert_eq!(w.collapse_all(stale, 8, idle), Err(CollapseRefusal::Stale));
+    assert_eq!(w.browser().show_state(), &ShowState::Waiting);
+    assert!(matches!(
+        w.browser().drag_preview(&gesture, DragHit::Current),
+        DragPreview::Resolved { .. }
+    ));
+    let live = w.capture_collapse(8).expect("current mount");
+    assert!(w.collapse_all(live, 8, idle).expect("admitted").changed);
+    assert_eq!(w.browser().show_state(), &ShowState::Idle);
+    assert_eq!(
+        w.browser().drag_preview(&gesture, DragHit::Current),
+        DragPreview::StaleSource
+    );
+    let again = w.browser_mut().move_gesture(top).expect("new move");
+    let unchanged = w.capture_collapse(9).expect("no expansion");
+    assert!(
+        !w.collapse_all(unchanged, 9, idle)
+            .expect("admitted")
+            .changed
+    );
+    assert_eq!(
+        w.browser().drag_preview(&again, DragHit::Current),
+        DragPreview::StaleSource
+    );
+}
+
+#[test]
 fn late_replies_cannot_restart_a_cancelled_walk() {
     for action in 0..7 {
         let (mut browser, reads) = browse();
@@ -197,7 +267,7 @@ fn late_replies_cannot_restart_a_cancelled_walk() {
         match action {
             0 => browser.cancel_show(),
             1 => assert!(browser.toggle(&a)),
-            2 => assert!(browser.collapse_all()),
+            2 => assert!(collapse(&mut browser)),
             3 => browser.set_filter("top"),
             4 => {
                 let _picker = browser.begin_choice();

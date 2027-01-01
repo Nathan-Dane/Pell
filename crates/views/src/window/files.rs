@@ -1,4 +1,4 @@
-use super::WindowSessions;
+use super::{HostInput, Screen, WindowSessions};
 use crate::{
     operations::{FileError, OpenResult, OpenWork},
     presentation::sidebar::{FolderState, Target},
@@ -6,6 +6,7 @@ use crate::{
 use pell_actions::command::{
     FilesPort, ListedOpen, ListedPage, ListedRow, OpenFailure, OpenRequest,
 };
+use pell_runtime::files::{CollapseAll, CollapseSummary, Input, Refusal};
 
 /// Each entry occupies a workspace read slot until final delivery.
 pub(super) struct Pending {
@@ -17,6 +18,60 @@ pub(super) struct Pending {
 struct Port<'a>(&'a mut WindowSessions);
 
 impl WindowSessions {
+    /// Bind once when the host mounts the option, never on release.
+    pub fn capture_collapse(&mut self, mount: u64) -> Option<CollapseAll> {
+        self.collapse_host.revoke();
+        if self.is_terminal() {
+            return None;
+        }
+        let visit = self.browser.visit_id()?;
+        Some(
+            self.collapse_host
+                .bind(visit, self.browser.collapse_listing(), mount),
+        )
+    }
+
+    fn collapse_held(&self) -> bool {
+        self.is_terminal()
+            || self.opening()
+            || self.writer().is_some()
+            || self.checking_close()
+            || self.workspace.is_closing()
+            || self.pending_review().is_some()
+            || self.items().any(
+                |(_, screen)| matches!(screen, Screen::Example(p) if p.pending_close().is_some()),
+            )
+    }
+
+    /// The host samples its own input holds at invocation. Admission must
+    /// precede even a no-change collapse, which still retires Show and Move.
+    pub fn collapse_all(
+        &mut self,
+        call: CollapseAll,
+        mount: u64,
+        input: Option<HostInput>,
+    ) -> Result<CollapseSummary, Refusal> {
+        let input = match input {
+            None => Input::Unknown,
+            Some(HostInput::Idle) if !self.collapse_held() => Input::Ready,
+            Some(HostInput::Idle | HostInput::Held) => Input::Held,
+        };
+        self.collapse_host.admit(
+            call,
+            self.browser.visit_id(),
+            self.browser.collapse_listing(),
+            mount,
+            input,
+        )?;
+        let changed = self.browser.collapse_all();
+        let focused = self
+            .browser
+            .focused_row()
+            .and_then(|index| self.browser.row(index))
+            .map(|row| row.target.key().id());
+        Ok(CollapseSummary { changed, focused })
+    }
+
     pub fn files_port(
         &mut self,
     ) -> impl FilesPort<Target = Target, FolderState = FolderState> + '_ {

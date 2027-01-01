@@ -445,6 +445,11 @@ impl Browser {
         self.visit_id
     }
 
+    // Refresh can preserve both the visit and every row key.
+    pub(super) fn collapse_listing(&self) -> Weak<()> {
+        Arc::downgrade(&self.listing_generation)
+    }
+
     fn visit(&mut self, tree: Tree) {
         self.cancel_show();
         self.gesture_listings.clear();
@@ -602,7 +607,7 @@ impl Browser {
 
     /// Collapse the saved expansion, including branches hidden by search.
     /// Search still shows the ancestors of its matches until cleared.
-    pub fn collapse_all(&mut self) -> bool {
+    pub(super) fn collapse_all(&mut self) -> bool {
         self.cancel_show();
         self.retire_moves();
         let filtered = self.filter.shown.is_some();

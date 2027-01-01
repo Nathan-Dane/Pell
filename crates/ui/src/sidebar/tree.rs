@@ -2397,6 +2397,17 @@ mod tests {
 
     #[test]
     fn refresh_keeps_filtered_rows_and_collapse_reveals_the_current_folder() {
+        use pell_views::window::{HostInput, WindowSessions};
+        let collapse = |browser: &mut Browser| {
+            let mut sessions = WindowSessions::empty();
+            *sessions.browser_mut() = std::mem::take(browser);
+            let call = sessions.capture_collapse(1).expect("folder option");
+            let result = sessions
+                .collapse_all(call, 1, Some(HostInput::Idle))
+                .expect("live option");
+            *browser = std::mem::take(sessions.browser_mut());
+            result.changed
+        };
         let folder = Folder::new("menu-actions", &["outer/inner/deep.md", "other.md"]);
         let path = folder.0.join("outer/inner/deep.md");
         let mut browser = browse(&folder.0);
@@ -2419,7 +2430,7 @@ mod tests {
         assert_eq!(labels(&browser), before);
         assert_eq!(browser.focused_row(), focused);
         assert_eq!(row_showing(&browser, &path), Some(deep));
-        assert!(browser.collapse_all());
+        assert!(collapse(&mut browser));
         assert_eq!(labels(&browser), before);
         assert_eq!(browser.focused_row(), focused);
         filter(&mut browser, "");
@@ -2431,7 +2442,7 @@ mod tests {
         toggle(&mut browser, "outer");
         toggle(&mut browser, "inner");
         assert!(browser.focus(&deep));
-        assert!(browser.collapse_all());
+        assert!(collapse(&mut browser));
         assert_eq!(
             browser
                 .row(browser.focused_row().expect("focus"))

@@ -443,6 +443,11 @@ mod tests {
                 Access::Open,
                 "Open a displayed file or return its existing tab.",
             ),
+            (
+                "files.collapse_all",
+                Access::View,
+                "Collapse all expanded folders in the current visit.",
+            ),
         ];
         assert_eq!(commands().len(), expected.len());
         for (command, (id, access, purpose)) in commands().iter().zip(expected) {

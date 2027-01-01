@@ -113,7 +113,11 @@ fn listed_open_reuses_dirty_owner_without_focus_history_or_text_authority() -> i
         .expect("initial document only");
     let grant = folder.browse(&mut w);
     assert_eq!(WindowSessions::OPEN_LISTED, OPEN_LISTED);
-    assert!(pell_mcp::commands().ends_with(&[FILES_LIST, OPEN_LISTED]));
+    assert!(pell_mcp::commands().ends_with(&[
+        FILES_LIST,
+        OPEN_LISTED,
+        pell_contracts::COLLAPSE_ALL.definition()
+    ]));
     let note = target(&mut w, &grant, "note.txt");
     let request = start(&mut w, &grant, note);
     deliver(&mut w, &request);
@@ -162,6 +166,40 @@ fn listed_open_reuses_dirty_owner_without_focus_history_or_text_authority() -> i
     p.activate(p.present().undo.activation.expect("undo"));
     assert_eq!(p.draft().expect("original").text(), "saved");
     assert_eq!(fs::read(folder.0.join("note.txt"))?, b"saved");
+    Ok(())
+}
+
+#[test]
+fn open_never_authorizes_collapse_or_consumes_the_host_binding() -> io::Result<()> {
+    let folder = Folder::new("collapse")?;
+    fs::create_dir(folder.0.join("sub"))?;
+    fs::write(folder.0.join("sub/inner.txt"), "saved")?;
+    let mut w = window();
+    let active = w.active_id();
+    let mut grant = folder.browse(&mut w);
+    let sub = target(&mut w, &grant, "sub");
+    assert!(w.browser_mut().toggle(&sub));
+    settle(&mut w);
+    let inner = target(&mut w, &grant, "inner.txt");
+    assert!(w.browser_mut().focus(&inner));
+    let call = w.capture_collapse(7).expect("host option");
+    assert_eq!(
+        Client::new(&grant, w.files_port()).collapse_all(),
+        Err(Refusal::Denied)
+    );
+    assert_eq!(target(&mut w, &grant, "inner.txt"), inner);
+    grant.revoke();
+    assert_eq!(
+        Client::new(&grant, w.files_port()).collapse_all(),
+        Err(Refusal::Denied)
+    );
+    let result = w
+        .collapse_all(call, 7, Some(HostInput::Idle))
+        .expect("host");
+    assert!(result.changed);
+    assert_eq!(result.focused, Some(sub.key().id()));
+    assert_eq!(w.active_id(), active);
+    assert!(!w.opening());
     Ok(())
 }
 

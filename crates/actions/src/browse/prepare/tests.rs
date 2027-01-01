@@ -823,3 +823,90 @@ fn unmarked_duplicate_errors_leave_residue_unreported() {
         assert_eq!(receipt.stage_residue(), StageResidue::Unreported);
     }
 }
+
+#[test]
+fn duplicate_stop_requires_an_observed_false_return() {
+    for (calls, expected) in [
+        (vec![], DuplicateStop::NotObserved),
+        (vec![true, true], DuplicateStop::NotObserved),
+        (vec![true, false], DuplicateStop::Requested),
+    ] {
+        let mut seen = Vec::new();
+        let mut stop = DuplicateStop::NotObserved;
+        {
+            let mut progress = stop.observe(|offset, total| {
+                seen.push((offset, total));
+                calls[seen.len() - 1]
+            });
+            for (offset, &answer) in calls.iter().enumerate() {
+                assert_eq!(progress(offset as u64, 17), answer);
+            }
+        }
+        let receipt = CreationReceipt::duplicate(
+            CreateResult::Refused(io::ErrorKind::Interrupted.into()),
+            stop,
+        );
+        assert_eq!(
+            seen,
+            (0..calls.len() as u64)
+                .map(|offset| (offset, 17))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(receipt.duplicate_stop(), expected);
+        assert_eq!(receipt.outcome(), Outcome::Refused(Reason::Unverified));
+    }
+}
+
+#[test]
+fn stop_request_does_not_explain_or_replace_the_duplicate_result() {
+    use pell_storage::listing::duplicate::stage_cleanup_failure;
+
+    let stopped = |result| {
+        let mut stop = DuplicateStop::NotObserved;
+        assert!(!stop.observe(|_, _| false)(5, 10));
+        CreationReceipt::duplicate(result, stop)
+    };
+    let failed = stopped(CreateResult::Refused(
+        io::ErrorKind::PermissionDenied.into(),
+    ));
+    assert_eq!(failed.outcome(), Outcome::Refused(Reason::Denied));
+    assert_eq!(failed.duplicate_stop(), DuplicateStop::Requested);
+    assert_eq!(failed.stage_residue(), StageResidue::Unreported);
+
+    let denied =
+        stopped(CreateResult::Refused(stage_cleanup_failure())).with_denial(Some(Reason::Stale));
+    assert_eq!(denied.outcome(), Outcome::Refused(Reason::Stale));
+    assert_eq!(denied.synced(), None);
+    let unknown = stopped(CreateResult::OutcomeUnknown(stage_cleanup_failure()));
+    assert_eq!(unknown.outcome(), Outcome::OutcomeUnknown);
+    assert_eq!(unknown.synced(), None);
+    let applied = stopped(CreateResult::Applied {
+        result: false,
+        location_unconfirmed: Some(stage_cleanup_failure()),
+    });
+    assert_eq!(
+        applied.outcome(),
+        Outcome::AppliedWithWarning(Reason::CopyUnverified)
+    );
+    assert_eq!(applied.synced(), Some(false));
+    for receipt in [denied, unknown, applied] {
+        assert_eq!(receipt.duplicate_stop(), DuplicateStop::Requested);
+        assert_eq!(receipt.stage_residue(), StageResidue::MayRemain);
+        assert!(receipt.created.is_none());
+    }
+}
+
+#[test]
+fn preflight_and_ordinary_creation_have_no_duplicate_stop_request() {
+    let preflight = CreationReceipt::refused(Reason::Stale);
+    let ordinary = CreationReceipt::from_result(
+        CreateResult::Applied {
+            result: (),
+            location_unconfirmed: None,
+        },
+        |()| (None, None),
+    );
+    for receipt in [preflight, ordinary] {
+        assert_eq!(receipt.duplicate_stop(), DuplicateStop::NotObserved);
+    }
+}

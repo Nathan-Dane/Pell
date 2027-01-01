@@ -13,7 +13,7 @@ jobs:
       github.actor == 'Nathan-Dane' && github.actor_id == '93830135' &&
       github.ref == 'refs/heads/ci/windows-336-trial' &&
       github.event.created && github.run_attempt == '1'
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 90
     env:
       SOURCE: 3ec66b3e8ae70c2e2e0c9c9c5aaf84ba343ae8bb
@@ -56,10 +56,10 @@ jobs:
           }
           if ($env:VCToolsInstallDir.TrimEnd('\') -ne $vc -or $env:WindowsSDKVersion.TrimEnd('\') -ne $sdk) { throw 'toolchain' }
           foreach ($dir in @("$vc\include", "$kit\Include\$sdk\um", "$kit\Include\$sdk\shared", "$kit\Include\$sdk\ucrt")) {
-            if ($dir -notin ($env:INCLUDE -split ';')) { throw "missing include $dir" }
+            if ($dir -notin ($env:INCLUDE -split ';' | ForEach-Object { $_.TrimEnd('\') })) { throw "missing include $dir" }
           }
           foreach ($dir in @("$vc\lib\x64", "$kit\Lib\$sdk\um\x64", "$kit\Lib\$sdk\ucrt\x64")) {
-            if ($dir -notin ($env:LIB -split ';')) { throw "missing lib $dir" }
+            if ($dir -notin ($env:LIB -split ';' | ForEach-Object { $_.TrimEnd('\') })) { throw "missing lib $dir" }
           }
           foreach ($name in 'cl','link','lib','rc','fxc') {
             $bin = if ($name -in 'rc','fxc') { "$kit\bin\$sdk\x64" } else { "$vc\bin\Hostx64\x64" }
@@ -67,6 +67,8 @@ jobs:
             if ($exe -ne "$bin\$name.exe") { throw "unexpected $exe" }
             Write-Host "$exe $((Get-FileHash $exe).Hash)"
           }
+          $env:RC = "$kit\bin\$sdk\x64\rc.exe"
+          $env:GPUI_FXC_PATH = "$kit\bin\$sdk\x64\fxc.exe"
           Write-Host "INCLUDE=$env:INCLUDE LIB=$env:LIB"
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
           $rust = rustc -vV
@@ -116,6 +118,7 @@ jobs:
               ($samples | Where-Object { $_.Status -notin 0,1 -or ![double]::IsFinite($_.CookedValue) -or $_.CookedValue -lt 0 }) -or
               (Get-Process cargo,rustc,link,cl -ErrorAction SilentlyContinue) -or (Power-State) -ne $plan) { throw 'contention' }
 
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
           $case = 'close::session_tests::session_end_time_for_one_hundred_full_notes'
           Snapshot
           $lines = & $test --exact $case --ignored --nocapture
@@ -140,7 +143,6 @@ jobs:
             flags = 'build --locked --offline --release -p pell-desktop --bin pell-desktop'
             file = 'pell-desktop.exe'; bytes = $bytes.Length; sha256 = $appHash; test = $testHash
           } | ConvertTo-Json -Compress
-          Write-Host $manifest
           $header = [Text.Encoding]::UTF8.GetBytes($manifest + [char]10)
           $plain = [byte[]]::new($header.Length + $bytes.Length)
           $header.CopyTo($plain, 0)

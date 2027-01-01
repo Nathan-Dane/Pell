@@ -539,9 +539,77 @@ pub(crate) fn find_grid_input(name: &'static str) {
                                 .as_deref(),
                             Some("42")
                         );
+                        // The committed 42 now matches alongside Dill and Oregano.
+                        h.tabs
+                            .find
+                            .row
+                            .as_ref()
+                            .expect("query after edit")
+                            .field
+                            .update(cx, |f, cx| f.set_number(4, w, cx));
                     }
                 })
                 .expect("landing");
+            }
+            while !host
+                .read_with(cx, |h, _| {
+                    h.tabs
+                        .find
+                        .current(&h.sessions)
+                        .is_some_and(|(find, _)| find.query() == "4")
+                })
+                .expect("updated query")
+            {
+                assert!(Instant::now() < until, "find all three counts containing 4");
+                executor.timer(Duration::from_millis(20)).await;
+            }
+            let edited = host
+                .read_with(cx, |h, _| {
+                    let key = h.table_surface().expect("edited table");
+                    let tab = h.sessions.active().expect("tab");
+                    let grid = tab.table(key.open).expect("grid");
+                    assert_eq!(grid.selected, Some((1, 2)));
+                    key.content
+                })
+                .expect("first match");
+            let step = if cfg!(target_os = "macos") { "g" } else { "f3" };
+            for (key, shift, record) in [
+                ("enter", false, 4),
+                (step, false, 9),
+                ("enter", false, 1), // wrap forward
+                (step, true, 9),     // wrap backward
+                ("enter", true, 4),
+                ("escape", false, 4),
+            ] {
+                cx.update(|w, cx| {
+                    w.draw(cx).clear(cx);
+                    let mut keystroke = gpui::Keystroke::parse(key).expect("navigation key");
+                    keystroke.modifiers.platform = key == "g";
+                    keystroke.modifiers.shift = shift;
+                    w.dispatch_event(
+                        PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke,
+                            is_held: false,
+                            prefer_character_input: false,
+                        }),
+                        cx,
+                    );
+                    w.draw(cx).clear(cx);
+                })
+                .expect("dispatch navigation");
+                host.update_in(cx, |h, w, cx| {
+                    if key == "escape" {
+                        assert!(h.tabs.find.row.is_none());
+                        assert!(h.grid_focus.is_focused(w));
+                    } else {
+                        assert!(h.find_focused(w, cx));
+                    }
+                    assert_eq!(h.table_surface().expect("table").content, edited);
+                    let grid = h.sessions.active_table_mut().expect("grid");
+                    assert_eq!(grid.selected, Some((record, 2)), "{key}, shift={shift}");
+                    assert_eq!(grid.cell_text(1, 2).as_deref(), Some("42"));
+                })
+                .expect("selection, focus and edit");
             }
             cx.update(|w, _| {
                 completed.set(true);

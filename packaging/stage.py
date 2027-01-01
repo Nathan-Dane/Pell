@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 NOTICES = ("LICENSE", "LICENSES/AGPL-3.0-only.txt", "LICENSES/CC-BY-SA-4.0.txt")
 # GPUI compiles its Metal shaders for this version. It is not a tested claim.
 MACOS_FLOOR = "12.0"
+MAX_REVIEWED_NOTICES = 16 * 1024 * 1024
 LOCAL_ID = "io.github.nathan-dane.PellLocal"
 PUBLIC_ID = "io.github.nathan-dane.Pell"
 SEAL = "Contents/_CodeSignature/CodeResources"
@@ -341,7 +342,37 @@ def check_identity(app, identifier):
         raise ValueError(f"expected ad hoc seal for {identifier}")
 
 
-def stage(data, destination, system, arch, version, *, public=False):
+def read_reviewed_notices(data, inputs):
+    """Match both snapshots to the caller's independent review record."""
+    path, notice_sha256, build_sha256 = inputs
+    if hashlib.sha256(data).hexdigest() != build_sha256:
+        raise ValueError("reviewed executable checksum mismatch")
+
+    def open_notice(filename, flags):
+        # On macOS refuse a swapped symlink or FIFO at open time too.
+        return os.open(filename, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    try:
+        if not stat.S_ISREG(Path(path).lstat().st_mode):
+            raise ValueError("expected a regular notice file")
+        with open(path, "rb", opener=open_notice) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("expected a regular notice file")
+            content = stream.read(MAX_REVIEWED_NOTICES + 1)
+    except OSError:
+        raise ValueError("cannot read reviewed notices") from None
+    if len(content) > MAX_REVIEWED_NOTICES or hashlib.sha256(content).hexdigest() != notice_sha256:
+        raise ValueError("reviewed notices exceed 16 MiB or checksum differs")
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("expected UTF-8 notices") from None
+    if not text.strip() or "\0" in text:
+        raise ValueError("expected nonblank notice text")
+    return content
+
+
+def stage(data, destination, system, arch, version, *, public=False, reviewed_notices=None):
     """Leave `ready` in a new destination only after every file is checked."""
     installer = public and system != "macos"
     if public and (system, arch) not in (
@@ -368,8 +399,12 @@ def stage(data, destination, system, arch, version, *, public=False):
     files = {executable: data}
     files.update((f"{name}/{path}", content) for path, content in bundled.items())
     notices = f"{name}/usr/share/doc/pell" if installer and system == "linux" else name
-    for path in NOTICES:
-        content = (ROOT / path).read_bytes()
+    if reviewed_notices is not None and not (public and system == "macos"):
+        raise ValueError("--reviewed-notices requires the public Mac preview")
+    texts = {path: (ROOT / path).read_bytes() for path in NOTICES}
+    if reviewed_notices is not None:
+        texts["THIRD-PARTY-NOTICES.txt"] = read_reviewed_notices(data, reviewed_notices)
+    for path, content in texts.items():
         files[f"{notices}/{path}"] = content
         if public and system == "macos":
             # Keep the same licenses when only Pell.app is copied out of the ZIP.
@@ -433,6 +468,10 @@ def main(arguments=None):
     parser.add_argument("--public", action="store_true",
                         help="stage the Apple silicon preview ZIP or provisional installer "
                              "inputs only for Windows x64 or Linux x64")
+    parser.add_argument("--reviewed-notices", nargs=3,
+                        metavar=("FILE", "NOTICE_SHA256", "BUILD_SHA256"),
+                        help="public Mac only: reviewed UTF-8 text up to 16 MiB and independent "
+                             "lowercase SHA-256 digests of the text and original executable")
     parser.add_argument("binary", type=Path)
     parser.add_argument("destination", type=Path, help="new directory on this host")
     args = parser.parse_args(arguments)
@@ -445,7 +484,7 @@ def main(arguments=None):
         if system != HOSTS.get(sys.platform):
             raise ValueError("stage the executable on the system it was built for")
         outputs = stage(data, args.destination, system, arch, desktop_version(),
-                        public=args.public)
+                        public=args.public, reviewed_notices=args.reviewed_notices)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     # The package is complete. A narrow console encoding must not fail it now.

@@ -143,6 +143,19 @@ fn command(id: Id, item: Item, tool: Tool) -> Intent {
     Node::Command(Action::new(id, item, tool.label(), Some(tool.icon())))
 }
 
+/// Native labels reserve \! for escapes and double it on literal names.
+/// Keep the original label on the place for identity checks.
+fn menu_name(label: &str) -> String {
+    if label.is_empty() || !label.trim().is_empty() {
+        return label.to_owned();
+    }
+    let mut visible = String::from(r"\!");
+    for ch in label.chars() {
+        visible.extend(ch.escape_unicode());
+    }
+    visible
+}
+
 impl Kind {
     pub(super) fn sort(mode: Mode, browser: &Browser) -> Self {
         Self::Sort {
@@ -152,7 +165,7 @@ impl Kind {
     }
 
     fn declarations(&self) -> Vec<Intent> {
-        let caption = Node::Caption(self.caption().to_owned());
+        let caption = Node::Caption(self.caption());
         match self {
             Self::Sort { full, picked } => {
                 let size = if *full {
@@ -193,8 +206,12 @@ impl Kind {
                     ("files.current", Item::Current, places.get(1)),
                 ] {
                     if let Some(place) = place {
-                        let mut e =
-                            Action::new(id, item, place.location.label.clone(), Some(place.icon()));
+                        let mut e = Action::new(
+                            id,
+                            item,
+                            menu_name(&place.location.label),
+                            Some(place.icon()),
+                        );
                         e.checked = Some(place.current);
                         e.description = Some(place.location.full_path.clone());
                         group.push(Node::Command(e));
@@ -253,12 +270,12 @@ impl Kind {
         nodes
     }
 
-    fn caption(&self) -> &str {
+    fn caption(&self) -> String {
         match self {
-            Self::Sort { .. } => text::SORT_BY,
-            Self::Row { name, .. } => name,
-            Self::Location { place, .. } => &place.location.label,
-            Self::Browse { .. } => text::BROWSE_TITLE,
+            Self::Sort { .. } => text::SORT_BY.to_owned(),
+            Self::Row { name, .. } => menu_name(name),
+            Self::Location { place, .. } => menu_name(&place.location.label),
+            Self::Browse { .. } => text::BROWSE_TITLE.to_owned(),
         }
     }
 
@@ -1580,6 +1597,61 @@ mod tests {
             finish(sessions.browser_mut());
         }
         std::fs::remove_dir_all(root).expect("remove tree");
+    }
+
+    #[test]
+    fn whitespace_only_names_keep_row_location_and_browse_targets() {
+        use pell_views::presentation::CloseRequest;
+        use std::ffi::OsStr;
+
+        // Use portable paths and supply the native display names separately.
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary folder")
+            .join(format!("pell-space-menu-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("child")).expect("folders");
+        let mut browser = Browser::default();
+        let choice = browser.begin_choice();
+        assert!(browser.finish_choice(choice, Some(root.clone())));
+        while let Some(work) = browser.next_work() {
+            browser.deliver(work.run());
+        }
+        let entry = browser.row(0).expect("folder").target;
+        let child = browser
+            .path_target(Destination::Entry(entry))
+            .expect("child");
+        let current = browser.path_target(Destination::Current).expect("current");
+        let mut place = browser.places().pop().expect("place");
+        let anchor = Popup::at_origin().anchor;
+        let mount = |kind| Popup::new(kind, anchor, Size::default(), true);
+        for (raw, visible) in [(" ", r"\!\u{20}"), ("  ", r"\!\u{20}\u{20}")] {
+            place.location.label = CloseRequest::native_label(OsStr::new(raw));
+            let literal = CloseRequest::native_label(OsStr::new(visible));
+            assert_ne!(menu_name(&literal), visible);
+            let row = mount(Kind::Row {
+                target: child,
+                kind: EntryKind::Folder,
+                name: place.location.label.clone(),
+            });
+            let location = mount(Kind::Location {
+                place: place.clone(),
+                from: LocationOrigin::Button,
+                target: current,
+            });
+            for (popup, target) in [(row, child), (location, current)] {
+                assert_eq!(popup.port.frame().caption.as_deref(), Some(visible));
+                assert_eq!(popup.kind.path_target(), Some((target, EntryKind::Folder)));
+            }
+            let browse = mount(Kind::Browse {
+                from: Origin::Sort,
+                places: vec![place.clone()],
+            });
+            let picked = &browse.port.frame().rows[0];
+            assert_eq!(picked.name, visible);
+            assert_eq!(picked.description.as_ref(), Some(&place.location.full_path));
+            assert_eq!(browse.kind.place(Item::Picked), Some(&place));
+        }
+        std::fs::remove_dir_all(root).expect("clean up");
     }
 
     #[test]

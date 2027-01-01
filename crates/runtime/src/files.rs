@@ -5,6 +5,7 @@ use pell_contracts::{Access, COLLAPSE_ALL, REFRESH};
 use std::sync::Weak;
 
 pub use crate::gate::Input;
+pub use pell_contracts::definitions::REFRESH as REFRESH_FILES;
 pub use pell_contracts::files::{CollapseSummary, Refusal};
 
 /// Keep this private to the window. A different host cannot issue calls for it.

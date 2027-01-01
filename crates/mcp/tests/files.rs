@@ -113,11 +113,15 @@ fn listed_open_reuses_dirty_owner_without_focus_history_or_text_authority() -> i
         .expect("initial document only");
     let grant = folder.browse(&mut w);
     assert_eq!(WindowSessions::OPEN_LISTED, OPEN_LISTED);
+    assert_eq!(
+        WindowSessions::REFRESH_FILES,
+        pell_contracts::REFRESH.definition()
+    );
     assert!(pell_mcp::commands().ends_with(&[
         FILES_LIST,
         OPEN_LISTED,
         pell_contracts::COLLAPSE_ALL.definition(),
-        pell_contracts::REFRESH.definition()
+        WindowSessions::REFRESH_FILES
     ]));
     let note = target(&mut w, &grant, "note.txt");
     let request = start(&mut w, &grant, note);

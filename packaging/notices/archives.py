@@ -16,6 +16,7 @@ MAX_ARCHIVE = 32 * MIB
 MAX_TAR = 128 * MIB
 MAX_HEADERS = 20000
 MAX_MANIFEST = MIB
+MAX_NOTICE = 4 * MIB
 NUMBER = r"(?:0|[1-9][0-9]*)"
 PRE = rf"(?:{NUMBER}|[0-9]*[A-Za-z-][A-Za-z0-9-]*)"
 VERSION = re.compile(
@@ -107,7 +108,10 @@ def members(data, root):
 
 
 def inspect(data, name, version):
-    files = members(data, f"{name}-{version}")
+    return inspect_files(members(data, f"{name}-{version}"), name, version)
+
+
+def inspect_files(files, name, version):
     manifest = files.get("Cargo.toml")
     if manifest is None or len(manifest) > MAX_MANIFEST:
         raise Invalid("missing or oversized Cargo.toml")
@@ -153,6 +157,50 @@ def inspect(data, name, version):
             "candidates": candidates, "gaps": sorted(set(gaps))}
 
 
+def notice_bytes(data, package, candidate_sha256):
+    """Return one UTF-8 notice unchanged for private review, never in the JSON report.
+
+    Supply immutable crate bytes, the independently selected Cargo.lock package
+    and a candidate digest from the archive report. No files are extracted.
+    """
+    if not isinstance(package, dict) or package.get("source") != REGISTRY:
+        raise Invalid("expected a locked crates.io package")
+    name, version = package.get("name"), package.get("version")
+    check_identity(name, version)
+    if not isinstance(data, bytes) or len(data) > MAX_ARCHIVE:
+        raise Invalid("expected bounded archive bytes")
+    if hashlib.sha256(data).hexdigest() != package.get("checksum"):
+        raise Invalid("archive checksum mismatch")
+    if not isinstance(candidate_sha256, str) or not re.fullmatch("[0-9a-f]{64}", candidate_sha256):
+        raise Invalid("invalid candidate digest")
+    try:
+        files = members(data, f"{name}-{version}")
+        report = inspect_files(files, name, version)
+    except (ValueError, tarfile.TarError, zlib.error, OverflowError):
+        raise Invalid("invalid notice archive") from None
+    if report["gaps"]:
+        raise Invalid("incomplete notice evidence")
+    matches = [item for item in report["candidates"] if item["sha256"] == candidate_sha256]
+    if len(matches) != 1:
+        raise Invalid("expected one matching notice candidate")
+    if matches[0]["bytes"] > MAX_NOTICE:
+        raise Invalid("notice size limit exceeded")
+    content = bytes(files[matches[0]["path"]])
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Invalid("notice is not UTF-8") from None
+    if not text.strip() or "\x00" in text:
+        raise Invalid("expected nonblank notice text")
+    return content
+
+
+def check_identity(name, version):
+    if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)
+            or not isinstance(version, str) or len(version) > 128 or not VERSION.fullmatch(version)):
+        raise Invalid("invalid lock identity")
+
+
 def inventory(lock, directory):
     if not directory.is_dir():
         raise Invalid("archive directory unavailable")
@@ -170,9 +218,8 @@ def inventory(lock, directory):
             raise Invalid("invalid lock package")
         name, version = package.get("name"), package.get("version")
         source = package.get("source")
-        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)
-                or not isinstance(version, str) or len(version) > 128 or not VERSION.fullmatch(version)
-                or source is not None and (not isinstance(source, str) or not source.strip())):
+        check_identity(name, version)
+        if source is not None and (not isinstance(source, str) or not source.strip()):
             raise Invalid("invalid lock identity")
         identity = name, version, source
         if identity in seen:

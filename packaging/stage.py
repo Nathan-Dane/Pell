@@ -10,6 +10,7 @@ from pathlib import Path
 import plistlib
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -137,6 +138,39 @@ def target(data, *, installer=False):
     if arch is None:
         raise ValueError("expected a 64-bit desktop executable for one architecture")
     return system, arch
+
+
+def check_preview_macos(data):
+    """Match the arm64 build target to the platform and floor in Info.plist."""
+    if target(data) != ("macos", "arm64"):
+        raise ValueError("expected an Apple silicon executable")
+    count, size = struct.unpack_from("<II", data, 16)
+    offset = 32
+    end = offset + size
+    if end > len(data) or count > size // 8:
+        raise ValueError("invalid Mach-O load command table")
+
+    minimum = None
+    for _ in range(count):
+        if end - offset < 8:
+            raise ValueError("truncated Mach-O load command")
+        command, length = struct.unpack_from("<II", data, offset)
+        if length < 8 or length % 8 or length > end - offset:
+            raise ValueError("invalid Mach-O load command size")
+        if command in (0x24, 0x25, 0x2F, 0x30):  # Legacy LC_VERSION_MIN_*
+            raise ValueError("expected modern Apple silicon deployment metadata")
+        if command == 0x32:  # LC_BUILD_VERSION
+            if minimum is not None or length < 24:
+                raise ValueError("duplicate or truncated Mach-O build version")
+            platform, minimum, _, tools = struct.unpack_from("<4I", data, offset + 8)
+            if platform != 1 or length != 24 + 8 * tools:
+                raise ValueError("expected a single macOS build version")
+        offset += length
+    if offset != end or minimum is None or minimum < (11 << 16):
+        raise ValueError("missing or inconsistent Mach-O deployment metadata")
+    major, minor = map(int, MACOS_FLOOR.split("."))
+    if minimum > (major << 16 | minor << 8):
+        raise ValueError(f"executable requires newer than macOS {MACOS_FLOOR}")
 
 
 def check_elf_entry(data, number):
@@ -321,6 +355,8 @@ def stage(data, destination, system, arch, version, *, public=False):
         executable = "Pell.exe" if system == "windows" else "usr/bin/pell"
         bundled, beside = {}, {}
     elif system == "macos":
+        if public:
+            check_preview_macos(data)
         identifier = PUBLIC_ID if public else LOCAL_ID
         executable, bundled, beside = macos(ready / name, version, identifier)
     else:

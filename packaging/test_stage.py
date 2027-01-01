@@ -33,6 +33,16 @@ def mach(cpu=0x0100000C, kind=2):
     return struct.pack("<8I", 0xFEEDFACF, cpu, 0, kind, 0, 0, 0, 0)
 
 
+def build_version(platform=1, minimum=12 << 16):
+    return struct.pack("<8I", 0x32, 32, platform, minimum, 14 << 16, 1, 3, 0)
+
+
+def preview_mach(*commands):
+    table = b"".join(commands)
+    return struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, len(commands),
+                       len(table), 0, 0) + table
+
+
 def elf(machine=62, kind=3, entry=0x1040):
     return (b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HHIQ", kind, machine, 1, entry)
             + bytes(32))
@@ -179,7 +189,8 @@ class LocalPackages(PackageTest):
 
     def test_public_preview(self):
         binary = self.base / "input"
-        binary.write_bytes(mach())
+        data = preview_mach(struct.pack("<II", 0x1B, 24) + bytes(16), build_version())
+        binary.write_bytes(data)
         root = self.base / "preview"
         self.details.return_value = [b"Identifier=io.github.nathan-dane.Pell", b"Signature=adhoc"]
         outputs = self.run_main("macos", binary, root, public=True)
@@ -192,7 +203,7 @@ class LocalPackages(PackageTest):
         digest = hashlib.sha256(files[archive]).hexdigest()
         self.assertEqual(files[checksum], f"{digest}  {archive}\n".encode())
         self.assertTrue(files["SHA256SUMS"].startswith(files[checksum]))
-        self.assertEqual(files["BUILD-SHA256"].decode().strip(), hashlib.sha256(mach()).hexdigest())
+        self.assertEqual(files["BUILD-SHA256"].decode().strip(), hashlib.sha256(data).hexdigest())
         with zipfile.ZipFile(ready / archive) as source:
             main, info, _ = PACKAGES["macos"]
             self.assertEqual(set(source.namelist()),
@@ -210,6 +221,32 @@ class LocalPackages(PackageTest):
                 shutil.copyfile(ready / path, download / path)
             subprocess.run(["shasum", "-a", "256", "-c", checksum], cwd=download,
                            stdout=subprocess.PIPE, check=True)
+
+    def test_preview_refuses_incompatible_deployment_before_signing(self):
+        valid = build_version()
+        legacy = struct.pack("<4I", 0x24, 16, 11 << 16, 12 << 16)
+        cases = [
+            mach(), preview_mach(build_version(platform=2)),
+            preview_mach(build_version(minimum=0)), preview_mach(build_version(minimum=10 << 16)),
+            preview_mach(build_version(minimum=(12 << 16) + 1)),
+            preview_mach(valid, valid), preview_mach(legacy, valid),
+            preview_mach(valid)[:-1], preview_mach(valid + bytes(8)),
+            preview_mach(valid, struct.pack("<II", 1, 0)),
+            preview_mach(valid, struct.pack("<II", 1, 16)),
+            preview_mach(valid, struct.pack("<II", 1, 9) + b"x"),
+            preview_mach(struct.pack("<II", 0x32, 8)),
+            preview_mach(valid[:20] + bytes(12)),  # Wrong tool count.
+        ]
+        binary = self.base / "input"
+        for index, data in enumerate(cases):
+            with self.subTest(index=index):
+                binary.write_bytes(data)
+                root = self.base / f"bad-preview-{index}"
+                with self.assertRaises(SystemExit):
+                    self.run_main("macos", binary, root, public=True)
+                self.assertFalse(root.exists())
+                self.assertEqual(binary.read_bytes(), data)
+        self.sign.assert_not_called()
 
     def test_public_installer_inputs_only(self):
         binary = self.base / "input"
@@ -306,7 +343,8 @@ class LocalPackages(PackageTest):
                 with self.subTest(public=public, fault=fault), mock.patch.object(
                         stage, "macos", return_value=layout(root, "1.2.3", bundle)):
                     with self.assertRaisesRegex(ValueError, error):
-                        stage.stage(mach(), root, "macos", "arm64", "1.2.3", public=public)
+                        stage.stage(preview_mach(build_version(minimum=11 << 16)), root,
+                                    "macos", "arm64", "1.2.3", public=public)
                     self.assertFalse((root / "ready").exists())
 
     def test_every_layout_refuses_reuse_and_keeps_earlier_output(self):

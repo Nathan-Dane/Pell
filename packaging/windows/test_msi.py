@@ -28,8 +28,8 @@ class Authoring(unittest.TestCase):
         with mock.patch.object(msi.stage, "HOSTS", {msi.sys.platform: "windows"}):
             return msi.stage.stage(self.data, root, "windows", "x64", version, public=True)
 
-    def package(self, root):
-        msi.author(root, self.digest)
+    def package(self, root, notices=None):
+        msi.author(root, self.digest, notices)
         xml = (root / "Pell.wxs").read_bytes()
         self.assertNotIn(b"$(var.Bad)", xml)
         wix = ET.fromstring(xml)
@@ -68,6 +68,62 @@ class Authoring(unittest.TestCase):
         self.inputs(other, "255.255.65535")
         with mock.patch.object(msi, "workspace_version", return_value="255.255.65535"):
             self.assertEqual(identities(package), identities(self.package(other)))
+
+    def notice_input(self):
+        path = self.base / "private-$(var.Bad).txt"
+        data = "Synthetic © text\r\n".encode()
+        path.write_bytes(data)
+        return path, hashlib.sha256(data).hexdigest()
+
+    def test_reviewed_notices(self):
+        notices = self.notice_input()
+
+        def component(root):
+            ready = root / "ready"
+
+            def snapshot():
+                return {p: p.read_bytes() for p in ready.rglob("*") if p.is_file()}
+
+            before = snapshot()
+            package = self.package(root, notices)
+            self.assertEqual(snapshot(), before)
+            name = "THIRD-PARTY-NOTICES.txt"
+            self.assertEqual((root / name).read_bytes(), notices[0].read_bytes())
+            app = package.find(".//Directory[@Id='PellDir']")
+            owners = [c for c in app.findall("Component")
+                      if c.find(f"File[@Source='{name}']") is not None]
+            owner, = owners
+            self.assertIsNotNone(owner.find("RegistryValue[@KeyPath='yes'][@Root='HKCU']"))
+            self.assertIsNotNone(package.find(f"Feature/ComponentRef[@Id='{owner.get('Id')}']"))
+            return owner.get("Id"), owner.attrib["Guid"]
+
+        identity = component(self.root)
+        other = self.base / "next"
+        self.inputs(other, "255.255.65535")
+        with mock.patch.object(msi, "workspace_version", return_value="255.255.65535"):
+            self.assertEqual(identity, component(other))
+
+    def test_stale_notice_inputs(self):
+        path, pin = self.notice_input()
+        for build, text in (("0" * 64, pin), (self.digest, "0" * 64)):
+            with self.assertRaises(ValueError):
+                msi.author(self.root, build, (path, text))
+            self.assertFalse((self.root / msi.NOTICE_FILE).exists())
+            self.assertFalse(self.output.exists())
+
+    def test_changed_notice_copy(self):
+        notices = self.notice_input()
+        read = msi.stage.read_reviewed_notices
+
+        def tamper(data, inputs):
+            if inputs[0] == self.root / msi.NOTICE_FILE:
+                inputs[0].write_bytes(b"changed")
+            return read(data, inputs)
+
+        with mock.patch.object(msi.stage, "read_reviewed_notices", side_effect=tamper):
+            with self.assertRaises(ValueError):
+                msi.author(self.root, self.digest, notices)
+        self.assertFalse(self.output.exists())
 
     def test_user_choices_are_untouched(self):
         package = self.package(self.root)

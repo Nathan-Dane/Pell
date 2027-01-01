@@ -22,7 +22,10 @@ pub use order::{
 use pell_actions::{OpenId, files::Unsafe};
 pub use pell_format_tabular::{Dialect, Limit};
 use pell_format_tabular::{Field, FieldError, Form, value};
-use std::ops::{Deref, DerefMut, Range};
+use std::{
+    borrow::Cow,
+    ops::{Deref, DerefMut, Range},
+};
 
 // All tests that reserve the application-wide worker slots share this lock.
 #[cfg(test)]
@@ -89,6 +92,21 @@ pub struct Cell {
     pub value: String,
 }
 
+// The index checks UTF-8 and ASCII separators. Preserve the decoder's
+// borrow or reuse its buffer when it collapsed doubled quotes.
+fn decoded_text<'a>(
+    body: &'a [u8],
+    at: u64,
+    field: &Field,
+    dialect: Dialect,
+) -> Result<Cow<'a, str>, TableError> {
+    let bytes = value(body, at, field, dialect).map_err(TableError::Field)?;
+    Ok(match bytes {
+        Cow::Borrowed(slice) => Cow::Borrowed(std::str::from_utf8(slice).expect("safe text")),
+        Cow::Owned(buffer) => Cow::Owned(String::from_utf8(buffer).expect("safe text")),
+    })
+}
+
 impl Cell {
     fn decode(
         body: &[u8],
@@ -103,9 +121,7 @@ impl Cell {
                 value: String::new(),
             });
         };
-        let decoded = value(body, at, field, dialect).map_err(TableError::Field)?;
-        let value =
-            String::from_utf8(decoded.into_owned()).expect("safe text with ASCII separators");
+        let value = decoded_text(body, at, field, dialect)?.into_owned();
         let kind = if field.form == Form::Malformed {
             CellKind::Malformed
         } else if value.is_empty() {

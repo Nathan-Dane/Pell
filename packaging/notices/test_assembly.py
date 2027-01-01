@@ -1,6 +1,8 @@
 """Exercise private notice assembly with synthetic in-memory crates only."""
 
 import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 import archives
@@ -12,7 +14,8 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-BUILD = sha(b"synthetic executable")
+EXECUTABLE = b"synthetic executable"
+BUILD = sha(EXECUTABLE)
 
 
 class Assembly(unittest.TestCase):
@@ -41,6 +44,23 @@ class Assembly(unittest.TestCase):
         self.assertEqual(result.notice_sha256, sha(expected))
         self.assertEqual(result.executable_sha256, BUILD)
         self.assertNotIn("Credits", repr(result))
+
+    def test_reviewed_notice_handoff(self):
+        text = "© Synthetic\r\n  ".encode()
+        selections = [self.select("1.0.0", text), self.select("2.0.0", b"Credits")]
+        review = assembly.assemble(BUILD, selections, self.snapshots)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "notices.txt"
+            path.write_bytes(review.content)
+            inputs = (str(path), review.notice_sha256, review.executable_sha256)
+            expected = b"sample 1.0.0\n\n" + text + b"\n\nsample 2.0.0\n\nCredits"
+            self.assertEqual(assembly.stage.read_reviewed_notices(EXECUTABLE, inputs), expected)
+
+            with self.assertRaisesRegex(ValueError, "executable checksum"):
+                assembly.stage.read_reviewed_notices(EXECUTABLE + b"x", inputs)
+            path.write_bytes(review.content.replace(b"Credits", b"credits"))
+            with self.assertRaisesRegex(ValueError, "checksum differs"):
+                assembly.stage.read_reviewed_notices(EXECUTABLE, inputs)
 
     def test_missing_duplicate_and_stale(self):
         item = self.select("1.0.0", b"Terms")

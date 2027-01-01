@@ -681,6 +681,8 @@ impl Host {
     }
 
     fn deliver_browse(&mut self, reply: Reply, window: &mut Window, cx: &mut Context<Self>) {
+        // A listing may finish after another surface has claimed focus.
+        self.settle_show(window, cx);
         let browser = self.sessions.browser_mut();
         let (opening, row) = (browser.is_opening(), browser.focused_row());
         if browser.deliver(reply) {
@@ -697,6 +699,7 @@ impl Host {
             {
                 self.cancel_listed_focus();
             }
+            self.follow_show(window, cx);
             cx.notify();
         }
         self.run_browser(window, cx);
@@ -1208,6 +1211,7 @@ impl Host {
                             if host.sidebar_current(epoch)
                                 && let Some(tree) = host.tree_focus()
                             {
+                                host.cancel_show(window, cx);
                                 host.tab_navigation = true;
                                 window.focus(&tree, cx);
                                 cx.notify();
@@ -1607,6 +1611,7 @@ impl Host {
         row.on_a11y_action(action, move |_, window, cx| {
             let _ = host.update(cx, |host, cx| {
                 if host.sidebar_current(epoch) {
+                    host.cancel_show(window, cx);
                     act(host, window, cx);
                 }
             });

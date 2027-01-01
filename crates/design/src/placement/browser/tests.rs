@@ -595,6 +595,12 @@ fn files_align_with_folders_at_each_depth() {
 }
 
 #[test]
+fn the_line_below_the_tree_holds_two_lines_of_text_and_its_action() {
+    const { assert!(LINE_HEIGHT >= 2. * LINE_TEXT) };
+    const { assert!(LINE_HEIGHT >= LINE_ACTION_HEIGHT) };
+}
+
+#[test]
 fn deep_rows_keep_room_for_a_name_at_the_narrowest_width() {
     for saved in [MIN_WIDTH, DEFAULT_WIDTH, MAX_WIDTH] {
         let contents = place(WIDE, 0., saved).contents(LocationRow::Hidden, true);

@@ -380,6 +380,22 @@ pub mod file {
     }
     pub const CURRENT_FILE: &str = "Current file";
     pub const HOLDS_CURRENT_FILE: &str = "Contains the current file";
+    pub const SHOW_IN_FILES: &str = "Show in Files";
+    pub fn show_filtered(name: &str) -> String {
+        format!("The search hides {name}")
+    }
+    pub fn show_outside(name: &str, location: &str) -> String {
+        format!("{name} is outside {location}")
+    }
+    pub fn browse_named(location: &str) -> String {
+        format!("Browse {location}")
+    }
+    pub fn show_missing(name: &str, location: &str) -> String {
+        format!("{name} is not listed in {location} now.")
+    }
+    pub fn show_failed(location: &str) -> String {
+        format!("Pell cannot list {location} now.")
+    }
     pub const LOADING_FOLDER: &str = "Loading…";
     pub const EMPTY_FOLDER: &str = "Empty folder";
     pub const NO_MATCHES: &str = "No matches";

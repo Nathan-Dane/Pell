@@ -47,6 +47,33 @@ impl Duplicate {
 use super::organize::guarded;
 
 #[derive(Debug)]
+struct PossibleStage(String);
+
+impl std::fmt::Display for PossibleStage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+impl std::error::Error for PossibleStage {}
+
+/// Positive evidence only. An unmarked error says nothing about cleanup.
+pub fn stage_may_remain(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<PossibleStage>())
+}
+
+#[cfg(any(windows, test, feature = "test-support"))]
+fn remaining(error: io::Error) -> io::Error {
+    io::Error::other(PossibleStage(format!(
+        "a temporary duplicate file may remain: {error}"
+    )))
+}
+
+#[cfg(feature = "test-support")]
+pub fn stage_cleanup_failure() -> io::Error {
+    remaining(io::ErrorKind::PermissionDenied.into())
+}
+
+#[derive(Debug)]
 struct InheritedAccess;
 
 impl std::fmt::Display for InheritedAccess {
@@ -108,6 +135,43 @@ fn dispatch<T>(
     }
 }
 
+#[cfg(any(windows, test))]
+fn require(ok: bool) -> io::Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::other("duplicate evidence changed"))
+    }
+}
+
+/// Keep the post-rename checks and flush result independent of evidence at
+/// the old name. Only an observed absence rules out a warning from that probe.
+#[cfg(any(windows, test))]
+fn after_rename<T>(
+    flushed: bool,
+    old: io::Result<Option<T>>,
+    published: bool,
+    verify: impl FnOnce() -> io::Result<()>,
+) -> CreateResult<bool> {
+    let absent = matches!(&old, Ok(None));
+    let location_unconfirmed = guarded(|| {
+        require(published && old?.is_none())?;
+        verify()
+    })
+    .err()
+    .map(|error| {
+        if absent {
+            error
+        } else {
+            io::Error::new(error.kind(), PossibleStage(error.to_string()))
+        }
+    });
+    CreateResult::Applied {
+        result: flushed && location_unconfirmed.is_none(),
+        location_unconfirmed,
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use super::*;
@@ -136,14 +200,6 @@ mod windows {
         len: u64,
         security: Vec<u8>,
         zone: Option<Vec<u8>>,
-    }
-
-    fn require(ok: bool) -> io::Result<()> {
-        if ok {
-            Ok(())
-        } else {
-            Err(io::Error::other("duplicate evidence changed"))
-        }
     }
 
     fn stamp(file: &File) -> io::Result<Stamp> {
@@ -188,10 +244,6 @@ mod windows {
         name: OsString,
         file: File,
         expected: Stamp,
-    }
-
-    fn remaining(error: io::Error) -> io::Error {
-        io::Error::other(format!("a temporary duplicate file may remain: {error}"))
     }
 
     impl Stage {
@@ -410,17 +462,11 @@ mod windows {
 
             // Neither a failed flush nor an uncertain binding undoes the rename.
             let flushed = guarded(|| flush_published(&stage.file)).is_ok();
-            let location_unconfirmed = guarded(|| {
-                require(published && old?.is_none())?;
+            after_rename(flushed, old, published, || {
                 require(occupant(parent, &self.name)? == Some(id))?;
                 require(stamp(&stage.file)? == stage.expected)?;
                 self.verify_source()
             })
-            .err();
-            CreateResult::Applied {
-                result: flushed && location_unconfirmed.is_none(),
-                location_unconfirmed,
-            }
         }
     }
 
@@ -674,7 +720,7 @@ mod windows {
                 assert!(!authorized);
                 assert!(matches!(
                     result,
-                    CreateResult::Refused(e) if e.to_string().contains("temporary duplicate file may remain")
+                    CreateResult::Refused(e) if stage_may_remain(&e)
                 ));
                 expected.insert("moved".into(), moved.expect("stage was moved"));
                 assert_eq!(entries(dir)?, expected);
@@ -1713,6 +1759,60 @@ mod tests {
 
     fn ok() -> io::Result<()> {
         Ok(())
+    }
+
+    #[test]
+    fn residue_is_typed_without_changing_the_cleanup_error() {
+        let error = remaining(io::Error::new(ErrorKind::PermissionDenied, "blocked"));
+        assert_eq!(error.kind(), ErrorKind::Other);
+        assert_eq!(
+            error.to_string(),
+            "a temporary duplicate file may remain: blocked"
+        );
+        assert!(stage_may_remain(&error));
+        assert!(!stage_may_remain(&io::Error::other(error.to_string())));
+    }
+
+    #[test]
+    fn old_name_probe_is_independent_of_flush_and_later_verification() {
+        for flushed in [false, true] {
+            for (old, possible, kind, message) in [
+                (Ok(None), false, ErrorKind::Other, "source changed"),
+                (
+                    Ok(Some(7)),
+                    true,
+                    ErrorKind::Other,
+                    "duplicate evidence changed",
+                ),
+                (
+                    Err(io::Error::new(ErrorKind::PermissionDenied, "blocked")),
+                    true,
+                    ErrorKind::PermissionDenied,
+                    "blocked",
+                ),
+            ] {
+                let applied = after_rename(flushed, old, true, || {
+                    Err(io::Error::other("source changed"))
+                });
+                let CreateResult::Applied {
+                    result: false,
+                    location_unconfirmed: Some(error),
+                } = applied
+                else {
+                    panic!("unconfirmed publication");
+                };
+                assert_eq!(stage_may_remain(&error), possible);
+                assert_eq!(error.kind(), kind);
+                assert_eq!(error.to_string(), message);
+            }
+        }
+        assert!(matches!(
+            after_rename(false, Ok(None::<u8>), true, ok),
+            CreateResult::Applied {
+                result: false,
+                location_unconfirmed: None
+            }
+        ));
     }
 
     #[test]

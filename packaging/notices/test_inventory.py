@@ -90,6 +90,41 @@ class InventoryTests(unittest.TestCase):
         match_archives(other, {"packages": rows[::-1]})
         self.assertEqual(report, other)
 
+    def test_notice_digest_must_be_unique_only_within_its_crate(self):
+        rows = self.archive_rows()
+        candidate = rows[0]["candidates"][0]
+        rows[1]["candidates"][0]["sha256"] = candidate["sha256"]
+        report = self.report()
+        match_archives(report, {"packages": rows})
+        self.assertEqual(report["gaps"], [])
+
+        rows[0]["candidates"].append(dict(candidate, path="private/COPYING"))
+        report = self.report()
+        match_archives(report, {"packages": rows})
+        evidence = {row["package_id"]: row["archive_evidence"] for row in report["registry_inputs"]}
+        self.assertEqual(report["gaps"], ["ambiguous notice digest"])
+        self.assertEqual(evidence[LIB], {"status": "ambiguous notice digest"})
+        self.assertEqual(evidence[OLD]["status"], "matched")
+        self.assertNotIn("private", json.dumps(report))
+
+    def test_notice_size_limit_includes_exactly_four_mib(self):
+        rows = self.archive_rows()
+        notice = dict(path="private/NOTICE", bytes=4 * 1024 * 1024, sha256="f" * 64)
+        rows[0]["candidates"].append(notice)
+        report = self.report()
+        match_archives(report, {"packages": rows})
+        self.assertEqual(report["gaps"], [])
+        current = next(r for r in report["registry_inputs"] if r["package_id"] == LIB)
+        self.assertEqual(current["archive_evidence"]["candidate_sha256"], ["d" * 64, "f" * 64])
+
+        notice["bytes"] += 1
+        report = self.report()
+        match_archives(report, {"packages": rows})
+        self.assertEqual(report["gaps"], ["notice size limit exceeded"])
+        current = next(r for r in report["registry_inputs"] if r["package_id"] == LIB)
+        self.assertEqual(current["archive_evidence"], {"status": "notice size limit exceeded"})
+        self.assertNotIn("private", json.dumps(report))
+
     def test_archive_gaps_do_not_erase_build_gaps(self):
         self.messages.pop(0)
         for changes, gap in [

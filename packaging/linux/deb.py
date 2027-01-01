@@ -2,6 +2,9 @@
 
 On the target builder, run stage.py --public first. Pass its ready directory,
 the independent release build SHA-256 and an approved maintainer contact.
+Optionally pass --reviewed-notices FILE NOTICE_SHA256 for this exact build.
+Use an independent review record for both digests. The UTF-8 notice text
+is installed as /usr/share/doc/pell/THIRD-PARTY-NOTICES.txt.
 Use a fresh destination under a private parent outside the staged input.
 Requires Cargo for the workspace version and dpkg-dev for dpkg-shlibdeps.
 Only destination/ready contains the completed DEB and adjacent SHA-256.
@@ -38,7 +41,7 @@ MimeType=text/plain;text/csv;text/tab-separated-values;
 """
 
 
-def checked_payload(ready, version, digest):
+def checked_payload(ready, version, digest, reviewed_notices=None):
     if not stat.S_ISDIR(ready.lstat().st_mode):
         raise ValueError("expected a real installer input directory")
     prefix = f"Pell-InstallerInput-{version}-linux-x64/"
@@ -53,6 +56,10 @@ def checked_payload(ready, version, digest):
         raise ValueError("executable differs from the build record")
     if stage.target(data, installer=True) != ("linux", "x64"):
         raise ValueError("expected a Linux amd64 executable")
+    if reviewed_notices is not None:
+        path, notice_digest = reviewed_notices
+        files[prefix + "usr/share/doc/pell/THIRD-PARTY-NOTICES.txt"] = stage.read_reviewed_notices(
+            data, (path, notice_digest, digest))
     del files["SHA256SUMS"]
     return {path[len(prefix):]: content for path, content in files.items()}
 
@@ -113,7 +120,7 @@ def package(control, payload):
     return output.getvalue()
 
 
-def author(ready, destination, digest, maintainer):
+def author(ready, destination, digest, maintainer, *, reviewed_notices=None):
     if not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("expected a lowercase build SHA-256")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .'-]* <[\w.+-]+@[\w.-]+\.[a-zA-Z]+>",
@@ -122,11 +129,12 @@ def author(ready, destination, digest, maintainer):
     if ready.resolve() in destination.resolve().parents:
         raise ValueError("keep output outside the installer input")
     version = stage.desktop_version()
-    payload = checked_payload(ready, version, digest)
+    payload = checked_payload(ready, version, digest, reviewed_notices)
     destination.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(dir=destination) as folder:
         depends = dependencies(Path(folder), payload[BINARY], maintainer)
-    if stage.desktop_version() != version or checked_payload(ready, version, digest) != payload:
+    if (stage.desktop_version() != version
+            or checked_payload(ready, version, digest, reviewed_notices) != payload):
         raise ValueError("installer input changed during dependency analysis")
     payload[DESKTOP] = ENTRY
     control = (
@@ -153,6 +161,8 @@ def main():
     parser.add_argument("ready", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--build-sha256", required=True)
+    parser.add_argument("--reviewed-notices", nargs=2, metavar=("FILE", "NOTICE_SHA256"),
+                        help="reviewed text up to 16 MiB and its lowercase SHA-256")
     parser.add_argument("--maintainer", required=True, metavar="'Name <email>'")
     args = parser.parse_args()
     try:
@@ -161,7 +171,8 @@ def main():
         release = platform.freedesktop_os_release()
         if (release["ID"], release.get("VERSION_ID")) != ("ubuntu", "24.04"):
             raise ValueError("requires Ubuntu 24.04 amd64")
-        print(author(args.ready, args.destination, args.build_sha256, args.maintainer))
+        print(author(args.ready, args.destination, args.build_sha256, args.maintainer,
+                     reviewed_notices=args.reviewed_notices))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

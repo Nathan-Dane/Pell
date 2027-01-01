@@ -103,16 +103,39 @@ The public layout is opt-in. Staging it does not authorize distribution.
 On Apple silicon, use a clean native arm64 release build from the exact
 reviewed commit. Record the commit, version, Cargo features, offline Metal
 shader provenance and input executable SHA-256. Check for private paths
-in the build before packaging.
+in the build before packaging. The executable must contain exactly one
+Mach-O `LC_BUILD_VERSION` command for macOS with a minimum deployment
+target from 11.0.0 through 12.0.0 inclusive. The app declares macOS 12.0
+as its minimum even when the executable targets an earlier version.
 
 ```sh
 python3 packaging/stage.py --public target/release/pell-desktop target/pell-preview
 ```
 
+To include reviewed third-party notices, use the following command instead.
+Set `NOTICE_FILE` to the path of a regular UTF-8 file of at most 16 MiB.
+Staging rejects symbolic links, blank text and embedded NUL characters.
+Check the text for completeness and private content. From an independent
+review record, set `NOTICE_SHA256` to the lowercase SHA-256 of the exact
+file bytes and `BUILD_SHA256` to that of the original executable before
+sealing. A mismatch stops staging before it creates the destination.
+
+```sh
+python3 packaging/stage.py --public \
+  --reviewed-notices "$NOTICE_FILE" "$NOTICE_SHA256" "$BUILD_SHA256" \
+  target/release/pell-desktop target/pell-preview
+```
+
 This mode accepts only a macOS arm64 executable on macOS. It creates
-`Pell-Preview-<version>-macos-arm64.zip` with a matching folder containing
-`Pell.app` and the license files. Both modes check the extracted app's
-`Info.plist` and ad hoc seal against the expected bundle identifier.
+`Pell-Preview-<version>-macos-arm64.zip` with a matching folder. Before
+sealing, staging copies `LICENSE`, `LICENSES/AGPL-3.0-only.txt` and
+`LICENSES/CC-BY-SA-4.0.txt` both beside `Pell.app` and under
+`Pell.app/Contents/Resources/` with the same relative paths. If supplied,
+the reviewed text appears in both locations as `THIRD-PARTY-NOTICES.txt`.
+Check that the copies match the original bytes after extraction.
+
+Both modes check the extracted app's `Info.plist` and ad hoc seal against
+the expected bundle identifier.
 The preview uses `io.github.nathan-dane.Pell`. It is ad hoc sealed without
 Developer ID signing or Apple notarization.
 

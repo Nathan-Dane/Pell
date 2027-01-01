@@ -330,6 +330,102 @@ impl Host {
         root.left(px(pane.start)).top(top).child(bar)
     }
 
+    pub(crate) fn grid_find_hit(
+        &self,
+        window: &Window,
+    ) -> Option<pell_design::placement::browser::Area> {
+        let scene = self.table.as_ref()?;
+        let (top, ..) = scene.desktop.as_ref()?;
+        let key = self.table_surface()?;
+        let grid = self.sessions.active()?.table(key.open)?;
+        let cell = super::selected(&grid)?;
+        let layout = scene.renderer.painted_layout(&grid, key)?;
+        let x = layout.column(cell.column)?;
+        let y = layout.row(cell.row)?;
+        Some(pell_design::placement::browser::Area {
+            left: self.document_pane(window).start + x.start,
+            top: top.as_f32() + y.start,
+            width: x.end - x.start,
+            height: y.end - y.start,
+        })
+    }
+
+    pub(crate) fn find_grid_busy(&self) -> bool {
+        self.table.as_ref().is_some_and(|scene| {
+            scene.cell.is_some()
+                || scene.moves.pending
+                || scene.moves.held.is_some()
+                || scene.structure.busy()
+                || scene.structure.press.is_some()
+        })
+    }
+
+    pub(crate) fn retire_grid_gestures(&mut self) {
+        if let Some(scene) = self.table.as_mut() {
+            scene.structure.clip = None;
+            scene.moves.cancel(&mut self.sessions);
+            scene.cancel_resize(&mut self.sessions);
+            scene.motion.reset();
+        }
+    }
+
+    #[cfg(feature = "native-checks")]
+    pub(crate) fn check_find_gestures(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        step: impl FnOnce(&mut Host, &mut Window, &mut Context<Host>),
+    ) {
+        use std::sync::Arc;
+        let actions = history(&self.sessions).expect("history");
+        let (frame, point) = {
+            let g = grid(&mut self.sessions).expect("mounted table");
+            assert_eq!(g.selected, Some((1, 2)));
+            let frame = Frame::new(&g, &actions);
+            let scene = self.table.as_ref().expect("scene");
+            let layout = scene.renderer.hit_layout(&g, frame.key).expect("painted");
+            let point = (
+                layout.gutter().end,
+                layout.heading().start - 8. * layout.zoom(),
+            );
+            (frame, point)
+        };
+        let down = MouseDownEvent {
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        };
+        assert!(self.perimeter_press(frame, point, &down, window, cx));
+        let scene = self.table.as_mut().expect("scene");
+        assert!(matches!(
+            scene.structure.press,
+            Some((_, structure::Edge::Column(0), _, _))
+        ));
+        // The completion path rechecks this weak ticket immediately before
+        // applying a paste. No native clipboard access is needed here.
+        let token = Arc::new(());
+        let paste = Arc::downgrade(&token);
+        scene.structure.clip = Some(token);
+        step(self, window, cx);
+        assert!(
+            frame.current(&self.sessions),
+            "same cell, generation and content"
+        );
+        assert!(paste.upgrade().is_none());
+        assert!(!self.perimeter_release(point, true, window, cx));
+        assert!(!self.table_holds_focus());
+        assert_eq!(
+            history(&self.sessions)
+                .expect("after")
+                .map(|a| a.activation.is_some()),
+            actions.map(|a| a.activation.is_some())
+        );
+        self.table
+            .as_mut()
+            .expect("scene")
+            .arm(&mut self.sessions, window, cx);
+    }
+
     pub(crate) fn desktop_grid(
         &mut self,
         p: Palette,
@@ -392,6 +488,9 @@ impl Host {
             || self.dialog.is_some()
             || self.file_lifecycle.review().is_some()
             || self.sheet_open();
+        let find = (!passive && !self.find_blocked() && !self.cell_composing(cx))
+            .then(|| self.tabs.table_find(&self.sessions, cx))
+            .flatten();
         let scene = self.table.as_mut()?;
         scene.reconcile_structure(&mut self.sessions, passive, window, cx);
         scene.motion.reduced = cx.reduce_motion() || pell_platform::reduced_motion();
@@ -483,7 +582,16 @@ impl Host {
                 passive,
                 movable,
             },
-            !passive && (self.grid_focus.is_focused(window) || scene.cell.is_some()),
+            super::Interaction {
+                exclusion: self.tabs.table_find_cover().map(|panel| Bounds {
+                    left: panel.left - left.as_f32(),
+                    top: panel.top - top.as_f32(),
+                    right: panel.right() - left.as_f32(),
+                    bottom: panel.bottom() - top.as_f32(),
+                }),
+                focused: !passive && (self.grid_focus.is_focused(window) || scene.cell.is_some()),
+                find,
+            },
             p,
             window,
             &self.local.layer,
@@ -737,6 +845,7 @@ impl Host {
             .h(px(height))
             .child(table)
             .child(pointer::listen(top, left, cx))
+            .capture_any_mouse_down(cx.listener(|host, _, _, _| host.interrupt_find()))
             .children(editor.map(|d| {
                 d.when(!armed && self.local.layer.enabled(), |d| {
                     d.child(super::paint::missing(&self.local.layer))
@@ -751,6 +860,7 @@ impl Host {
                 d.child(self.local.layer.end_base())
             })
             .capture_key_down(cx.listener(move |host, event, window, cx| {
+                host.interrupt_find();
                 // Never send grid shortcuts to the document while a live
                 // draft is regaining focus after a panel closes.
                 if host.grid_focus.is_focused(window)

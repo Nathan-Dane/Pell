@@ -14,6 +14,7 @@ Read [AGENTS.md](../AGENTS.md) for workflow rules and
 | A listed file that is refused, or one that reads the wrong bytes | [Read a listed file](#read-a-listed-file) |
 | A listed file matched to the wrong open item, or to none | [Match a listed file to an open item](#match-a-listed-file-to-an-open-item) |
 | Lost folder rows, focus or filter matches, or a folder that never loads | [Browse a folder tree](#browse-a-folder-tree) |
+| Find shortcuts, counts, selection or obscured hits | [Current-document Find](#current-document-find) |
 | Wrong caret, composition, selection or pasted text | [Input and clipboard](#input-and-clipboard) |
 | Undo, stale commands, corrupted chunks or retained memory | [Edits and history](#edits-and-history) |
 | Missed draft edits or stalled checkpoints | [Capture a draft](#capture-a-draft) |
@@ -461,6 +462,31 @@ real folders, links, a replaced root and shared names in deep listings. Run
 places, limits, filtering, keyboard movement and the file behind a real row. Run
 `cargo test --locked -p pell-views --lib browser` for a very deep tree on a small
 stack and for a filter cancelled partway.
+
+## Current-document Find
+
+1. Trace **More** and **All actions** from [offers](../crates/views/src/commands.rs)
+   and [availability](../crates/views/src/commands/find.rs) to
+   [desktop actions](../crates/ui/src/desktop.rs). Check
+   `cargo test --locked -p pell-views --lib commands` and
+   `cargo test --locked -p pell-views --test shared_commands menu_history_uses_the_edit_definitions`.
+2. Follow [root key capture](../crates/ui/src/lib.rs) past launch suppression
+   into [Find](../crates/ui/src/desktop/find.rs). Check query composition,
+   mount identity, cancellation and the live selection before a jump.
+   [Input and clipboard](#input-and-clipboard) covers the matcher, Views
+   and the Read grant. Check the [host cases](../crates/ui/src/desktop/find/tests.rs)
+   with `cargo test --locked -p pell-ui --lib desktop::find`.
+3. Compare the [row](../crates/ui/src/desktop/find/row.rs) and its polite
+   status with [placement](../crates/design/src/placement/find.rs). Follow
+   the exclusion through [Source](../crates/ui/src/editor/layout.rs) or
+   [Table](../crates/ui/src/content/table.rs). Check
+   `cargo test --locked -p pell-design --lib placement::find`.
+4. Trace draft acceptance and Save priority in
+   [cell editing](../crates/ui/src/content/table/controls/edit.rs), index
+   failure in [history](../crates/ui/src/content/table/controls/history.rs)
+   and gesture cancellation in [controls](../crates/ui/src/content/table/controls.rs).
+   Run `cargo test --locked -p pell-ui --lib content::table::controls` and
+   the [native checks](../CONTRIBUTING.md#check-desktop-find).
 
 ## Input and clipboard
 

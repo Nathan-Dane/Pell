@@ -13,6 +13,8 @@ use crate::{
     window::{Screen, WindowSessions},
 };
 
+pub mod find;
+
 pub use crate::en::{LOADING, UNAVAILABLE};
 
 /// Where a command normally appears before the header folds.
@@ -39,6 +41,7 @@ pub enum Command {
     File(FileCommand),
     Control((&'static str, usize), Intent, Option<SurfaceKey>),
     Table(SurfaceKey, TableTool),
+    Find(SurfaceKey),
     FileDetails,
     Close,
     Recent,
@@ -55,6 +58,7 @@ impl Command {
             Self::Control(_, intent, _) => intent.history().map(|command| command.definition()),
             Self::File(_)
             | Self::Table(..)
+            | Self::Find(_)
             | Self::FileDetails
             | Self::Close
             | Self::Recent
@@ -187,6 +191,9 @@ pub fn offers(screen: &Screen, pending: Pending, open: OpenId) -> Vec<(Home, Too
     }
     list.push((Home::Window, Tool::OpenTabs, Command::OpenTabs));
     list.push((Home::Window, Tool::UnsavedTabs, Command::UnsavedTabs));
+    if let Some(target) = find::target(screen, open) {
+        list.push((Home::More, Tool::Find, Command::Find(target)));
+    }
     if let Screen::Example(p) = screen {
         if p.source_capture().is_some() {
             list.push((Home::More, Tool::Outline, Command::Overview));
@@ -256,6 +263,7 @@ mod tests {
             (File, Tool::CloseTab),
             (Window, Tool::OpenTabs),
             (Window, Tool::UnsavedTabs),
+            (More, Tool::Find),
             (More, Tool::Outline),
             (Window, Tool::DocumentDetails),
             (More, Tool::Settings),
@@ -526,6 +534,7 @@ mod tests {
                 (More, Tool::ViewTable),
                 (Window, Tool::OpenTabs),
                 (Window, Tool::UnsavedTabs),
+                (More, Tool::Find),
                 (More, Tool::Outline),
                 (Window, Tool::DocumentDetails),
                 (More, Tool::Settings),
@@ -564,6 +573,9 @@ mod tests {
         let grid = screen.table(open).expect("table");
         let key = grid.surface_key();
         let list = offers(screen, Pending::Nothing, open);
+        assert!(list.iter().any(|entry| matches!(entry,
+            (More, Tool::Find, Command::Find(target)) if *target == key
+        )));
         let tools: Vec<_> = list
             .iter()
             .filter_map(|(home, tool, command)| {

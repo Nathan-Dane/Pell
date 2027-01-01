@@ -468,7 +468,7 @@ impl Layout {
         self.bounds == bounds && self.insets == insets && self.offset == offset
     }
 
-    fn for_editor(
+    pub(super) fn for_editor(
         input: &SourceCapture,
         bounds: Bounds<Pixels>,
         editor: &Editor,
@@ -494,6 +494,37 @@ impl Layout {
             caret,
             layout.height,
         );
+        if let Some(cover) = editor.find_cover
+            && editor.track_caret
+            && !input.is_marked()
+        {
+            // Search matches are single-line. Respect both ends, including
+            // reversed visual order, without changing ordinary text insets.
+            let range = input.selected();
+            let start = layout.reveal_position(range.start);
+            let end = layout.reveal_position(range.end);
+            let left = start.x.min(end.x);
+            let right = start.x.max(end.x).max(left + px(2.));
+            let pane = layout.content_bounds();
+            if right - left <= pane.size.width - px(2. * CLEAR) {
+                let shift = (left - pane.left() - px(CLEAR)).min(px(0.))
+                    + (right - pane.right() + px(CLEAR)).max(px(0.));
+                layout.offset.x = (layout.offset.x + shift).clamp(px(0.), layout.maximum.x);
+            }
+            let visible = layout.visible_rects(range).next();
+            if let Some(hit) = visible
+                && hit.left() < px(cover.right())
+                && hit.right() > px(cover.left)
+                && hit.bottom() > px(cover.top)
+                && hit.top() < px(cover.bottom())
+            {
+                let delta = px(cover.bottom() + CLEAR) - hit.top();
+                if delta <= layout.offset.y && hit.bottom() + delta <= pane.bottom() - insets.below
+                {
+                    layout.offset.y -= delta;
+                }
+            }
+        }
         layout
     }
 

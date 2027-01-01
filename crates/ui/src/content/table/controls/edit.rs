@@ -23,15 +23,16 @@ pub(super) enum Landing {
     Added,
     Rectangle(Cell, Cell),
     Save(FileCommand, FileScope),
+    Find,
     Stay,
     Select(Option<Cell>),
     Append(usize),
 }
 
 impl Landing {
-    fn request_save(&mut self, save: Self) {
+    fn request_landing(&mut self, landing: Self) {
         if !matches!(self, Self::Save(..)) {
-            *self = save;
+            *self = landing;
         }
     }
 }
@@ -244,6 +245,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.interrupt_find();
         if self.sessions.table_edit_authority(key).is_err() {
             return;
         }
@@ -290,6 +292,13 @@ impl Host {
                             if host.file_scope() == scope && !host.table_blocked() {
                                 host.run_file(host.file_target(), command, window, cx);
                             }
+                        } else if matches!(next, Landing::Find) {
+                            // Even an accepted no-op must leave the cell unarmed.
+                            if host.sessions.active_id() == Some(key.open)
+                                && host.grid_focus.is_focused(window)
+                            {
+                                host.focus_find(window, cx);
+                            }
                         } else if changed {
                             host.rebuild.retained = retained;
                             host.rebuild.after_edit = host.table_surface().map(|k| (k, next));
@@ -299,7 +308,10 @@ impl Host {
                         && host.grid_focus.is_focused(window)
                         && host.sessions.table_edit_authority(edit.key).is_ok()
                     {
-                        window.focus(&edit.input.read(cx).focus().clone(), cx);
+                        let focus = edit.input.read(cx).focus().clone();
+                        if !matches!(next, Landing::Find) || !host.find_blocked() {
+                            window.focus(&focus, cx);
+                        }
                     }
                 }
                 host.rebuild.wake();
@@ -368,7 +380,7 @@ impl Host {
             ) {
                 SaveRoute::Ready => {}
                 SaveRoute::Queue(landing) => {
-                    landing.request_save(save);
+                    landing.request_landing(save);
                     return true;
                 }
                 SaveRoute::Busy => {
@@ -397,6 +409,43 @@ impl Host {
             .as_ref()
             .and_then(|scene| scene.cell.as_ref())
             .is_some_and(|cell| cell.input.read(cx).composing())
+    }
+
+    pub(crate) fn find_cell_active(&self) -> bool {
+        self.table
+            .as_ref()
+            .is_some_and(|scene| scene.cell.is_some())
+    }
+
+    pub(crate) fn commit_for_find(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(scene) = self.table.as_mut()
+            && let Some(next) = scene.settling.as_mut()
+        {
+            if scene.cell.is_some() {
+                next.request_landing(Landing::Find);
+            }
+            return true;
+        }
+        self.finish_cell(Landing::Find, window, cx)
+    }
+
+    pub(crate) fn settle_find_step(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(scene) = &mut self.table else {
+            return false;
+        };
+        if scene.settling.is_some() {
+            return true;
+        }
+        if scene.cell.is_none() {
+            return false;
+        }
+        // An invisible armed client is not an edit. A real draft consumes
+        // the command, even when its submitted value is unchanged.
+        let armed = scene
+            .cell
+            .as_ref()
+            .is_some_and(|c| c.input.read(cx).armed());
+        self.finish_cell(Landing::Stay, window, cx) || !armed
     }
 
     // Only retire modified input after the original checked edit succeeds.
@@ -656,9 +705,18 @@ fn save_never_runs_ahead_of_a_row_move_or_clipboard_exchange() {
 
 #[test]
 fn pending_cell_save_supersedes_travel_once() {
-    for mut next in [Landing::Select(Some((2, 1))), Landing::Stay, Landing::Added] {
-        next.request_save(Landing::Save(FileCommand::Save, FileScope::Background));
-        next.request_save(Landing::Save(FileCommand::SaveAs, FileScope::Background));
+    for mut next in [
+        Landing::Select(Some((2, 1))),
+        Landing::Stay,
+        Landing::Added,
+        Landing::Find,
+    ] {
+        let SaveRoute::Queue(pending) = save_route(true, false, Some(&mut next)) else {
+            panic!("queue Save behind the active edit");
+        };
+        pending.request_landing(Landing::Save(FileCommand::Save, FileScope::Background));
+        next.request_landing(Landing::Find);
+        next.request_landing(Landing::Save(FileCommand::SaveAs, FileScope::Background));
         assert!(matches!(
             next,
             Landing::Save(FileCommand::Save, FileScope::Background)

@@ -16,7 +16,7 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 [History](#document-history-and-lifetime) · [Files](#file-operations) ·
 [Folders](#folder-browsing) ·
 [Native UI](#native-presentation) · [Gallery workspace](#gallery-workspace) ·
-[Clipboard](#plain-text-clipboard) ·
+[Find](#current-document-find) · [Clipboard](#plain-text-clipboard) ·
 [Formats](#extend-a-format) · [Table styles](#table-commands-and-styles) ·
 [Checks](#pull-request-gates)
 
@@ -764,6 +764,28 @@ it does not refuse the result. The new listing's own delivery asks for another m
 Refresh also lists folders that only the filter holds open. Clearing the filter
 restores the expansion. Matching does not normalize Unicode, so a decomposed name can
 miss composed text.
+
+## Current-document Find
+
+[Views](../crates/views/src/presentation/find.rs) owns matching requests,
+the selection origin, the one-shot automatic step and navigation through
+completed hits. [Window sessions](../crates/views/src/window/find.rs) bind
+each request to a tab and its current content, surface and table index.
+A held table uses its file generation. Search and stepping are Read
+operations. Reveal is a View operation that checks the coordinates and
+changes selection without editing bytes. The [MCP grant](#read-only-find)
+exposes only the Read operations.
+
+The [desktop host](../crates/ui/src/desktop/find.rs) owns one query per
+window. It keeps one worker and only the newest waiting request, even
+across a close and reopen of the row. A new mount invalidates old results
+even on return to the same tab. Only a fresh query can move the selection
+automatically. Interacting with the document cancels that jump. Native cell
+drafts, input methods, held gestures and focus must be settled or checked
+before reveal. The host shares validated results with the painters.
+[Design](../crates/design/src/placement/find.rs) places the row using
+measured text. The editor and grid keep the entire overlay clear of the
+selected hit without changing the document's layout.
 
 ## Native presentation
 

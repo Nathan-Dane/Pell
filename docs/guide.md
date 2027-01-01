@@ -553,6 +553,44 @@ again, close the tab and open the file.
 Size counts committed text. It can differ from the file on disk while you
 have unsaved edits or after another program changes the file.
 
+## Find in the current document
+
+Choose **Find** from **More** or **All actions** in Source or Table. Press
+⌘F on macOS or Ctrl+F on Windows and Linux to open the row or select the
+query again. Type to highlight matches and select the first one from your
+starting position. An empty query clears the highlights. A miss leaves your
+selection in place.
+
+| Move | In the query | From the query or document on macOS | On Windows and Linux |
+| --- | --- | --- | --- |
+| Next match | Enter | ⌘G | F3 |
+| Previous match | Shift+Enter | Shift+⌘G | Shift+F3 |
+
+Both directions wrap. Press Escape in the query or choose **Close Find** to
+return to the document at the selection. You can edit while Find stays open.
+Switching tabs keeps the query and searches the new tab. Edits and view
+changes refresh the count without moving your selection. Closing the last
+tab closes Find. Find leaves document bytes and Undo alone. If you have an
+unfinished cell edit, Pell must accept it before opening Find. The edit has
+its own Undo step. Finish composing text before using Find shortcuts.
+
+**Source** counts literal matches. **Table** counts matching cells in display
+order, including read-only tables. A cell counts once even if the text occurs
+several times or lies beyond the visible preview. Search uses the cell value,
+so search for `say "hi"` to match a cell stored as `"say ""hi"""`. Matches
+cannot cross cell boundaries. The heading row counts once. Generated labels,
+totals and rows hidden by a filter are skipped. The count shows how many
+rows the filter hides. A partial index limits the search to indexed records.
+
+The query takes one line of up to 1,024 UTF-8 bytes, with no tabs or other
+control characters. Find uses simple Unicode case folding. **Filter rows**
+lowercases text, so the two can differ for some characters. Find does not
+normalize text, so a single `é` differs from `e` followed by a combining
+accent, and `ss` does not match `ß`. A match may cover part of a displayed
+character. Find has no regular expressions, whole-word option, replacement
+or cross-file results. Paged read-only text and byte views, including files
+over 128 KiB or with unsafe bytes, omit Find. The shortcut explains why.
+
 ## Edit, select and count
 
 Undo reverses an edit. Redo restores it until you make a different edit.
@@ -751,7 +789,9 @@ spaces or tabs is read as a count of each, because speech would skip it.
 The separate gallery app's workspace scene uses built-in documents and simulated
 operations. Desktop opens real files and has its own Files sidebar and
 [Document overview](#jump-to-a-heading). Spaces, the Git panel, draft recovery,
-text Find and the heading ruler described here are gallery samples.
+cross-file Find results and the heading ruler described here are gallery
+samples. Desktop [Find](#find-in-the-current-document) searches the active
+document only.
 
 Choose **Many documents** to explore the workspace. **Switch space** offers
 **No space**, **Coastal survey** and **Winter journal**, including through

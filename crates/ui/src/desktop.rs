@@ -40,6 +40,9 @@ use std::{
 use tab_list::Section;
 
 mod details;
+mod find;
+#[cfg(feature = "native-checks")]
+pub(super) use find::{find_grid_input, find_source_input};
 mod outline;
 mod overview;
 mod reorder;
@@ -94,6 +97,7 @@ pub(super) struct Tabs {
     focus: HashMap<OpenId, FocusHandle>,
     gesture: reorder::Gesture,
     scans: outline::Scans,
+    find: find::State,
     /// Where the last moved tab went, for screen readers.
     moved: Option<gpui::SharedString>,
     #[cfg(target_os = "macos")]
@@ -199,6 +203,8 @@ impl Host {
         }
         self.file_failure = None;
         self.file_notice.mounted(&self.sessions, reason);
+        self.tabs.find.rescan(&self.sessions);
+        self.drive_find(window, cx);
         self.remember_current();
         self.recheck_file(cx);
         self.focus_screen(window, cx);
@@ -350,6 +356,7 @@ impl Host {
         self.end_input(window, cx);
         match self.sessions.finish_close() {
             CloseStep::Window => {
+                self.tabs.find.close_window();
                 self.drafts = None;
                 pell_platform::close(window);
             }
@@ -744,6 +751,7 @@ fn same_commands<F>(rows: &[MenuRow<F>], next: &[(Tool, Action)]) -> bool {
         && rows.iter().zip(next).all(|(row, (tool, action))| {
             row.entry == Entry::Tool(*tool)
                 && match (&row.action, action) {
+                    (Action::Find(old), Action::Find(new)) => old == new,
                     (Action::Table(old, _), Action::Table(new, _)) => old == new,
                     (Action::Control(_, _, old), Action::Control(_, _, new)) => old == new,
                     _ => true,
@@ -779,6 +787,7 @@ enum Action {
         pell_views::surface::SurfaceKey,
         pell_views::presentation::table_tools::TableTool,
     ),
+    Find(pell_views::surface::SurfaceKey),
     Page(Page),
     Settings,
     Command(FileCommand),
@@ -793,6 +802,7 @@ enum Action {
 impl From<Command> for Action {
     fn from(command: Command) -> Self {
         match command {
+            Command::Find(key) => Self::Find(key),
             Command::Table(key, tool) => Self::Table(key, tool),
             Command::File(file) => Self::Command(file),
             Command::Control(id, intent, key) => Self::Control(id, intent, key),
@@ -811,6 +821,13 @@ impl From<Command> for Action {
 impl Action {
     fn allowed(&self, sessions: &WindowSessions) -> bool {
         match self {
+            Self::Find(key) => {
+                sessions.active_id() == Some(key.open)
+                    && sessions
+                        .active()
+                        .and_then(|s| pell_views::commands::find::target(s, key.open))
+                        == Some(*key)
+            }
             Self::Control(_, intent, key) => sessions.allows_command_control(*intent, *key),
             _ => true,
         }
@@ -938,7 +955,11 @@ impl Host {
     ) -> Stateful<Div> {
         let epoch = self.tabs.epoch;
         let tab_close = slot == CLOSE_TAB && matches!(action, Action::Close);
-        let face = if tab_close || matches!(action, Action::Settings | Action::Page(Page::More)) {
+        let face = if tab_close
+            || matches!(
+                action,
+                Action::Settings | Action::Find(_) | Action::Page(Page::More)
+            ) {
             let host = cx.weak_entity();
             let accessible = action.clone();
             face.on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
@@ -1029,6 +1050,19 @@ impl Host {
     }
 
     fn activate_desktop(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, Action::Find(_)) {
+            if self.tabs.menu.is_some()
+                && action.allowed(&self.sessions)
+                && !self.find_unavailable()
+            {
+                self.hide_desktop_menu(window, cx);
+                self.panel = None;
+                self.file_lifecycle.dismiss();
+                self.open_find(window, cx);
+                cx.notify();
+            }
+            return;
+        }
         if matches!(action, Action::Close) {
             if self.checking_close(cx) {
                 return;
@@ -1126,7 +1160,10 @@ impl Host {
             self.tabs.header.as_ref(),
             self.settings_available(),
         )?;
-        rows.retain(|(_, action)| action.allowed(&self.sessions));
+        rows.retain(|(_, action)| {
+            action.allowed(&self.sessions)
+                && (!matches!(action, Action::Find(_)) || !self.find_unavailable())
+        });
         Some(rows)
     }
 
@@ -1542,6 +1579,7 @@ impl Host {
                     };
                     let label: gpui::SharedString = entry.label().to_owned().into();
                     let shortcut = match action {
+                        Action::Find(_) => Some(pell_views::commands::find::SHORTCUT),
                         Action::Settings => {
                             Some(pell_views::preferences::labels::SETTINGS_SHORTCUT)
                         }
@@ -3331,6 +3369,7 @@ mod tests {
         assert_eq!(
             more(&screen, true, true),
             [
+                Tool::Find.label(),
                 text::DOCUMENT_OVERVIEW,
                 Tool::Settings.label(),
                 text::ALL_ACTIONS
@@ -3342,6 +3381,7 @@ mod tests {
                 text::SAVE,
                 text::DETAILS,
                 text::CLOSE_TAB,
+                Tool::Find.label(),
                 text::DOCUMENT_OVERVIEW,
                 Tool::Settings.label(),
                 text::ALL_ACTIONS,
@@ -3403,9 +3443,10 @@ mod tests {
     #[test]
     fn an_open_menu_follows_changes_in_both_directions_and_keeps_focus_targets() {
         let screen = untitled();
-        let wide = || more_actions(&screen, Pending::Nothing, true, true);
-        let narrow = || more_actions(&screen, Pending::Nothing, false, false);
-        let saving = || more_actions(&screen, Pending::Save, false, false);
+        let open = OpenId::new();
+        let wide = || super::more_actions(&screen, Pending::Nothing, true, true, open);
+        let narrow = || super::more_actions(&screen, Pending::Nothing, false, false, open);
+        let saving = || super::more_actions(&screen, Pending::Save, false, false, open);
         let steps = [narrow(), saving(), narrow(), wide()];
 
         let mut slot = 0;
@@ -3415,6 +3456,13 @@ mod tests {
         };
         let mut rows = carry_rows(Vec::new(), wide(), &mut fresh);
         assert!(same_commands(&rows, &wide()));
+        let mut other = wide();
+        let target = other.iter_mut().find_map(|(_, action)| match action {
+            Action::Find(key) => Some(key),
+            _ => None,
+        });
+        target.expect("Find in wide menu").open = OpenId::new();
+        assert!(!same_commands(&rows, &other));
         let slot_of = |rows: &[MenuRow<i32>], tool| {
             let row = rows.iter().find(|row| row.entry == Entry::Tool(tool));
             row.map(|row| row.focus)

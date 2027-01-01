@@ -589,6 +589,7 @@ fn menu_history_uses_the_edit_definitions() {
             Tool::CloseTab,
             Tool::OpenTabs,
             Tool::UnsavedTabs,
+            Tool::Find,
             Tool::Outline,
             Tool::DocumentDetails,
             Tool::Settings,

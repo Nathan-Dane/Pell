@@ -99,6 +99,8 @@ impl std::ops::Deref for Palette {
 pub fn native_check(name: &str) {
     type Check = fn(&'static str);
     let checks: &[(&'static str, Check)] = &[
+        ("find_grid_input", desktop::find_grid_input),
+        ("find_source_input", desktop::find_source_input),
         #[cfg(target_os = "macos")]
         ("edited_quit_keeps_note", desktop::edited_quit_keeps_note),
         (
@@ -295,11 +297,14 @@ fn build_host_with_drafts(
         cx.on_focus_lost(window, Host::restore_focus).detach();
         if scene == Some(GalleryScene::Table) || files.is_some() {
             cx.on_blur(&grid_focus, window, Host::grid_blurred).detach();
+            cx.on_focus(&grid_focus, window, |host, _, _| host.interrupt_find())
+                .detach();
             cx.observe_window_bounds(window, |host, _, cx| host.cancel_table_move(cx))
                 .detach();
         }
         cx.observe_window_activation(window, |host, window, cx| {
             if !window.is_window_active() {
+                host.interrupt_find();
                 host.sidebar.deactivate_files();
                 #[cfg(target_os = "macos")]
                 host.tabs.record_move(None);
@@ -1195,7 +1200,9 @@ impl Render for Host {
                     // the text handler, independently of the default action.
                     window.prevent_default();
                     cx.stop_propagation();
+                    return;
                 }
+                host.desktop_find_key(event, window, cx);
             }))
             .capture_key_up(cx.listener(|host, event: &gpui::KeyUpEvent, window, cx| {
                 host.launch_keys.release(&event.keystroke.key);
@@ -1226,6 +1233,7 @@ impl Render for Host {
                             .values()
                             .any(|button| button.is_focused(window))
                         || host.tab_focused(window)
+                        || host.find_button_focused(window)
                         || host.tab_row_focused(window))
                 {
                     cx.stop_propagation();
@@ -1312,6 +1320,8 @@ impl Host {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Stateful<Div>, Palette) {
         let p = self.apply_appearance(window);
         self.prepare_table(window, cx);
+        self.sync_find(window, cx);
+        let find = self.prepare_find(window, cx);
         if self.table_gallery {
             return (self.gallery_table(p, window, cx), p);
         }
@@ -1338,6 +1348,7 @@ impl Host {
             };
             return (body, p);
         };
+        let body = body.children(self.find_row(find, p, window, cx));
         // Decisions keep the header, and with it the title.
         let body = if self.files.is_some() {
             let body = self.sidebar_backdrop(body, cx);

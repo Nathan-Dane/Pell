@@ -175,6 +175,13 @@ impl ShowOffer {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ShowFocus {
+    Follow,
+    Suspended,
+    Lost,
+}
+
 /// Finding the document in front in the tree. The browser owns the walk. This
 /// ties it to that document and to the focus, and holds what the line says.
 struct Showing {
@@ -531,6 +538,35 @@ impl Sidebar {
     fn admits(&self, epoch: u64, slot: Option<usize>) -> bool {
         let item = slot.is_some_and(|slot| slot >= FIRST_ITEM);
         self.epoch == epoch && self.popup.is_some() == item
+    }
+
+    /// Mouse-down moves focus before the click mounts the menu. A render
+    /// or a listing in that gap must neither retire Show nor take focus back.
+    fn show_focus(
+        &self,
+        press: Option<modal::Target>,
+        sort_focused: bool,
+        owner_focused: bool,
+    ) -> ShowFocus {
+        if self.popup.is_some() {
+            return if owner_focused {
+                ShowFocus::Suspended
+            } else {
+                ShowFocus::Lost
+            };
+        }
+        if sort_focused || matches!(press, Some(modal::Target::Sidebar(_, SORT))) {
+            return if sort_focused && press == Some(modal::Target::Sidebar(self.epoch, SORT)) {
+                ShowFocus::Suspended
+            } else {
+                ShowFocus::Lost
+            };
+        }
+        if owner_focused {
+            ShowFocus::Follow
+        } else {
+            ShowFocus::Lost
+        }
     }
 
     fn change(&mut self, change: impl FnOnce(&mut Self)) -> bool {
@@ -1024,12 +1060,15 @@ impl Host {
     /// Take what the browser found: focus the row once, or say what is in the
     /// way and focus the action that would allow it.
     fn follow_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sidebar_menu_open() {
-            return;
-        }
+        let focus = self.show_focus(window);
         let Some(showing) = &mut self.sidebar.showing else {
             return;
         };
+        match focus {
+            ShowFocus::Suspended => return,
+            ShowFocus::Lost => return self.cancel_show(window, cx),
+            ShowFocus::Follow => {}
+        }
         let browser = self.sessions.browser();
         if let ShowState::Listed(row) = *browser.show_state() {
             self.cancel_show(window, cx);
@@ -1132,19 +1171,27 @@ impl Host {
         })
     }
 
+    fn show_focus(&self, window: &Window) -> ShowFocus {
+        let Some(showing) = &self.sidebar.showing else {
+            return ShowFocus::Lost;
+        };
+        let owner_focused = if let Some(popup) = &self.sidebar.popup {
+            (0..popup.count()).any(|item| self.sidebar_control_focused(FIRST_ITEM + item, window))
+        } else if showing.asks() {
+            self.sidebar_control_focused(LINE, window)
+        } else {
+            self.tree_focus()
+                .is_some_and(|tree| tree.is_focused(window))
+        };
+        self.sidebar.show_focus(
+            self.modal_press.map(|press| press.target()),
+            self.sidebar_control_focused(SORT, window),
+            owner_focused,
+        )
+    }
+
     fn settle_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.sidebar.showing.as_ref().is_some_and(|showing| {
-            if self.sidebar_menu_open() {
-                return self.sidebar_focused(window, cx);
-            }
-            if showing.asks() {
-                self.sidebar_control_focused(LINE, window)
-            } else {
-                self.tree_focus()
-                    .is_some_and(|tree| tree.is_focused(window))
-            }
-        });
-        if !focused
+        if self.show_focus(window) == ShowFocus::Lost
             || !self.show_still_current(window, cx)
             || *self.sessions.browser().show_state() == ShowState::Idle
         {
@@ -2374,6 +2421,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_current_focused_sort_press_can_suspend_show_before_mount() {
+        let mut sidebar = wide();
+        sidebar.show();
+        let epoch = sidebar.epoch();
+        let press = Some(modal::Target::Sidebar(epoch, SORT));
+        assert_eq!(sidebar.show_focus(None, false, true), ShowFocus::Follow);
+        assert_eq!(sidebar.show_focus(press, true, false), ShowFocus::Suspended);
+        // Release outside the button clears the press even if Sort keeps focus.
+        assert_eq!(sidebar.show_focus(None, true, false), ShowFocus::Lost);
+        assert_eq!(sidebar.show_focus(press, false, false), ShowFocus::Lost);
+        assert_eq!(sidebar.show_focus(press, false, true), ShowFocus::Lost);
+        let other = Some(modal::Target::Sidebar(epoch, BROWSE));
+        assert_eq!(sidebar.show_focus(other, true, false), ShowFocus::Lost);
+        sidebar.close();
+        sidebar.show();
+        assert_eq!(sidebar.show_focus(press, true, false), ShowFocus::Lost);
+        assert_eq!(sidebar.show_focus(None, false, false), ShowFocus::Lost);
+    }
+
+    #[test]
     fn refresh_keeps_show_and_only_a_report_has_a_time_limit() -> io::Result<()> {
         let folder = std::env::temp_dir()
             .canonicalize()?
@@ -2409,10 +2476,27 @@ mod tests {
         assert!(request.say(line(&browser)).is_none(), "no time limit");
         assert!(request.asks() && !request.reports());
         let asked = browser.show_state().clone();
+        let prompt = request.line.clone();
+        let mut sidebar = wide();
+        sidebar.show();
+        let press = Some(modal::Target::Sidebar(sidebar.epoch(), SORT));
+        browser.refresh();
+        let reply = browser.next_work().expect("intervening listing").run();
+        // Render after mouse-down, then delivery before the click. Neither
+        // should retire the prompt or give the line back its focus.
+        assert_eq!(sidebar.show_focus(press, true, false), ShowFocus::Suspended);
+        assert!(browser.deliver(reply));
+        assert_eq!(sidebar.show_focus(press, true, false), ShowFocus::Suspended);
+        sidebar.show_popup(popup::Popup::at_origin());
+        assert_eq!(sidebar.show_focus(None, false, true), ShowFocus::Suspended);
+        assert_eq!(sidebar.show_focus(None, false, false), ShowFocus::Lost);
         checked_refresh(&mut browser);
+        sidebar.retire_popup();
         assert!(request.resume_after_refresh(&mut browser));
         deliver_all(&mut browser);
         assert_eq!(*browser.show_state(), asked);
+        assert_eq!(request.line, prompt);
+        assert_eq!(line(&browser), prompt);
         browser.set_filter("");
         deliver_all(&mut browser);
 

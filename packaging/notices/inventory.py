@@ -33,6 +33,8 @@ import sys
 import tomllib
 from pathlib import Path, PurePosixPath
 
+from archives import MAX_NOTICE
+
 
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 DESKTOP = "pell-desktop"
@@ -290,6 +292,11 @@ def match_archives(report, archives):
                     or row["declared_license"] != archive["metadata"]["license"]
                     or row["license_file_declared"] != (declared is not None)):
                 problem = "incomplete archive notices"
+            # notice_bytes selects by digest within one pinned crate.
+            elif len(set(hashes)) != len(hashes):
+                problem = "ambiguous notice digest"
+            elif any(item["bytes"] > MAX_NOTICE for item in candidates):
+                problem = "notice size limit exceeded"
             else:
                 row["archive_evidence"] = {"status": "matched", "candidate_sha256": sorted(hashes)}
                 continue

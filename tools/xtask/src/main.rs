@@ -48,7 +48,10 @@ fn allowed(name: &str, adapters: &HashSet<String>) -> Option<&'static str> {
         "actions" => "contracts document storage settings",
         "layout" => "settings",
         "ui" => "design platform views",
-        "views" => "navigation actions format-core format-tabular runtime",
+        "views" => "navigation actions format-core format-tabular runtime intents",
+        "intents" => "",
+        "interface" => "intents design",
+        "host" | "trace-renderer" => "interface",
         "runtime" => "contracts",
         "mcp" => "actions contracts",
         "desktop" => "actions ui views format-core",
@@ -62,7 +65,10 @@ fn allowed(name: &str, adapters: &HashSet<String>) -> Option<&'static str> {
 fn check_edge(owner: &str, dependency: &str, adapters: &HashSet<String>) -> Result<()> {
     let rules = allowed(owner, adapters).ok_or_else(|| format!("unclassified package {owner}"))?;
     // Include platform-specific and external crates in the command boundary.
-    if owner == "contracts" || (owner == "runtime" && dependency != "pell-contracts") {
+    if matches!(owner, "contracts" | "intents")
+        || (matches!(owner, "runtime" | "interface" | "host" | "trace-renderer")
+            && !dependency.starts_with("pell-"))
+    {
         return Err(format!("forbidden dependency: {owner} -> {dependency}").into());
     }
     if let Some(target) = dependency.strip_prefix("pell-") {
@@ -110,7 +116,11 @@ fn check_dependencies(
     {
         let target = dep["name"].as_str().ok_or("missing dependency name")?;
         // Exercise the real window port in MCP integration tests only.
-        if !(owner == "mcp" && target == "pell-views" && dep["kind"] == "dev") {
+        let fixture = matches!(
+            (owner, target),
+            ("mcp", "pell-views") | ("host", "pell-trace-renderer")
+        );
+        if !(fixture && dep["kind"] == "dev") {
             check_edge(owner, target, adapters)?;
         }
         if matches!(target, "pell-actions" | "pell-views")
@@ -519,6 +529,45 @@ fn boundaries() {
     assert!(check_edge("ui", "pell-actions").is_err());
     assert!(check_edge("format-tabular", "pell-format-csv").is_err());
     assert!(check_edge("format-tsv", "pell-format-tabular").is_ok());
+}
+
+#[test]
+fn shared_menu_policy_is_independent_of_features_and_renderers() {
+    let adapters = sample_adapters();
+    for (from, to) in [
+        ("views", "intents"),
+        ("interface", "intents"),
+        ("interface", "design"),
+        ("host", "interface"),
+        ("trace-renderer", "interface"),
+    ] {
+        assert!(check_edge(from, &format!("pell-{to}"), &adapters).is_ok());
+    }
+    for owner in ["interface", "host", "intents", "trace-renderer"] {
+        for name in [
+            "pell-views",
+            "pell-mcp",
+            "pell-runtime",
+            "pell-ui",
+            "gpui",
+            "helper",
+        ] {
+            assert!(check_edge(owner, name, &adapters).is_err());
+        }
+    }
+    let check = |owner, kind: &str| {
+        check_dependencies(
+            owner,
+            &serde_json::json!({
+                "dependencies": [{"name": "pell-trace-renderer", "kind": kind, "rename": "cells"}]
+            }),
+            "=0.3.0",
+            &adapters,
+        )
+    };
+    assert!(check("host", "dev").is_ok());
+    assert!(check("host", "normal").is_err());
+    assert!(check("interface", "dev").is_err());
 }
 
 #[test]

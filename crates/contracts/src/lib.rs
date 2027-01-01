@@ -51,12 +51,12 @@ impl<Scope> Command<Scope> {
 // Declare each operation once. Discovery preserves declaration order.
 // Existing Actions callers still consume the untyped constants.
 macro_rules! registry {
-    ($($name:ident: $scope:ty, $id:literal, $access:ident, $purpose:literal;)+) => {
+    ($($name:ident: $scope:ty, $id:literal, $access:ident $(+ $also:ident)*, $purpose:literal;)+) => {
         $(
             pub const $name: Command<$scope> = Command {
                 definition: Definition {
                     id: $id,
-                    access: &[Access::$access],
+                    access: &[Access::$access $(, Access::$also)*],
                     purpose: $purpose,
                 },
                 scope: PhantomData,
@@ -90,4 +90,6 @@ registry! {
         "Open a displayed file or return its existing tab.";
     COLLAPSE_ALL: Visit, "files.collapse_all", View,
         "Collapse all expanded folders in the current visit.";
+    REFRESH: Visit, "files.refresh", Open + View,
+        "Refresh the folder listings in the current visit.";
 }

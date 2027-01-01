@@ -23,7 +23,9 @@ mod files;
 pub mod find;
 pub mod recovery;
 pub use edit::HostInput;
-pub use pell_runtime::files::{CollapseAll, CollapseSummary, Refusal as CollapseRefusal};
+pub use pell_runtime::files::{
+    CollapseAll, CollapseSummary, FolderOptions, Refresh, Refusal as CollapseRefusal,
+};
 mod table_move;
 
 /// The native host fits the display name to the available title width.

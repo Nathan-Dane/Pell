@@ -3700,6 +3700,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "pell-host"
+version = "0.0.1"
+dependencies = [
+ "pell-interface",
+ "pell-trace-renderer",
+]
+
+[[package]]
+name = "pell-intents"
+version = "0.0.1"
+
+[[package]]
+name = "pell-interface"
+version = "0.0.1"
+dependencies = [
+ "pell-design",
+ "pell-intents",
+]
+
+[[package]]
 name = "pell-layout"
 version = "0.0.1"
 dependencies = [
@@ -3767,6 +3787,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pell-trace-renderer"
+version = "0.0.1"
+dependencies = [
+ "pell-interface",
+]
+
+[[package]]
 name = "pell-ui"
 version = "0.0.1"
 dependencies = [
@@ -3784,6 +3811,7 @@ dependencies = [
  "pell-actions",
  "pell-format-core",
  "pell-format-tabular",
+ "pell-intents",
  "pell-navigation",
  "pell-runtime",
  "sha2",

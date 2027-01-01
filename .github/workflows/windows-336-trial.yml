@@ -1,7 +1,7 @@
 name: Windows session decision trial
 'on':
   push:
-    branches: [ci/windows-336-trial]
+    branches: [ci/windows-336-replacement]
 
 permissions:
   contents: read
@@ -11,7 +11,7 @@ jobs:
     if: >-
       github.repository == 'Nathan-Dane/Pell' && github.repository_id == '1499565363' &&
       github.actor == 'Nathan-Dane' && github.actor_id == '93830135' &&
-      github.ref == 'refs/heads/ci/windows-336-trial' &&
+      github.ref == 'refs/heads/ci/windows-336-replacement' &&
       github.event.created && github.run_attempt == '1'
     runs-on: windows-2022
     timeout-minutes: 90
@@ -276,12 +276,12 @@ jobs:
           $header.CopyTo($plain, 0)
           $bytes.CopyTo($plain, $header.Length)
           $params = [Security.Cryptography.RSAParameters]::new()
-          $params.Modulus = [Convert]::FromBase64String('oN82ZmJXWGSKKITSRGypREic+ZpIfFmdLjO/2gDCLK3Bssenpmfj8c3nZYhggsNzjG+D1V7WbzM6Z36urD8GggoMkl5kR0Ivikxr7PJqUqzXziGjQ3xRYuP9W1VYm9bVhcNHmRS5fAV52+pQbrKz/JlPTCjeQqv2dHrfePgraY1aFnOcOtht+mgQ11qFVypO80mwISF2RFbzCU4U8pyWpl17OxYKCt0MhzC3Edjm/8j0CWKME0SHmGuHDkSQZ4r0pY6uznwaBi4N5cEGS9DIIyicf8ER0NoNtgHQMkOQPZQRfeFyFeYBdOdhkOF+uJ9TmeCxWeWW5wxWt8sLn2Jr2VHdIrUwqNe9YYqpVcPNEjGtJEb7nBPaUmmJXJgcSy0MU2WrFr60o8ZE9PXpVG9aN3jGfF1YCVqZujwvJndhBjbA91aXDyGAqhAtQ869ovrZh0GHeBef6YIDq7e2/AFBulXJjZMGDqruWGKrE6R+V3XBW4YERLfvlqPANmDW98g3')
+          $params.Modulus = [Convert]::FromBase64String('tEYYDq9EwpPpCUN/fiBRkeesx5OqvczbpwNb/bq7iVHt7Jq6gZvzRfEfmASzF3RJO+tMxmHq9yntHiCNo9MZL0o8fzyY/2tL16AxNRL/HCiAXcK7M74M4gdTsQwZQRX264jPC4xn+0NEyUrLAw4vlCWVdHA2lNAICQfHYKoQpgzPb1hED46XfQii4cMWyftbzJomaImJFNz2kmanZ3lQhf4yQBPpCneTqSqrIlOtdXbtTOFdCrADiMOxPMYR10Lz3T+5iU65B4uUYHASeWpasuhjhe+zCmS1MUDfkbadX7vwehCSByWU98y4s6f6x0JgxN0GcWvRJcs7brwnt5c6tYmPu6kxspojV34hqVuNKRqeTpaD3S3EMzP1iVm7CjlDO2xqF76PtiE8mpMjZTaXNwfIgfD2lVXoe/G56lkTA6Ra/0Ebg4RZxw2ra59bk+tqVcFGoo1RjHCtvEy8qUW07USHjNsqGmGzKUPGFmYwSc0ZZXOz/E2MldyYp86/hZhT')
           $params.Exponent = [byte[]](1,0,1)
           $rsa = [Security.Cryptography.RSA]::Create()
           $rsa.ImportParameters($params)
           $fingerprint = [Security.Cryptography.SHA256]::HashData($rsa.ExportSubjectPublicKeyInfo())
-          if ($rsa.KeySize -ne 3072 -or [Convert]::ToHexString($fingerprint) -ne '7cdb6e80662f4b17e460b41329866df452aab86de6c5d48467e7c4a708759c06') { throw 'recipient' }
+          if ($rsa.KeySize -ne 3072 -or [Convert]::ToHexString($fingerprint) -ne '1f1991c7dd9d168277693f45339678c13f7818b4947d1a9bb57bbb6c97868be1') { throw 'recipient' }
           $key = [Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
           $nonce = [Security.Cryptography.RandomNumberGenerator]::GetBytes(12)
           $wrapped = $rsa.Encrypt($key, [Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)

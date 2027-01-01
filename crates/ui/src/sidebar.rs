@@ -50,7 +50,6 @@ const CHOOSE: usize = 4;
 const SPLITTER: usize = 5;
 /// The items of the open menu.
 const FIRST_ITEM: usize = 6;
-const CONTROLS: usize = FIRST_ITEM + popup::MAX_ITEMS;
 /// The narrowest place for file messages beside a sheet. The default width
 /// leaves more in the smallest window. A wider sheet lists them inside.
 const NOTICE_LANE: f32 = 156.;
@@ -173,6 +172,7 @@ pub(super) fn path_copy_current(browser: &Browser, target: PathTarget) -> bool {
 /// Whether Files is showing. A dock that folds away in a narrow window returns
 /// with the space. Leaving a sheet closes Files, so nothing returns.
 pub(super) struct Sidebar {
+    pub(super) menu_factory: Option<crate::menu::Factory>,
     // Keep an invalidated request until delivery so it can never fall back
     // to the ordinary focus rule after the tree loses focus.
     listed: Option<ListedFocus>,
@@ -212,6 +212,7 @@ pub(super) struct Sidebar {
 impl Default for Sidebar {
     fn default() -> Self {
         Self {
+            menu_factory: None,
             listed: None,
             held_enter: false,
             held_space: false,
@@ -644,7 +645,8 @@ impl Host {
             .view
             .as_ref()
             .is_some_and(|view| view.tree == *focus || view.search.read(cx).focus() == focus)
-            || (0..CONTROLS).any(|slot| self.buttons.get(&control_id(slot)) == Some(focus))
+            || (0..FIRST_ITEM + self.sidebar.popup.as_ref().map_or(0, popup::Popup::count))
+                .any(|slot| self.buttons.get(&control_id(slot)) == Some(focus))
     }
 
     pub(super) fn sidebar_focused(&self, window: &Window, cx: &gpui::App) -> bool {
@@ -1687,10 +1689,8 @@ mod tests {
         sidebar.show();
         let epoch = sidebar.epoch();
         assert_eq!(
-            [
-                BACK, BROWSE, CLEAR, SORT, CHOOSE, SPLITTER, FIRST_ITEM, CONTROLS
-            ],
-            [0, 1, 2, 3, 4, 5, 6, 11]
+            [BACK, BROWSE, CLEAR, SORT, CHOOSE, SPLITTER, FIRST_ITEM],
+            [0, 1, 2, 3, 4, 5, 6]
         );
         let behind = [
             None,
@@ -1701,7 +1701,7 @@ mod tests {
             Some(CHOOSE),
             Some(SPLITTER),
         ];
-        let items = [Some(FIRST_ITEM), Some(CONTROLS - 1)];
+        let items = [Some(FIRST_ITEM), Some(FIRST_ITEM + 6)];
         let admitted = |sidebar: &Sidebar, open: bool| {
             for slot in behind {
                 assert_eq!(sidebar.admits(epoch, slot), !open, "{slot:?}");

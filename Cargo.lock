@@ -3645,6 +3645,7 @@ dependencies = [
  "pell-format-core",
  "pell-format-csv",
  "pell-format-tsv",
+ "pell-host",
  "pell-ui",
  "pell-views",
 ]
@@ -3695,6 +3696,8 @@ name = "pell-gallery"
 version = "0.0.1"
 dependencies = [
  "pell-actions",
+ "pell-host",
+ "pell-interface",
  "pell-ui",
  "pell-views",
 ]
@@ -3800,7 +3803,10 @@ dependencies = [
  "gpui",
  "image",
  "pell-design",
+ "pell-host",
+ "pell-interface",
  "pell-platform",
+ "pell-trace-renderer",
  "pell-views",
 ]
 

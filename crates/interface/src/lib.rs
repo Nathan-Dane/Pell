@@ -120,6 +120,8 @@ pub enum Update {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Settlement {
     Denied,
+    /// The owner refused a stale or single-use command. Close its surface.
+    Retired,
     Accepted,
     Value(i32),
 }

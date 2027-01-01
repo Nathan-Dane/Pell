@@ -324,7 +324,7 @@ impl<A: Copy, I> Interaction<A, I> {
     pub fn settle(&mut self, adjustment: Option<Id>, result: Settlement) -> Update {
         match (adjustment, result) {
             (Some(id), Settlement::Value(next)) => self.confirm_value(id, next),
-            (None, Settlement::Accepted) => Update::Dismiss,
+            (None, Settlement::Accepted | Settlement::Retired) => Update::Dismiss,
             _ => Update::Consumed,
         }
     }

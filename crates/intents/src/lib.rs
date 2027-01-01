@@ -27,7 +27,7 @@ impl<A, I> Entry<A, I> {
         }
     }
 
-    fn map<B>(self, f: impl Fn(A) -> B) -> Entry<B, I> {
+    fn map<B>(self, f: impl FnOnce(A) -> B) -> Entry<B, I> {
         Entry {
             id: self.id,
             action: f(self.action),
@@ -58,18 +58,24 @@ pub enum Node<A, I> {
 
 impl<A, I> Node<A, I> {
     /// Compose smaller declarations without giving their authors a dispatcher.
-    pub fn map<B>(self, f: impl Fn(A) -> B + Copy) -> Node<B, I> {
-        let children = |nodes: Vec<Self>| nodes.into_iter().map(|n| n.map(f)).collect();
+    pub fn map<B>(self, mut f: impl FnMut(A) -> B) -> Node<B, I> {
+        self.map_with(&mut f)
+    }
+
+    fn map_with<B>(self, f: &mut impl FnMut(A) -> B) -> Node<B, I> {
         match self {
             Self::Command(e) => Node::Command(e.map(f)),
             Self::Caption(title) => Node::Caption(title),
-            Self::Group(group) => Node::Group(children(group)),
-            Self::Branch(e, group) => Node::Branch(e.map(f), children(group)),
+            Self::Group(group) => Node::Group(group.into_iter().map(|n| n.map_with(f)).collect()),
+            Self::Branch(e, group) => Node::Branch(
+                e.map(&mut *f),
+                group.into_iter().map(|n| n.map_with(f)).collect(),
+            ),
             Self::Quantity(e, q) => Node::Quantity(
-                e.map(f),
+                e.map(&mut *f),
                 Adjustment {
                     value: q.value,
-                    decrease: q.decrease.map(f),
+                    decrease: q.decrease.map(&mut *f),
                     increase: q.increase.map(f),
                 },
             ),

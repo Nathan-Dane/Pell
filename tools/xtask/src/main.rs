@@ -47,15 +47,15 @@ fn allowed(name: &str, adapters: &HashSet<String>) -> Option<&'static str> {
         "storage" => "document file-metadata",
         "actions" => "contracts document storage settings",
         "layout" => "settings",
-        "ui" => "design platform views",
+        "ui" => "design platform views interface",
         "views" => "navigation actions format-core format-tabular runtime intents",
         "intents" => "",
         "interface" => "intents design",
         "host" | "trace-renderer" => "interface",
         "runtime" => "contracts",
         "mcp" => "actions contracts",
-        "desktop" => "actions ui views format-core",
-        "gallery" => "actions ui views",
+        "desktop" => "actions ui views format-core host",
+        "gallery" => "actions ui views interface host",
         "format-tabular" => "format-core",
         _ if adapters.contains(name) => "format-core format-tabular",
         _ => return None,
@@ -115,10 +115,10 @@ fn check_dependencies(
         .ok_or("missing dependencies")?
     {
         let target = dep["name"].as_str().ok_or("missing dependency name")?;
-        // Exercise the real window port in MCP integration tests only.
+        // Test the real window port and compare adapters only in dev builds.
         let fixture = matches!(
             (owner, target),
-            ("mcp", "pell-views") | ("host", "pell-trace-renderer")
+            ("mcp", "pell-views") | ("host" | "ui", "pell-trace-renderer") | ("ui", "pell-host")
         );
         if !(fixture && dep["kind"] == "dev") {
             check_edge(owner, target, adapters)?;
@@ -566,6 +566,9 @@ fn shared_menu_policy_is_independent_of_features_and_renderers() {
         )
     };
     assert!(check("host", "dev").is_ok());
+    assert!(check("ui", "dev").is_ok());
+    assert!(check("ui", "normal").is_err());
+    assert!(check_edge("ui", "pell-host", &adapters).is_err());
     assert!(check("host", "normal").is_err());
     assert!(check("interface", "dev").is_err());
 }

@@ -164,3 +164,48 @@ fn a_replacement_drops_old_presses_even_with_same_keys_and_count() {
     assert_eq!(host.replace(duplicate), Err(Invalid::DuplicateId));
     assert_eq!(host.frame().id, next);
 }
+
+#[test]
+fn clipping_limits_pointer_hits_but_preserves_names_and_keyboard_reach() {
+    let mut disabled = entry("first", 1);
+    disabled.enabled = false;
+    let mut host = mount(Surface::Menu(vec![
+        Node::Command(disabled),
+        Node::Command(Entry::new("second", 2, "Étage — مرحبا", None)),
+    ]))
+    .expect("menu");
+    let port = host.as_mut();
+    let screen = Screen::paint(port.frame(), 40, 32, &[28., 28.], 0.).expect("clipped");
+    assert_eq!(screen.focus, Some("second"));
+    assert_eq!(screen.nodes[1].name, "Étage — مرحبا");
+    assert_eq!(screen.click(port, 5, 33), Update::Ignored);
+    assert_eq!(screen.click(port, 5, 5), Update::Consumed);
+    assert_eq!(port.take_request(), None);
+    assert_eq!(screen.key(port, "enter", false), Update::Requested);
+    assert_eq!(port.take_request(), Some(2));
+}
+
+#[test]
+fn missing_trigger_and_duplicate_roles_never_redirect_the_old_release() {
+    let mut host = mount(Surface::Menu(vec![Node::Branch(
+        entry("more", 1),
+        vec![Node::Command(entry("child", 2))],
+    )]))
+    .expect("menu");
+    let port = host.as_mut();
+    assert_eq!(render(port).accessible(port, 0), Update::Focus("child"));
+    let old = render(port);
+    assert_eq!(
+        port.replace(Surface::Menu(vec![Node::Command(entry("new", 3))])),
+        Ok(Update::Focus("new"))
+    );
+    assert_eq!(old.accessible(port, 0), Update::Ignored);
+    assert_eq!(port.take_request(), None);
+    assert_eq!(
+        port.replace(Surface::Decision([
+            (Purpose::Execute, entry("one", 1)),
+            (Purpose::Execute, entry("two", 2))
+        ])),
+        Err(Invalid::Role)
+    );
+}

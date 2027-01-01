@@ -116,7 +116,8 @@ fn listed_open_reuses_dirty_owner_without_focus_history_or_text_authority() -> i
     assert!(pell_mcp::commands().ends_with(&[
         FILES_LIST,
         OPEN_LISTED,
-        pell_contracts::COLLAPSE_ALL.definition()
+        pell_contracts::COLLAPSE_ALL.definition(),
+        pell_contracts::REFRESH.definition()
     ]));
     let note = target(&mut w, &grant, "note.txt");
     let request = start(&mut w, &grant, note);

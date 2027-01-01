@@ -24,7 +24,11 @@ Actions also runs opt-in draft capture and restores known drafts through Storage
 | --- | --- |
 | document | Revisioned content and one undo and redo history |
 | contracts | Typed command registry, required permissions and discovery order |
-| runtime | Single-use host bindings and admission for the browser's Collapse all command |
+| runtime | Single-use host bindings and admission for Refresh and Collapse all |
+| intents | Named menu actions, groups, branches, quantities and decision roles |
+| interface | Portable interaction, layout and semantics for these declarations |
+| host | Sequence input, one pending typed request and its checked outcome |
+| trace-renderer | Independent cell output, hit testing and semantic input for adapter tests |
 | actions, mcp | Session-bound edits, opt-in draft capture and restore, file jobs, folder reads, checked settings and style changes and admission in Actions, in-process command discovery and grants in MCP |
 | storage | Bounded inspection, folder listing, reads of listed files, disk versions, checked file publication and draft journals |
 | file-metadata | Platform-specific file metadata checks and Windows folder handles for storage |
@@ -225,9 +229,10 @@ browser's row token and checks visibility again. Neither command accepts
 a path. The completed request returns a tab ID and whether the file was
 already open. Reading or editing the document still requires its own grant.
 
-Discovery also lists `files.collapse_all` with View access. No MCP grant
-provides this access. The Files client refuses the request before querying
-the target. Its port has no method to change expansion.
+Discovery lists `files.collapse_all` with View access and `files.refresh`
+with both Open and View. No MCP grant provides View. The Files client
+refuses Collapse all before querying the target. Its port cannot change
+expansion or schedule a refresh. Listing cached rows remains Open only.
 
 The [window port](../crates/views/src/window/files.rs) uses the same read
 slots, pins and ownership checks as the sidebar. The first file opened in
@@ -756,7 +761,10 @@ filter. Its only way to a new root is the answer to its own latest folder picker
 The current location stays until the new one has opened. Entering a listed folder
 keeps the same root.
 
-Sort and location options bind Collapse all once when the menu opens.
+Sort and location share a [folder options group](../crates/views/src/presentation/files/menu.rs).
+Both entries bind once when the menu opens. Releasing Refresh or Collapse all
+consumes the pair. Refresh requests new reads using the existing browser.
+Automatic refresh on sidebar open and after Save As remains separate.
 The [popup](../crates/ui/src/sidebar/popup.rs) checks the mounted item and
 samples live input before returning focus. The [window](../crates/views/src/window/files.rs)
 owns the lease and the only mutable browser. The [gate](../crates/runtime/src/files.rs)
@@ -767,6 +775,22 @@ Admission and mutation share one exclusive window borrow. Even when no
 expansion changes, an admitted collapse cancels Show and retires moves.
 Refusal leaves both alone. The result carries the visible focused key.
 Only Views imports Runtime, which depends solely on Contracts.
+
+Desktop passes the [host factory](../crates/host/src/lib.rs) into each
+window. The [Interface](../crates/interface/src/policy.rs) derives one
+visible level, traversal order and semantic roles from declarations.
+It limits the tree to 128 nodes and eight nested levels below the root.
+Each replacement retires the previous frame, even when keys and counts
+match. An adjustment waits for the owner's value and stays open on refusal.
+Decision roles place cancellation to the left of execution. A disabled
+cancel action never transfers initial focus to execution.
+
+The [native adapter](../crates/ui/src/menu.rs) and
+[cell adapter](../crates/trace-renderer/src/lib.rs) consume the same frames.
+Only the window owner can take a typed request. The sidebar still translates
+the other Files actions while their owners migrate. All items in the popup
+use one traversal and layout path. The [Gallery fixture](../apps/gallery/src/lib.rs)
+mounts the production options without granting file access.
 
 Visiting a place keeps the same root. `places` names the picked folder and the
 current one inside it, never an earlier location or pick. `visit_place` accepts only a target

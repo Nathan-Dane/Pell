@@ -38,6 +38,7 @@ mod icon;
 mod inspection;
 mod launch;
 pub use launch::FileLaunch;
+pub mod menu;
 mod modal;
 mod new_note;
 mod settings;
@@ -199,6 +200,7 @@ use pell_views::presentation::files::Files;
 
 /// Launch the desktop and run blocking profile operations on a worker.
 pub fn desktop(
+    menu_factory: menu::Factory,
     files: Files,
     profile: DesktopProfile,
     styles_directory: fn() -> Option<std::path::PathBuf>,
@@ -216,6 +218,7 @@ pub fn desktop(
             let initial = initial.or_else(|| events.first().map(start));
             let (_, sessions, pending) = desktop_start(initial);
             let mut host = build_host(title, sessions, Some((files, pending)), None)(window, cx);
+            host.sidebar.menu_factory = Some(menu_factory);
             host.styles_directory = Some(styles_directory);
             host.start_profile(profile, window, cx);
             host.accept_files(paths, events, window, cx);

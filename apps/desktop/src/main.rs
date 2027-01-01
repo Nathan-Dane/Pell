@@ -24,6 +24,7 @@ fn main() -> std::process::ExitCode {
 
 fn open_desktop() -> Result<(), pell_ui::WindowOpenFailed> {
     pell_ui::desktop(
+        pell_host::mount,
         pell_desktop::files(),
         pell_ui::DesktopProfile {
             read: profile::read,
